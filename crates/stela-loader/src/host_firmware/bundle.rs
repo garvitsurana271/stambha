@@ -64,7 +64,7 @@ enum Port {
 
 /// Every recipe family, in the order a volume short of room keeps them: the
 /// small network and Bluetooth files first, the GPU's large images last.
-const ALL: [(&str, &[Recipe], Port); 10] = [
+const ALL: [(&str, &[Recipe], Port); 11] = [
     (
         "Wi-Fi regulatory database",
         recipes::REGULATORY,
@@ -81,6 +81,7 @@ const ALL: [(&str, &[Recipe], Port); 10] = [
         Port::Always,
     ),
     ("Intel Bluetooth", recipes::INTEL_RSA, Port::Always),
+    ("Intel TLV Bluetooth", recipes::INTEL_TLV, Port::Always),
     ("AMD GPU", recipes::AMDGPU, Port::Amd),
     ("NVIDIA GSP-RM", recipes::GSP, Port::Always),
 ];
@@ -588,6 +589,7 @@ fn usb() -> Selection {
     selection.members(recipes::REALTEK_USB, &[], "usb ethernet");
     selection.members(recipes::MEDIATEK_BLUETOOTH, &[], "usb bluetooth");
     selection.members(recipes::INTEL_RSA, &[], "usb bluetooth");
+    selection.members(recipes::INTEL_TLV, &[], "usb bluetooth");
     selection
 }
 

@@ -24,13 +24,13 @@ fn the_complete_bundle_holds_every_recipe_once_by_content() {
     // of Navi 21.
     if Ports::BUILT == Ports::ALL {
         assert_eq!(count + 4, recipes().count());
-        // The recipes' recorded lengths: 122 files, 187.4 MiB.
-        assert_eq!((count, bytes), (122, 196_531_782), "{count} {bytes}");
+        // The recipes' recorded lengths: 124 files, 188.1 MiB.
+        assert_eq!((count, bytes), (124, 197_252_843), "{count} {bytes}");
     }
     if Ports::BUILT == Ports::NONE {
         assert_eq!(count + 2, recipes().count());
-        // Without the AMD port: 89 files, 179.5 MiB.
-        assert_eq!((count, bytes), (89, 188_229_230), "{count} {bytes}");
+        // Without the AMD port: 91 files, 180.2 MiB.
+        assert_eq!((count, bytes), (91, 188_950_291), "{count} {bytes}");
     }
     // The GPU's large images come last, for a volume short of room.
     assert_eq!(objects.last().unwrap().length, 64_116_464);
@@ -92,7 +92,9 @@ fn members(selection: &Selection) -> Vec<&'static str> {
 }
 
 /// The USB Bluetooth and Ethernet files every boot reads, sorted.
-const USB: [&str; 12] = [
+const USB: [&str; 14] = [
+    "intel/ibt-0040-0041.ddc",
+    "intel/ibt-0040-0041.sfi",
     "intel/ibt-20-1-3.ddc",
     "intel/ibt-20-1-3.sfi",
     "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin",

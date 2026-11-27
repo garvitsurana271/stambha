@@ -649,6 +649,22 @@ pub fn prepare<R: ReadAt>(
     model: Option<&str>,
     options: &Options,
 ) -> Result<Recovered> {
+    prepare_with(container, found, model, options, None)
+}
+
+/// [`prepare`], with the SEP firmware to use when the recoveryOS's boot set
+/// has none: the iBootSystemContainer's, as for macOS
+/// (`installed::prepare_disk`). Without a SEPFW region, a recoveryOS kernel
+/// panics in `AppleSEPFirmware::_setupSepFirmwareMemoryRegion`
+/// (`REQUIRE fail: nullptr != _sep_firmware_memory`, 26B123 paired
+/// recoveryOS).
+fn prepare_with<R: ReadAt>(
+    container: &mut Container<R>,
+    found: Found,
+    model: Option<&str>,
+    options: &Options,
+    sep_fallback: Option<&Decoded>,
+) -> Result<Recovered> {
     let (set, evidence) = select(container, &found)?;
     let mut reader = Reader {
         container,
@@ -661,7 +677,8 @@ pub fn prepare<R: ReadAt>(
     let (txm, _) = reader.decode(b"trxm", COMPONENT_LIMIT)?;
     let (device_tree, _) = reader.decode(b"dtre", COMPONENT_LIMIT)?;
     let (trust_cache, _) = reader.decode(b"bstc", COMPONENT_LIMIT)?;
-    let sep = reader.opaque(SEP_FIRMWARE_TYPE)?;
+    let boot_set_sep = reader.opaque(SEP_FIRMWARE_TYPE)?;
+    let sep = boot_set_sep.as_ref().or(sep_fallback);
     let root_hash = reader.opaque(b"csys")?;
     let firmware_version = reader.iboot_build()?;
     let version = reader.system_version()?;
@@ -706,7 +723,7 @@ pub fn prepare<R: ReadAt>(
         txm: txm.input(),
         device_tree: device_tree.input(),
         static_trust_cache: trust_cache.input(),
-        sep_firmware: sep.as_ref().map(Decoded::input),
+        sep_firmware: sep.map(Decoded::input),
         boot_manifest: boot_manifest.as_ref().map(Decoded::input),
         cryptex1_manifest: None,
         extra_trust_caches: Vec::new(),
@@ -794,10 +811,34 @@ pub fn prepare_disk<R: ReadAt>(
             return Err(refuse!("{count} containers hold a {label} (at {offsets}); NVRAM's boot-volume must name one", count, label = kind.label(), offsets = offsets.join(", ")).into());
         }
     };
+    let sep_fallback = isc_sep_firmware(&mut *source)?;
     let offset = found.offset;
     let mut container = Container::open(&mut *source, offset)?;
-    let recovered = prepare(&mut container, found, model, options)?;
+    let recovered = prepare_with(&mut container, found, model, options, sep_fallback.as_ref())?;
     Ok((offset, recovered))
+}
+
+/// The iBootSystemContainer's SEP firmware on `source`, the copy a boot set
+/// without a `sepi` object boots with; `None` when `source` has no such
+/// container (a lone APFS container).
+fn isc_sep_firmware<R: ReadAt>(source: &mut R) -> Result<Option<Decoded>> {
+    Ok(preboot::sep_firmware(source)
+        .within(|| refuse!("the SEP firmware"))?
+        .map(|(path, bytes)| {
+            let digest = sha256(&bytes);
+            Decoded {
+                source: Source {
+                    component: "SEP firmware".into(),
+                    member: path,
+                    container_sha256: digest.clone(),
+                    payload_type: "img4".into(),
+                    description: "the iBootSystemContainer's SEP firmware".into(),
+                    decoded_bytes: bytes.len() as u64,
+                    decoded_sha256: digest,
+                },
+                bytes,
+            }
+        }))
 }
 
 #[cfg(test)]
@@ -933,6 +974,22 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("no bootable boot directory"), "{error}");
+    }
+
+    #[test]
+    fn the_sep_firmware_fallback_reads_only_an_iboot_system_container() {
+        // A lone APFS container (a paired copy's source) has no
+        // iBootSystemContainer: no fallback, and no error.
+        let mut lone = Memory(fixture());
+        assert!(isc_sep_firmware(&mut lone).unwrap().is_none());
+        // An iBootSystemContainer whose iSCPreboot lacks the SEP firmware
+        // gives none either; the boot set's own `sepi` stays the only source.
+        let unique = Guid::parse("A1B2C3D4-0000-1111-2222-333344445556").unwrap();
+        let mut isc = on_gpt(&fixture(), apfs::ISC_PARTITION_TYPE, unique);
+        assert!(isc_sep_firmware(&mut isc).unwrap().is_none());
+        // An APFS-typed partition is not searched.
+        let mut main = on_gpt(&fixture(), apfs::PARTITION_TYPE, unique);
+        assert!(isc_sep_firmware(&mut main).unwrap().is_none());
     }
 
     #[test]

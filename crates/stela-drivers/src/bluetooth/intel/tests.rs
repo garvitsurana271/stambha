@@ -733,7 +733,10 @@ fn tlv_identity_canonicalization_and_malformed_fields_fail_closed() {
                 missing.extend_from_slice(c);
             }
         }
-        if matches!(chunks[index][0],0x10..=0x13|0x16|0x1c|0x28|0x2a..=0x30) {
+        if matches!(
+            chunks[index][0],
+            0x10..=0x12 | 0x1c | 0x28 | 0x2a | 0x2b | 0x2d..=0x30
+        ) {
             assert!(
                 TlvIdentity::parse(&device, &missing).is_err(),
                 "missing {:x}",
@@ -1803,4 +1806,104 @@ fn intel_initializer_uses_xhci_dma_and_reframes_bulk_after_acknowledged_stop() {
         hci.poll().unwrap(),
         vec![Packet::Acl(vec![1, 0x20, 2, 0, 0xaa, 0xbb])]
     );
+}
+
+#[test]
+fn intel_ax211_tlv_without_cnvr_bt_device_rev_or_debug_lock_parses_and_selects_ibt_0040_0041() {
+    let (mut device, _, _) = fixture();
+    device.descriptor[10] = 0x33;
+    device.descriptor[11] = 0x00;
+
+    let build_ax211 = |operational: bool, cnvr_bt: u32| {
+        let mut reply = vec![0];
+        let mut add = |kind: u8, value: &[u8]| {
+            reply.extend_from_slice(&[kind, value.len() as u8]);
+            reply.extend_from_slice(value);
+        };
+        add(0x10, &0x0008_0400u32.to_le_bytes());
+        add(0x11, &0x0040_1410u32.to_le_bytes());
+        add(0x12, &0x0018_3700u32.to_le_bytes());
+        if operational {
+            add(0x13, &cnvr_bt.to_le_bytes());
+            add(0x16, &0u16.to_le_bytes());
+        }
+        add(0x17, &0x8087u16.to_le_bytes());
+        add(0x18, &0x0033u16.to_le_bytes());
+        add(0x1c, &[if operational { 3 } else { 1 }]);
+        add(0x1d, &[5, 26]);
+        add(0x1f, &if operational { 82122u32 } else { 38 }.to_le_bytes());
+        if !operational {
+            add(0x28, &[1]);
+            add(0x2a, &[1]);
+            add(0x2b, &[1]);
+            add(0x2d, &[1, 10, 14]);
+            add(0x2e, &[0]);
+            add(0x2f, &[0]);
+            add(0x30, &[1, 2, 3, 4, 5, 6]);
+        }
+        reply
+    };
+
+    let bootloader = TlvIdentity::parse(&device, &build_ax211(false, 0)).unwrap();
+    assert_eq!(bootloader.hardware_variant(), 0x18);
+    assert_eq!(bootloader.cnvr_bt, None);
+    assert_eq!(bootloader.device_revision, 0);
+    assert_eq!(bootloader.image_type, 1);
+    assert_eq!(bootloader.filename("sfi"), "intel/ibt-0040-0041.sfi");
+    assert_eq!(bootloader.filename("ddc"), "intel/ibt-0040-0041.ddc");
+    let reqs = bootloader.boot_requirements(None).unwrap();
+    assert_eq!(reqs.engine, 0);
+    assert!(reqs.inherited.is_empty());
+
+    let operational = TlvIdentity::parse(&device, &build_ax211(true, 0x0012_3720)).unwrap();
+    assert_eq!(operational.cnvr_bt, Some(0x0012_3720));
+    assert_eq!(operational.device_revision, 0);
+    assert_eq!(operational.image_type, 3);
+    assert!(bootloader.same_hardware(&operational));
+    assert_eq!(operational.filename("sfi"), "intel/ibt-0040-0041.sfi");
+    assert_eq!(operational.filename("ddc"), "intel/ibt-0040-0041.ddc");
+
+    let other_cnvr = TlvIdentity::parse(&device, &build_ax211(true, 0x0012_3721)).unwrap();
+    assert!(!operational.same_hardware(&other_cnvr));
+}
+
+#[test]
+fn validate_boot_rejects_mismatched_cnvr_bt_against_initial_bootloader() {
+    let (mut device, _, _) = fixture();
+    device.descriptor[10] = 0x33;
+    device.descriptor[11] = 0x00;
+    let mut initial = TlvIdentity::parse(&device, &tlv_version(false, 0)).unwrap();
+    initial.cnvr_bt = Some(0x0012_3720);
+
+    let mut intermediate = TlvIdentity::parse(&device, &tlv_version(false, 0)).unwrap();
+    intermediate.image_type = 2;
+    intermediate.cnvr_bt = None;
+    intermediate.build_number = Some(7);
+
+    let mut operational = TlvIdentity::parse(&device, &tlv_version(true, 0)).unwrap();
+    operational.cnvr_bt = Some(0x0012_3721);
+    operational.build_number = Some(9);
+
+    let err = stages::validate_boot(
+        &ControllerIdentity::Tlv(intermediate),
+        &ControllerIdentity::Tlv(operational.clone()),
+        false,
+        [9, 30, 26],
+        Some(&initial),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Protocol("postboot identity/version mismatch")));
+
+    operational.cnvr_bt = Some(0x0012_3720);
+    let mut intermediate_ok = TlvIdentity::parse(&device, &tlv_version(false, 0)).unwrap();
+    intermediate_ok.image_type = 2;
+    intermediate_ok.cnvr_bt = None;
+    stages::validate_boot(
+        &ControllerIdentity::Tlv(intermediate_ok),
+        &ControllerIdentity::Tlv(operational),
+        false,
+        [9, 30, 26],
+        Some(&initial),
+    )
+    .unwrap();
 }

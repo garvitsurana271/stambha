@@ -317,7 +317,7 @@ impl<B: CommandIo> Engine<'_, B> {
     clippy::result_large_err,
     reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
 )]
-fn validate_boot(
+pub(super) fn validate_boot(
     before: &ControllerIdentity,
     after: &ControllerIdentity,
     intermediate: bool,
@@ -340,6 +340,9 @@ fn validate_boot(
     if let (ControllerIdentity::Tlv(old), ControllerIdentity::Tlv(current)) = (before, after) {
         current.validate_security(old)?;
         if let Some(initial) = initial {
+            if !current.same_hardware(initial) {
+                return Err(Error::Protocol("postboot identity/version mismatch"));
+            }
             current.validate_security(initial)?;
         }
         if intermediate {

@@ -29,7 +29,7 @@ pub struct TlvIdentity {
     pub cnvi_top: u32,
     pub cnvr_top: u32,
     pub cnvi_bt: u32,
-    pub cnvr_bt: u32,
+    pub cnvr_bt: Option<u32>,
     pub device_revision: u16,
     /// 1 is secure bootloader, 2 is IML, 3 is operational firmware.
     pub image_type: u8,
@@ -132,13 +132,16 @@ impl TlvIdentity {
                 .find(|(k, _)| *k == kind)
                 .map(|(_, v)| v.as_slice())
         };
-        let req = |kind| get(kind).ok_or(Error::Protocol("missing required Intel identity TLV"));
-        let u32field =
-            |kind| -> Result<u32> { Ok(u32::from_le_bytes(req(kind)?.try_into().unwrap())) };
-        let cnvi_top = u32field(CNVI_TOP)?;
-        let cnvr_top = u32field(CNVR_TOP)?;
-        let cnvi_bt = u32field(CNVI_BT)?;
-        let cnvr_bt = u32field(CNVR_BT)?;
+        let req = |kind, msg: &'static str| get(kind).ok_or(Error::Protocol(msg));
+        let u32field = |kind, msg| -> Result<u32> {
+            Ok(u32::from_le_bytes(req(kind, msg)?.try_into().unwrap()))
+        };
+        let cnvi_top = u32field(CNVI_TOP, "missing required Intel CNVI_TOP TLV")?;
+        let cnvr_top = u32field(CNVR_TOP, "missing required Intel CNVR_TOP TLV")?;
+        let cnvi_bt = u32field(CNVI_BT, "missing required Intel CNVI_BT TLV")?;
+        // Some TLV bootloaders (e.g. Intel AX211 8087:0033) omit 0x13 (CNVR_BT)
+        // until operational firmware boots, matching Linux btintel_parse_version_tlv().
+        let cnvr_bt = get(CNVR_BT).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
         if (cnvi_bt >> 8) & 0xff != 0x37 {
             return Err(Error::Unsupported("Intel TLV platform"));
         }
@@ -153,7 +156,7 @@ impl TlvIdentity {
         if !supported {
             return Err(Error::Unsupported("Intel TLV hardware unsupported"));
         }
-        let image_type = req(IMAGE_TYPE)?[0];
+        let image_type = req(IMAGE_TYPE, "missing required Intel IMAGE_TYPE TLV")?[0];
         if !matches!(image_type, 1 | 3) && !(image_type == 2 && variant >= 0x1e) {
             return Err(Error::Unsupported("Intel intermediate/unknown image type"));
         }
@@ -167,19 +170,29 @@ impl TlvIdentity {
         let minimum_build = get(MINIMUM).map(|v| v.try_into().unwrap());
         let address = get(OTP_ADDRESS).map(|v| v.try_into().unwrap());
         if image_type == 1 && variant >= 0x17 {
-            if secure_boot != Some(1)
-                || get(LIMITED_CCE) != Some(&[0][..])
-                || !secure_engine.is_some_and(|engine| supported_engine(variant, engine))
-                || minimum_build.is_none()
-                || address.is_none()
-            {
+            if secure_boot != Some(1) {
+                return Err(Error::Unsupported("TLV secure boot required"));
+            }
+            if get(LIMITED_CCE) != Some(&[0][..]) {
                 return Err(Error::Unsupported(
-                    "TLV secure boot/individual completions/engine parameters required",
+                    "TLV individual completions (LIMITED_CCE=0) required",
                 ));
             }
-            for field in [0x2a, 0x2b, 0x2c] {
-                req(field)?;
+            if !secure_engine.is_some_and(|engine| supported_engine(variant, engine)) {
+                return Err(Error::Unsupported(
+                    "TLV secure boot engine required/unsupported",
+                ));
             }
+            if minimum_build.is_none() {
+                return Err(Error::Unsupported("TLV minimum build required"));
+            }
+            if address.is_none() {
+                return Err(Error::Unsupported("TLV OTP address required"));
+            }
+            // Intel AX211 (8087:0033, variant 0x18) omits optional 0x2c (Debug Lock)
+            // when disabled, matching Linux btintel_parse_version_tlv().
+            req(0x2a, "missing required Intel OTP_LOCK TLV")?;
+            req(0x2b, "missing required Intel API_LOCK TLV")?;
             valid_address(address.unwrap())?;
         }
         if matches!(image_type, 2 | 3) && build.is_none() {
@@ -219,7 +232,10 @@ impl TlvIdentity {
         } else {
             None
         };
-        let device_revision = u16::from_le_bytes(req(DEVICE_REV)?.try_into().unwrap());
+        // Some TLV bootloaders (e.g. Intel AX211 8087:0033) omit 0x16 (DEV_REV_ID)
+        // when revision is 0, matching Linux btintel_parse_version_tlv().
+        let device_revision =
+            get(DEVICE_REV).map_or(0, |v| u16::from_le_bytes(v.try_into().unwrap()));
         Ok(Self {
             transport,
             cnvi_top,
@@ -381,9 +397,17 @@ impl TlvIdentity {
         for (kind, name) in [
             (0x2a, InheritedField::OtpLock),
             (0x2b, InheritedField::ApiLock),
-            (0x2c, InheritedField::DebugLock),
         ] {
             required(kind, name)?;
+        }
+        match (self.field(0x2c), initial.and_then(|i| i.field(0x2c))) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Protocol(
+                    "contradictory Intel stage security observations",
+                ));
+            }
+            (None, Some(_)) => inherited.push(InheritedField::DebugLock),
+            _ => {}
         }
         Ok(BootRequirements {
             engine,
@@ -409,16 +433,17 @@ impl TlvIdentity {
             self.cnvi_top,
             self.cnvr_top,
             self.cnvi_bt,
-            self.cnvr_bt,
             self.device_revision,
         ) == (
             other.transport,
             other.cnvi_top,
             other.cnvr_top,
             other.cnvi_bt,
-            other.cnvr_bt,
             other.device_revision,
-        )
+        ) && match (self.cnvr_bt, other.cnvr_bt) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
     }
 }
 

@@ -165,9 +165,10 @@ impl Configuration {
         }
         let half = |at| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         let flags = half(2);
-        // txq.h explicitly documents flags as set on failure. Do not repeat
-        // Linux alloc_response's omission of this semantic refusal.
-        if flags != 0 {
+        // Intel firmware sets TX_QUEUE_CFG_ENABLE_QUEUE (BIT(0) = 1) in
+        // iwl_tx_queue_cfg_rsp::flags on successful allocation (matching Linux
+        // iwl_pcie_txq_alloc_response(), which never treats bit 0 as failure).
+        if flags & !1 != 0 {
             return Err(Error::Rejected(flags));
         }
         let queue = half(0);
@@ -353,7 +354,7 @@ mod tests {
                     assert_eq!(config.parse_reply(&vec![0; len]), Err(Error::ReplyLength));
                 }
             }
-            for flags in [1u16, 0x8000, u16::MAX] {
+            for flags in [2u16, 0x8000, u16::MAX] {
                 let mut reply = [0; 8];
                 reply[2..4].copy_from_slice(&flags.to_le_bytes());
                 assert_eq!(config.parse_reply(&reply), Err(Error::Rejected(flags)));
@@ -600,7 +601,7 @@ mod tests {
                     .concat();
                     let parsed = config.parse_reply(&raw);
                     assert_eq!(f[6].parse::<i32>().unwrap() >= 0, queue < 512 && busy == 0); // Linux raw helper ignores failure flags
-                    if flags != 0 {
+                    if flags & !1 != 0 {
                         assert_eq!(parsed, Err(Error::Rejected(flags)));
                     } else if queue >= 512 {
                         assert_eq!(parsed, Err(Error::Queue(queue)));
@@ -618,5 +619,20 @@ mod tests {
             }
         }
         assert_eq!(counts, [324, 648, 1024]);
+    }
+
+    #[test]
+    fn queue_allocation_reply_accepts_enabled_queue_flag_bit() {
+        if crate::test_process::isolate_model() {
+            return;
+        }
+        let bytes = firmware(&[[0x17, 5, 3, 2]]);
+        let fw = Firmware::parse(&bytes).unwrap();
+        let config = Configuration::prepare(&fw, Family::Ax210, parameters(Family::Ax210, 128))
+            .unwrap();
+        let raw = [5u16.to_le_bytes(), 1u16.to_le_bytes(), 42u16.to_le_bytes(), [0, 0]].concat();
+        let reply = config.parse_reply(&raw).unwrap();
+        assert_eq!(reply.queue, 5);
+        assert_eq!(reply.write_pointer, 42);
     }
 }

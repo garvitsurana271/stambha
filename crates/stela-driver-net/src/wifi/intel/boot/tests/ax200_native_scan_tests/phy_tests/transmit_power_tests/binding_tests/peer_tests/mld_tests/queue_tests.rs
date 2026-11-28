@@ -353,7 +353,7 @@ fn reserved_hcmd_queue_and_failed_scheduler_reply_never_grant_queue_ownership() 
         unsafe { queue.advance(&source) }.unwrap();
         let mut bytes = reply(if reserved { 0 } else { 1 });
         if !reserved {
-            bytes[2] = 1;
+            bytes[2] = 2;
         }
         completion(&queue, &native, SCHEDULER, &bytes);
         // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole simulated

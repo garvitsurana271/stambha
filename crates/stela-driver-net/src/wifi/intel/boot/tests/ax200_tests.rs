@@ -74,14 +74,36 @@ pub(super) fn clock_bios(drops: &Arc<AtomicUsize>, board_case: Option<u8>) -> Cl
     }
 }
 pub(super) fn setup_bytes() -> Vec<u8> {
-    let mut bytes = lari_bytes(false, 6);
+    setup_bytes_for(false)
+}
+pub(super) fn setup_bytes_for(ax210: bool) -> Vec<u8> {
+    let mut bytes = lari_bytes(ax210, if ax210 { 12 } else { 6 });
     let mut at = 88;
     while at < bytes.len() {
         let kind = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
         if kind == 48 {
             let versions = [
-                0x18, 1, 12, 2, 0x77, 1, 6, 0, 4, 4, 1, 0, 0xc8, 1, 1, 5, 0x0c, 1, 5, 0,
+                0x18,
+                1,
+                12,
+                2,
+                0x77,
+                1,
+                if ax210 { 7 } else { 6 },
+                0,
+                4,
+                4,
+                1,
+                0,
+                0xc8,
+                1,
+                1,
+                if ax210 { 6 } else { 5 },
+                0x0c,
+                1,
+                5,
+                0,
             ];
             bytes.splice(at + 8 + len..at + 8 + len, versions);
             bytes[at + 4..at + 8].copy_from_slice(&((len + versions.len()) as u32).to_le_bytes());
@@ -93,11 +115,14 @@ pub(super) fn setup_bytes() -> Vec<u8> {
         (0u32, (1u32 << 1) | (1 << 2)),
         (1, 1 << 18),
         (2, (1 << 10) | (1 << 11) | (1 << 25)),
+        (3, if ax210 { 1u32 << 14 } else { 0 }),
     ] {
-        bytes.extend(30u32.to_le_bytes());
-        bytes.extend(8u32.to_le_bytes());
-        bytes.extend(index.to_le_bytes());
-        bytes.extend(mask.to_le_bytes());
+        if mask != 0 {
+            bytes.extend(30u32.to_le_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend(index.to_le_bytes());
+            bytes.extend(mask.to_le_bytes());
+        }
     }
     bytes.extend(29u32.to_le_bytes());
     bytes.extend(8u32.to_le_bytes());

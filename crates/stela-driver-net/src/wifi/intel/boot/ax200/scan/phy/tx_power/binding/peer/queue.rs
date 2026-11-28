@@ -486,11 +486,12 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
             // held through fresh queue DMA initialization and HCMD.
             unsafe {
                 admission::with_legacy_policy(&mut peer.binding.power, peer.peer.rates, |boot| {
+                    let family = boot.profile.family();
                     *memory = Some(
                         NativeMemory::prepare(
                             &boot.firmware,
-                            Family::Ax200,
-                            wire::management_slots(Family::Ax200),
+                            family,
+                            wire::management_slots(family),
                             source,
                             boot.domain.clone(),
                         )

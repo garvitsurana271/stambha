@@ -10,6 +10,81 @@ fn thermal_power_use_original_ax200_epoch_and_reclaimed_completions() {
     exercise_setup(false);
 }
 #[test]
+fn ax210_setup_accepts_ax210_queue_layout_and_completes_thermal_and_power_commands() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = setup_bytes_for(true);
+    let profile = ax210_profile();
+    let catalog = catalog_for(&profile, Family::Ax210.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let source = Source::default();
+    let domain = Arc::new(Domain::default());
+    let state = ax210_state();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let bios_drops = Arc::new(AtomicUsize::new(0));
+    let (observation, step_catalog) = step_fixture();
+    let step = crate::wifi::intel::platform::load_step(observation, &step_catalog).unwrap();
+    let boot = start_ax210(&catalog, step, &source, &domain, &state, &drops);
+    let boot = command_ready(boot, &empty, &source, &domain, &state);
+    let init = drive_nvm(boot, &source, &domain, &state);
+    let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
+    // SAFETY: the fixture clock is monotonic and advances for the whole device epoch.
+    let mut setup = unsafe {
+        lari.begin_ax200_setup(Ax200SetupOptions::new(Clock {
+            ticks_per_microsecond: 1_000_000,
+        }))
+    }
+    .unwrap_or_else(|_| panic!("AX210 setup continuation"));
+    assert_eq!(
+        // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole simulated
+        // requester domain.
+        unsafe { setup.advance(&source) }.unwrap(),
+        Ax200SetupPhase::Waiting(Kind::TemperatureThresholds)
+    );
+    let decisions = setup.decisions().unwrap();
+    assert_eq!(decisions.receive_queues, 1);
+    assert!(decisions.firmware_auxiliary_station && decisions.firmware_ltr);
+    assert!(!decisions.dqa_command);
+    assert!(!setup.thermal_command_acknowledged());
+    for (index, (group, opcode, expected_phase)) in [
+        (4u8, 4u8, Ax200SetupPhase::Waiting(Kind::DevicePower)),
+        (1, 0x77, Ax200SetupPhase::RegulatoryRequired),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        complete(
+            &setup.lari.radio.initialized.boot,
+            &domain,
+            entry + index as u16,
+            entry + index as u16 + 1,
+            &command_packet(
+                crate::wifi::intel::command::Id {
+                    group,
+                    opcode,
+                    version: 0,
+                },
+                sequence + index as u16,
+                &[],
+            ),
+        );
+        assert_eq!(
+            // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole
+            // simulated requester domain.
+            unsafe { setup.advance(&source) }.unwrap(),
+            expected_phase
+        );
+    }
+    assert!(setup.thermal_command_acknowledged());
+    assert_eq!(setup.responses().len(), 2);
+    setup.stop().unwrap();
+    drop(setup);
+    assert!(domain.records.lock().unwrap().live.is_empty());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(bios_drops.load(Ordering::Relaxed), 1);
+}
+#[test]
 #[ignore = "oracle: STELA_IWLWIFI_IMAGES"]
 fn ax200_thermal_power_versions_and_capability_branches() {
     if crate::test_process::isolate_model() {

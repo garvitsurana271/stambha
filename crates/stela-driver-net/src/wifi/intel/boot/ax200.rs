@@ -101,8 +101,8 @@ pub struct Ax200Setup<'a, Q: BootIo, B: BiosIo> {
     first_error: Option<Ax200SetupError>,
 }
 impl<'a, Q: BootIo, B: BiosIo> LariRadio<'a, Q, B> {
-    /// Return the original owner unchanged if its family/phase/clock cannot
-    /// enter this AX200-only continuation. No new namespace or MMIO read occurs.
+    /// Return the original owner unchanged if its phase/clock cannot enter
+    /// this setup continuation. No new namespace or MMIO read occurs.
     /// # Safety
     /// The supplied clock is calibrated, monotonic and advancing throughout
     /// this native device epoch. It grants no PCI or BIOS permission.
@@ -110,8 +110,7 @@ impl<'a, Q: BootIo, B: BiosIo> LariRadio<'a, Q, B> {
         self,
         options: Ax200SetupOptions,
     ) -> Result<Ax200Setup<'a, Q, B>, Box<Self>> {
-        if self.radio.initialized.boot.profile.family() != Family::Ax200
-            || self.phase() != LariPhase::RxQueueConfigurationRequired
+        if self.phase() != LariPhase::RxQueueConfigurationRequired
             || self.radio.initialized.boot.state != State::PnvmObserved
             || options.clock.ticks_per_microsecond == 0
             || !(1..=60_000_000).contains(&options.command_timeout_us)
@@ -180,14 +179,19 @@ impl<Q: BootIo, B: BiosIo> Ax200Setup<'_, Q, B> {
     }
     fn prepare(&mut self) -> Result<(), Ax200SetupError> {
         let boot = &self.lari.radio.initialized.boot;
-        // RomBoot::start has precisely one AX200 free/used/status queue in
+        // RomBoot::start / start_ax210 has one free/used/status queue in
         // context, with no auxiliary queue constructor or registration path.
         // RXQ/RSS helpers therefore take their num_rxqs==1 branches.
         let entries = usize::from(boot.entries);
-        if boot.ax210.is_some()
-            || boot.free.region().bytes != entries * 8
-            || boot.used.region().bytes != entries * 4
-            || boot.status.region().bytes != 12
+        let family = boot.profile.family();
+        let (expect_ax210, free_stride, used_stride, status_bytes) = match family {
+            Family::Ax200 => (false, 8, 4, 12),
+            _ => (true, 16, receive::used_stride(family), 2),
+        };
+        if boot.ax210.is_some() != expect_ax210
+            || boot.free.region().bytes != entries * free_stride
+            || boot.used.region().bytes != entries * used_stride
+            || boot.status.region().bytes != status_bytes
         {
             return Err(Ax200SetupError::QueueLayout);
         }

@@ -468,6 +468,8 @@ impl Link for Adapter {
     /// S14.6), which names no address.
     fn diagnostic(&mut self) -> Option<String> {
         match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
             _ => None,

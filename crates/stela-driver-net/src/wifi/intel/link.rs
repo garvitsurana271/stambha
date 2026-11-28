@@ -271,6 +271,35 @@ impl<Q: BootIo, B: BiosIo> Kept for Stage<Q, B> {
 }
 
 impl<Q: BootIo, B: BiosIo> Stage<Q, B> {
+    fn name(&self) -> &'static str {
+        match self {
+            Stage::Rom(_) => "rom",
+            Stage::Pnvm(_) => "pnvm",
+            Stage::Nvm(_) => "nvm",
+            Stage::Radio(_) => "radio",
+            Stage::Lari(_) => "lari",
+            Stage::Setup(_) => "setup",
+            Stage::Mcc(_) => "mcc",
+            Stage::ScanConfiguration(_) => "scan_config",
+            Stage::Board(_) => "board",
+            Stage::Country(_) => "country",
+            Stage::Mac(_) => "mac",
+            Stage::Scan(_) => "scan",
+            Stage::Phy(_) => "phy",
+            Stage::Power(_) => "power",
+            Stage::Link(_) => "link",
+            Stage::Peer(_) => "peer",
+            Stage::Queue(_) => "queue",
+            Stage::Coexistence(_) => "coex",
+            Stage::Ready(_) => "ready",
+            Stage::Removing(_) => "removing",
+            Stage::Unlinking(_) => "unlinking",
+            Stage::Unbinding(_) => "unbinding",
+            Stage::Failed { .. } => "failed",
+            Stage::Moving => "moving",
+        }
+    }
+
     fn owner(&mut self) -> Option<&mut dyn Kept> {
         let owner: &mut dyn Kept = match self {
             Stage::Rom(owner) | Stage::Pnvm(owner) => owner.as_mut(),

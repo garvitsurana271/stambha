@@ -2194,6 +2194,17 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         Ok(self.client.received.pop_front())
     }
+    fn diagnostic(&mut self) -> Option<String> {
+        Some(format!(
+            "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={}",
+            self.phase(),
+            self.stage.name(),
+            self.error,
+            self.restart.attempts.count,
+            self.client.port_open,
+            self.client.observed.len(),
+        ))
+    }
 }
 
 impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {

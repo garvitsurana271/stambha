@@ -52,7 +52,8 @@ fn exercise(bytes: &[u8]) {
     authorize(&policy);
     // SAFETY: this same-device model keeps every source basic response rate
     // and programmed ceiling through native deactivation/reset or stop.
-    let mut link = unsafe { power.begin_mld_link(None) }.unwrap_or_else(|_| panic!("MLD link"));
+    let mut link =
+        unsafe { power.begin_mld_link(None, 100) }.unwrap_or_else(|_| panic!("MLD link"));
     let at_sync = policy.clone();
     native.domain.records.lock().unwrap().device_sync_hook = Some(Arc::new(move || {
         assert_eq!(at_sync.held.load(Ordering::SeqCst), 1);
@@ -90,8 +91,16 @@ fn exercise(bytes: &[u8]) {
     assert_eq!(link.commands()[0].bytes().len(), 208);
     assert_eq!(&link.commands()[0].bytes()[12..16], &[0; 4]);
     assert_eq!(
+        &link.commands()[0].bytes()[136..140],
+        &100u32.to_le_bytes()
+    );
+    assert_eq!(
         &link.commands()[1].bytes()[24..32],
         &[3, 0, 0, 0, 1, 0, 0, 0]
+    );
+    assert_eq!(
+        &link.commands()[1].bytes()[136..140],
+        &100u32.to_le_bytes()
     );
     for command in link.commands().to_vec() {
         emitted_binding(&link, &native);

@@ -86,6 +86,7 @@ pub struct Ax200Binding<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> {
     removing: bool,
     mld: bool,
     link: Option<StationLink>,
+    beacon_interval_tu: u16,
     first_error: Option<Ax200BindingError>,
 }
 impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200TransmitPower<'a, Q, B, O> {
@@ -121,13 +122,15 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200TransmitPower<'a, Q
             removing: false,
             mld: false,
             link: None,
+            beacon_interval_tu: 0,
             first_error: None,
         })
     }
     /// Activate the MLD link0 on this PHY0 and applied power
     /// owner. Legacy BINDING is never substituted for LINK_CONFIG.
     /// `link` is the station's link of an MLD association, which takes
-    /// link0's place for as long as this owner lives.
+    /// link0's place for as long as this owner lives, and `beacon_interval_tu`
+    /// is the selected BSS's beacon interval for link activation.
     /// # Safety
     /// begin_binding's same-device provider, complete finite response
     /// envelope and restrictive-revocation lifetime contracts apply unchanged.
@@ -135,12 +138,14 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200TransmitPower<'a, Q
     pub unsafe fn begin_mld_link(
         self,
         link: Option<StationLink>,
+        beacon_interval_tu: u16,
     ) -> Result<Ax200Binding<'a, Q, B, O>, Box<Self>> {
         // SAFETY: the same original provider/publication contract is held;
         // the private protocol selector is checked again before any command.
         unsafe { self.begin_binding() }.map(|mut binding| {
             binding.mld = true;
             binding.link = link;
+            binding.beacon_interval_tu = beacon_interval_tu;
             binding
         })
     }

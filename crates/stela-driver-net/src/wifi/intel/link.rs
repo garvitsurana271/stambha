@@ -894,8 +894,12 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                                 id: affiliation.link_id,
                             })
                         });
+                        let beacon_interval = self
+                            .selected
+                            .as_ref()
+                            .map_or(0, |selected| selected.bss.beacon_interval);
                         // SAFETY: the same regulatory service and requester remain.
-                        match unsafe { power.begin_mld_link(link) } {
+                        match unsafe { power.begin_mld_link(link, beacon_interval) } {
                             Ok(link) => Ok(Stage::Link(Box::new(link))),
                             Err(power) => Err((Error::Refused("link"), power as Box<dyn Kept>)),
                         }

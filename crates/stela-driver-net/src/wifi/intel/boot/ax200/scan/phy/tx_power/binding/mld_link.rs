@@ -63,12 +63,12 @@ pub(super) fn prepare<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy>(
         BindingCommand {
             kind: BindingCommandKind::AttachPhy,
             id: LINK,
-            bytes: encode(link, 0, false),
+            bytes: encode(link, binding.beacon_interval_tu, 0, false),
         },
         BindingCommand {
             kind: BindingCommandKind::ActivateLink,
             id: LINK,
-            bytes: encode(link, 3, true),
+            bytes: encode(link, binding.beacon_interval_tu, 3, true),
         },
         BindingCommand {
             kind: BindingCommandKind::Power,
@@ -113,7 +113,7 @@ pub(super) fn removal<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy>(
         BindingCommand {
             kind: BindingCommandKind::DeactivateLink,
             id: LINK,
-            bytes: encode(link, 1, false)
+            bytes: encode(link, binding.beacon_interval_tu, 1, false)
         },
         power.clone(),
         BindingCommand {
@@ -162,11 +162,13 @@ fn remove_link_bytes(length: usize) -> Vec<u8> {
     bytes[12..16].fill(255);
     bytes
 }
-fn encode(link: StationLink, changes: u32, active: bool) -> Vec<u8> {
+fn encode(link: StationLink, beacon_interval_tu: u16, changes: u32, active: bool) -> Vec<u8> {
     let mut bytes = alloc::vec![0;208];
     bytes[..4].copy_from_slice(&2u32.to_le_bytes()); // original MODIFY
-    // Link0/mac0/PHY0, source listen_lmac0. This source non-MLO legacy
-    // 20 MHz station has no BSS/HT/HE/EHT/DTIM/QoS negotiation or session yet.
+    // Link0/mac0/PHY0, source listen_lmac0. Firmware requires a non-trivial
+    // beacon interval (> 16 TU) in LINK_CONFIG_CMD when activating a station
+    // link, matching mac80211 setting link->conf->beacon_int before
+    // assign_vif_chanctx.
     bytes[16..22].copy_from_slice(&link.address.0);
     bytes[SPEC_LINK_ID] = link.id;
     bytes[24..28].copy_from_slice(&changes.to_le_bytes());
@@ -176,6 +178,7 @@ fn encode(link: StationLink, changes: u32, active: bool) -> Vec<u8> {
     for ac in 0..4 {
         bytes[60 + ac * 8 + 5] = 1 << (ac + 1);
     }
+    bytes[136..140].copy_from_slice(&u32::from(beacon_interval_tu).to_le_bytes());
     bytes
 }
 #[cfg(test)]
@@ -209,9 +212,20 @@ mod tests {
         assert_eq!(add.bytes[12..16], [255; 4]);
         assert_eq!(add.bytes[16..22], [6, 5, 4, 3, 2, 1]);
         assert_eq!(add.bytes[SPEC_LINK_ID], 7);
-        let modify = encode(link, 3, true);
+        let modify = encode(link, 0, 3, true);
         assert_eq!(modify[16..22], [6, 5, 4, 3, 2, 1]);
         assert_eq!(modify[SPEC_LINK_ID], 7);
+    }
+    #[test]
+    fn an_mld_link_carries_the_selected_beacon_interval_for_activation() {
+        if crate::test_process::isolate_model() {
+            return;
+        }
+        let link = cold([2, 3, 4, 5, 6, 7]);
+        let attach = encode(link, 100, 0, false);
+        let activate = encode(link, 100, 3, true);
+        assert_eq!(&attach[136..140], &100u32.to_le_bytes());
+        assert_eq!(&activate[136..140], &100u32.to_le_bytes());
     }
     #[test]
     #[ignore = "oracle: STELA_IWLWIFI_MLD_LINK_TRACE"]
@@ -259,7 +273,7 @@ mod tests {
                         _ => panic!("stage"),
                     };
                     assert_eq!(
-                        encode(cold(address), changes, stage == 1),
+                        encode(cold(address), 0, changes, stage == 1),
                         decode(words[10]),
                         "{line}"
                     );
@@ -285,9 +299,9 @@ mod tests {
                             assert_eq!(number(5), 0x309);
                             assert_eq!(number(6), 208);
                             let bytes = match step {
-                                0 => encode(cold(address), 0, false),
-                                1 => encode(cold(address), 3, true),
-                                3 => encode(cold(address), 1, false),
+                                0 => encode(cold(address), 0, 0, false),
+                                1 => encode(cold(address), 0, 3, true),
+                                3 => encode(cold(address), 0, 1, false),
                                 5 => remove_link_bytes(208),
                                 6 => {
                                     let mut bytes = alloc::vec![0;208];

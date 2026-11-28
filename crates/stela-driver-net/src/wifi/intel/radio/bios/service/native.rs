@@ -23,14 +23,30 @@ const DSM_GUID: [u8; 16] = [
     0xbf, 0x02, 0x12, 0xf2, 0x78, 0x8f, 0xc6, 0x4d, 0xa5, 0xb3, 0x1f, 0x73, 0x8e, 0x28, 0x5a, 0xde,
 ];
 
+/// Every fixed ACPI method `Session` may request later during `Stage::Lari` /
+/// regulatory setup, evaluated eagerly during probe inside ACPICA's owned
+/// native continuation rather than later on host service turns.
+const NAMED_REQUESTS: &[Request] = &[
+    Request::Glai,
+    Request::WideBandwidth,
+    Request::ExternalClock,
+    Request::Country,
+    Request::PowerTable(Variable::Wrds),
+    Request::PowerTable(Variable::Ewrd),
+    Request::PowerTable(Variable::Wgds),
+    Request::PowerTable(Variable::Ppag),
+    Request::PowerTable(Variable::Wtas),
+];
+
 /// The reads of one Intel Wi-Fi function.
 #[derive(Clone)]
 pub struct NativeBios {
-    /// The function's ACPI companion; `None` when the namespace has none,
-    /// which iwlwifi reads as every method absent.
-    companion: Option<Handle<'static>>,
-    /// Whether an ACPI namespace serves the companion at all.
+    /// Whether the function had an ACPI companion during probe; `false` when
+    /// the namespace has none, which iwlwifi reads as every method absent.
+    has_companion: bool,
+    /// Whether an ACPI namespace served the companion during probe.
     namespace: bool,
+    cached: Vec<(Request, Result<Object, IoError>)>,
     firmware: &'static dyn Provider,
     observations: Observations,
 }
@@ -38,8 +54,8 @@ pub struct NativeBios {
 impl NativeBios {
     /// # Safety
     /// `companion` is the ACPI device whose `_ADR` names this exact function
-    /// under its bridges, from a session that stays live while the radio
-    /// runs. `firmware` and `observations` are the boot's captured catalog
+    /// under its bridges, from a live ACPICA continuation during probe.
+    /// `firmware` and `observations` are the boot's captured catalog
     /// and the observations boot made while reading these variables.
     pub unsafe fn new(
         session: Option<&'static acpi::Session>,
@@ -47,13 +63,56 @@ impl NativeBios {
         firmware: &'static dyn Provider,
         observations: Observations,
     ) -> Self {
+        let namespace = session.is_some_and(acpi::Session::namespace_available);
+        let has_companion = companion.is_some();
+        let cached = if namespace && let Some(companion) = companion {
+            prefetch(|request| evaluate_live(companion, request))
+        } else {
+            Vec::new()
+        };
         Self {
-            companion,
-            namespace: session.is_some_and(acpi::Session::namespace_available),
+            has_companion,
+            namespace,
+            cached,
             firmware,
             observations,
         }
     }
+}
+
+fn evaluate_live(companion: Handle<'_>, request: Request) -> Result<Object, IoError> {
+    let result = match (method(request)?, request) {
+        (Some(name), _) => companion.evaluate(Some(name), &[]),
+        (None, Request::Dsm(function)) => companion.dsm(&DSM_GUID, 0, u64::from(function)),
+        (None, _) => return Err(IoError::Unavailable),
+    };
+    match result {
+        Ok(Some(value)) => Ok(object(value)),
+        Ok(None) => Ok(Object::Other),
+        Err(error) => Err(status(error)),
+    }
+}
+
+fn prefetch(
+    mut eval: impl FnMut(Request) -> Result<Object, IoError>,
+) -> Vec<(Request, Result<Object, IoError>)> {
+    let mut cached = Vec::new();
+    for &request in NAMED_REQUESTS {
+        cached.push((request, eval(request)));
+    }
+    let query = eval(Request::Dsm(0));
+    let mask = query.as_ref().ok().and_then(|obj| super::integer(obj, 4));
+    cached.push((Request::Dsm(0), query));
+    if let Some(mask) = mask {
+        for index in 1..15u8 {
+            if index == 5 || mask & (1 << index) == 0 {
+                continue;
+            }
+            let request = Request::Dsm(index);
+            cached.push((request, eval(request)));
+        }
+    }
+    cached
 }
 
 /// The method `iwl_acpi_get_object` evaluates for a request, `None` for
@@ -113,19 +172,14 @@ unsafe impl BiosIo for NativeBios {
         if !self.namespace {
             return Err(IoError::Unavailable);
         }
-        let Some(companion) = self.companion else {
+        if !self.has_companion {
             return Err(IoError::NotFound);
-        };
-        let result = match (method(request)?, request) {
-            (Some(name), _) => companion.evaluate(Some(name), &[]),
-            (None, Request::Dsm(function)) => companion.dsm(&DSM_GUID, 0, u64::from(function)),
-            (None, _) => return Err(IoError::Unavailable),
-        };
-        match result {
-            Ok(Some(value)) => Ok(object(value)),
-            Ok(None) => Ok(Object::Other),
-            Err(error) => Err(status(error)),
         }
+        method(request)?;
+        self.cached
+            .iter()
+            .find(|(cached_request, _)| *cached_request == request)
+            .map_or(Err(IoError::NotFound), |(_, result)| result.clone())
     }
 
     fn variable(&mut self, variable: Variable) -> Result<Vec<u8>, IoError> {

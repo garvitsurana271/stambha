@@ -277,9 +277,11 @@ impl<B: CommandIo> Engine<'_, B> {
                 if self.now() >= deadline {
                     return Err(Error::Timeout("DDC configuration"));
                 }
-                if self.command(WRITE_DDC, record)?.len() != 1 {
-                    return Err(Error::Protocol("DDC completion length"));
-                }
+                // Linux `btintel_load_ddc_config` checks the HCI Command Complete
+                // status byte alone (already verified by `self.command`); TLV
+                // controllers such as AX211 may include trailing return bytes
+                // alongside status 0x00.
+                self.command(WRITE_DDC, record)?;
             }
             let final_identity = self.identity(after.parameters())?;
             *pending = final_identity.clone();

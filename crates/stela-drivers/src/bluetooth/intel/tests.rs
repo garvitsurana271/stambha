@@ -368,6 +368,16 @@ fn a_boot_notification_is_accepted_whatever_status_and_ddc_bytes_it_names() {
         assert!(initialize(&mut hci, &catalog).is_ok(), "byte {byte}");
     }
 }
+/// Linux `btintel_load_ddc_config` checks the HCI Command Complete status byte
+/// alone; TLV controllers such as AX211 may return trailing bytes after status 0x00.
+#[test]
+fn a_ddc_write_completion_with_trailing_controller_bytes_is_accepted() {
+    let (device, catalog, mut script) = fixture();
+    assert_eq!(script.steps[11].command[..2], WRITE_DDC.to_le_bytes());
+    script.steps[11].events = vec![(Pipe::Event, complete(WRITE_DDC, &[0, 0x28, 0x01]))];
+    let mut hci = transport(device, script);
+    assert!(initialize(&mut hci, &catalog).is_ok());
+}
 #[test]
 fn command_vendor_reset_identity_and_address_failures_never_report_ready() {
     for case in 0..16 {

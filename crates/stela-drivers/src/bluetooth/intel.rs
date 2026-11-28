@@ -380,10 +380,12 @@ impl<'a, B: CommandIo> Engine<'a, B> {
                     self.secure = true;
                 }
                 Some(2) if self.allow_boot && event.len() == 9 && self.boot.is_none() => {
+                    // Linux `btintel_bootup` validates the 6-byte `intel_bootup`
+                    // payload length alone; controllers (e.g. AX211) may report
+                    // nonzero `ddc_status` or other fields before host DDC
+                    // parameters are written, and `validate_boot` verifies the
+                    // live post-boot identity and firmware build.
                     let boot: [u8; 6] = event[3..].try_into().unwrap();
-                    if boot[0] != 0 || boot[1] == 0 || boot[5] != 0 {
-                        return Err(Error::Protocol("invalid Intel boot notification"));
-                    }
                     self.boot = Some(boot);
                 }
                 _ => return Err(Error::Protocol("unexpected/malformed Intel vendor event")),

@@ -257,12 +257,21 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
         }
         if self.phase == Ax200CountryPhase::NotStarted {
             let selection = self.os.country().map_err(Ax200CountryError::Platform)?;
-            self.request = Some(mcc::Request {
-                country: selection.country.alpha2(),
-                source: OS_MCC_SOURCE,
-            });
+            let selected = selection.country.alpha2();
             self.selection = Some(selection);
             self.check_selection()?;
+            if let Some(existing) = self.board.profiles().last().cloned()
+                && existing.country == selected
+            {
+                self.profile = Some(existing);
+                self.channels = self.board.scan.mcc.channels().to_vec();
+                self.phase = Ax200CountryPhase::MacContextRequired;
+                return Ok(self.phase);
+            }
+            self.request = Some(mcc::Request {
+                country: selected,
+                source: OS_MCC_SOURCE,
+            });
             let fw = &self
                 .board
                 .scan
@@ -391,10 +400,11 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
                         returned: profile.country,
                     });
                 }
-                if !matches!(profile.status, 0 | 1) {
+                let world_fallback = requested == *b"00" && profile.status == 4;
+                if !matches!(profile.status, 0 | 1) && !world_fallback {
                     return Err(Ax200CountryError::Rejected(profile.status));
                 }
-                if profile.source != OS_MCC_SOURCE {
+                if !world_fallback && profile.source != OS_MCC_SOURCE {
                     return Err(Ax200CountryError::SourceMismatch(profile.source));
                 }
                 self.check_selection()?;

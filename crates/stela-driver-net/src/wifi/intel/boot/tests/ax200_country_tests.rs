@@ -291,3 +291,205 @@ fn country_application_preserves_dma_lifetimes_and_refusals() {
         }
     }
 }
+
+struct FixedCountryOs {
+    drops: Arc<AtomicUsize>,
+    country: crate::wifi::regulatory::database::Country,
+}
+impl Drop for FixedCountryOs {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+// SAFETY: test-only provider with a single synthetic country selection for one model epoch.
+unsafe impl CountryIo for FixedCountryOs {
+    fn country(&mut self) -> Result<SelectedCountry, CountryIoError> {
+        Ok(SelectedCountry {
+            country: self.country.clone(),
+            revision: 71,
+        })
+    }
+    fn current(&mut self, revision: u64) -> Result<bool, CountryIoError> {
+        Ok(revision == 71)
+    }
+}
+
+fn fixture_country(alpha2: [u8; 2]) -> database::Country {
+    use sha2::{Digest, Sha256};
+    let mut bytes = database::tests::fixture();
+    bytes[8..10].copy_from_slice(&alpha2);
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    database::Database::parse(Arc::from(bytes), digest)
+        .unwrap()
+        .select(alpha2)
+        .unwrap()
+}
+
+#[test]
+fn country_adopts_existing_firmware_profile_when_selection_matches_current_mcc() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = setup_bytes();
+    let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let source = Source::default();
+    let domain = Arc::new(Domain::default());
+    let state = Arc::new(Mutex::new(ModelState::default()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let bios_drops = Arc::new(AtomicUsize::new(0));
+    let os_drops = Arc::new(AtomicUsize::new(0));
+    let boot = start(&catalog, &source, &domain, &state, &drops);
+    let boot = command_ready(boot, &empty, &source, &domain, &state);
+    let init = drive_nvm(boot, &source, &domain, &state);
+    let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
+    let (setup, sequence, entry) = finish_setup(lari, sequence, entry, &source, &domain);
+    let (mcc, sequence, entry) = finish_mcc(setup, sequence, entry, &source, &domain);
+    let mut scan = mcc
+        .begin_scan_configuration()
+        .unwrap_or_else(|_| panic!("scan"));
+    // SAFETY: exclusive model RAM and single-threaded fixture.
+    unsafe { scan.advance(&source) }.unwrap();
+    complete(
+        &scan.mcc.setup.lari.radio.initialized.boot,
+        &domain,
+        entry,
+        entry + 1,
+        &command_packet(
+            super::super::super::command::Id {
+                group: 1,
+                opcode: 0xc,
+                version: 0,
+            },
+            sequence,
+            &[],
+        ),
+    );
+    // SAFETY: completion published synchronously in this fixture.
+    unsafe { scan.advance(&source) }.unwrap();
+    scan.mcc.setup.lari.bios.io.board_case = Some(1);
+    let mut board = scan
+        .begin_board_policy()
+        .unwrap_or_else(|_| panic!("board"));
+    assert_eq!(
+        // SAFETY: exclusive fixture RAM and domain.
+        unsafe { board.advance(&source) }.unwrap(),
+        Ax200BoardPolicyPhase::CountryRequired
+    );
+    // `finish_mcc` ends with BIOS country "CN" in `board.profiles().last()`.
+    let os = FixedCountryOs {
+        drops: os_drops.clone(),
+        country: fixture_country(*b"CN"),
+    };
+    // SAFETY: fixture-only provider for this model epoch.
+    let mut country = unsafe { board.begin_country(os) }.unwrap_or_else(|_| panic!("country"));
+    let bell = state.lock().unwrap().registers[&0x460];
+    assert_eq!(
+        // SAFETY: exclusive fixture RAM and domain.
+        unsafe { country.advance(&source) }.unwrap(),
+        Ax200CountryPhase::MacContextRequired
+    );
+    assert_eq!(state.lock().unwrap().registers[&0x460], bell);
+    assert!(country.request().is_none());
+    assert_eq!(country.profile().unwrap().country, *b"CN");
+    assert_eq!(country.channels().len(), 51);
+    country.stop().unwrap();
+    drop(country);
+    assert!(domain.records.lock().unwrap().live.is_empty());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(bios_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(os_drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = setup_bytes();
+    let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let source = Source::default();
+    let domain = Arc::new(Domain::default());
+    let state = Arc::new(Mutex::new(ModelState::default()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let bios_drops = Arc::new(AtomicUsize::new(0));
+    let os_drops = Arc::new(AtomicUsize::new(0));
+    let boot = start(&catalog, &source, &domain, &state, &drops);
+    let boot = command_ready(boot, &empty, &source, &domain, &state);
+    let init = drive_nvm(boot, &source, &domain, &state);
+    let (lari, sequence, entry) = finish_lari(init, &source, &domain, &bios_drops, None);
+    let (setup, sequence, entry) = finish_setup(lari, sequence, entry, &source, &domain);
+    let (mcc, mut sequence, mut entry) = finish_mcc(setup, sequence, entry, &source, &domain);
+    let mut scan = mcc
+        .begin_scan_configuration()
+        .unwrap_or_else(|_| panic!("scan"));
+    // SAFETY: exclusive model RAM and single-threaded fixture.
+    unsafe { scan.advance(&source) }.unwrap();
+    complete(
+        &scan.mcc.setup.lari.radio.initialized.boot,
+        &domain,
+        entry,
+        entry + 1,
+        &command_packet(
+            super::super::super::command::Id {
+                group: 1,
+                opcode: 0xc,
+                version: 0,
+            },
+            sequence,
+            &[],
+        ),
+    );
+    // SAFETY: completion published synchronously in this fixture.
+    unsafe { scan.advance(&source) }.unwrap();
+    sequence += 1;
+    entry += 1;
+    scan.mcc.setup.lari.bios.io.board_case = Some(1);
+    let mut board = scan
+        .begin_board_policy()
+        .unwrap_or_else(|_| panic!("board"));
+    assert_eq!(
+        // SAFETY: exclusive fixture RAM and domain.
+        unsafe { board.advance(&source) }.unwrap(),
+        Ax200BoardPolicyPhase::CountryRequired
+    );
+    let os = FixedCountryOs {
+        drops: os_drops.clone(),
+        country: fixture_country(*b"00"),
+    };
+    // SAFETY: fixture-only provider for this model epoch.
+    let mut country = unsafe { board.begin_country(os) }.unwrap_or_else(|_| panic!("country"));
+    assert_eq!(
+        // SAFETY: exclusive fixture RAM and domain.
+        unsafe { country.advance(&source) }.unwrap(),
+        Ax200CountryPhase::Waiting
+    );
+    let mut payload = mcc_payload([0, 0], 7, 51);
+    payload[..4].copy_from_slice(&4u32.to_le_bytes());
+    complete(
+        &country.board.scan.mcc.setup.lari.radio.initialized.boot,
+        &domain,
+        entry,
+        entry + 1,
+        &command_packet(
+            super::super::super::mcc::Request::id().wire(),
+            sequence,
+            &payload,
+        ),
+    );
+    assert_eq!(
+        // SAFETY: synchronous completion in this fixture.
+        unsafe { country.advance(&source) }.unwrap(),
+        Ax200CountryPhase::MacContextRequired
+    );
+    assert_eq!(country.profile().unwrap().country, *b"00");
+    assert_eq!(country.profile().unwrap().status, 4);
+    assert_eq!(country.channels().len(), 51);
+    country.stop().unwrap();
+    drop(country);
+    assert!(domain.records.lock().unwrap().live.is_empty());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(bios_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(os_drops.load(Ordering::Relaxed), 1);
+}

@@ -169,6 +169,7 @@ pub struct Ax200Scan<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> {
     /// `last_start_time_jiffies` and `last_6ghz_passive_jiffies`.
     started_us: u64,
     last_passive_six_ghz: Option<u64>,
+    pub(super) defer_country_updates: bool,
 }
 impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Mac<'a, Q, B, O> {
     /// Attach the same live OS regulatory source to the original unbound MAC.
@@ -237,10 +238,14 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Mac<'a, Q, B, O> {
             ebs_failed: false,
             started_us,
             last_passive_six_ghz: None,
+            defer_country_updates: false,
         })
     }
 }
 impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
+    pub fn defer_country_updates(&mut self) {
+        self.defer_country_updates = true;
+    }
     pub fn phase(&self) -> Ax200ScanPhase {
         self.phase
     }
@@ -657,6 +662,9 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
                 notifications: boot.hcmd.notification_count(),
             });
         }
+        if self.defer_country_updates {
+            while boot.take_country_update().is_some() {}
+        }
         if boot.hcmd.has_matching(0xc1, 0) {
             return Err(Ax200ScanError::PreScanReceiveRequired);
         }
@@ -991,7 +999,7 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
                 .get_or_insert(Ax200ScanError::Country(error));
             self.cancel()?;
         }
-        if self
+        let boot = &mut self
             .mac
             .country
             .board
@@ -1001,10 +1009,10 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
             .lari
             .radio
             .initialized
-            .boot
-            .hcmd
-            .has_matching(0xc9, 0)
-        {
+            .boot;
+        if self.defer_country_updates {
+            while boot.take_country_update().is_some() {}
+        } else if boot.hcmd.has_matching(0xc9, 0) {
             self.first_error
                 .get_or_insert(Ax200ScanError::StaleNotification);
             self.cancel()?;

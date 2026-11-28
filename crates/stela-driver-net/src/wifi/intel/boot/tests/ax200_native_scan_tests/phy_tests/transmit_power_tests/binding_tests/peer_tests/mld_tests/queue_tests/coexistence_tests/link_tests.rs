@@ -98,6 +98,8 @@ struct Device<'n> {
     other: Option<(Vec<u8>, Vec<u8>)>,
     /// A scan of an association's links runs until it is told to stop.
     holds_link_scan: bool,
+    /// Inject a `0xc9` country update notification while a scan runs.
+    notify_country_on_scan: bool,
 }
 
 impl Device<'_> {
@@ -236,6 +238,14 @@ impl Device<'_> {
                     let frame = frame.clone();
                     self.inject(rom, &frame);
                 }
+            }
+            if self.notify_country_on_scan {
+                let update = Id {
+                    group: 0,
+                    opcode: 0xc9,
+                    version: 0,
+                };
+                self.inject(rom, &command_packet(update, 0x8000, &[b'D', b'E', 5, 0]));
             }
             if !(beside && self.holds_link_scan) {
                 self.finish_scan(rom, 1);
@@ -653,7 +663,7 @@ fn raise_split<'n>(
 /// [`raise_split`], with [`Device::rsn`], a radio standing in for `eht` and
 /// whether the AP MLD has [`Device::other`].
 #[expect(clippy::too_many_arguments, reason = "each is a fixture's own knob")]
-fn raise_as<'n>(
+fn setup_station<'n>(
     native: &'n Native,
     country: Option<[u8; 2]>,
     beacons: Vec<&'static [u8]>,
@@ -666,7 +676,7 @@ fn raise_as<'n>(
     eht: Option<EhtLimits>,
     secret: Secret,
     other: bool,
-) -> (Station<Model, ClockBios>, Phase, Device<'n>) {
+) -> (Station<Model, ClockBios>, Device<'n>) {
     let image = native.firmware.clone().unwrap_or_else(|| coex_image(2));
     let catalog: &'static resources::Catalog = Box::leak(Box::new(catalog_for(
         &profile(),
@@ -725,6 +735,7 @@ fn raise_as<'n>(
         confirm: None,
         other: other.then(|| (other_beacon([60, 70]), other_response())),
         holds_link_scan: false,
+        notify_country_on_scan: false,
     };
     device.inject(&boot, &alive);
     let inputs = Inputs {
@@ -756,6 +767,28 @@ fn raise_as<'n>(
     // SAFETY: the model owns its pages and nothing else reaches the function.
     let mut wifi = unsafe { crate::wifi::intel::link::Wifi::new(boot, inputs) };
     wifi.radio_mut().assumed_eht = eht;
+    (wifi, device)
+}
+
+#[expect(clippy::too_many_arguments, reason = "each is a fixture's own knob")]
+fn raise_as<'n>(
+    native: &'n Native,
+    country: Option<[u8; 2]>,
+    beacons: Vec<&'static [u8]>,
+    flags: u8,
+    channel: u32,
+    quality: bool,
+    elements: &'static [u8],
+    second: Option<u32>,
+    rsn: &'static [u8],
+    eht: Option<EhtLimits>,
+    secret: Secret,
+    other: bool,
+) -> (Station<Model, ClockBios>, Phase, Device<'n>) {
+    let (mut wifi, mut device) = setup_station(
+        native, country, beacons, flags, channel, quality, elements, second, rsn, eht, secret,
+        other,
+    );
     let mut phase = Phase::Booting;
     for _ in 0..600 {
         wifi.carrier();
@@ -958,6 +991,46 @@ fn bring_up_scans_for_the_network_and_readies_its_station() {
     assert_eq!(selected.bss.channel.number, 1);
     assert_eq!(selected.rates, 0b1_0001);
     assert_ne!(wifi.address(), Mac::default());
+}
+
+#[test]
+fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let native = Native::default();
+    let secret = Secret::Psk(Zeroizing::new([0; 32]));
+    let (mut wifi, mut device) = setup_station(
+        &native,
+        Some(*b"US"),
+        vec![b"test"],
+        0,
+        OPEN,
+        false,
+        &[],
+        None,
+        &RSN,
+        None,
+        secret,
+        false,
+    );
+    device.notify_country_on_scan = true;
+    let mut phase = Phase::Booting;
+    for _ in 0..600 {
+        wifi.carrier();
+        phase = wifi.radio().phase();
+        if matches!(phase, Phase::AuthenticationRequired | Phase::Failed) {
+            break;
+        }
+        device.respond(wifi.radio().rom().unwrap());
+    }
+    let wifi = wifi.radio();
+    assert_eq!(wifi.error(), None);
+    assert_eq!(phase, Phase::AuthenticationRequired);
+    assert_eq!(
+        wifi.selected().unwrap().bss.ssid.as_deref(),
+        Some(b"test".as_slice())
+    );
 }
 
 #[test]

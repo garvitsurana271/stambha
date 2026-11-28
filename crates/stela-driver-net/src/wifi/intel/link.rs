@@ -852,6 +852,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     // the lease, and no other path publishes to this function.
                     match unsafe { mac.begin_scan() } {
                         Ok(mut scan) => {
+                            scan.defer_country_updates();
                             self.client.channels = scan.regulated_channels();
                             self.chains = scan.chains();
                             self.eht = scan.eht_limits();

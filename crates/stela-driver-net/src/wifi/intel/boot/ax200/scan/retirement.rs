@@ -173,6 +173,9 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
                 notifications: boot.hcmd.notification_count(),
             });
         }
+        if self.defer_country_updates {
+            while boot.take_country_update().is_some() {}
+        }
         if boot
             .hcmd
             .has_matching(wire::COMPLETE_OPCODE, wire::COMPLETE_GROUP)

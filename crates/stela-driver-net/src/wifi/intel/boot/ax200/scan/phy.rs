@@ -347,6 +347,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Phy<'a, Q, B, O> {
         Ok(self.scan)
     }
     fn capture_idle_receive(&mut self) -> Result<(), Ax200PhyError> {
+        let defer_country_updates = self.scan.defer_country_updates;
         let boot = self.boot();
         let mut quiet = false;
         for _ in 0..=boot.entries {
@@ -366,6 +367,9 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Phy<'a, Q, B, O> {
             return Err(Ax200PhyError::Scan(Ax200ScanError::ReceiveBackpressure {
                 notifications: boot.hcmd.notification_count(),
             }));
+        }
+        if defer_country_updates {
+            while boot.take_country_update().is_some() {}
         }
         if boot
             .hcmd

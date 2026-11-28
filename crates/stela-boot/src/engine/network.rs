@@ -988,7 +988,35 @@ impl GuestNetwork {
             .map(|device| device.wireless())
             .collect();
         let index = network_link::guest_adapter(&carriers, &wireless, ssid.is_some());
-        let device = links.devices.remove(index);
+        let mut device = links.devices.remove(index);
+        if device.mac().0 == [0; 6] {
+            const MAC_TIMEOUT_MS: u64 = 5_000;
+            let start = output::now();
+            let mut mac = device.mac();
+            in_loader_root(links.root, || {
+                while mac.0 == [0; 6] && output::millis_since(start) < MAC_TIMEOUT_MS {
+                    let _ = device.carrier();
+                    mac = device.mac();
+                    if mac.0 == [0; 6]
+                        && let Some(diagnostic) = device.diagnostic()
+                        && diagnostic.contains("phase=Failed")
+                    {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            });
+            if mac.0 == [0; 6] {
+                if let Some(diagnostic) = device.diagnostic() {
+                    output::arguments(format_args!(
+                        "GUEST NETWORK adapter {} failed: {diagnostic}\n",
+                        device.location()
+                    ));
+                }
+                links.devices.push(device);
+                return Err(refuse!("the host network adapter has no MAC address"));
+            }
+        }
         output::arguments(format_args!(
             "GUEST NETWORK adapter {} mac={}\n",
             device.location(),

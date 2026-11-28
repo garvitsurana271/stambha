@@ -266,7 +266,9 @@ impl<C: Csr> Nic<C> {
             Err(Error::Timeout { .. }) => {}
             Err(e) => return Err(e),
         }
-        self.set_checked(LINK_PWR, 1 << 31)?;
+        // Linux `iwl_pcie_prepare_card_hw` uses `iwl_trans_set_bit` without
+        // readback; integrated CNVi silicon may not latch link-PM bits.
+        self.set(LINK_PWR, 1 << 31)?;
         self.io.delay_us(1000)?;
         for _ in 0..10 {
             self.set(HW_IF, WAKE_ME)?;
@@ -505,10 +507,14 @@ impl<C: Csr> Power<C> {
         if self.profile.platform().integrated && self.profile.family() == Family::Ax200 {
             self.force_power_gating(management)?;
         }
-        self.nic.set_checked(CHICKEN, 0x00800000)?;
-        self.nic.set_checked(HPET, 0xffff0000)?;
-        self.nic.set_checked(HW_IF, 0x00080000)?;
-        self.nic.set_checked(GIO, 2)?;
+        // Linux `iwl_pcie_apm_init` / `iwl_pcie_apm_config` call `iwl_trans_set_bit`
+        // without readback; integrated CNVi parts (e.g. AX211 8086:51f1) may
+        // ignore legacy PCIe-link workaround bits such as CSR_GIO_CHICKEN_BITS.
+        // `self.nic.activate()` still verifies GP and polls MAC_CLOCK/MAC_STATUS.
+        self.nic.set(CHICKEN, 0x00800000)?;
+        self.nic.set(HPET, 0xffff0000)?;
+        self.nic.set(HW_IF, 0x00080000)?;
+        self.nic.set(GIO, 2)?;
         self.nic.activate()?;
         Ok(Awake {
             family: self.profile.family(),

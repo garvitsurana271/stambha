@@ -20,6 +20,7 @@ struct Model {
     clock_after: Option<usize>,
     clock_reads: usize,
     mask_rejected: bool,
+    write_ignored_masks: BTreeMap<u32, u32>,
 }
 impl Model {
     fn new(family: Family) -> Self {
@@ -49,6 +50,7 @@ impl Model {
             clock_after: Some(0),
             clock_reads: 0,
             mask_rejected: false,
+            write_ignored_masks: BTreeMap::new(),
         }
     }
     fn op(&mut self, op: Op) -> Result<(), AccessError> {
@@ -110,6 +112,10 @@ impl Csr for Model {
         if register == PRPH_WDATA {
             let address = self.registers[&PRPH_WADDR] & 0x00ffffff;
             self.peripheral.insert(address, value);
+        }
+        if let Some(&ignored_mask) = self.write_ignored_masks.get(&register) {
+            let previous = *self.registers.get(&register).unwrap_or(&0);
+            value = (value & !ignored_mask) | (previous & ignored_mask);
         }
         self.registers.insert(register, value);
         Ok(())
@@ -537,4 +543,84 @@ fn the_early_access_reads_what_the_csrs_do_not_say() {
     );
     assert_eq!(model.peripheral[&0xd03030], 0x8000_000f);
     assert_eq!(model.registers[&GP] & BZ_MAC_ACCESS, 0);
+}
+
+#[test]
+fn integrated_cnvi_allows_write_ignored_apm_link_workaround_bits() {
+    let ax211_profile = |model: &mut Model| {
+        model.registers.insert(HW_REV, 0x370);
+        model.registers.insert(RF_ID, 0x10d000);
+        Profile::select(Observed {
+            link_speed: 0,
+            device: 0x51f1,
+            subsystem_device: 0x4090,
+            pci_revision: 0x01,
+            hardware_revision: 0x370,
+            radio_id: 0x10d000,
+            ..profile(Family::Ax210).observed()
+        })
+        .unwrap()
+    };
+
+    let mut model = Model::new(Family::Ax210);
+    let profile = ax211_profile(&mut model);
+    model.grant_after = 3;
+    model.write_ignored_masks = BTreeMap::from([
+        (LINK_PWR, 1 << 31),
+        (CHICKEN, 0x0080_0000),
+        (HPET, 0xffff_0000),
+        (HW_IF, 0x0008_0000),
+        (GIO, 2),
+    ]);
+    let mut power = Power::new(model, profile);
+    let awake = power.wake(ManagementSession::NotConnected).unwrap();
+    assert_eq!(
+        awake,
+        Awake {
+            family: Family::Ax210,
+            rf_killed: false
+        }
+    );
+    let ops = &power.nic.io.ops;
+    for (register, bit) in [
+        (LINK_PWR, 1 << 31),
+        (CHICKEN, 0x0080_0000),
+        (HPET, 0xffff_0000),
+        (HW_IF, 0x0008_0000),
+        (GIO, 2),
+    ] {
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Write(reg, value) if *reg == register && *value & bit == bit)),
+            "expected Op::Write for register {register:#x} bit {bit:#x}"
+        );
+    }
+
+    // Hardware-error sentinels on read before setting bits must still fail.
+    let mut baseline = Model::new(Family::Ax210);
+    let baseline_profile = ax211_profile(&mut baseline);
+    let mut baseline_power = Power::new(baseline, baseline_profile);
+    baseline_power.wake(ManagementSession::NotConnected).unwrap();
+    let chicken_read_index = baseline_power
+        .nic
+        .io
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Read(reg) if *reg == CHICKEN))
+        .unwrap();
+
+    for sentinel in [u32::MAX, 0xa5a5_a5a5] {
+        let mut model = Model::new(Family::Ax210);
+        let profile = ax211_profile(&mut model);
+        model.sentinel = Some(chicken_read_index);
+        model.sentinel_value = sentinel;
+        let mut power = Power::new(model, profile);
+        assert_eq!(
+            power.wake(ManagementSession::NotConnected),
+            Err(Error::FailedRead {
+                register: CHICKEN,
+                value: sentinel,
+            })
+        );
+    }
 }

@@ -187,7 +187,7 @@ fn unpublished_levels_keep_the_firmware_request() {
     );
     assert!(registers.writes().is_empty());
     // Lowest above highest.
-    assert_eq!(intel_request(0x4000_0020, 0, true), None);
+    assert_eq!(intel_request(0x4000_0020, 0, true, false), None);
     let mut registers = Logged::with(&[(AMD_CPPC_ENABLE, 1), (AMD_CPPC_REQ, 0x8000_ff01)]);
     assert_eq!(request(amd(true), &mut registers), Outcome::Unpublished);
     assert!(registers.writes().is_empty());
@@ -552,4 +552,37 @@ fn core_classes_follow_cpuid() {
     assert_eq!(Class::amd(1 << 30, 1 << 28), Class::Efficiency);
     assert_eq!(Class::amd(1 << 30, 0), Class::Performance);
     assert_eq!(Class::amd(0, 1 << 28), Class::Uniform, "not heterogeneous");
+}
+
+#[test]
+fn balanced_intel_request_lets_the_cores_slow_down() {
+    // Capabilities: lowest 0x01, most efficient 0x08, guaranteed 0x11,
+    // highest 0x38 (an i5-1235U performance core).
+    let capabilities = 0x0108_1138;
+    // Firmware: package control (bit 42), EPP 0x80, minimum and maximum
+    // 0x11, and bits above that stay.
+    let current = 0xdead_0400_8000_1111;
+    let (value, bounds) = intel_request(capabilities, current, true, true).unwrap();
+    assert_eq!(value, 0xdead_0000_8000_3801, "{value:#x}");
+    assert_eq!(
+        bounds,
+        Bounds {
+            minimum: 0x01,
+            maximum: 0x38
+        }
+    );
+    // Without EPP the preference field (here the firmware's 0x80) is left
+    // as found.
+    let (value, _) = intel_request(capabilities, current, false, true).unwrap();
+    assert_eq!(value, 0xdead_0000_8000_3801, "{value:#x}");
+    // The default stays full speed.
+    let (value, bounds) = intel_request(capabilities, current, true, false).unwrap();
+    assert_eq!(value, 0xdead_0000_0000_3838, "{value:#x}");
+    assert_eq!(
+        bounds,
+        Bounds {
+            minimum: 0x38,
+            maximum: 0x38
+        }
+    );
 }

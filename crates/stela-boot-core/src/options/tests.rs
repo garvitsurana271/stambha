@@ -1189,3 +1189,10 @@ fn tier2_runs_only_when_asked() {
         assert_eq!(System::parse(line).err(), Some(error), "{line}");
     }
 }
+
+#[test]
+fn cpu_balanced_is_a_flag() {
+    assert!(!System::default().cpu_balanced);
+    let options = System::parse("--system --cpu-balanced").unwrap();
+    assert!(options.cpu_balanced);
+}

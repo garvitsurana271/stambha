@@ -755,6 +755,12 @@ pub struct System {
     /// Time the engine's phases and report them with each heartbeat
     /// (`--profile`).
     pub profile: bool,
+    /// Let Intel cores slow down to their lowest level with a balanced
+    /// energy preference instead of holding them at their highest
+    /// (`--cpu-balanced`), so a power-limited laptop leaves part of its
+    /// package budget to the integrated GPU
+    /// ([`crate::host_performance::INTEL_BALANCED`]).
+    pub cpu_balanced: bool,
     /// What the host does with its lid (`--lid`); [`Lid::Ignore`] unless
     /// given ([`Self::lid`]).
     pub lid: Option<Lid>,
@@ -933,6 +939,7 @@ impl Default for System {
             native_rounds: false,
             parallel: true,
             profile: false,
+            cpu_balanced: false,
             lid: None,
             lid_sleep: false,
             brightness_keys: false,
@@ -1553,6 +1560,7 @@ impl fmt::Display for System {
             self.native_rounds || self.native_shared_check || self.native_bootstrap_check;
         line.flag("--serialized", !self.parallel && !implied_serial)?;
         line.flag("--profile", self.profile)?;
+        line.flag("--cpu-balanced", self.cpu_balanced)?;
         line.value("--lid", self.lid.map(Lid::name))?;
         line.flag("--lid-sleep", self.lid_sleep)?;
         line.flag("--brightness-keys", self.brightness_keys)?;

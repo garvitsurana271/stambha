@@ -36,6 +36,7 @@ impl ParseState<'_> {
             "--parallel" => options.parallel = true,
             "--serialized" => options.parallel = false,
             "--profile" => options.profile = true,
+            "--cpu-balanced" => options.cpu_balanced = true,
             "--lid-sleep" => options.lid_sleep = true,
             "--brightness-keys" => options.brightness_keys = true,
             ACPI_HARDWARE => options.acpi_hardware = true,

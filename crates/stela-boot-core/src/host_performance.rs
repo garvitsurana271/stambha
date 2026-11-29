@@ -75,7 +75,7 @@
 use crate::msr::{AMD_VENDOR, Bit, Gate, Msr, Register};
 use alloc::{format, string::String};
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const EIST_BIT: Bit = Bit::new(1, Register::Ecx, 7);
 const CLOCK_MODULATION_BIT: Bit = Bit::new(1, Register::Edx, 22);
@@ -295,21 +295,53 @@ pub struct Bounds {
     pub maximum: u8,
 }
 
+/// Whether Intel HWP asks for a shared power budget instead of full speed:
+/// minimum 7:0 the lowest level, maximum 15:8 the highest, energy
+/// preference 31:24 = 0x80 (balanced, intel_pstate's `balance_performance`
+/// default is 0x80 too). On a laptop whose package sits at its PL1 limit
+/// (for example 15 W on a U-series part) the full-speed request lets the
+/// cores take the whole budget and the integrated GPU drops to its lowest
+/// clock (MGKFN's i5-1235U log: `package(hot/power/prochot)%=0/100/0
+/// package_w=15.0` with `rcs0 clock: gpu 100 MHz (asked 300, 100-1200);
+/// perf limit reasons ...: pl1`). Off by default, so nothing changes until
+/// a startup switch sets it before the processors make their request.
+pub static INTEL_BALANCED: AtomicBool = AtomicBool::new(false);
+
+/// IA32_HWP_REQUEST's energy preference under [`INTEL_BALANCED`].
+pub const BALANCED_EPP: u64 = 0x80;
+
 /// The IA32_HWP_REQUEST value for `capabilities`, or none to keep the
 /// firmware's request: minimum 7:0 and maximum 15:8 both the highest level
 /// (intel_pstate `intel_pstate_hwp_set`: `min = max` under the performance
 /// policy), desired 23:16 = 0, with `epp` the energy preference 31:24 = 0,
 /// and package control (bit 42) clear, so these fields govern this
-/// processor. Bits 63:43 and 41:32 stay.
-pub fn intel_request(capabilities: u64, current: u64, epp: bool) -> Option<(u64, Bounds)> {
+/// processor. Bits 63:43 and 41:32 stay. With `balanced`, the minimum is
+/// the lowest level and, with `epp`, the preference is [`BALANCED_EPP`].
+pub fn intel_request(
+    capabilities: u64,
+    current: u64,
+    epp: bool,
+    balanced: bool,
+) -> Option<(u64, Bounds)> {
     let levels = Levels::intel(capabilities).ordered()?;
     let kept = if epp { !0xffff_ffff } else { !0x00ff_ffff };
     let highest = u64::from(levels.highest);
-    let value = (current & kept & !HWP_PACKAGE_CONTROL) | highest | highest << 8;
+    let minimum = if balanced {
+        levels.lowest
+    } else {
+        levels.highest
+    };
+    let preference = if epp && balanced {
+        BALANCED_EPP << 24
+    } else {
+        0
+    };
+    let value =
+        (current & kept & !HWP_PACKAGE_CONTROL) | u64::from(minimum) | highest << 8 | preference;
     Some((
         value,
         Bounds {
-            minimum: levels.highest,
+            minimum,
             maximum: levels.highest,
         },
     ))
@@ -590,8 +622,12 @@ unsafe fn request_level(features: Features, registers: &mut impl Registers) -> O
                 }
                 let capabilities = registers.read(HWP_CAPABILITIES);
                 let current = registers.read(HWP_REQUEST);
-                let Some((value, bounds)) = intel_request(capabilities, current, features.hwp_epp)
-                else {
+                let Some((value, bounds)) = intel_request(
+                    capabilities,
+                    current,
+                    features.hwp_epp,
+                    INTEL_BALANCED.load(Ordering::Relaxed),
+                ) else {
                     return Outcome::Unpublished;
                 };
                 registers.write(HWP_REQUEST, value);
@@ -662,6 +698,17 @@ unsafe fn request_level(features: Features, registers: &mut impl Registers) -> O
         return Outcome::Unpublished;
     }
     Outcome::Legacy
+}
+
+/// Ask again on a processor that already asked, once [`INTEL_BALANCED`]
+/// changed, without counting it twice in the summary.
+///
+/// # Safety
+///
+/// As [`request_full_performance`].
+pub unsafe fn request_again(registers: &mut impl Registers) -> Report {
+    // SAFETY: the caller's contract; `Features::read` describes this CPU.
+    unsafe { request_with(Features::read(), registers) }
 }
 
 /// Ask this processor for full performance through `registers` and count

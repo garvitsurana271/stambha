@@ -351,6 +351,18 @@ fn start(handoff: u64) -> Started {
         Ok(options) => options,
         Err(error) => output::fatal(error),
     };
+    // The boot processor asked for full speed before the options were
+    // read; under `--cpu-balanced` it asks again, and the APs, which ask
+    // when they are ready, take the balanced request from the start.
+    if options.cpu_balanced {
+        stela_boot_core::host_performance::INTEL_BALANCED
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: as the request above: CPL0 on the boot processor with
+        // interrupts off; nothing else writes its P-state registers yet.
+        unsafe {
+            stela_boot_core::host_performance::request_again(&mut host::pmu::PerformanceRegisters)
+        };
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

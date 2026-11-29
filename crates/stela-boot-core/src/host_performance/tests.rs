@@ -586,3 +586,34 @@ fn balanced_intel_request_lets_the_cores_slow_down() {
         }
     );
 }
+
+#[test]
+fn asking_again_replaces_the_boot_processors_minimum_without_counting_it_twice() {
+    let tally = Tally::new();
+    let hwp = |minimum| {
+        plain(Outcome::Hwp {
+            levels: Levels {
+                highest: 0x30,
+                sustained: 0x24,
+                lowest: 0x08,
+            },
+            bounds: Bounds {
+                minimum,
+                maximum: 0x30,
+            },
+            epp: true,
+            package: false,
+        })
+    };
+    tally.record(hwp(0x30));
+    tally.replace_minimum(hwp(0x08));
+    let line = tally.summary();
+    assert!(line.starts_with("HOST PERFORMANCE hwp=1 "), "{line}");
+    assert!(line.contains(" requested_minimum=8 "), "{line}");
+    assert!(line.contains(" processors=1 "), "{line}");
+    // Once other processors have recorded, the first minimum may be shared,
+    // so the new one joins the range.
+    tally.record(hwp(0x08));
+    tally.replace_minimum(hwp(0x30));
+    assert!(tally.summary().contains(" requested_minimum=8-48 "));
+}

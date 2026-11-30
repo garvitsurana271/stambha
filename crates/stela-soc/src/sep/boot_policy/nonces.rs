@@ -24,6 +24,18 @@
 //! proposal and change nothing. A power cycle inside the window loses it, as
 //! any proposal: `stop` and `end` then refuse and the update begins again.
 //!
+//! A real SEP always has a blessed local nonce: setup's first local nonce
+//! update commits it with the default LocalPolicy, and a volume "has no
+//! LocalPolicy" only when no file carries its digest
+//! (`bootpolicy_volume_has_local_policy_ex` 0x1b7e9d6c8 takes
+//! `_bootpolicy_get_local_policy_ex`'s file I/O, 4, as no policy, and fails
+//! on any other error). A Stela install skips that LocalPolicy unless a
+//! production UCRT was made ([`super::local_policy`]), so the first blessed
+//! local digest asked for (14) draws and commits one
+//! ([`Nonces::bless_policy_nonce`]), which leaves the policy epoch: a software
+//! update asks while its own proposal is live, and still ends it. The
+//! recoveryOS nonce binds an Apple-signed policy and is never drawn so.
+//!
 //! The native trust policy permits one unauthenticated proposal per nonce
 //! at a time, only for these empty bodies. A proposal belongs to the store's
 //! current policy epoch ([`Nonces::policy_epoch`]): any policy nonce commit,
@@ -244,11 +256,20 @@ impl PolicyNonces {
                 live(proposal, refuse!("SEP policy nonce has no proposal"))?;
                 proposal.unwrap().update.proposed_digest()
             } else {
-                policy::committed_digest(store, nonce.which)
-                    .map_err(unsupported)?
-                    .ok_or_else(|| {
-                        unsupported(refuse!("SEP policy nonce has not been committed"))
-                    })?
+                match policy::committed_digest(store, nonce.which).map_err(unsupported)? {
+                    Some(digest) => digest,
+                    // A Mac's SEP holds a blessed local nonce from its first
+                    // setup; an install that skipped the default LocalPolicy
+                    // left this one none, so it is drawn on first ask.
+                    None if nonce.which == PolicyNonce::MacOs => {
+                        policy::bless(store, nonce.which, entropy).map_err(Refusal::unanswerable)?
+                    }
+                    None => {
+                        return Err(unsupported(refuse!(
+                            "SEP policy nonce has not been committed"
+                        )));
+                    }
+                }
             };
             let mut reply = [0; DIGEST_REPLY_BYTES];
             reply[..HEADER_BYTES].copy_from_slice(&header);

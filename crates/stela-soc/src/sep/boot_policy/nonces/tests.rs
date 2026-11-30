@@ -450,3 +450,62 @@ fn only_the_first_recovery_proposal_takes_the_staged_nonce() {
         Sha384::digest(drawn)[..]
     );
 }
+
+/// A store an install left without a blessed local nonce draws one the
+/// first time it is asked, once, durably, and the recoveryOS nonce never.
+#[test]
+fn the_first_blessed_local_digest_draws_and_keeps_a_nonce() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
+    let first = success(&mut policy, &mut store, LOCAL.blessed);
+    assert_eq!(first.len(), DIGEST_REPLY_BYTES);
+    let committed = store.policy_nonce(PolicyNonce::MacOs).unwrap().unwrap();
+    use sha2::{Digest, Sha384};
+    assert_eq!(first[HEADER_BYTES..], Sha384::digest(committed)[..]);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), first);
+    let mut reopened = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert_eq!(
+        success(&mut BootPolicy::default(), &mut reopened, LOCAL.blessed),
+        first
+    );
+    assert!(ask(&mut policy, &mut reopened, &mut command(BLESSED_DIGEST)).is_err());
+    assert_eq!(reopened.policy_nonce(PolicyNonce::Recovery), Ok(None));
+}
+
+/// Software Update asks for the blessed digest inside its own update: the
+/// drawn nonce does not stale the proposal, which then replaces it.
+#[test]
+fn a_drawn_blessed_nonce_leaves_a_live_proposal_committable() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    success(&mut policy, &mut store, START_INTERRUPTIBLE);
+    let proposed = success(&mut policy, &mut store, LOCAL.proposed);
+    success(&mut policy, &mut store, LOCAL.blessed);
+    let generation = store.generation().unwrap();
+    assert!(store.policy_nonce(PolicyNonce::MacOs).unwrap().is_some());
+    success(&mut policy, &mut store, STOP_INTERRUPTIBLE);
+    success(&mut policy, &mut store, LOCAL.end);
+    assert_eq!(store.generation(), Ok(generation + 1));
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
+}
+
+#[test]
+fn a_blessing_whose_commit_is_uncertain_is_never_answered() {
+    let fail = Rc::new(Cell::new(false));
+    let mut store = Nonces::provision(
+        &roots(),
+        Uncertain {
+            inner: Volatile::default(),
+            fail: fail.clone(),
+        },
+    )
+    .unwrap();
+    fail.set(true);
+    let mut buffers = command(LOCAL.blessed);
+    let refusal = ask(&mut BootPolicy::default(), &mut store, &mut buffers).unwrap_err();
+    assert!(refusal.answer.is_none());
+    assert!(buffers.output.is_empty());
+    assert!(store.generation().is_err());
+}

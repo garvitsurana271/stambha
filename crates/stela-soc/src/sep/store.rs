@@ -329,6 +329,25 @@ impl<B: Backend> Nonces<B> {
         self.update(next)
     }
 
+    /// Commit a first BootPolicy nonce where none is committed. No proposal
+    /// can depend on an absent nonce, so unlike [`Self::commit_policy_nonce`]
+    /// this leaves the policy epoch: a live proposal still commits over it.
+    pub fn bless_policy_nonce(
+        &mut self,
+        which: PolicyNonce,
+        nonce: [u8; POLICY_NONCE_BYTES],
+    ) -> Result<()> {
+        if self.policy_nonce(which)?.is_some() {
+            return Err(refuse!("SEP policy nonce is already committed"));
+        }
+        let mut next = self.state()?.clone();
+        match which {
+            PolicyNonce::Recovery => next.recovery_policy = Some(nonce),
+            PolicyNonce::MacOs => next.macos_policy = Some(nonce),
+        }
+        self.update(next)
+    }
+
     /// The committed BootPolicy nonce, if any.
     pub fn policy_nonce(&self, which: PolicyNonce) -> Result<Option<[u8; POLICY_NONCE_BYTES]>> {
         let state = self.state()?;

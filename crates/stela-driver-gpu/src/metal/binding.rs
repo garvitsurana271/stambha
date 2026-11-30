@@ -1201,6 +1201,12 @@ pub struct HeapLayout {
 }
 
 impl HeapLayout {
+    /// Bound the sampler descriptor count so drivers reporting huge virtual
+    /// sampler limits do not allocate oversized host descriptor pools in
+    /// `vkCreateDescriptorPool`, while still exceeding Metal Tier 2's 2,048
+    /// sampler requirement.
+    pub const MAX_SAMPLER_DESCRIPTORS: u32 = 4096;
+
     pub fn new(limits: &Limits) -> Self {
         let sampled = limits
             .max_descriptor_set_update_after_bind_sampled_images
@@ -1211,7 +1217,8 @@ impl HeapLayout {
         let samplers = limits
             .max_descriptor_set_update_after_bind_samplers
             .min(limits.max_per_stage_update_after_bind_samplers)
-            .min(limits.max_sampler_allocation_count);
+            .min(limits.max_sampler_allocation_count)
+            .min(Self::MAX_SAMPLER_DESCRIPTORS);
         // Storage indices leave the high half's flag and level count bits free.
         let storage = storage.min(ResourceId::MAX_STORAGE);
         Self {
@@ -2589,5 +2596,15 @@ mod tests {
         assert_eq!(heap.allocate(HeapArray::Samplers), Ok(1));
         assert_eq!(heap.in_use(HeapArray::Samplers), 1);
         assert_eq!(heap.in_use(HeapArray::SampledImages), 0);
+    }
+
+    #[test]
+    fn huge_sampler_limits_are_capped() {
+        let mut limits = nvk(&CHIPS[0], 8 << 30).limits;
+        limits.max_descriptor_set_update_after_bind_samplers = 65_536;
+        limits.max_per_stage_update_after_bind_samplers = 65_536;
+        limits.max_sampler_allocation_count = 65_536;
+        let layout = HeapLayout::new(&limits);
+        assert_eq!(layout.count(HeapArray::Samplers), 4_096);
     }
 }

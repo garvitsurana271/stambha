@@ -125,6 +125,9 @@ pub struct Nonces<B: Backend> {
     system_key_root: Zeroizing<[u8; MAC_BYTES]>,
     policy_key_seed: Zeroizing<[u8; MAC_BYTES]>,
     state: Option<State>,
+    /// Counts this open store's policy nonce commits, resets and erases, in
+    /// RAM as the proposals it guards are ([`Self::policy_epoch`]).
+    policy_epoch: u64,
 }
 
 impl<B: Backend> Nonces<B> {
@@ -159,6 +162,7 @@ impl<B: Backend> Nonces<B> {
             system_key_root,
             policy_key_seed,
             state: Some(state),
+            policy_epoch: 0,
         })
     }
 
@@ -176,6 +180,7 @@ impl<B: Backend> Nonces<B> {
             system_key_root,
             policy_key_seed,
             state: Some(state),
+            policy_epoch: 0,
         })
     }
 
@@ -217,11 +222,21 @@ impl<B: Backend> Nonces<B> {
         Ok(self.policy_key_seed.clone())
     }
 
-    /// The currently authenticated durable revision. A pending policy update
-    /// uses it to refuse a commit after another service changed or erased the
-    /// store. Poisoned state cannot authorize a new transaction.
+    /// The currently authenticated durable revision. Poisoned state cannot
+    /// authorize a new transaction.
+    #[cfg(test)]
     pub(super) fn generation(&self) -> Result<u64> {
         Ok(self.state()?.generation)
+    }
+
+    /// What a pending policy nonce update binds to: it changes with every
+    /// policy nonce commit or reset and every erase, and with nothing else.
+    /// xART's writes (the SEP nonce a software update's personalization
+    /// generates, firmware and AP slot commitments) leave it, so they do not
+    /// stale a proposal that update made. Poisoned state refuses.
+    pub(super) fn policy_epoch(&self) -> Result<u64> {
+        self.state()?;
+        Ok(self.policy_epoch)
     }
 
     fn update(&mut self, mut next: State) -> Result<()> {
@@ -309,6 +324,8 @@ impl<B: Backend> Nonces<B> {
             PolicyNonce::Recovery => next.recovery_policy = nonce,
             PolicyNonce::MacOs => next.macos_policy = nonce,
         }
+        // Before the write, whose failure may still have reached storage.
+        self.policy_epoch = self.policy_epoch.wrapping_add(1);
         self.update(next)
     }
 
@@ -341,6 +358,7 @@ impl<B: Backend> Nonces<B> {
     /// counting.
     pub fn erase(&mut self) -> Result<()> {
         self.state()?;
+        self.policy_epoch = self.policy_epoch.wrapping_add(1);
         self.update(State {
             generation: 0,
             slots: BTreeMap::new(),

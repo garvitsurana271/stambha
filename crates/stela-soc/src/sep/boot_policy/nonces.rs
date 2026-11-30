@@ -10,12 +10,28 @@
 //! bytes and copies exactly 48 after the reply header. Commands 5..7, 12 and
 //! 15 are the remote nonce's, which stays refused.
 //!
+//! A software update brackets its long download and prepare in the local
+//! nonce's interruptible window (26B123 libbootpolicy as dyld_info lists it
+//! from the shared cache). `bootpolicy_update_local_policy_nonce_begin`
+//! 0x1b7e903d8 sends command 2 and then disables system sleep;
+//! `..._start_interruptible` 0x1b7e909dc sends command 22 (0x16) and enables
+//! it, and `..._stop_interruptible` 0x1b7e90d7c sends command 25 (0x19) and
+//! disables it again before `..._end`. Both are `_sep_command_with_fixed_output`
+//! with a zeroed 0x124-byte request and a 32-byte reply, the shape of the
+//! empty-body mutations: no ACM, nothing but the header. What a real SEP keeps
+//! across that window is not recovered; Stela's SEP keeps the proposal in host
+//! RAM, which a guest sleep does not touch, so both only require a live local
+//! proposal and change nothing. A power cycle inside the window loses it, as
+//! any proposal: `stop` and `end` then refuse and the update begins again.
+//!
 //! The native trust policy permits one unauthenticated proposal per nonce
-//! at a time, only for these empty bodies. A proposal belongs to
-//! the current store generation. Any intervening store mutation requires
-//! a fresh transaction, so erase and cross-service writes cannot commit a
-//! stale proposal. This conservative conflict refusal is not evidence of
-//! Apple's private SEP arbitration or authorization rules.
+//! at a time, only for these empty bodies. A proposal belongs to the store's
+//! current policy epoch ([`Nonces::policy_epoch`]): any policy nonce commit,
+//! reset or erase requires a fresh transaction, so a stale proposal cannot
+//! commit. xART's own writes, among them the SEP nonce a software update
+//! generates while its local proposal is live, do not stale it. This
+//! conservative conflict refusal is not evidence of Apple's private SEP
+//! arbitration or authorization rules.
 use super::{HEADER_BYTES, SUCCESS, delivered, not_supported, reply_header};
 use crate::sep::{
     Entropy,
@@ -38,6 +54,9 @@ struct Commands {
     reset: u32,
     proposed: u32,
     blessed: u32,
+    /// The interruptible window's start and stop, which only the local
+    /// nonce has.
+    window: Option<(u32, u32)>,
 }
 
 const LOCAL: Commands = Commands {
@@ -47,6 +66,7 @@ const LOCAL: Commands = Commands {
     reset: 4,
     proposed: 11,
     blessed: 14,
+    window: Some((22, 25)),
 };
 const RECOVERY: Commands = Commands {
     which: PolicyNonce::Recovery,
@@ -55,7 +75,15 @@ const RECOVERY: Commands = Commands {
     reset: 10,
     proposed: 13,
     blessed: 16,
+    window: None,
 };
+
+impl Commands {
+    fn window_contains(&self, command: u32) -> bool {
+        self.window
+            .is_some_and(|(start, stop)| command == start || command == stop)
+    }
+}
 
 fn commands(command: u32) -> Option<&'static Commands> {
     [&LOCAL, &RECOVERY].into_iter().find(|nonce| {
@@ -67,6 +95,7 @@ fn commands(command: u32) -> Option<&'static Commands> {
             nonce.blessed,
         ]
         .contains(&command)
+            || nonce.window_contains(command)
     })
 }
 
@@ -75,7 +104,7 @@ pub(super) fn accepts(command: u32) -> bool {
 }
 
 struct Proposal {
-    generation: u64,
+    epoch: u64,
     update: Update,
 }
 
@@ -111,9 +140,9 @@ impl PolicyNonces {
         let proposal = self.local.as_ref().ok_or(refuse!(
             "SEP LocalPolicy creation is outside a local policy nonce update"
         ))?;
-        if proposal.generation != store.generation()? {
+        if proposal.epoch != store.policy_epoch()? {
             return Err(refuse!(
-                "SEP policy nonce proposal belongs to an older store generation"
+                "SEP policy nonce proposal predates a policy nonce change or erase"
             ));
         }
         Ok(proposal.update.proposed_digest())
@@ -131,7 +160,8 @@ impl PolicyNonces {
             |reason: stela_contracts::Refusal| Refusal::answered(reason, not_supported(frame));
         let nonce = commands(command)
             .ok_or_else(|| unsupported(refuse!("SEP policy nonce command is not implemented")))?;
-        let mutation = [nonce.begin, nonce.end, nonce.reset].contains(&command);
+        let window = nonce.window_contains(command);
+        let mutation = window || [nonce.begin, nonce.end, nonce.reset].contains(&command);
         let expected = if mutation {
             MUTATION_BYTES
         } else {
@@ -151,8 +181,17 @@ impl PolicyNonces {
                 )));
             }
         }
-        let generation = store.generation().map_err(unsupported)?;
+        let epoch = store.policy_epoch().map_err(unsupported)?;
         let header = reply_header(SUCCESS);
+        // The live proposal of this nonce, refused as `absent` when there is
+        // none, and when it is stale.
+        let live = |proposal: Option<&Proposal>, absent: stela_contracts::Refusal| match proposal {
+            None => Err(unsupported(absent)),
+            Some(proposal) if proposal.epoch != epoch => Err(unsupported(refuse!(
+                "SEP policy nonce proposal predates a policy nonce change or erase"
+            ))),
+            Some(_) => Ok(()),
+        };
         if command == nonce.begin {
             if self.proposal(nonce.which).is_some() {
                 return Err(unsupported(refuse!(
@@ -173,17 +212,22 @@ impl PolicyNonces {
             if chosen.is_some() {
                 self.first_recovery = None;
             }
-            *self.proposal(nonce.which) = Some(Proposal { generation, update });
+            *self.proposal(nonce.which) = Some(Proposal { epoch, update });
+        } else if window {
+            live(
+                self.proposal(nonce.which).as_ref(),
+                refuse!("SEP policy nonce interruptible window has no proposal"),
+            )?;
+            payload.output(&header).map_err(unsupported)?;
         } else if command == nonce.end {
-            let proposal = self
-                .proposal(nonce.which)
-                .take()
-                .ok_or_else(|| unsupported(refuse!("SEP policy nonce end has no proposal")))?;
-            if proposal.generation != generation {
-                return Err(unsupported(refuse!(
-                    "SEP policy nonce proposal belongs to an older store generation"
-                )));
-            }
+            // Taken first: a stale proposal is spent, not left to block the
+            // next begin.
+            let proposal = self.proposal(nonce.which).take();
+            live(
+                proposal.as_ref(),
+                refuse!("SEP policy nonce end has no proposal"),
+            )?;
+            let proposal = proposal.unwrap();
             // An error may mean the commit reached stable storage. Neither
             // retry nor a failure answer is valid after this boundary.
             policy::commit(store, proposal.update).map_err(Refusal::unanswerable)?;
@@ -196,16 +240,9 @@ impl PolicyNonces {
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else {
             let digest = if command == nonce.proposed {
-                let proposal = self
-                    .proposal(nonce.which)
-                    .as_ref()
-                    .ok_or_else(|| unsupported(refuse!("SEP policy nonce has no proposal")))?;
-                if proposal.generation != generation {
-                    return Err(unsupported(refuse!(
-                        "SEP policy nonce proposal belongs to an older store generation"
-                    )));
-                }
-                proposal.update.proposed_digest()
+                let proposal = self.proposal(nonce.which).as_ref();
+                live(proposal, refuse!("SEP policy nonce has no proposal"))?;
+                proposal.unwrap().update.proposed_digest()
             } else {
                 policy::committed_digest(store, nonce.which)
                     .map_err(unsupported)?

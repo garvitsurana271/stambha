@@ -14,6 +14,8 @@ const END: u32 = RECOVERY.end;
 const RESET: u32 = RECOVERY.reset;
 const PROPOSED_DIGEST: u32 = RECOVERY.proposed;
 const BLESSED_DIGEST: u32 = RECOVERY.blessed;
+const START_INTERRUPTIBLE: u32 = 22;
+const STOP_INTERRUPTIBLE: u32 = 25;
 
 struct Buffers {
     input: Vec<u8>,
@@ -42,7 +44,16 @@ impl Payload for Buffers {
 }
 
 fn command(op: u32) -> Buffers {
-    let mutations = [BEGIN, END, RESET, LOCAL.begin, LOCAL.end, LOCAL.reset];
+    let mutations = [
+        BEGIN,
+        END,
+        RESET,
+        LOCAL.begin,
+        LOCAL.end,
+        LOCAL.reset,
+        START_INTERRUPTIBLE,
+        STOP_INTERRUPTIBLE,
+    ];
     let length = if mutations.contains(&op) {
         MUTATION_BYTES
     } else {
@@ -232,22 +243,88 @@ fn entropy_and_begin_output_failures_never_publish_a_proposal() {
 }
 
 #[test]
-fn an_intervening_xart_mutation_or_erase_cannot_commit_a_stale_proposal() {
-    for erase in [false, true] {
+fn an_intervening_erase_cannot_commit_a_stale_proposal() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, BEGIN);
+    store.erase().unwrap();
+    let generation = store.generation().unwrap();
+    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    assert_eq!(store.generation(), Ok(generation));
+    assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
+    success(&mut policy, &mut store, BEGIN);
+}
+
+#[test]
+fn xart_writes_leave_a_live_proposal_committable() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, BEGIN);
+    let proposed = success(&mut policy, &mut store, PROPOSED_DIGEST);
+    store.generate(0, &mut entropy).unwrap();
+    store.commit_firmware([7; 48]).unwrap();
+    store.commit_ap_slot(0, [8; 48]).unwrap();
+    assert_eq!(success(&mut policy, &mut store, PROPOSED_DIGEST), proposed);
+    success(&mut policy, &mut store, END);
+    assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), proposed);
+}
+
+/// The 26B123 software update order: begin, the interruptible window around
+/// its download and personalization (which generates the SEP nonce), end.
+#[test]
+fn a_software_update_commits_its_local_proposal_across_the_interruptible_window() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    // Asked before begin, with no update in progress: refused, as on 26B123.
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
+    success(&mut policy, &mut store, LOCAL.begin);
+    let generation = store.generation().unwrap();
+    assert_eq!(
+        success(&mut policy, &mut store, START_INTERRUPTIBLE).len(),
+        HEADER_BYTES
+    );
+    assert_eq!(store.generation(), Ok(generation));
+    let proposed = success(&mut policy, &mut store, LOCAL.proposed);
+    store.generate(0, &mut entropy).unwrap();
+    assert_eq!(
+        success(&mut policy, &mut store, STOP_INTERRUPTIBLE).len(),
+        HEADER_BYTES
+    );
+    success(&mut policy, &mut store, LOCAL.end);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
+    assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
+}
+
+#[test]
+fn the_interruptible_window_needs_a_live_local_proposal_and_an_empty_body() {
+    for op in [START_INTERRUPTIBLE, STOP_INTERRUPTIBLE] {
         let mut policy = BootPolicy::default();
         let mut store = store();
+        // No proposal, or only a recoveryOS one.
+        assert!(ask(&mut policy, &mut store, &mut command(op)).is_err());
         success(&mut policy, &mut store, BEGIN);
-        if erase {
-            store.erase().unwrap();
-        } else {
-            store.generate(0, &mut entropy).unwrap();
-        }
-        let generation = store.generation().unwrap();
-        assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
-        assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
-        assert_eq!(store.generation(), Ok(generation));
-        assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
-        success(&mut policy, &mut store, BEGIN);
+        let refused = ask(&mut policy, &mut store, &mut command(op)).unwrap_err();
+        assert!(refused.answer.is_some());
+        success(&mut policy, &mut store, LOCAL.begin);
+        // A body, or a bare header.
+        let mut body = command(op);
+        body.input[HEADER_BYTES] = 1;
+        assert!(ask(&mut policy, &mut store, &mut body).is_err());
+        let mut short = command(op);
+        short.input.truncate(HEADER_BYTES);
+        assert!(ask(&mut policy, &mut store, &mut short).is_err());
+        // A failed reply changes nothing.
+        let mut failed = command(op);
+        failed.fail_output = true;
+        assert!(ask(&mut policy, &mut store, &mut failed).is_err());
+        success(&mut policy, &mut store, op);
+        // A stale proposal, after the recoveryOS nonce committed.
+        success(&mut policy, &mut store, END);
+        assert!(ask(&mut policy, &mut store, &mut command(op)).is_err());
+        assert!(ask(&mut policy, &mut store, &mut command(LOCAL.end)).is_err());
+        assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
+        success(&mut policy, &mut store, LOCAL.begin);
     }
 }
 

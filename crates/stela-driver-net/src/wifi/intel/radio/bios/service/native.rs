@@ -46,10 +46,9 @@ pub struct NativeBios {
     companion: Option<Handle<'static>>,
     /// Whether an ACPI namespace serves the companion at all.
     namespace: bool,
-    /// What probe read of the companion for PR #48's CNVi bring-up
-    /// (`identity::cnvi_bring_up`), served in place of later reads; `None`
-    /// for every other function, or one without a companion, which reads
-    /// its companion as it asks.
+    /// What probe read of the companion during ACPICA's owned continuation,
+    /// served in place of later reads once `radio_service` runs outside
+    /// ACPICA's continuation.
     cached: Option<Vec<(Request, Result<Object, IoError>)>>,
     firmware: &'static dyn Provider,
     observations: Observations,
@@ -58,9 +57,8 @@ pub struct NativeBios {
 impl NativeBios {
     /// # Safety
     /// `companion` is the ACPI device whose `_ADR` names this exact function
-    /// under its bridges, from a session that stays live while the radio
-    /// runs; with `cnvi`, from a live ACPICA continuation during probe, whose
-    /// reads it takes now. `firmware` and `observations` are the boot's
+    /// under its bridges, from a live ACPICA continuation during probe, whose
+    /// reads it takes now; `firmware` and `observations` are the boot's
     /// captured catalog and the observations boot made while reading these
     /// variables.
     pub unsafe fn new(
@@ -68,11 +66,10 @@ impl NativeBios {
         companion: Option<Handle<'static>>,
         firmware: &'static dyn Provider,
         observations: Observations,
-        cnvi: bool,
     ) -> Self {
         let namespace = session.is_some_and(acpi::Session::namespace_available);
         let cached = companion
-            .filter(|_| cnvi && namespace)
+            .filter(|_| namespace)
             .map(|companion| prefetch(|request| evaluate_live(companion, request)));
         Self {
             companion,
@@ -176,7 +173,7 @@ unsafe impl BiosIo for NativeBios {
         if !self.namespace {
             return Err(IoError::Unavailable);
         }
-        // What probe read of the companion, on the CNVi bring-up.
+        // What probe read of the companion.
         if let Some(cached) = &self.cached {
             method(request)?;
             return cached

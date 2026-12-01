@@ -1632,10 +1632,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// installed before; their code goes as the ring reaches its parts.
     fn forget_shared_code(&mut self) {
         let mut pages = self.code.every_page(board::LockSite::Discard);
-        pages.clear();
+        let cleared = pages.clear_deferred();
         self.code.cache_at(board::LockSite::Discard).targets.clear();
         drop(pages);
         self.code.epoch.fetch_add(1, Ordering::AcqRel);
+        drop(cleared);
     }
 
     /// What jump cache entries are valid in: this machine's code

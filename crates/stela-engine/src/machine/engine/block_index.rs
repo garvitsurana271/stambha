@@ -67,6 +67,14 @@ fn key_hash(physical: u64, pc: u64) -> u64 {
     hash ^ hash >> 29
 }
 
+/// Storage detached from a shard during a full-board clear so its heap
+/// deallocations run after all shard locks are released.
+pub(super) struct ClearedShard {
+    _pages: BTreeMap<u64, u32>,
+    _entries: Vec<Vec<Entry>>,
+    _free: Vec<u32>,
+}
+
 pub(super) struct BlockIndex {
     /// The same blocks, for reads without the lock.
     finder: Arc<Finder>,
@@ -349,6 +357,30 @@ impl BlockIndex {
         self.front.fill((NO_FRAME, 0));
     }
 
+    /// Zero the shared finder's bucket heads and page count while all shards
+    /// are locked ([`super::board::EveryPage::clear_deferred`]).
+    pub(super) fn finder_clear_heads(&self) {
+        self.finder.clear_heads();
+    }
+
+    /// Clear this shard's index as part of a full-board clear (after
+    /// [`Self::finder_clear_heads`]): unmarks each slot's finder bit in O(1)
+    /// without linked-list walking, and returns the backing collections so
+    /// their heap drops run after all shard locks are released.
+    pub(super) fn take_for_clear_all(&mut self) -> ClearedShard {
+        for &page in self.pages.values() {
+            for entry in &self.entries[page as usize] {
+                self.finder.unmark(entry.slot);
+            }
+        }
+        self.front.fill((NO_FRAME, 0));
+        ClearedShard {
+            _pages: core::mem::take(&mut self.pages),
+            _entries: core::mem::take(&mut self.entries),
+            _free: core::mem::take(&mut self.free),
+        }
+    }
+
     /// The indexed blocks, past `cursor`, in page order, with the cursor
     /// that goes on after each.
     pub(super) fn sweep(
@@ -526,6 +558,23 @@ impl Finder {
                 return;
             }
             at = next;
+        }
+    }
+
+    /// Zero every bucket head and the page count when all shards are locked
+    /// together for a full-board discard.
+    fn clear_heads(&self) {
+        for head in &self.heads {
+            head.store(0, Ordering::Release);
+        }
+        self.pages.store(0, Ordering::Relaxed);
+    }
+
+    /// Clear `slot`'s listed bucket mark after [`Self::clear_heads`] already
+    /// emptied every bucket list, avoiding O(chain) list walks.
+    fn unmark(&self, slot: u32) {
+        if let Some(listed) = self.listed.get(slot) {
+            listed.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -708,6 +757,36 @@ mod tests {
             finder.find(&blocks, pc(8), PAGE + 0x10, VariantId(0)),
             Some(None)
         );
+    }
+
+    #[test]
+    fn clear_all_empties_finder_and_allows_relinking_same_slots() {
+        const PAGE: u64 = 0x8000_0000;
+        let (blocks, mut index, slots) = aliases(32);
+        let finder = Arc::clone(&index.finder);
+        assert_eq!(finder.pages(), 1);
+        index.finder_clear_heads();
+        let cleared = index.take_for_clear_all();
+        assert_eq!(finder.pages(), 0);
+        for alias in 0..32u64 {
+            let pc = 0x1_0000_0010 + (alias << 14);
+            assert_eq!(
+                finder.find(&blocks, pc, PAGE + 0x10, VariantId(0)),
+                Some(None)
+            );
+            assert_eq!(index.get(&blocks, pc, PAGE + 0x10, VariantId(0)), None);
+        }
+        drop(cleared);
+        // Re-inserting the same slots must re-link them into the finder cleanly.
+        for (alias, &slot) in slots.iter().enumerate() {
+            let pc = 0x1_0000_0010 + ((alias as u64) << 14);
+            assert_eq!(index.insert(&blocks, slot), None);
+            assert_eq!(
+                finder.find(&blocks, pc, PAGE + 0x10, VariantId(0)),
+                Some(Some(slot))
+            );
+        }
+        assert_eq!(finder.pages(), 1);
     }
 
     /// Host timing of inserts and lookups as copies of one frame grow:

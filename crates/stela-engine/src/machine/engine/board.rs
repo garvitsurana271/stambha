@@ -1010,11 +1010,16 @@ impl EveryPage<'_> {
         &mut self.0[super::block_index::shard_of(physical)]
     }
 
-    /// Forget every page.
-    pub(super) fn clear(&mut self) {
-        for shard in &mut self.0 {
-            shard.index.clear();
+    /// Forget every page, detaching each shard's backing maps so the caller
+    /// can drop their heap allocations after releasing all shard locks.
+    pub(super) fn clear_deferred(&mut self) -> Vec<super::block_index::ClearedShard> {
+        if let Some(first) = self.0.first() {
+            first.index.finder_clear_heads();
         }
+        self.0
+            .iter_mut()
+            .map(|shard| shard.index.take_for_clear_all())
+            .collect()
     }
 
     /// The indexed blocks.

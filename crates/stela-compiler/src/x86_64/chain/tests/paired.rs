@@ -92,17 +92,20 @@ enum Callee {
     /// A native SVC or exception entry: the lower half's context changes
     /// (another EL's), and the upper half's.
     Entered,
-    /// That entry, then the ERET back: the contexts are the call's again.
+    /// That entry, then the ERET back: the contexts are the call's again,
+    /// but they moved.
     EnteredAndReturned,
     /// A native ERET to another process: the lower half's context alone
     /// changes.
     Switched,
 }
 
-/// Change the context of `half` by `by`.
+/// Change the context of `half` by `by`, a move, as a transition's commit
+/// does.
 fn move_context(asm: &mut Asm, half: i32, by: i8) {
     asm.place(Rcx, CONTROL);
     asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, CONTEXTS_AT + 8 * half), by);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, MOVES), 1);
 }
 const CONTEXTS_AT: i32 = core::mem::offset_of!(ChainControl, contexts) as i32;
 
@@ -257,7 +260,7 @@ fn what_runs_between_call_and_return_decides_the_frame() {
         (Callee::Interrupted, false),
         (Callee::Entered, false),
         (Callee::Switched, false),
-        (Callee::EnteredAndReturned, true),
+        (Callee::EnteredAndReturned, false),
     ] {
         let code = pages(&call_and_return(callee));
         let mut run = Run::new(DEFAULT_FRAME_BOUND);

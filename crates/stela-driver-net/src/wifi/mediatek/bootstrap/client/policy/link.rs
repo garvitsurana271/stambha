@@ -478,6 +478,13 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
                         | station::Error::WrongChannel
                         | station::Error::Unsupported(_),
                     )
+                    | Error::Scan(
+                        scan::Error::Invalid(_)
+                        | scan::Error::Unsupported(_)
+                        | scan::Error::WrongPeer
+                        | scan::Error::WrongChannel
+                        | scan::Error::Integrity,
+                    )
                     | Error::Key(key::Error::Bip(key::bip::Error::Authentication(_))),
                 )) => s.rejected_frames = s.rejected_frames.saturating_add(1),
                 Err(error) => failure = Some(error),

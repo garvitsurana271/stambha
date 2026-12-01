@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGKFN <MGKFN@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 17:09:34 +0000
+Subject: [PATCH] nvk: compress a dedicated image only in memory pinned to VRAM
+
+A dedicated allocation for a compressible image took the image's
+compressed PTE kind whatever its memory type, but only a device-local
+type is pinned to VRAM: one in a host-visible, non-device-local type
+was placed in GART with the compressed kind. The GPU compresses only
+video memory, so the first access faulted with UNSUPPORTED_APERTURE
+(fault_type 0x0a) and the channel was lost. Seen on an RTX 4060 Laptop
+(AD107): every fault was over a kind 0x8 mapping of a BO in GART.
+
+The allocation now takes the compressed kind only for a device-local
+type, and a bind marks the image compressed only when its memory is
+pinned to VRAM; other images keep their uncompressed kind.
+
+---
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index 6bdd171..686c9cb 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -181,11 +181,17 @@ nvk_AllocateMemory(VkDevice device,
+          alignment = MAX2(alignment, image->planes[0].nil.align_B);
+          pte_kind = image->planes[0].nil.pte_kind;
+          tile_mode = image->planes[0].nil.tile_mode;
+-      } else if (image->can_compress && not_shared) {
++      } else if (image->can_compress && not_shared &&
++                 (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+          /* If it's a dedicated alloc and it's not modifiers or shared, then
+           * it's marked for compression and larger pages, so we set the pinned
+           * bit and up the alignment.
+           *
++          * Only a device-local memory type is pinned to VRAM: the GPU
++          * compresses only video memory, and a compressed kind over system
++          * memory faults (UNSUPPORTED_APERTURE) at the first access. An image
++          * bound to host memory keeps its uncompressed kind.
++          *
+           * Disabling compression for export/import is a bit nicer to apps.
+           * Eg. QtWebEngine likes to export/import buffers with
+           * VK_IMAGE_TILING_OPTIMAL and renders incorrectly if we remove
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index e9ce464..86b21db 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1615,7 +1615,11 @@ nvk_image_plane_bind(struct nvk_device *dev,
+        * kind, rather than each mapping a range of its own.
+        */
+       uint64_t kind_addr = 0;
+-      if (mem->dedicated_image == image && image->can_compress && not_shared) {
++      /* Only memory pinned to VRAM was allocated with the compressed kind
++       * (nvk_AllocateMemory); a dedicated allocation in host memory is not.
++       */
++      if (mem->dedicated_image == image && image->can_compress && not_shared &&
++          (mem->mem->flags & NVKMD_MEM_VRAM)) {
+          image->is_compressed = true;
+          plane->addr = mem->mem->va->addr + offset_B;
+       } else {
+--
+2.43.0

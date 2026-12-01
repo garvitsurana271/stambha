@@ -813,10 +813,10 @@ fn emit_selected(
         // A region keeps its own landings (`region_landings`).
         loop_exits.landings[copy] = vec![None; instructions.len() + 1];
         while cursor < instructions.len() {
+            // A self-loop's join reads the host flags as a side exit does;
+            // its jump stores the word where it lands live.
             if let Some(borrow) = pending
-                && (landing[cursor]
-                    || (region.is_none() && joins.iter().any(|&(at, _)| at == cursor))
-                    || !reads_host_flags(&instructions[cursor].operation))
+                && (landing[cursor] || !reads_host_flags(&instructions[cursor].operation))
             {
                 pending = None;
                 if !dead_from(cursor) {
@@ -1654,7 +1654,9 @@ fn emit_selected(
         // and lands in its copy; the flags are not held there.
         for (jump, copy, to, skipped, flags) in core::mem::take(&mut loop_exits.joins) {
             code.asm().bind(jump);
-            if let Some(borrow) = flags {
+            if let Some(borrow) = flags
+                && !dead_from(to)
+            {
                 super::flag_word::capture(code, borrow);
             }
             let mut asm = code.asm();

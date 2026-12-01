@@ -718,6 +718,12 @@ impl Host for System {
         })
     }
 
+    fn partition_lba(&self, identifier: &str) -> Result<Option<(u64, u64)>> {
+        let (_, entry, sector) = self.entry(identifier)?;
+        let sector = sector.max(512);
+        Ok(Some((entry.offset / sector, entry.bytes / sector)))
+    }
+
     fn serial(&self, disk: &str) -> Result<Option<String>> {
         let number = disk_number(disk)?;
         let drive = open(&drive_path(number), 0)

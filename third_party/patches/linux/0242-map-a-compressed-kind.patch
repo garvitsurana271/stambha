@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MGKFN <MGKFN@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 17:09:34 +0000
+Subject: [PATCH] fix(nouveau): map a compressed kind uncompressed outside
+ video memory, where a BO in GART kept it and faulted
+
+gp100_vmm_valid() kept a compressed PTE kind for any target under
+GSP-RM. The GPU compresses only video memory: a compressed kind over a
+BO in GART (placed there, or evicted from VRAM) faults with
+UNSUPPORTED_APERTURE at the first access and RM disables the channel.
+Outside VRAM the kind now reverts to its uncompressed form, as it does
+without GSP-RM.
+
+---
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+index ed15a44..f00089d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+@@ -471,9 +471,13 @@ gp100_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
+ 
+ 		/* Compression is only supported when using GSP-RM, as
+ 		 * PMU firmware is required in order to initialise the
+-		 * compbit backing store.
++		 * compbit backing store, and only over video memory: a
++		 * compressed kind over system memory faults with
++		 * UNSUPPORTED_APERTURE at the first access, as a buffer
++		 * placed in or evicted to GART would be mapped.
+ 		 */
+-		if (nvkm_gsp_rm(device->gsp)) {
++		if (nvkm_gsp_rm(device->gsp) &&
++		    target == NVKM_MEM_TARGET_VRAM) {
+ 			/* Turing GPUs require PTE_COMPTAGLINE to be filled,
+ 			 * in addition to specifying a compressed kind.
+ 			 */
+--
+2.43.0

@@ -1799,20 +1799,7 @@ fn spin(gpu: &Installed, request: &Request, deadline: u64) {
             hint::spin_loop();
         }
     } else {
-        let ran = gpu.work.dispatch_linux(|runtime| {
-            while waiting() {
-                gpu.advance_children();
-                start(gpu)?;
-                if waiting() {
-                    runtime.step_or_idle()?;
-                    CHILDREN_STALE.store(true, Ordering::Relaxed);
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = ran {
-            output::fatal(format_args!("the host's Linux environment failed: {error}"));
-        }
+        super::serve_posted_boot(gpu, &waiting);
     }
 }
 

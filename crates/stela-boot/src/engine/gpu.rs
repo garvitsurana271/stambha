@@ -1853,7 +1853,35 @@ fn claim(
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
     let function_bars = function.bars().map_err(ServiceError::Config)?;
     let register_bar = (stack.kernel.registers)(adapter);
-    if let Err(why) = gpu::cold::register_bar(function_bars[register_bar], PAGE) {
+    // Meteor Lake's GTTMMADR combines uncached registers and the GTT.
+    // Accept the observed Arc BAR0 layout for validation only. The original
+    // BAR still controls aperture ownership and Linux's PCI resource flags.
+    let bar_for_validation = match function_bars[register_bar] {
+        Some(Bar::Memory {
+            address: base,
+            size,
+            prefetchable: true,
+            wide: true,
+        }) if stack.vendor == gpu::Vendor::Intel
+            && adapter.device == 0x7d55
+            && register_bar == 0
+            && size == 16 * 1024 * 1024
+            && base != 0
+            && base.is_multiple_of(size) =>
+        {
+            output::arguments(format_args!(
+                "GPU {address}: accepting Meteor Lake Arc's prefetchable BAR0; registers mapped uncached\n"
+            ));
+            Some(Bar::Memory {
+                address: base,
+                size,
+                prefetchable: false,
+                wide: true,
+            })
+        }
+        other => other,
+    };
+    if let Err(why) = gpu::cold::register_bar(bar_for_validation, PAGE) {
         output::arguments(format_args!(
             "GPU {address} register BAR refused: {why:?} BAR{register_bar}={:?}\n",
             function_bars[register_bar]

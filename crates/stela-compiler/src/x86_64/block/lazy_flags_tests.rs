@@ -730,3 +730,78 @@ fn self_loops_keep_flags_across_joins_and_back_edges() {
     }
     assert!(checked >= 20, "{checked}");
 }
+
+/// A self-loop's compare whose B.cond joins a load that faults, in the
+/// first iteration or a later one: the word at the fault is the compare's
+/// NZCV, whether the branch was taken (its join stores the word) or fell
+/// through (the instruction it skips is not a reader).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn a_fault_where_a_self_loop_join_lands_finds_the_compare_nzcv() {
+    use super::vector_cache_tests::faulting;
+    use crate::{Anchor, x86_64::chain::ChainControl};
+    const LDR_X8: u32 = 0xf840_8408;
+    const CMP_X8_X9: u32 = 0xeb09_011f;
+    const ADD_X10_1: u32 = 0x9100_054a;
+    /// LDR X11, [X12, X8].
+    const LDR_X11_X12_X8: u32 = 0xf868_698b;
+    const SUBS_X2_1: u32 = 0xf100_0442;
+    let guard = faulting::guard_page();
+    let buffer = vec![0_u64; 512];
+    let mut faults = 0;
+    for target in targets() {
+        for condition in [0, 1, 2, 3, 4, 8, 9, 10, 11, 12] {
+            let words = [
+                LDR_X8,
+                CMP_X8_X9,
+                b_cond(condition, 8),
+                ADD_X10_1,
+                LDR_X11_X12_X8,
+                SUBS_X2_1,
+                b_cond(1, -24),
+            ];
+            let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let options = super::host_cost::options(target).with_native_system(NativeSystem {
+                exclusive: true,
+                self_loops: true,
+                ..NativeSystem::NONE
+            });
+            let compiled =
+                crate::block::CompilationPlan::new(&source, GuestAddress(0x1000), &options)
+                    .and_then(|plan| plan.compile())
+                    .unwrap();
+            assert!(compiled.self_loop);
+            let code = pinned::entered(&compiled.native.x86_64_code);
+            for faulting_iteration in [0, 1, 4, 20] {
+                for x9 in [0, 0x7f8, 0x1000, 0x8000_0000_0000_0000, u64::MAX] {
+                    // Offsets into the buffer, then the one onto the guard.
+                    let mut elements: Vec<u64> = (0..faulting_iteration)
+                        .map(|at| (at as u64 * 0x2a8) % 0x1000)
+                        .collect();
+                    elements.push(guard.wrapping_sub(buffer.as_ptr() as u64));
+                    let mut control = ChainControl::default();
+                    let mut state = GuestState {
+                        nzcv: 0x5000_0000,
+                        lower_limit: Limit(u64::MAX),
+                        ..GuestState::default()
+                    };
+                    state.anchors[Anchor::Control] = (&raw mut control) as u64;
+                    state.x[0] = elements.as_ptr() as u64;
+                    state.x[2] = 1000;
+                    state.x[9] = x9;
+                    state.x[12] = buffer.as_ptr() as u64;
+                    let label =
+                        alloc::format!("{condition} {faulting_iteration} {x9:#x} {target:?}");
+                    assert!(faulting::run(&code, &mut state).is_err(), "{label}");
+                    assert_eq!(
+                        flag_word::arm(state.nzcv),
+                        nzcv_of_subtract(*elements.last().unwrap(), x9),
+                        "{label}"
+                    );
+                    faults += 1;
+                }
+            }
+        }
+    }
+    assert!(faults >= 200, "{faults}");
+}

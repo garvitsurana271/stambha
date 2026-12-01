@@ -78,14 +78,57 @@ impl Marks {
 /// at, owners among them; read and written under its own lock, inside a
 /// shard's when both are held. An entry may outlive its slot: each is
 /// checked against the slot's block before it is used.
-#[derive(Default)]
 pub(super) struct Table {
     slots: BTreeMap<(usize, u64), u32>,
     owners: BTreeMap<usize, u32>,
+    /// Number of `slots` entries at which dead entries are next swept,
+    /// growing geometrically with live size so a large live working set
+    /// never triggers an O(N) sweep on every alias insert.
+    next_prune: usize,
 }
 
-/// Entries past which [`Table`] drops those whose slots went.
-const TABLE_BOUND: usize = 1 << 16;
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            next_prune: TABLE_BOUND,
+        }
+    }
+}
+
+impl Table {
+    /// Drop entries whose slots are no longer installed once `slots` reaches
+    /// `next_prune`, then advance `next_prune` geometrically above the
+    /// surviving live count. Returns whether a sweep ran.
+    pub(super) fn prune_if_needed(&mut self, blocks: &board::Blocks) -> bool {
+        if self.slots.len() < self.next_prune {
+            return false;
+        }
+        self.slots
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.owners
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.next_prune = self.slots.len().saturating_mul(2).max(TABLE_BOUND);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_seed(&mut self, count: usize, slot: u32) {
+        for i in 0..count {
+            self.slots.insert((i, 0), slot);
+            self.owners.insert(i, slot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> (usize, usize, usize) {
+        (self.slots.len(), self.owners.len(), self.next_prune)
+    }
+}
+
+/// Minimum `slots` entries before [`Table`] sweeps dead slots.
+pub(super) const TABLE_BOUND: usize = 1 << 16;
 
 /// What sharing did, for the beat's log (`PES SHARE ALIASES`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -148,6 +191,9 @@ pub(super) struct Share {
     pub(super) on: bool,
     /// The aliases runs' ends named last.
     found: Box<[Found]>,
+    /// Unindexed alias slot synthesized for a concurrently retired owner so
+    /// the current native run's exit or fault can finish before release.
+    ephemeral: Option<usize>,
 }
 
 impl Default for Share {
@@ -155,6 +201,7 @@ impl Default for Share {
         Self {
             on: false,
             found: vec![(u32::MAX, 0, 0, 0, 0); FOUND].into_boxed_slice(),
+            ephemeral: None,
         }
     }
 }
@@ -213,27 +260,32 @@ impl<H: Host, D: Devices> Machine<H, D> {
             return Ok(alias as usize);
         }
         let (code, pc) = (block.code, page | (block.pc & PAGE));
-        let alias = match self.slot_of(code, page) {
-            Some(alias) => alias,
+        let (alias, cacheable) = match self.slot_of(code, page) {
+            Some(alias) => (alias, true),
             None => match self.make_alias(index, pc, false)? {
-                Some(alias) => alias,
-                None => {
-                    self.statistics.share_aliases.failed += 1;
-                    return Err(self.unsupported(RequirementKind::Native(
-                        "shared code ran at a page whose alias could not be made",
-                    )));
-                }
+                Some(alias) => (alias, true),
+                None => match self.make_retired_alias(index, pc) {
+                    Some(alias) => (alias, false),
+                    None => {
+                        self.statistics.share_aliases.failed += 1;
+                        return Err(self.unsupported(RequirementKind::Native(
+                            "shared code ran at a page whose alias could not be made",
+                        )));
+                    }
+                },
             },
         };
         self.statistics.share_aliases.mapped += 1;
-        let alias_incarnation = self.code.blocks.record(alias).incarnation();
-        self.share.found[at] = (
-            index as u32,
-            incarnation,
-            page,
-            alias as u32,
-            alias_incarnation,
-        );
+        if cacheable {
+            let alias_incarnation = self.code.blocks.record(alias).incarnation();
+            self.share.found[at] = (
+                index as u32,
+                incarnation,
+                page,
+                alias as u32,
+                alias_incarnation,
+            );
+        }
         Ok(alias)
     }
 
@@ -442,19 +494,68 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .aliases
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if table.slots.len() > TABLE_BOUND {
-                table
-                    .slots
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-                table
-                    .owners
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-            }
+            table.prune_if_needed(&shared.blocks);
             table.slots.insert((code.0, pc & !PAGE), slot as u32);
         }
         drop(cache);
         self.statistics.share_aliases.made += 1;
         Ok(Some(slot))
+    }
+
+    /// Synthesize an unpublished alias slot at `pc` for a shared `source` block
+    /// whose arena part was concurrently retired while this PE was executing
+    /// it. Stambha's grace period keeps `source` and its recovery rows intact
+    /// until this PE completes the run; the returned slot is held only for the
+    /// remainder of `execute()` and reclaimed via [`Self::release_ephemeral_alias`].
+    fn make_retired_alias(&mut self, source: usize, pc: u64) -> Option<usize> {
+        self.release_ephemeral_alias();
+        let shared = Arc::clone(&self.code);
+        let block = shared.blocks.get(source)?;
+        let delta = (pc & !PAGE).wrapping_sub(block.pc & !PAGE);
+        let rows = shared
+            .blocks
+            .recovery()
+            .get(&source)
+            .and_then(|owner| owner.rebased(delta));
+        let slot = self.take_slot().or_else(|| self.retire_for_slot())?;
+        let Some(block) = shared.blocks.get(source) else {
+            self.release_alias(slot);
+            return None;
+        };
+        let alias = Block {
+            pc,
+            physical: block.physical,
+            code: block.code,
+            instructions: block.instructions,
+            variant: block.variant,
+            successors: Box::default(),
+            dynamic_site: block.dynamic_site,
+            landing: block.landing,
+            terminal: block.terminal,
+            source_hash: block.source_hash,
+            installer: self.current as u8,
+            part: block.part,
+            marks: Marks::ALIASED,
+            hle: None,
+            tier2: false,
+        };
+        if let Some(old) = shared.blocks.vacate(slot) {
+            self.keep_successor_box(old.successors);
+        }
+        shared.blocks.fill(slot, alias);
+        if let Some(rows) = rows {
+            shared.blocks.recovery().insert(slot, rows);
+        }
+        self.share.ephemeral = Some(slot);
+        Some(slot)
+    }
+
+    /// Release any unpublished alias slot created by [`Self::make_retired_alias`]
+    /// once the native run's exit or fault handling has completed.
+    pub(super) fn release_ephemeral_alias(&mut self) {
+        if let Some(slot) = self.share.ephemeral.take() {
+            self.release_alias(slot);
+        }
     }
 
     /// Give back `slot`, filled for an alias that was never published.

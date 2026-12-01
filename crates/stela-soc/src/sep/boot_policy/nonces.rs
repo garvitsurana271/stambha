@@ -37,10 +37,11 @@
 //! recoveryOS nonce binds an Apple-signed policy and is never drawn so.
 //!
 //! The native trust policy permits one unauthenticated proposal per nonce
-//! at a time, only for these empty bodies. A proposal belongs to the store's
-//! current policy epoch ([`Nonces::policy_epoch`]): any policy nonce commit,
-//! reset or erase requires a fresh transaction, so a stale proposal cannot
-//! commit. xART's own writes, among them the SEP nonce a software update
+//! at a time, only for these empty bodies. A proposal belongs to its nonce's
+//! policy epoch ([`Nonces::policy_epoch`]): a commit or reset of that nonce,
+//! or an erase, requires a fresh transaction, so a stale proposal cannot
+//! commit. The other nonce's commit leaves it: a software update ends its
+//! recoveryOS nonce update while its local one is still open. xART's own writes, among them the SEP nonce a software update
 //! generates while its local proposal is live, do not stale it. This
 //! conservative conflict refusal is not evidence of Apple's private SEP
 //! arbitration or authorization rules.
@@ -152,7 +153,7 @@ impl PolicyNonces {
         let proposal = self.local.as_ref().ok_or(refuse!(
             "SEP LocalPolicy creation is outside a local policy nonce update"
         ))?;
-        if proposal.epoch != store.policy_epoch()? {
+        if proposal.epoch != store.policy_epoch(PolicyNonce::MacOs)? {
             return Err(refuse!(
                 "SEP policy nonce proposal predates a policy nonce change or erase"
             ));
@@ -193,7 +194,7 @@ impl PolicyNonces {
                 )));
             }
         }
-        let epoch = store.policy_epoch().map_err(unsupported)?;
+        let epoch = store.policy_epoch(nonce.which).map_err(unsupported)?;
         let header = reply_header(SUCCESS);
         // The live proposal of this nonce, refused as `absent` when there is
         // none, and when it is stale.

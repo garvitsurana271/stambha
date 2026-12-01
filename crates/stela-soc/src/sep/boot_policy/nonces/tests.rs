@@ -183,12 +183,14 @@ fn the_local_nonce_keeps_its_own_lifecycle() {
     success(&mut policy, &mut store, LOCAL.begin);
     let proposed = success(&mut policy, &mut store, LOCAL.proposed);
     assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
-    // Each nonce has its own proposal, and a commit of one stales the other.
+    // Each nonce has its own proposal, and a commit of one leaves the other
+    // live: a software update ends its recoveryOS update mid-local-update.
     success(&mut policy, &mut store, BEGIN);
     success(&mut policy, &mut store, LOCAL.end);
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
-    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    success(&mut policy, &mut store, END);
+    assert!(store.policy_nonce(PolicyNonce::Recovery).unwrap().is_some());
     success(&mut policy, &mut store, LOCAL.reset);
     assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
 }
@@ -319,8 +321,8 @@ fn the_interruptible_window_needs_a_live_local_proposal_and_an_empty_body() {
         failed.fail_output = true;
         assert!(ask(&mut policy, &mut store, &mut failed).is_err());
         success(&mut policy, &mut store, op);
-        // A stale proposal, after the recoveryOS nonce committed.
-        success(&mut policy, &mut store, END);
+        // A stale proposal, after an erase.
+        store.erase().unwrap();
         assert!(ask(&mut policy, &mut store, &mut command(op)).is_err());
         assert!(ask(&mut policy, &mut store, &mut command(LOCAL.end)).is_err());
         assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
@@ -508,4 +510,32 @@ fn a_blessing_whose_commit_is_uncertain_is_never_answered() {
     assert!(refusal.answer.is_none());
     assert!(buffers.output.is_empty());
     assert!(store.generation().is_err());
+}
+
+#[test]
+fn ending_the_recovery_update_leaves_the_local_proposal_live() {
+    // A software update's apply ends its recoveryOS nonce update while its
+    // local one is still open, then asks the local proposed digest for the
+    // splat ticket's verification and ends the local update.
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    let proposed = success(&mut policy, &mut store, LOCAL.proposed);
+    success(&mut policy, &mut store, RECOVERY.begin);
+    let recovery = success(&mut policy, &mut store, RECOVERY.proposed);
+    success(&mut policy, &mut store, RECOVERY.end);
+    assert_eq!(success(&mut policy, &mut store, RECOVERY.blessed), recovery);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), proposed);
+    success(&mut policy, &mut store, LOCAL.end);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
+    // The other way round too; an erase still stales both.
+    success(&mut policy, &mut store, RECOVERY.begin);
+    success(&mut policy, &mut store, LOCAL.begin);
+    success(&mut policy, &mut store, LOCAL.end);
+    success(&mut policy, &mut store, RECOVERY.end);
+    success(&mut policy, &mut store, LOCAL.begin);
+    success(&mut policy, &mut store, RECOVERY.begin);
+    store.erase().unwrap();
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
+    assert!(ask(&mut policy, &mut store, &mut command(RECOVERY.proposed)).is_err());
 }

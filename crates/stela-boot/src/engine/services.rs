@@ -43,6 +43,7 @@ pub(super) struct Services<'a> {
     mmio: &'static native_mmio::Source,
     remappers: &'a super::remapping::Remappers,
     acpi: Option<&'static HostAcpi>,
+    i8042_available: bool,
     heap: core::ops::Range<u64>,
     guest_ram: Vec<core::ops::Range<u64>>,
     tsc_hz: u64,
@@ -111,8 +112,9 @@ impl<'a> Services<'a> {
     }
 
     /// Services over `mmio` and `acpi`, whose DMA domains admit the native
-    /// allocator's pages at `heap`. The ACPI namespace is offered only once
-    /// the i8042's interrupts are masked, as its port grant requires.
+    /// allocator's pages at `heap`. The i8042 port grant is enabled only once
+    /// its interrupts are masked, without withholding the ACPI namespace from
+    /// other drivers when IRQ 1 or 12 cannot be verified.
     pub(super) fn new(
         mmio: &'static native_mmio::Source,
         remappers: &'a super::remapping::Remappers,
@@ -121,20 +123,23 @@ impl<'a> Services<'a> {
         tsc_hz: u64,
         usb4_approved: Vec<Uuid>,
     ) -> Self {
-        let acpi = acpi.filter(|_| match mmio.require_isa_masked(&I8042_IRQS) {
-            Ok(()) => true,
-            Err(error) => {
-                output::arguments(format_args!(
-                    "HOST ACPI devices left out: the i8042 interrupt masks could not be verified ({error:?})\n"
-                ));
-                false
-            }
-        });
+        let i8042_available = acpi.is_some()
+            && match mmio.require_isa_masked(&I8042_IRQS) {
+                Ok(()) => true,
+                Err(error) => {
+                    output::arguments(format_args!(
+                        "HOST i8042 left out: the i8042 interrupt masks could not be verified \
+                         ({error:?})\n"
+                    ));
+                    false
+                }
+            };
         Self {
             guest_ram: Vec::new(),
             mmio,
             remappers,
             acpi,
+            i8042_available,
             heap,
             tsc_hz,
             usb4_approved,
@@ -146,9 +151,9 @@ impl<'a> Services<'a> {
 // SAFETY: cold PCI preparation consumes the checked original configuration
 // owner once through the owned aperture and leaves its bus-master seal in
 // place until the driver joins stop and domain binding. Each BAR belongs to
-// the requesting driver. The ACPI namespace is
-// offered only with the i8042's interrupts masked; ring 0 reaches the i8042's
-// and each claimed i801's ports, which nothing else here uses. Firmware
+// the requesting driver. The i8042 ports are reached only when
+// `i8042_available()` confirms its interrupts are masked; ring 0 reaches the
+// i8042's and each claimed i801's ports, which nothing else here uses. Firmware
 // memory is the AML provider's own mapping of RAM the map leaves to firmware.
 unsafe impl NativeServices for Services<'_> {
     fn embedded_controller(
@@ -448,6 +453,10 @@ unsafe impl NativeServices for Services<'_> {
 
     fn acpi(&self) -> Option<&'static stela_drivers::platform::acpi::Session> {
         self.acpi.map(HostAcpi::session)
+    }
+
+    fn i8042_available(&self) -> bool {
+        self.i8042_available
     }
 
     fn firmware_memory(

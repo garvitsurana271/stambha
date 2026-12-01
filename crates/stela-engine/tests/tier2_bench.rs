@@ -5,7 +5,10 @@
 //! BLR and RET (objc_msgSend's hit path), a character-class scan (string
 //! loops), integer arithmetic with a select, and a leaf function with an
 //! if/else ladder called in a loop (the loop-free branchy code tier 2's
-//! superblocks are for).
+//! superblocks are for). The copy and the probe run again at EL1, as the
+//! kernel's code, whose accesses take the two-sided range check; the host
+//! maps the lower half alone, so their addresses stay there, which passes
+//! the same check an upper-half kernel address does.
 //!
 //! Each program runs once to compile (and, for tier 2, to promote its hot
 //! blocks), then five times timed; the fastest counts. Both tiers must end
@@ -19,7 +22,7 @@
 ))]
 use anyhow::{Result, ensure};
 use stela_compiler::{GuestState, TargetCpu};
-use stela_engine::machine::engine::tier2::Tier2Options;
+use stela_engine::machine::{engine::tier2::Tier2Options, exception::Pstate};
 #[path = "support/store_host.rs"]
 #[allow(dead_code, reason = "the benchmarks use only part of the host")]
 mod store_host;
@@ -31,10 +34,13 @@ struct Program {
     name: &'static str,
     words: Vec<u32>,
     setup: fn(u64, &mut GuestState),
+    /// Run at EL1, as the kernel's code: its blocks check each access
+    /// two-sided, where EL0's check one-sided (`RangeCheck::one_sided`).
+    el1: bool,
 }
 
 fn programs() -> Vec<Program> {
-    vec![
+    let mut programs = vec![
         Program {
             name: "memcpy 16-byte loop",
             words: vec![
@@ -54,6 +60,7 @@ fn programs() -> Vec<Program> {
                 state.x[2] = 256;
                 state.x[9] = 4000;
             },
+            el1: false,
         },
         Program {
             name: "objc_msgSend-like probe and call",
@@ -87,6 +94,7 @@ fn programs() -> Vec<Program> {
                 state.x[21] = 0xff;
                 state.x[19] = 20_000;
             },
+            el1: false,
         },
         Program {
             name: "string ctype scan",
@@ -109,6 +117,7 @@ fn programs() -> Vec<Program> {
                 state.x[2] = 4096;
                 state.x[9] = 20;
             },
+            el1: false,
         },
         Program {
             name: "integer arithmetic with a select",
@@ -128,6 +137,7 @@ fn programs() -> Vec<Program> {
                 state.x[2] = 3;
                 state.x[19] = 100_000;
             },
+            el1: false,
         },
         Program {
             name: "branchy leaf called in a loop",
@@ -160,8 +170,23 @@ fn programs() -> Vec<Program> {
             setup: |_, state| {
                 state.x[19] = 50_000;
             },
+            el1: false,
         },
-    ]
+    ];
+    // The copy and the probe again as kernel code at EL1.
+    for (at, name) in [
+        (0, "memcpy 16-byte loop at EL1"),
+        (1, "objc_msgSend-like probe and call at EL1"),
+    ] {
+        let program = Program {
+            name,
+            words: programs[at].words.clone(),
+            setup: programs[at].setup,
+            el1: true,
+        };
+        programs.push(program);
+    }
+    programs
 }
 
 /// The time-stamp counter.
@@ -185,6 +210,15 @@ fn measure(
     let imp = end + 4;
     words.extend([0xd503_201f, 0x9100_0463, 0xd65f_03c0]);
     let mut machine = machine(code, data, &words, TargetCpu::detect())?;
+    if program.el1 {
+        // EL1 executes no page EL0 can write.
+        machine.host.privileged(code.0, 4 * PAGE as usize);
+        machine.cpu.set_pstate(Pstate {
+            sp: false,
+            daif: 0,
+            ..Pstate::reset(1)
+        });
+    }
     machine.set_breakpoints(&[machine.host.lower_synchronous(), end]);
     if tier2 {
         machine.set_tier2(Some(Tier2Options {

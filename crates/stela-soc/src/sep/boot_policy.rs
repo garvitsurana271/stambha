@@ -30,8 +30,12 @@
 //! Local and recoveryOS policy nonce commands have the recovered zero-body
 //! request and digest reply shapes ([`nonces`]). They bind to the same
 //! durable store as xART. A LocalPolicy created during a local nonce update
-//! is signed with the machine's key ([`local_policy`]). The SEP is not given
-//! the booted OS, so the current OS type is not supported.
+//! is signed with the machine's key ([`local_policy`]). The current OS type is
+//! the one iBoot wrote to `/chosen` `osenvironment` for the AP
+//! ([`stela_soc_data::sep::CurrentOs`]); a software update's finalize
+//! (26B123 `_unified_finalize` 0x1b7e92cd8) requires it, allowing partial
+//! success only in a recoveryOS. An environment whose type is not
+//! recovered stays not supported.
 //! Authenticated/owner-bearing bodies, remote nonce transactions, SIP flags
 //! and tags remain explicit refusals; restored logs the last two as
 //! "Choosing not to fail". The remote nonce opens `create_production_ucrt`,
@@ -61,6 +65,8 @@ pub const REQUEST_MAGIC: u32 = u32::from_le_bytes(*b"hcPB");
 pub const REPLY_MAGIC: u32 = u32::from_le_bytes(*b"hrPB");
 pub const HEADER_BYTES: usize = 32;
 pub const CURRENT_OS_TYPE: u32 = 0x3e;
+/// The OS type reply: the header and the type in byte 32, a u32's width.
+const OS_TYPE_REPLY_BYTES: usize = HEADER_BYTES + 4;
 /// BootPolicy results.
 const SUCCESS: u32 = 0;
 pub const NOT_SUPPORTED: u32 = 255;
@@ -115,6 +121,9 @@ pub(super) fn not_supported(frame: Frame) -> Answer {
 pub struct BootPolicy {
     nonces: nonces::PolicyNonces,
     kexts: Option<Kexts>,
+    /// The booted OS the current OS type reports
+    /// ([`BootPolicy::set_current_os`]).
+    current_os: Option<stela_soc_data::sep::CurrentOs>,
 }
 
 impl BootPolicy {
@@ -131,6 +140,12 @@ impl BootPolicy {
     /// setup had Apple sign for this nonce. Every later proposal is drawn.
     pub fn set_first_recovery_nonce(&mut self, nonce: [u8; crate::sep::store::POLICY_NONCE_BYTES]) {
         self.nonces.set_first_recovery(nonce);
+    }
+
+    /// Report `os` as the booted OS (command 0x3e), which a software
+    /// update's finalize asks for; `None` stays not supported.
+    pub fn set_current_os(&mut self, os: Option<stela_soc_data::sep::CurrentOs>) {
+        self.current_os = os;
     }
 
     /// Read one AP command and write its reply using the same machine store
@@ -175,9 +190,14 @@ impl BootPolicy {
             return local_policy::request(word(4), frame, payload, store, &self.nonces, kexts);
         }
         if word(4) == CURRENT_OS_TYPE && length == HEADER_BYTES {
-            return Err(unsupported(refuse!(
-                "SEP BootPolicy OS type needs the booted OS, which the SEP is not given"
-            )));
+            let os = self.current_os.ok_or(unsupported(refuse!(
+                "SEP BootPolicy OS type names an OS whose type is not recovered"
+            )))?;
+            let mut reply = [0; OS_TYPE_REPLY_BYTES];
+            reply[..HEADER_BYTES].copy_from_slice(&reply_header(SUCCESS));
+            reply[HEADER_BYTES] = os as u8;
+            payload.output(&reply).map_err(unsupported)?;
+            return Ok(delivered(frame, OS_TYPE_REPLY_BYTES));
         }
         Err(unsupported(refuse!(
             "SEP BootPolicy command is not implemented"
@@ -258,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn the_os_type_is_not_supported() {
+    fn an_unrecovered_os_type_is_not_supported() {
         let (reply, output) = ask(
             &mut BootPolicy::default(),
             frame(32),
@@ -268,6 +288,32 @@ mod tests {
         assert_eq!(answer.frame, frame(32));
         assert_eq!(answer.output, reply_header(NOT_SUPPORTED));
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn the_os_type_is_the_booted_os_in_byte_32_of_36() {
+        use stela_soc_data::sep::CurrentOs;
+        let mut policy = BootPolicy::default();
+        for (os, byte) in [
+            (CurrentOs::MacOs, 0),
+            (CurrentOs::OrdinaryRecoveryOs, 2),
+            (CurrentOs::KcOs, 3),
+            (CurrentOs::RestoreOs, 4),
+        ] {
+            policy.set_current_os(Some(os));
+            let (reply, output) = ask(&mut policy, frame(32), command(CURRENT_OS_TYPE, 0));
+            assert_eq!(reply.unwrap(), delivered(frame(32), 36));
+            assert_eq!(output.len(), 36);
+            assert_eq!(output[..HEADER_BYTES], reply_header(SUCCESS));
+            assert_eq!(output[HEADER_BYTES..], [byte, 0, 0, 0]);
+        }
+        // Unset, it is not supported again.
+        policy.set_current_os(None);
+        let (reply, _) = ask(&mut policy, frame(32), command(CURRENT_OS_TYPE, 0));
+        assert_eq!(
+            reply.unwrap_err().answer.unwrap().output,
+            reply_header(NOT_SUPPORTED)
+        );
     }
 
     #[test]

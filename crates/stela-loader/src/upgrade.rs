@@ -80,7 +80,7 @@ const ROOT_OBJECTS: [Needed; 6] = [
     },
     Needed {
         file: "devicetree",
-        payload_types: &[*b"dtre"],
+        payload_types: &DEVICE_TREE_TYPES,
         step: "devicetree",
         result: IBEC_FAILURE,
     },
@@ -98,14 +98,23 @@ const ROOT_OBJECTS: [Needed; 6] = [
     },
     Needed {
         file: "kernelcache",
-        payload_types: &[*b"krnl"],
+        payload_types: &KERNEL_TYPES,
         step: "kernelcache",
         result: IBEC_FAILURE,
     },
 ];
+// A software update stages the restore variants of the objects its ramdisk
+// boots with, each personalized under its Restore* tag. The update brain's
+// tag table (26B131 UpdateBrainLibrary __cstring 0x3119c5..0x312f75) maps
+// RestoreDeviceTree to `rdtr`, RestoreKernelCache to `rkrn`, RestoreSEP to
+// `rsep`, Ap,RestoreSecurePageTableMonitor to `rspt` and
+// Ap,RestoreTrustedExecutionMonitor to `rtrx`. Each list puts the usual
+// type first.
+const DEVICE_TREE_TYPES: [[u8; 4]; 2] = [*b"dtre", *b"rdtr"];
+const KERNEL_TYPES: [[u8; 4]; 2] = [*b"krnl", *b"rkrn"];
 const SEP_TYPES: [[u8; 4]; 2] = [*b"sepi", *b"rsep"];
-const SPTM_TYPE: [u8; 4] = *b"sptm";
-const TXM_TYPE: [u8; 4] = *b"trxm";
+const SPTM_TYPES: [[u8; 4]; 2] = [*b"sptm", *b"rspt"];
+const TXM_TYPES: [[u8; 4]; 2] = [*b"trxm", *b"rtrx"];
 const TRUST_CACHE_TYPES: [[u8; 4]; 2] = [*b"rtsc", *b"trst"];
 
 /// Why an upgrade boot cannot run, named as LLB and iBoot record it.
@@ -149,21 +158,29 @@ pub struct Update {
 }
 
 impl Update {
-    /// The root object of this type.
-    pub fn object(&self, payload_type: &[u8; 4]) -> &Staged {
-        self.root
-            .iter()
-            .find(|s| s.payload_type == Some(*payload_type))
-            .expect("the layout required it")
+    /// The root object staged as `/{file}`, whichever of its types it is.
+    pub fn object(&self, file: &str) -> &Staged {
+        root_object(&self.root, file)
     }
 
     /// The SEP firmware, `sepi` or the restore `rsep` an update stages.
     pub fn sep_firmware(&self) -> &Staged {
-        self.root
-            .iter()
-            .find(|s| s.payload_type.is_some_and(|kind| SEP_TYPES.contains(&kind)))
-            .expect("the layout required it")
+        self.object("sep-firmware")
     }
+}
+
+fn root_object<'a>(root: &'a [Staged], file: &str) -> &'a Staged {
+    root.iter()
+        .find(|s| s.path.strip_prefix('/') == Some(file))
+        .expect("the layout required it")
+}
+
+/// The manifest tag an object was personalized under: its payload type.
+fn tag(staged: &Staged) -> String {
+    staged
+        .payload_type
+        .map(|kind| String::from_utf8_lossy(&kind).into_owned())
+        .unwrap_or_default()
 }
 
 #[derive(Debug)]
@@ -242,22 +259,29 @@ fn classify(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failu
     let firmware = firmware.ok_or_else(|| {
         firmware_failure(format!("the Update volume has no /{FIRMWARE_DIRECTORY}"))
     })?;
-    let single = |kind: [u8; 4]| -> Result<Staged, Failure> {
-        let mut it = firmware.iter().filter(|s| s.payload_type == Some(kind));
-        match (it.next(), it.next()) {
-            (Some(one), None) => Ok(one.clone()),
-            (None, _) => Err(firmware_failure(format!(
-                "/{FIRMWARE_DIRECTORY} has no `{}` object",
-                String::from_utf8_lossy(&kind)
-            ))),
-            _ => Err(firmware_failure(format!(
-                "/{FIRMWARE_DIRECTORY} has several `{}` objects",
-                String::from_utf8_lossy(&kind)
-            ))),
+    // The update's ramdisk boots as a restore does: when both variants are
+    // staged, the restore one (last in `kinds`) is the one it loads.
+    let single = |kinds: &[[u8; 4]]| -> Result<Staged, Failure> {
+        for kind in kinds.iter().rev() {
+            let mut it = firmware.iter().filter(|s| s.payload_type == Some(*kind));
+            match (it.next(), it.next()) {
+                (None, _) => continue,
+                (Some(one), None) => return Ok(one.clone()),
+                _ => {
+                    return Err(firmware_failure(format!(
+                        "/{FIRMWARE_DIRECTORY} has several `{}` objects",
+                        String::from_utf8_lossy(kind)
+                    )));
+                }
+            }
         }
+        Err(firmware_failure(format!(
+            "/{FIRMWARE_DIRECTORY} has no `{}` object",
+            String::from_utf8_lossy(&kinds[0])
+        )))
     };
-    let sptm = single(SPTM_TYPE)?;
-    let txm = single(TXM_TYPE)?;
+    let sptm = single(&SPTM_TYPES)?;
+    let txm = single(&TXM_TYPES)?;
     let mut trust_caches = Vec::new();
     for kind in TRUST_CACHE_TYPES {
         trust_caches.extend(
@@ -276,7 +300,9 @@ fn classify(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failu
     for staged in firmware {
         match staged.payload_type {
             Some(kind)
-                if kind == SPTM_TYPE || kind == TXM_TYPE || TRUST_CACHE_TYPES.contains(&kind) => {}
+                if SPTM_TYPES.contains(&kind)
+                    || TXM_TYPES.contains(&kind)
+                    || TRUST_CACHE_TYPES.contains(&kind) => {}
             Some(_) => other_firmware.push(staged.clone()),
             None => {
                 return Err(firmware_failure(format!(
@@ -459,31 +485,41 @@ pub fn prepare<R: ReadAt>(
         container,
         volume: volume.clone(),
     };
-    let kernel = reader.decode(found.object(b"krnl"), "Update KernelCache", KERNEL_LIMIT)?;
-    let manifest_bytes = reader.manifest(found.object(b"krnl"))?;
+    let kernel = reader.decode(
+        found.object("kernelcache"),
+        "Update KernelCache",
+        KERNEL_LIMIT,
+    )?;
+    let manifest_bytes = reader.manifest(found.object("kernelcache"))?;
     let manifest = manifest_bytes.as_deref().map(im4m::parse).transpose()?;
     if let (Some(bytes), Some(authority)) = (&manifest_bytes, authority) {
         authority.verify(bytes)?;
     }
     let sptm = reader.decode(&found.sptm, "Update SPTM", COMPONENT_LIMIT)?;
     let txm = reader.decode(&found.txm, "Update TXM", COMPONENT_LIMIT)?;
-    let device_tree = reader.decode(found.object(b"dtre"), "Update DeviceTree", COMPONENT_LIMIT)?;
+    let device_tree = reader.decode(
+        found.object("devicetree"),
+        "Update DeviceTree",
+        COMPONENT_LIMIT,
+    )?;
     let mut trust_caches = Vec::new();
     for staged in &found.trust_caches {
         trust_caches.push(reader.decode(staged, "Update TrustCache", COMPONENT_LIMIT)?);
     }
     let sep = reader.encoded(found.sep_firmware(), "Update SEP")?;
-    let ramdisk = reader.decode(found.object(b"rdsk"), "Update RamDisk", RAMDISK_LIMIT)?;
+    let ramdisk = reader.decode(found.object("ramdisk"), "Update RamDisk", RAMDISK_LIMIT)?;
     // iBoot requires these, but Stela takes iBEC's place and runs neither.
-    reader.file(found.object(b"ibec"))?;
-    reader.file(found.object(b"ibdt"))?;
-    for (tag, decoded) in [
-        ("krnl", &kernel),
-        ("sptm", &sptm),
-        ("trxm", &txm),
-        ("dtre", &device_tree),
+    reader.file(found.object("iBEC"))?;
+    reader.file(found.object("iBootData"))?;
+    // Each digest is the manifest's entry for the tag the object was
+    // personalized under, `rkrn` for an update's restore kernel.
+    for (staged, decoded) in [
+        (found.object("kernelcache"), &kernel),
+        (&found.sptm, &sptm),
+        (&found.txm, &txm),
+        (found.object("devicetree"), &device_tree),
     ] {
-        check_digest(manifest.as_ref(), tag, decoded).map_err(|error| {
+        check_digest(manifest.as_ref(), &tag(staged), decoded).map_err(|error| {
             let failure = Failure {
                 result: IBEC_FAILURE,
                 step: "load upgrade local policy",
@@ -531,7 +567,7 @@ pub fn prepare<R: ReadAt>(
             bytes,
             source: Source {
                 component: "Update manifest".into(),
-                member: found.object(b"krnl").path.clone(),
+                member: found.object("kernelcache").path.clone(),
                 container_sha256: sha256(bytes),
                 payload_type: "im4m".into(),
                 description: "the staged kernel's manifest".into(),
@@ -693,6 +729,56 @@ mod tests {
         let failure = classify(&root, Some(&full_firmware())).unwrap_err();
         assert_eq!((failure.result, failure.step), (IBEC_FAILURE, "sepfw"));
         assert!(failure.detail.contains("not `sepi`"));
+    }
+
+    #[test]
+    fn an_update_staging_restore_objects_throughout_classifies() {
+        // A software update personalizes its ramdisk's objects under their
+        // Restore* tags (MacUpdateBrain 26B131: `/devicetree` is
+        // `rdtr`).
+        let mut root = full_root();
+        root[1] = staged("/sep-firmware", Some(b"rsep"));
+        root[2] = staged("/devicetree", Some(b"rdtr"));
+        root[5] = staged("/kernelcache", Some(b"rkrn"));
+        let mut firmware = full_firmware();
+        firmware[0] = staged("/iboot_firmware/sptm", Some(b"rspt"));
+        firmware[1] = staged("/iboot_firmware/txm", Some(b"rtrx"));
+        firmware[2] = staged("/iboot_firmware/trustcache", Some(b"rtsc"));
+        let parts = classify(&root, Some(&firmware)).unwrap();
+        assert_eq!(parts.root[2].payload_type, Some(*b"rdtr"));
+        assert_eq!(parts.root[5].payload_type, Some(*b"rkrn"));
+        assert_eq!(parts.sptm.payload_type, Some(*b"rspt"));
+        assert_eq!(parts.txm.payload_type, Some(*b"rtrx"));
+        assert_eq!(parts.trust_caches.len(), 1);
+        // The restore SPTM and TXM are not set aside as coprocessor firmware.
+        assert_eq!(parts.other_firmware.len(), 1);
+        // Lookups go by file, and each digest by the tag it was staged as.
+        let kernel = root_object(&parts.root, "kernelcache");
+        assert_eq!(kernel.path, "/kernelcache");
+        assert_eq!(tag(kernel), "rkrn");
+        assert_eq!(tag(root_object(&parts.root, "devicetree")), "rdtr");
+        assert_eq!(tag(&parts.sptm), "rspt");
+
+        // Some other type still fails at its step, naming the usual type.
+        root[2] = staged("/devicetree", Some(b"logo"));
+        let failure = classify(&root, Some(&firmware)).unwrap_err();
+        assert_eq!((failure.result, failure.step), (IBEC_FAILURE, "devicetree"));
+        assert!(failure.detail.contains("`logo` object, not `dtre`"));
+        // With both the usual and the restore SPTM staged, the restore one
+        // boots and neither is set aside; two of one type is ambiguous.
+        let mut firmware = full_firmware();
+        firmware.push(staged("/iboot_firmware/rsptm", Some(b"rspt")));
+        let parts = classify(&full_root(), Some(&firmware)).unwrap();
+        assert_eq!(parts.sptm.path, "/iboot_firmware/rsptm");
+        assert_eq!(parts.other_firmware.len(), 1);
+        firmware.push(staged("/iboot_firmware/rsptm2", Some(b"rspt")));
+        let failure = classify(&full_root(), Some(&firmware)).unwrap_err();
+        assert!(failure.detail.contains("several `rspt` objects"));
+        // No SPTM of either type names the usual one.
+        let mut firmware = full_firmware();
+        firmware.remove(0);
+        let failure = classify(&full_root(), Some(&firmware)).unwrap_err();
+        assert!(failure.detail.contains("no `sptm` object"));
     }
 
     #[test]

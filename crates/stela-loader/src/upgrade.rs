@@ -57,7 +57,8 @@ const PEEK_BYTES: usize = 64;
 /// An object Stela needs, by name, Image4 type and failure step.
 struct Needed {
     file: &'static str,
-    payload_type: [u8; 4],
+    /// The Image4 types iBoot takes for it, the first its usual one.
+    payload_types: &'static [[u8; 4]],
     step: &'static str,
     result: &'static str,
 }
@@ -65,41 +66,44 @@ struct Needed {
 const ROOT_OBJECTS: [Needed; 6] = [
     Needed {
         file: "iBEC",
-        payload_type: *b"ibec",
+        payload_types: &[*b"ibec"],
         step: "load upgrade iBEC",
         result: LLB_FAILURE,
     },
     Needed {
         file: "sep-firmware",
-        payload_type: *b"sepi",
+        // An update stages the restore SEP firmware (`rsep`), which its
+        // ramdisk's kernel asks the SEP ROM to boot, as a restore does.
+        payload_types: &SEP_TYPES,
         step: "sepfw",
         result: IBEC_FAILURE,
     },
     Needed {
         file: "devicetree",
-        payload_type: *b"dtre",
+        payload_types: &[*b"dtre"],
         step: "devicetree",
         result: IBEC_FAILURE,
     },
     Needed {
         file: "ramdisk",
-        payload_type: *b"rdsk",
+        payload_types: &[*b"rdsk"],
         step: "ramdisk",
         result: IBEC_FAILURE,
     },
     Needed {
         file: "iBootData",
-        payload_type: *b"ibdt",
+        payload_types: &[*b"ibdt"],
         step: "iBootData",
         result: IBEC_FAILURE,
     },
     Needed {
         file: "kernelcache",
-        payload_type: *b"krnl",
+        payload_types: &[*b"krnl"],
         step: "kernelcache",
         result: IBEC_FAILURE,
     },
 ];
+const SEP_TYPES: [[u8; 4]; 2] = [*b"sepi", *b"rsep"];
 const SPTM_TYPE: [u8; 4] = *b"sptm";
 const TXM_TYPE: [u8; 4] = *b"trxm";
 const TRUST_CACHE_TYPES: [[u8; 4]; 2] = [*b"rtsc", *b"trst"];
@@ -150,6 +154,14 @@ impl Update {
         self.root
             .iter()
             .find(|s| s.payload_type == Some(*payload_type))
+            .expect("the layout required it")
+    }
+
+    /// The SEP firmware, `sepi` or the restore `rsep` an update stages.
+    pub fn sep_firmware(&self) -> &Staged {
+        self.root
+            .iter()
+            .find(|s| s.payload_type.is_some_and(|kind| SEP_TYPES.contains(&kind)))
             .expect("the layout required it")
     }
 }
@@ -210,7 +222,7 @@ fn classify(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failu
             detail: format!("the Update volume has no {path}"),
         })?;
         match staged.payload_type {
-            Some(kind) if kind == need.payload_type => found.push(staged.clone()),
+            Some(kind) if need.payload_types.contains(&kind) => found.push(staged.clone()),
             other => {
                 return Err(Failure {
                     result: need.result,
@@ -219,7 +231,7 @@ fn classify(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failu
                         Some(kind) => format!(
                             "{path} is a `{}` object, not `{}`",
                             String::from_utf8_lossy(&kind),
-                            String::from_utf8_lossy(&need.payload_type)
+                            String::from_utf8_lossy(&need.payload_types[0])
                         ),
                         None => format!("{path} is not an Image4 object"),
                     },
@@ -460,7 +472,7 @@ pub fn prepare<R: ReadAt>(
     for staged in &found.trust_caches {
         trust_caches.push(reader.decode(staged, "Update TrustCache", COMPONENT_LIMIT)?);
     }
-    let sep = reader.encoded(found.object(b"sepi"), "Update SEP")?;
+    let sep = reader.encoded(found.sep_firmware(), "Update SEP")?;
     let ramdisk = reader.decode(found.object(b"rdsk"), "Update RamDisk", RAMDISK_LIMIT)?;
     // iBoot requires these, but Stela takes iBEC's place and runs neither.
     reader.file(found.object(b"ibec"))?;
@@ -667,6 +679,20 @@ mod tests {
         // The ANE firmware iBoot would load is set aside for Stela's model.
         assert_eq!(parts.other_firmware.len(), 1);
         assert_eq!(parts.other_firmware[0].payload_type, Some(*b"anef"));
+    }
+
+    #[test]
+    fn an_update_staging_the_restore_sep_firmware_classifies() {
+        // A software update stages `rsep` (MacUpdateBrain 26B131).
+        let mut root = full_root();
+        root[1] = staged("/sep-firmware", Some(b"rsep"));
+        let parts = classify(&root, Some(&full_firmware())).unwrap();
+        assert_eq!(parts.root[1].payload_type, Some(*b"rsep"));
+        // Any other type still fails at sepfw.
+        root[1] = staged("/sep-firmware", Some(b"ibss"));
+        let failure = classify(&root, Some(&full_firmware())).unwrap_err();
+        assert_eq!((failure.result, failure.step), (IBEC_FAILURE, "sepfw"));
+        assert!(failure.detail.contains("not `sepi`"));
     }
 
     #[test]

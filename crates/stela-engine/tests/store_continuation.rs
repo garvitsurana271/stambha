@@ -297,3 +297,116 @@ fn fault_continuation_keeps_pc_and_writeback() -> Result<()> {
     }
     Ok(())
 }
+
+/// An X pair through a base other than a checked SP tests its address:
+/// 16-byte aligned it is one 16-byte access between memory and where each
+/// register lives (a host register, a frame slot, XZR), otherwise two
+/// element accesses. Either way it gives the state and memory a plain model
+/// gives, and on an unmapped page it faults at its first byte with nothing
+/// loaded, stored or written back, then completes once the page is there.
+#[test]
+fn x_pairs_through_a_tested_base_fault_whole_and_complete_after() -> Result<()> {
+    let data = Mapping::new()?;
+    let code = Mapping::new()?;
+    // Pinned (X1, X19), frame slots (X3, X30) and XZR.
+    const REGISTERS: [u32; 5] = [1, 19, 3, 30, 31];
+    let contents: Vec<u8> = (0..MAPPING_BYTES).map(|at| (at * 7 + 3) as u8).collect();
+    let mut faults = 0;
+    // A pinned base (X0) and a frame one (X9).
+    for base in [0_u32, 9] {
+        // Offset #32, pre-index #-32 and post-index #32.
+        for (form, offset, writeback) in [
+            (0xa900_0000_u32 | 4 << 15, 32_i64, false),
+            (0xa980_0000 | 0x7c << 15, -32, true),
+            (0xa880_0000 | 4 << 15, 32, true),
+        ] {
+            let post = form & 0x0180_0000 == 0x0080_0000;
+            for load in [false, true] {
+                for first in REGISTERS {
+                    for second in REGISTERS {
+                        // LDP of one register twice is UNPREDICTABLE.
+                        if load && first == second {
+                            continue;
+                        }
+                        let word = form | u32::from(load) << 22 | second << 10 | base << 5 | first;
+                        let words = [PREFIX, word, SUFFIX];
+                        let mut machine = machine(&code, &data, &words, TargetCpu::detect())?;
+                        for (misaligned, fault) in [(0, false), (8, false), (0, true), (8, true)] {
+                            let context = format!("{word:08x} +{misaligned} fault {fault}");
+                            let address = data.0 + HOST_PAGE + 64 + misaligned;
+                            assert!(data.write(data.0, &contents));
+                            let mut initial = initial_state(0, 0, "");
+                            initial.x[base as usize] =
+                                address.wrapping_add_signed(if post { 0 } else { -offset });
+                            machine.cpu.state = initial.clone();
+                            machine.cpu.pc = code.0;
+                            let mut expected = initial.clone();
+                            expected.x[5] += 1;
+                            if fault {
+                                data.protect(HOST_PAGE as usize, HOST_PAGE as usize, false)?;
+                                let stopped = machine.run(machine.statistics.blocks + 64);
+                                data.protect(HOST_PAGE as usize, HOST_PAGE as usize, true)?;
+                                assert_eq!(
+                                    stopped,
+                                    Stop::Breakpoint(machine.host.lower_synchronous()),
+                                    "{context}"
+                                );
+                                assert_eq!(
+                                    machine.cpu.read(Register::ELR_EL1),
+                                    code.0 + 4,
+                                    "{context}"
+                                );
+                                assert_eq!(
+                                    machine.cpu.read(Register::FAR_EL1),
+                                    address,
+                                    "{context}"
+                                );
+                                assert_eq!(machine.cpu.state, expected, "fault state {context}");
+                                assert_eq!(
+                                    data.read(data.0, MAPPING_BYTES as usize).unwrap(),
+                                    contents,
+                                    "fault memory {context}"
+                                );
+                                machine.resume_exception().unwrap();
+                                faults += 1;
+                            }
+                            assert_eq!(
+                                machine.run(machine.statistics.blocks + 64),
+                                Stop::Breakpoint(code.0 + words.len() as u64 * 4),
+                                "{context}"
+                            );
+                            let mut memory = contents.clone();
+                            let at = (address - data.0) as usize;
+                            for (element, register) in [first, second].into_iter().enumerate() {
+                                let bytes = &mut memory[at + 8 * element..][..8];
+                                if load && register != 31 {
+                                    expected.x[register as usize] =
+                                        u64::from_le_bytes((&*bytes).try_into().unwrap());
+                                } else if !load {
+                                    let value = match register {
+                                        31 => 0,
+                                        _ => initial.x[register as usize],
+                                    };
+                                    bytes.copy_from_slice(&value.to_le_bytes());
+                                }
+                            }
+                            if writeback {
+                                expected.x[base as usize] =
+                                    initial.x[base as usize].wrapping_add_signed(offset);
+                            }
+                            expected.x[6] += 1;
+                            assert_eq!(machine.cpu.state, expected, "{context}");
+                            assert_eq!(
+                                data.read(data.0, MAPPING_BYTES as usize).unwrap(),
+                                memory,
+                                "memory {context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(faults, 2 * 3 * (25 + 20) * 2);
+    Ok(())
+}

@@ -867,6 +867,16 @@ pub(super) fn pair(
     // Block code (no recipe) moves an aligned quadword pair straight
     // between XMM0 and where its registers live.
     let direct_pair = recipe.is_none() && alignment == PairAlignment::Aligned;
+    // And, in pinned code, a tested one where its address tests aligned:
+    // the element accesses stage and commit on their own path. Frame code
+    // keeps the form the regions' tests know byte for byte.
+    let direct_tested = recipe.is_none()
+        && code.is_pinned()
+        && tested
+        && match transfer {
+            MemoryTransfer::Store => data.iter().all(|&register| register != Register::Zero),
+            MemoryTransfer::Load { .. } => !loads_base,
+        };
     match transfer {
         MemoryTransfer::Store
             if direct_pair
@@ -876,6 +886,15 @@ pub(super) fn pair(
             quadword_pair_load_direct(code, Mem::base(at, displacement), data);
         }
         MemoryTransfer::Store => {
+            let mut done = None;
+            if direct_tested {
+                code.asm().test_imm(Size::Byte, at, 15);
+                let split = code.asm().jcc8(Cond::Ne);
+                quadword_pair_store_direct(code, Mem::base(at, displacement), data)
+                    .expect("neither is XZR");
+                done = Some(code.asm().jmp8());
+                code.asm().bind(split);
+            }
             let first = match code.host(data[0]) {
                 Some(host) => memory_store::Source::Host(host),
                 None => {
@@ -927,8 +946,7 @@ pub(super) fn pair(
                 quadword_pair_store(code, Mem::base(at, displacement), sources);
                 mark(&mut recipe, code, start, Kind::Store, 0);
             } else {
-                let mut done = None;
-                if tested {
+                if tested && !direct_tested {
                     code.asm().test_imm(Size::Byte, at, 15);
                     let split = code.asm().jcc8(Cond::Ne);
                     quadword_pair_store(code, Mem::base(at, displacement), sources);
@@ -975,8 +993,12 @@ pub(super) fn pair(
             if tested {
                 code.asm().test_imm(Size::Byte, at, 15);
                 let split = code.asm().jcc8(Cond::Ne);
-                quadword_pair_load(code, Mem::base(at, displacement), hosts[0]);
-                quadword_pair_second(code, hosts[1]);
+                if direct_tested {
+                    quadword_pair_load_direct(code, Mem::base(at, displacement), data);
+                } else {
+                    quadword_pair_load(code, Mem::base(at, displacement), hosts[0]);
+                    quadword_pair_second(code, hosts[1]);
+                }
                 done = Some(code.asm().jmp8());
                 code.asm().bind(split);
             }
@@ -1006,7 +1028,8 @@ pub(super) fn pair(
                     });
                 }
                 if element == 1
-                    && let Some(done) = done
+                    && !direct_tested
+                    && let Some(done) = done.take()
                 {
                     code.asm().bind(done);
                 }
@@ -1032,6 +1055,10 @@ pub(super) fn pair(
                     code.asm().mov_store(Size::Qword, storage, staged);
                     mark(&mut recipe, code, start, Kind::Commit, 0);
                 }
+            }
+            // The 16-byte access has left both elements where they live.
+            if let Some(done) = done {
+                code.asm().bind(done);
             }
         }
     }

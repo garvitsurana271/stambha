@@ -139,6 +139,11 @@ pub struct Inputs<'a> {
     pub boot_manifest: Option<Input<'a>>,
     /// The identity's global Cryptex1 IM4M.
     pub cryptex1_manifest: Option<Input<'a>>,
+    /// The IM4M that admitted the machine's system firmware (the SFR
+    /// ticket on the iBootSystemContainer), for an installed boot: iBoot
+    /// publishes its SHA-384 as `/chosen/secure-boot-hashes/
+    /// sfr-manifest-hash`, which a software update's firmware step reads.
+    pub sfr_manifest: Option<Input<'a>>,
     /// Trust cache modules placed after the static one in `TrustCache`.
     pub extra_trust_caches: Vec<Input<'a>>,
     /// A ramdisk, placed as the `RAMDisk` region: a restore ramdisk the

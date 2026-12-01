@@ -514,6 +514,7 @@ pub fn prepare<R: ReadAt>(
         device_tree: device_tree.input(),
         static_trust_cache: trust_caches[0].input(),
         sep_firmware: Some(sep.input()),
+        sfr_manifest: None,
         boot_manifest: manifest_bytes.as_ref().map(|bytes| Input {
             bytes,
             source: Source {

@@ -724,6 +724,7 @@ fn prepare_with<R: ReadAt>(
         device_tree: device_tree.input(),
         static_trust_cache: trust_cache.input(),
         sep_firmware: sep.map(Decoded::input),
+        sfr_manifest: None,
         boot_manifest: boot_manifest.as_ref().map(Decoded::input),
         cryptex1_manifest: None,
         extra_trust_caches: Vec::new(),

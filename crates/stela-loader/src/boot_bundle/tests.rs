@@ -682,6 +682,7 @@ fn unsupported_build_is_refused_before_image_parsing() {
         sep_firmware: None,
         boot_manifest: None,
         cryptex1_manifest: None,
+        sfr_manifest: None,
         extra_trust_caches: vec![],
         board_firmware: vec![],
         ramdisk: None,
@@ -737,6 +738,7 @@ fn lays_out_sptm_regions_and_patch_slots() -> Result<()> {
         sep_firmware: None,
         boot_manifest: Some(input(leak(boot_manifest()), "BootManifest")),
         cryptex1_manifest: None,
+        sfr_manifest: None,
         extra_trust_caches: vec![],
         board_firmware: vec![(
             "USB-C_HPM,47.bin".into(),
@@ -1402,3 +1404,117 @@ fn lays_out_sptm_regions_and_patch_slots() -> Result<()> {
 }
 
 mod metadata;
+
+/// An SFR manifest for board `bord`, distinct from [`boot_manifest`].
+fn sfr_manifest(bord: u8) -> Vec<u8> {
+    use crate::im4m::tests::{der, entry, manifest};
+    manifest(
+        &[
+            entry("BORD", &der(&[0x02], &[bord])),
+            entry("CPRO", &der(&[0x01], &[0xff])),
+            entry("CSEC", &der(&[0x01], &[0xff])),
+            entry("SDOM", &der(&[0x02], &[1])),
+        ],
+        &[entry("ibss", &der(&[0x31], &[]))],
+    )
+}
+
+#[test]
+fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() -> Result<()> {
+    let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
+    let input = |bytes: &'static [u8], name: &str| Input {
+        bytes,
+        source: source(name),
+    };
+    let (kernel, sptm, txm, tree, tc) = (
+        leak(kernel()),
+        leak(sptm()),
+        leak(txm()),
+        leak(device_tree()),
+        leak(trust_cache()),
+    );
+    let inputs = |sfr: Option<&'static [u8]>| Inputs {
+        target: Target {
+            product_type: "Mac14,3".into(),
+            device_class: "j473ap".into(),
+            product_version: "27.0.1".into(),
+            product_build: "26A434".into(),
+            variant: "macOS".into(),
+            chip_id: Some(0x8112),
+            board_id: Some(0x2e),
+        },
+        kernel_collection: input(kernel, "KernelCache").into(),
+        auxiliary_collection: None,
+        sptm: input(sptm, "Ap,SecurePageTableMonitor"),
+        txm: input(txm, "Ap,TrustedExecutionMonitor"),
+        device_tree: input(tree, "DeviceTree"),
+        static_trust_cache: input(tc, "StaticTrustCache"),
+        sep_firmware: None,
+        boot_manifest: None,
+        cryptex1_manifest: None,
+        sfr_manifest: sfr.map(|bytes| input(bytes, "SfrManifest")),
+        extra_trust_caches: vec![],
+        board_firmware: vec![],
+        ramdisk: None,
+        root_hash: None,
+        pivot_root_hash: None,
+        firmware_version: None,
+    };
+    let options = Options {
+        dram_base: 0x8_0000_0000,
+        dram_size: 0x2_0000_0000,
+        phys_base: 0x8_0000_0000,
+        boot_cpu: Some("cpu0".into()),
+        timebase_frequency: 24_000_000,
+        ..Options::default()
+    };
+    let tree_of = |bundle: &Bundle| -> Result<DeviceTree> {
+        Ok(DeviceTree::parse(
+            &bundle
+                .files
+                .iter()
+                .find(|(n, _)| n == DEVICE_TREE_FILE)
+                .unwrap()
+                .1,
+        )?)
+    };
+    // Without one, nothing is published.
+    let none = prepare(&inputs(None), &options)?;
+    assert!(
+        tree_of(&none)?
+            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
+            .is_none()
+    );
+    // This board's SFR manifest: its SHA-384, as iBoot publishes it.
+    let sfr = leak(sfr_manifest(0x2e));
+    let published = prepare(&inputs(Some(sfr)), &options)?;
+    assert_eq!(
+        tree_of(&published)?
+            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
+            .unwrap()
+            .value,
+        im4m::sha384(sfr),
+    );
+    assert!(
+        published
+            .manifest
+            .security
+            .iter()
+            .any(|d| d.property == "sfr-manifest-hash")
+    );
+    // Another board's: not published, a gap, and the boot still prepares.
+    let other = prepare(&inputs(Some(leak(sfr_manifest(0x22)))), &options)?;
+    assert!(
+        tree_of(&other)?
+            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
+            .is_none()
+    );
+    assert!(
+        other
+            .manifest
+            .unresolved
+            .iter()
+            .any(|u| u.contains("is not this board's SFR manifest"))
+    );
+    Ok(())
+}

@@ -61,6 +61,9 @@ struct Needed {
     payload_types: &'static [[u8; 4]],
     step: &'static str,
     result: &'static str,
+    /// Whether an update may leave it out: Stela takes iBEC's place and
+    /// needs only what the kernel boots with.
+    optional: bool,
 }
 
 const ROOT_OBJECTS: [Needed; 6] = [
@@ -69,6 +72,7 @@ const ROOT_OBJECTS: [Needed; 6] = [
         payload_types: &[*b"ibec"],
         step: "load upgrade iBEC",
         result: LLB_FAILURE,
+        optional: false,
     },
     Needed {
         file: "sep-firmware",
@@ -77,30 +81,36 @@ const ROOT_OBJECTS: [Needed; 6] = [
         payload_types: &SEP_TYPES,
         step: "sepfw",
         result: IBEC_FAILURE,
+        optional: false,
     },
     Needed {
         file: "devicetree",
         payload_types: &DEVICE_TREE_TYPES,
         step: "devicetree",
         result: IBEC_FAILURE,
+        optional: false,
     },
     Needed {
         file: "ramdisk",
         payload_types: &[*b"rdsk"],
         step: "ramdisk",
         result: IBEC_FAILURE,
+        optional: false,
     },
     Needed {
         file: "iBootData",
         payload_types: &[*b"ibdt"],
         step: "iBootData",
         result: IBEC_FAILURE,
+        // 26B123 -> 26B131 stages none; only iBoot reads it.
+        optional: true,
     },
     Needed {
         file: "kernelcache",
         payload_types: &KERNEL_TYPES,
         step: "kernelcache",
         result: IBEC_FAILURE,
+        optional: false,
     },
 ];
 // A software update stages the restore variants of the objects its ramdisk
@@ -147,7 +157,7 @@ pub struct Staged {
 #[derive(Debug, Clone)]
 pub struct Update {
     pub volume: Volume,
-    /// The six root objects, in iBoot's order.
+    /// The root objects, in iBoot's order; an optional one may be absent.
     pub root: Vec<Staged>,
     pub sptm: Staged,
     pub txm: Staged,
@@ -163,16 +173,41 @@ impl Update {
         root_object(&self.root, file)
     }
 
+    /// The root object staged as `/{file}`, if the update staged one.
+    pub fn find(&self, file: &str) -> Option<&Staged> {
+        find_root(&self.root, file)
+    }
+
     /// The SEP firmware, `sepi` or the restore `rsep` an update stages.
     pub fn sep_firmware(&self) -> &Staged {
         self.object("sep-firmware")
     }
 }
 
+fn find_root<'a>(root: &'a [Staged], file: &str) -> Option<&'a Staged> {
+    root.iter().find(|s| s.path.strip_prefix('/') == Some(file))
+}
+
 fn root_object<'a>(root: &'a [Staged], file: &str) -> &'a Staged {
-    root.iter()
-        .find(|s| s.path.strip_prefix('/') == Some(file))
-        .expect("the layout required it")
+    find_root(root, file).expect("the layout required it")
+}
+
+/// Every file on the Update volume with its Image4 type, for a failure's
+/// detail: one failed boot names all that an update staged.
+fn inventory(root: &[Staged], firmware: Option<&[Staged]>) -> String {
+    let mut out = String::new();
+    for staged in root.iter().chain(firmware.unwrap_or_default()) {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&staged.path);
+        out.push(' ');
+        match staged.payload_type {
+            Some(kind) => out.push_str(&String::from_utf8_lossy(&kind)),
+            None => out.push('-'),
+        }
+    }
+    out
 }
 
 /// The manifest tag an object was personalized under: its payload type.
@@ -228,16 +263,33 @@ fn firmware_failure(detail: String) -> Failure {
     }
 }
 
-/// Check the files iBoot loads, in its order, naming the first that fails.
+/// Check the files iBoot loads, in its order, naming the first that fails
+/// and, after it, everything the Update volume holds.
 fn classify(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failure> {
+    classify_staged(root, firmware).map_err(|mut failure| {
+        failure.detail = format!(
+            "{}; the Update volume holds {}",
+            failure.detail,
+            inventory(root, firmware)
+        );
+        failure
+    })
+}
+
+fn classify_staged(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts, Failure> {
     let mut found = Vec::new();
     for need in &ROOT_OBJECTS {
         let path = format!("/{}", need.file);
-        let staged = root.iter().find(|s| s.path == path).ok_or(Failure {
-            result: need.result,
-            step: need.step,
-            detail: format!("the Update volume has no {path}"),
-        })?;
+        let Some(staged) = root.iter().find(|s| s.path == path) else {
+            if need.optional {
+                continue;
+            }
+            return Err(Failure {
+                result: need.result,
+                step: need.step,
+                detail: format!("the Update volume has no {path}"),
+            });
+        };
         match staged.payload_type {
             Some(kind) if need.payload_types.contains(&kind) => found.push(staged.clone()),
             other => {
@@ -510,7 +562,9 @@ pub fn prepare<R: ReadAt>(
     let ramdisk = reader.decode(found.object("ramdisk"), "Update RamDisk", RAMDISK_LIMIT)?;
     // iBoot requires these, but Stela takes iBEC's place and runs neither.
     reader.file(found.object("iBEC"))?;
-    reader.file(found.object("iBootData"))?;
+    if let Some(data) = found.find("iBootData") {
+        reader.file(data)?;
+    }
     // Each digest is the manifest's entry for the tag the object was
     // personalized under, `rkrn` for an update's restore kernel.
     for (staged, decoded) in [
@@ -779,6 +833,50 @@ mod tests {
         firmware.remove(0);
         let failure = classify(&full_root(), Some(&firmware)).unwrap_err();
         assert!(failure.detail.contains("no `sptm` object"));
+    }
+
+    #[test]
+    fn an_update_staging_no_iboot_data_classifies() {
+        // 26B123 -> 26B131 stages no /iBootData, which only iBoot
+        // reads.
+        let mut root = full_root();
+        root.retain(|s| s.path != "/iBootData");
+        let parts = classify(&root, Some(&full_firmware())).unwrap();
+        assert_eq!(parts.root.len(), 5);
+        assert!(find_root(&parts.root, "iBootData").is_none());
+        assert_eq!(root_object(&parts.root, "kernelcache").path, "/kernelcache");
+        // A wrong-typed one, when staged, still fails at its step.
+        let mut root = full_root();
+        root[4].payload_type = Some(*b"logo");
+        let failure = classify(&root, Some(&full_firmware())).unwrap_err();
+        assert_eq!((failure.result, failure.step), (IBEC_FAILURE, "iBootData"));
+    }
+
+    #[test]
+    fn a_failure_lists_everything_the_update_volume_holds() {
+        let mut root = full_root();
+        root.retain(|s| s.path != "/kernelcache");
+        root.push(staged("/restore.log", None));
+        let failure = classify(&root, Some(&full_firmware())).unwrap_err();
+        assert_eq!(
+            (failure.result, failure.step),
+            (IBEC_FAILURE, "kernelcache")
+        );
+        assert!(
+            failure
+                .detail
+                .starts_with("the Update volume has no /kernelcache; ")
+        );
+        assert!(
+            failure
+                .detail
+                .contains("the Update volume holds /iBEC ibec, ")
+        );
+        assert!(failure.detail.contains("/restore.log -"));
+        assert!(failure.detail.ends_with("/iboot_firmware/ anef anef"));
+        // No firmware directory: the root alone.
+        let failure = classify(&full_root(), None).unwrap_err();
+        assert!(failure.detail.ends_with("/kernelcache krnl"));
     }
 
     #[test]

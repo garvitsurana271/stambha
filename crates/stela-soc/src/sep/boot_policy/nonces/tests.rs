@@ -341,7 +341,9 @@ fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
         success(&mut policy, &mut store, PROPOSED_DIGEST),
         success(&mut policy, &mut store, BLESSED_DIGEST)
     );
-    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    // Ending a recoveryOS update with no proposal commits nothing (patchd's
+    // danger zone ends one it found blessed).
+    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(Some([9; 32])));
     success(&mut policy, &mut store, LOCAL.begin);
     store.erase().unwrap();
@@ -361,7 +363,7 @@ fn an_intervening_erase_cannot_commit_a_stale_proposal() {
     store.erase().unwrap();
     let generation = store.generation().unwrap();
     assert!(unproposed(&mut policy, &mut store));
-    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
     assert_eq!(store.generation(), Ok(generation));
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     success(&mut policy, &mut store, BEGIN);
@@ -451,7 +453,7 @@ fn successful_commit_with_failed_output_is_not_answered_or_replayed() {
     assert!(refusal.answer.is_none());
     assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), proposed);
     let generation = store.generation().unwrap();
-    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
     assert_eq!(store.generation(), Ok(generation));
 }
 
@@ -472,7 +474,8 @@ fn reset_cancels_a_live_proposal_and_failed_reset_output_never_acknowledges() {
     );
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     assert!(unproposed(&mut policy, &mut store));
-    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
+    assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     success(&mut policy, &mut store, BEGIN);
 }
 

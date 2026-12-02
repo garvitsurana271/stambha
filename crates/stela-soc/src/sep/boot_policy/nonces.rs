@@ -246,6 +246,17 @@ impl PolicyNonces {
             )?;
             payload.output(&header).map_err(unsupported)?;
         } else if command == nonce.end {
+            // Without a recoveryOS proposal the proposed digest answers as
+            // the blessed one (below), and 26B131 patchd, finding it equal
+            // to what its prepare recorded, ends the update it believes
+            // open (MSU 43 then 1136 when refused, 2026-12-02).
+            // Ending it commits what is already blessed: nothing changes.
+            if nonce.which == PolicyNonce::Recovery
+                && store.proposal(nonce.which).map_err(unsupported)?.is_none()
+            {
+                payload.output(&header).map_err(unsupported)?;
+                return Ok(delivered(frame, HEADER_BYTES));
+            }
             let update = match live(store, refuse!("SEP policy nonce end has no proposal")) {
                 Ok(update) => update,
                 Err(refusal) => {

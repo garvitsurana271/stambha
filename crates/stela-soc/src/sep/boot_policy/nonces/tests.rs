@@ -204,10 +204,12 @@ fn bad_requests_leave_state_unchanged() {
     success(&mut policy, &mut store, BEGIN);
     let proposed = success(&mut policy, &mut store, PROPOSED_DIGEST);
     let generation = store.generation().unwrap();
-    let mut requests = vec![command(BEGIN), command(END), command(RESET), command(END)];
-    requests[1].input[HEADER_BYTES] = 1;
-    requests[2].input[MUTATION_BYTES - 1] = 1;
-    requests[3].input.pop();
+    // A second begin is no bad request: it supersedes the proposal
+    // (a_new_begin_supersedes_an_abandoned_durable_proposal).
+    let mut requests = vec![command(END), command(RESET), command(END)];
+    requests[0].input[HEADER_BYTES] = 1;
+    requests[1].input[MUTATION_BYTES - 1] = 1;
+    requests[2].input.pop();
     for mut request in requests {
         let refused = ask(&mut policy, &mut store, &mut request).unwrap_err();
         assert!(refused.answer.is_some());
@@ -272,8 +274,6 @@ fn a_live_proposal_survives_a_power_cycle_and_commits_after_it() {
         policy.nonces.proposed_local(&store).unwrap()[..],
         local[HEADER_BYTES..]
     );
-    // Still one update per nonce.
-    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.begin)).is_err());
     success(&mut policy, &mut store, END);
     success(&mut policy, &mut store, STOP_INTERRUPTIBLE);
     success(&mut policy, &mut store, LOCAL.end);
@@ -281,6 +281,41 @@ fn a_live_proposal_survives_a_power_cycle_and_commits_after_it() {
     assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), local);
     assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), recovery);
     assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
+}
+
+/// An update that never reached its end leaves its durable proposal, and
+/// macOS's next attempt begins again: the new begin supersedes it, and only
+/// the new proposal commits (a prepare failed with MSU 1260 when a
+/// second begin was refused).
+#[test]
+fn a_new_begin_supersedes_an_abandoned_durable_proposal() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    let abandoned = success(&mut policy, &mut store, LOCAL.proposed);
+    // The failed attempt's power cycle, then the next attempt.
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    let mut policy = BootPolicy::default();
+    // The next attempt's begin draws a different nonce.
+    let mut fresh = |bytes: &mut [u8]| -> Result<()> {
+        bytes.fill(0x77);
+        Ok(())
+    };
+    let mut buffers = command(LOCAL.begin);
+    let frame = Frame {
+        service: super::super::ID,
+        tag: 2,
+        opcode: 0,
+        parameter: 0,
+        data: buffers.input.len() as u32,
+    };
+    policy
+        .request(frame, &mut buffers, &mut store, &mut fresh)
+        .unwrap();
+    let next = success(&mut policy, &mut store, LOCAL.proposed);
+    assert_ne!(next, abandoned);
+    success(&mut policy, &mut store, LOCAL.end);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), next);
 }
 
 #[test]

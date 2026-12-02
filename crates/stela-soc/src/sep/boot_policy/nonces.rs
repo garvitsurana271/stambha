@@ -207,17 +207,13 @@ impl PolicyNonces {
                 .ok_or_else(|| unsupported(absent))
         };
         if command == nonce.begin {
-            // A stale proposal can never commit, so it does not block.
-            let epoch = store.policy_epoch(nonce.which).map_err(unsupported)?;
-            if store
-                .proposal(nonce.which)
-                .map_err(unsupported)?
-                .is_some_and(|(made, _)| made == epoch)
-            {
-                return Err(unsupported(refuse!(
-                    "SEP policy nonce update is already in progress"
-                )));
-            }
+            // A new begin supersedes any earlier proposal of this nonce. A
+            // software update that never reached its end (one abandoned, or
+            // whose upgrade boot failed) leaves its proposal, which is now
+            // durable, and macOS's next attempt begins again: refusing it
+            // failed that prepare with MSU 1260 "failed to generate boot
+            // policy nonce" (2026-12-02). The superseded nonce was
+            // never committed, so nothing it bound can boot.
             let chosen = match nonce.which {
                 PolicyNonce::Recovery => self.first_recovery.clone(),
                 PolicyNonce::MacOs => None,

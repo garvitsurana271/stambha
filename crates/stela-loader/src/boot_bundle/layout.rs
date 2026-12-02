@@ -427,15 +427,24 @@ impl Shaped {
     /// The boot manifest's object, reserved in the tree: the IM4M boot
     /// policy selected, unchanged. The payload tag belongs to the source
     /// input, not a guessed iBoot identity or name. A tethered restore loads
-    /// the IPSW's firmware under the same ticket. A SoC whose loaded-object
-    /// carveout is not placed publishes none ([`boot_manifest_region`]).
+    /// the IPSW's firmware under the same ticket, and so does a software
+    /// update's upgrade boot: its one personalization covers the iBoot that
+    /// `iboot1-precommitted` has LLB commit before it, iBEC and the update
+    /// ramdisk, and the ramdisk's patchd refuses a boot whose
+    /// `sfr-manifest-hash` is not that ticket's ("SFR ramdisk manifest
+    /// mismatch (stage1 != stage2)", MSU 1205, 2026-12-02). A SoC
+    /// whose loaded-object carveout is not placed publishes none
+    /// ([`boot_manifest_region`]).
     pub(super) fn boot_manifest_object(
         &mut self,
         inputs: &Inputs,
         options: &Options,
         carveouts: &[Placed],
     ) -> Result<Option<boot_manifests::Object>> {
-        let restore = options.boot_command == Some(handoff::BootCommand::TetheredRestore);
+        let restore = matches!(
+            options.boot_command,
+            Some(handoff::BootCommand::TetheredRestore | handoff::BootCommand::Upgrade)
+        );
         let id = carveouts::LOADED_OBJECTS;
         if inputs.boot_manifest.is_some() && !carveouts.iter().any(|carveout| carveout.id == id) {
             self.unresolved.push(format!(

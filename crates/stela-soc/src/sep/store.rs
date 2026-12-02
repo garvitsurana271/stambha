@@ -20,7 +20,11 @@ use zeroize::Zeroizing;
 
 /// Version 3 adds the durable policy epochs and live policy nonce proposals
 /// after the policy nonces; a version 2 record still opens (epochs 0, no
-/// proposal), and every write is version 3.
+/// proposal). A record is written as version 3 only while a proposal is
+/// pending and as version 2 otherwise, so a Stela from before durable
+/// proposals still opens the store whenever no update is in progress. The
+/// epochs then restart at 0, which is safe: they only guard a pending
+/// proposal, and none survives a commit, reset or erase of its nonce.
 const MAGIC: &[u8; 8] = b"STSEPN03";
 const MAGIC_V2: &[u8; 8] = b"STSEPN02";
 const PURPOSE: &[u8] = b"sepos/nonce-store/v1";
@@ -444,8 +448,9 @@ impl<B: Backend> Nonces<B> {
 }
 
 fn encode(state: &State, key: &[u8; MAC_BYTES]) -> Vec<u8> {
+    let pending = state.proposals.iter().any(Option::is_some);
     let mut record = Vec::new();
-    record.extend_from_slice(MAGIC);
+    record.extend_from_slice(if pending { MAGIC } else { MAGIC_V2 });
     record.extend_from_slice(&state.generation.to_be_bytes());
     record.extend_from_slice(&(state.slots.len() as u16).to_be_bytes());
     for (&slot, nonce) in &state.slots {
@@ -462,14 +467,16 @@ fn encode(state: &State, key: &[u8; MAC_BYTES]) -> Vec<u8> {
             record.extend_from_slice(&nonce);
         }
     }
-    for epoch in state.policy_epochs {
-        record.extend_from_slice(&epoch.to_be_bytes());
-    }
-    for proposal in state.proposals {
-        record.push(u8::from(proposal.is_some()));
-        if let Some((epoch, nonce)) = proposal {
+    if pending {
+        for epoch in state.policy_epochs {
             record.extend_from_slice(&epoch.to_be_bytes());
-            record.extend_from_slice(&nonce);
+        }
+        for proposal in state.proposals {
+            record.push(u8::from(proposal.is_some()));
+            if let Some((epoch, nonce)) = proposal {
+                record.extend_from_slice(&epoch.to_be_bytes());
+                record.extend_from_slice(&nonce);
+            }
         }
     }
     if !state.ap_slots.is_empty() {
@@ -736,11 +743,17 @@ mod tests {
             Ok(Some((1, [3; 32])))
         );
         reopened.erase().unwrap();
+        // With nothing pending the record is version 2 again, which a Stela
+        // from before durable proposals opens; the epochs restart.
+        assert_eq!(
+            &reopened.backend.head.as_ref().unwrap().record[..8],
+            MAGIC_V2
+        );
         let reopened = Nonces::open(&roots(), reopened.into_backend()).unwrap();
         assert_eq!(reopened.proposal(PolicyNonce::MacOs), Ok(None));
         assert_eq!(reopened.proposal(PolicyNonce::Recovery), Ok(None));
-        assert_eq!(reopened.policy_epoch(PolicyNonce::MacOs), Ok(2));
-        assert_eq!(reopened.policy_epoch(PolicyNonce::Recovery), Ok(1));
+        assert_eq!(reopened.policy_epoch(PolicyNonce::MacOs), Ok(0));
+        assert_eq!(reopened.policy_epoch(PolicyNonce::Recovery), Ok(0));
     }
 
     /// A version 2 record, as stores written before durable proposals hold.

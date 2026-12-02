@@ -705,6 +705,60 @@ fn a_lookup_s_read_goes_before_the_bulk_reads_queued() {
     assert!(sim.stick.reads() > 2);
 }
 
+#[test]
+fn retiring_bulk_stops_reads_and_file_bytes_but_keeps_resident_held_records() {
+    let translator = Digest::of(TRANSLATOR);
+    let bytes = segment(translator, 40);
+    let bulk = preload(&translator, &bytes, u64::MAX);
+    let mut sim = Sim::new(
+        translator,
+        &bytes,
+        Stick::new(image(&bytes), 1),
+        Some(bulk),
+        512,
+    );
+    // Load at least one chunk into RAM, leaving the tail unread.
+    sim.run_until(100_000, 250);
+    assert!(bulk.held() > 0 && !bulk.complete());
+
+    let keys = layout_keys(&translator, &bytes);
+    let (loaded_key, unloaded_key) = {
+        let mut loaded = None;
+        let mut unloaded = None;
+        for &k in &keys {
+            let w = wanted(&sim.segments, &k).unwrap();
+            if held(bulk, &[Some(BASE)], &w).is_some() {
+                loaded.get_or_insert(k);
+            } else {
+                unloaded.get_or_insert(k);
+            }
+        }
+        (loaded.unwrap(), unloaded.unwrap())
+    };
+    let loaded_wanted = wanted(&sim.segments, &loaded_key).unwrap();
+    let (at, length) = loaded_wanted.pieces[0].unwrap();
+
+    bulk.retire();
+    assert!(bulk.bytes(BASE + at, length).is_none());
+    assert!(bulk.resident_bytes(BASE + at, length).is_some());
+    assert!(held(bulk, &[Some(BASE)], &loaded_wanted).is_some());
+    assert!(
+        held(
+            bulk,
+            &[Some(BASE)],
+            &wanted(&sim.segments, &unloaded_key).unwrap()
+        )
+        .is_none()
+    );
+    assert!(matches!(sim.lookup(&loaded_key), Looked::Found(_)));
+
+    // Stepping after retire drains/stops the reader instead of starting new reads.
+    let reads_before = sim.stick.reads();
+    sim.run_until(sim.stick.now + 200_000, 250);
+    assert!(bulk.retired());
+    assert_eq!(sim.stick.reads(), reads_before);
+}
+
 /// The launch latency model the preload was chosen with, printed: a
 /// launch's lookups over the SanDisk stick's model (30 MB/s, 5-50 ms a
 /// command), before and with the preload. Each record is first looked up

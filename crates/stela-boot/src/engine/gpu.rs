@@ -5619,7 +5619,21 @@ pub(super) fn pump_waiting_pe(guest_work: &dyn Fn() -> bool) {
 /// Run what is ready from the host core (`--host-core on`, `host_core`), as
 /// a waiting PE does whose guest never has work: whether work was ready.
 pub(super) fn pump_host_core() -> bool {
-    pump_off_boot_cpu(&|| false)
+    if pump_off_boot_cpu(&|| false) {
+        return true;
+    }
+    #[cfg(feature = "nvk")]
+    if !on_boot_cpu()
+        && may_move()
+        && let Some(gpu) = installed()
+        && look_pending(host::rdtsc())
+    {
+        let started = host::rdtsc();
+        run_look(gpu);
+        PumpPart::Look.add(host::rdtsc().wrapping_sub(started));
+        return true;
+    }
+    false
 }
 
 /// [`pump_waiting_pe`]'s body: whether work was ready, and so pumped.
@@ -5788,18 +5802,14 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
         call_for_work();
     }
+    // Keep guest APs out of `PumpPart::Look` (which runs `upkeep` /
+    // `vkFreeMemory` and cannot yield to `guest_work`) while the dedicated
+    // `host_core` serves: it polls `look_pending` itself (`pump_host_core`).
+    // Without one nothing else polls for the look, so whoever pumped looks.
     #[cfg(feature = "nvk")]
-    match look_due(gpu) {
-        Look::Device => {
-            gate::interrupted();
-            gate::watch_completions();
-        }
-        Look::Waiters => gate::watch_completions(),
-        Look::No => {}
+    if boot || super::host_core::here() || !super::host_core::takes_pump() {
+        run_look(gpu);
     }
-    // A lost GPU that did not reopen, with no other to serve macOS.
-    #[cfg(feature = "nvk")]
-    gate::watch_losses();
     lap(PumpPart::Look);
     // The pipelines the device added go to the store's file, queued a
     // piece at a time, from the boot CPU.
@@ -6280,6 +6290,30 @@ fn look_due(gpu: &Installed) -> Look {
     } else {
         Look::Device
     }
+}
+
+#[cfg(feature = "nvk")]
+/// Whether a device/waiter look or loss check is pending without consuming its flags.
+fn look_pending(now: u64) -> bool {
+    LOOKED.load(Ordering::Relaxed) != FIRED.load(Ordering::Acquire)
+        || LOOK.load(Ordering::Acquire)
+        || gate::loss_due()
+        || now >= NEXT_LOOK.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "nvk")]
+/// Run the device completion/upkeep look and loss watch on `gpu`.
+fn run_look(gpu: &Installed) {
+    match look_due(gpu) {
+        Look::Device => {
+            gate::interrupted();
+            gate::watch_completions();
+        }
+        Look::Waiters => gate::watch_completions(),
+        Look::No => {}
+    }
+    // A lost GPU that did not reopen, with no other to serve macOS.
+    gate::watch_losses();
 }
 
 #[cfg(feature = "nvk")]

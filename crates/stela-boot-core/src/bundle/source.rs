@@ -31,6 +31,10 @@ pub struct Intake {
     hidden_clpc: Vec<String>,
 }
 
+/// Image4 payload tags that carry a DeviceTree: the normal one and the
+/// restore variant an OS update stages on its Update volume.
+const DEVICE_TREE_TAGS: [&str; 2] = ["dtre", "rdtr"];
+
 fn digest(value: &str) -> Result<[u8; 32]> {
     fn nibble(byte: u8) -> Option<u8> {
         match byte {
@@ -229,9 +233,10 @@ impl Intake {
             }
             digest(&source.container_sha256)?;
             let decoded = digest(&source.decoded_sha256)?;
-            // dtre is the Image4 payload tag; normal/restore component
-            // names are held verbatim rather than rewritten or guessed.
-            if source.payload_type == "dtre" {
+            // dtre (normal) and rdtr (restore, as an OS update stages it)
+            // are the Image4 DeviceTree payload tags; component names are
+            // held verbatim rather than rewritten or guessed.
+            if DEVICE_TREE_TAGS.contains(&source.payload_type.as_str()) {
                 if selected.replace(index).is_some() {
                     return Err(refuse!(
                         "selected bundle has ambiguous DeviceTree source identities"
@@ -245,7 +250,7 @@ impl Intake {
             }
         }
         let tree_source =
-            selected.ok_or(refuse!("selected bundle has no dtre input provenance"))?;
+            selected.ok_or(refuse!("selected bundle has no dtre/rdtr input provenance"))?;
         let mut kept = Vec::new();
         kept.try_reserve_exact(original.len())
             .map_err(|_| refuse!("original DeviceTree source allocation failed"))?;
@@ -458,6 +463,25 @@ mod tests {
         let mut mismatched = projected;
         mismatched["boot_cpu"]["original_index"] = json!(0);
         assert!(count(&mismatched, &original, &retained).is_err());
+    }
+
+    #[test]
+    fn an_update_bundles_restore_device_tree_is_its_tree_source() {
+        let original = tree(0, 0);
+        let prepared = tree(0x6000, 8);
+        let mut json = fixture(&original, &prepared);
+        json["sources"][0]["payload_type"] = json!("rdtr");
+        let source = intake(&json, &original, &prepared).unwrap();
+        assert_eq!(source.tree_source().payload_type, "rdtr");
+        // A normal and a restore tree together stay ambiguous.
+        let mut both = json.clone();
+        let mut normal = both["sources"][0].clone();
+        normal["payload_type"] = json!("dtre");
+        both["sources"].as_array_mut().unwrap().push(normal);
+        assert!(intake(&both, &original, &prepared).is_err());
+        // Any other tag is still no DeviceTree provenance.
+        json["sources"][0]["payload_type"] = json!("krnl");
+        assert!(intake(&json, &original, &prepared).is_err());
     }
 
     #[test]

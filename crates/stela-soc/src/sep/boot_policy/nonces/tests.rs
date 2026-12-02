@@ -109,6 +109,14 @@ fn success<B: Backend>(policy: &mut BootPolicy, store: &mut Nonces<B>, op: u32) 
     buffers.output
 }
 
+/// Whether the recoveryOS proposed digest answers as no proposal: zeros, as
+/// nothing is committed either (patchd's danger zone asks regardless).
+fn unproposed<B: Backend>(policy: &mut BootPolicy, store: &mut Nonces<B>) -> bool {
+    success(policy, store, PROPOSED_DIGEST)[HEADER_BYTES..]
+        .iter()
+        .all(|&byte| byte == 0)
+}
+
 #[test]
 #[ignore = "oracle: STELA_TEST_BOOTPOLICY_TEXT"]
 fn original_nonce_builders_select_the_recovered_commands_and_buffer_sizes() {
@@ -166,7 +174,8 @@ fn recovered_recovery_commands_bind_the_durable_nonce_and_exact_reply_lengths() 
     assert_eq!(store.proposal(PolicyNonce::Recovery), Ok(None));
     assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), proposed);
     assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    // With no update in progress the proposed digest is the blessed one.
+    assert_eq!(success(&mut policy, &mut store, PROPOSED_DIGEST), proposed);
     let mut reopened = Nonces::open(&roots(), store.into_backend()).unwrap();
     let mut policy = BootPolicy::default();
     assert_eq!(
@@ -184,7 +193,7 @@ fn the_local_nonce_keeps_its_own_lifecycle() {
     let mut store = store();
     success(&mut policy, &mut store, LOCAL.begin);
     let proposed = success(&mut policy, &mut store, LOCAL.proposed);
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     // Each nonce has its own proposal, and a commit of one leaves the other
     // live: a software update ends its recoveryOS update mid-local-update.
     success(&mut policy, &mut store, BEGIN);
@@ -240,15 +249,15 @@ fn entropy_and_begin_output_failures_never_publish_a_proposal() {
             .is_err()
     );
     assert!(buffers.output.is_empty());
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     let mut buffers = command(BEGIN);
     buffers.fail_output = true;
     assert!(ask(&mut policy, &mut store, &mut buffers).is_err());
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     // Withdrawn durably too: nothing comes back after a power cycle.
     assert_eq!(store.proposal(PolicyNonce::Recovery), Ok(None));
     let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     success(&mut policy, &mut store, BEGIN);
 }
 
@@ -328,7 +337,10 @@ fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
         .unwrap();
     let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
     let mut policy = BootPolicy::default();
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert_eq!(
+        success(&mut policy, &mut store, PROPOSED_DIGEST),
+        success(&mut policy, &mut store, BLESSED_DIGEST)
+    );
     assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(Some([9; 32])));
     success(&mut policy, &mut store, LOCAL.begin);
@@ -348,7 +360,7 @@ fn an_intervening_erase_cannot_commit_a_stale_proposal() {
     success(&mut policy, &mut store, BEGIN);
     store.erase().unwrap();
     let generation = store.generation().unwrap();
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
     assert_eq!(store.generation(), Ok(generation));
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
@@ -459,7 +471,7 @@ fn reset_cancels_a_live_proposal_and_failed_reset_output_never_acknowledges() {
             .is_none()
     );
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
-    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(unproposed(&mut policy, &mut store));
     assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
     success(&mut policy, &mut store, BEGIN);
 }
@@ -634,5 +646,7 @@ fn ending_the_recovery_update_leaves_the_local_proposal_live() {
     success(&mut policy, &mut store, RECOVERY.begin);
     store.erase().unwrap();
     assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
-    assert!(ask(&mut policy, &mut store, &mut command(RECOVERY.proposed)).is_err());
+    // No recoveryOS proposal and none committed: patchd's question still
+    // has an answer.
+    assert!(unproposed(&mut policy, &mut store));
 }

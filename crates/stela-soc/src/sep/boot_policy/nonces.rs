@@ -272,7 +272,29 @@ impl PolicyNonces {
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else {
             let digest = if command == nonce.proposed {
-                live(store, refuse!("SEP policy nonce has no proposal"))?.proposed_digest()
+                match (
+                    nonce.which,
+                    stored(store, nonce.which).map_err(unsupported)?,
+                ) {
+                    (_, Some(update)) => update.proposed_digest(),
+                    // 26B131 patchd's `_commit_recoveryos_bootpolicy_nonce_if_needed`
+                    // (+0x4c34) asks for this digest in every danger zone and
+                    // fails the update on an error (MSU 1136,
+                    // 2026-12-02); it commits only when the digest equals
+                    // the one its prepare recorded, and otherwise logs and
+                    // goes on. An update that leaves the paired recoveryOS
+                    // alone (27.2.1) recorded none, so a real SEP answers
+                    // without a proposal. What it answers is not recovered:
+                    // the blessed digest stands in, as no update is in
+                    // progress, and zeros when none was committed, which no
+                    // recorded digest equals.
+                    (PolicyNonce::Recovery, None) => policy::committed_digest(store, nonce.which)
+                        .map_err(unsupported)?
+                        .unwrap_or([0; policy::DIGEST_BYTES]),
+                    (PolicyNonce::MacOs, None) => {
+                        return Err(unsupported(refuse!("SEP policy nonce has no proposal")));
+                    }
+                }
             } else {
                 match policy::committed_digest(store, nonce.which).map_err(unsupported)? {
                     Some(digest) => digest,

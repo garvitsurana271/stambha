@@ -1182,12 +1182,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.take_slot()
     }
 
-    /// Take away the code of the ring's `part`, which this
-    /// PE moved the ring past ([`board::Advance::Retire`]): its blocks go
-    /// as in a reclaim, and its probes, in steps the board's installs take
-    /// ([`Self::retire_steps`]); the part is reused once the last step is
-    /// done and every PE passed the grace taken after.
-    fn retire_part(&mut self, part: u32, cause: churn::Gone) {
+    /// Queue the retirement of the ring's `part` without taking a step yet.
+    fn queue_retirement(&mut self, part: u32, cause: churn::Gone) {
         let code = Arc::clone(&self.code);
         let range = code
             .arena
@@ -1208,7 +1204,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         *held = Some(job);
         code.retire_pending.store(true, Ordering::Release);
-        drop(held);
+    }
+
+    /// Take away the code of the ring's `part`, which this
+    /// PE moved the ring past ([`board::Advance::Retire`]): its blocks go
+    /// as in a reclaim, and its probes, in steps the board's installs take
+    /// ([`Self::retire_steps`]); the part is reused once the last step is
+    /// done and every PE passed the grace taken after.
+    fn retire_part(&mut self, part: u32, cause: churn::Gone) {
+        self.queue_retirement(part, cause);
         self.retire_steps(self.retire_budget());
     }
 
@@ -1236,9 +1240,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
         }
         let job = held.take().expect("a retirement that ended");
+        let refill = job.cause == churn::Gone::Ring;
         code.retire_pending.store(false, Ordering::Release);
         drop(held);
         self.finish_retirement(job);
+        if refill
+            && let Some(arena) = &code.arena
+            && let Some((next, _)) = arena.ring.start_retirement()
+        {
+            self.queue_retirement(next, churn::Gone::Ring);
+        }
         self.install_causes.evict_ticks += self.host.counter().wrapping_sub(started);
     }
 

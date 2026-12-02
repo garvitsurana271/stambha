@@ -5525,6 +5525,13 @@ pub(super) fn pump_due(calm: Calm) -> bool {
     let Some(since) = ready_since(gpu, now) else {
         return false;
     };
+    // Another core already holds `TURN` and is running Linux right now:
+    // forcing PE 0 out of guest execution would only bounce off
+    // `TURN.try_take()` into `turn_busy`.
+    if TURN.holder().is_some() {
+        PUMPS.deferred.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let waited = now.saturating_sub(since);
     let limits = Limits {
         unmasked: gpu.tsc_after(DEFER_UNMASKED_NS),
@@ -6295,7 +6302,7 @@ pub(super) fn slice(ticks: u64) -> u64 {
     };
     let now = host::rdtsc();
     let end = match ready_since(gpu, now) {
-        Some(since) => {
+        Some(since) if TURN.holder().is_none() => {
             let unmasked = since.saturating_add(gpu.tsc_after(DEFER_UNMASKED_NS));
             let longest = since.saturating_add(gpu.tsc_after(DEFER_LONGEST_NS));
             // Every recheck, so that a boot PE that reaches EL0 or waits
@@ -6309,6 +6316,10 @@ pub(super) fn slice(ticks: u64) -> u64 {
                 recheck.min(longest)
             }
         }
+        // Another core is already pumping Linux; recheck at `RECHECK_NS`
+        // rather than clamping to `longest <= now` (which would cut PE 0 to
+        // 1-tick slices while `TURN` is held).
+        Some(_) => now.saturating_add(gpu.tsc_after(RECHECK_NS)),
         None => gpu.next.load(Ordering::Relaxed),
     };
     let left = end.saturating_sub(now);

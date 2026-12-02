@@ -505,6 +505,10 @@ pub(crate) struct Update {
     /// The `stela.efi` to install instead of the one built into `stambha`.
     #[arg(long, hide = true)]
     efi: Option<PathBuf>,
+    /// The bound of each translation pack `stela.efi` keeps on the stick,
+    /// in bytes (64 MiB to the FAT32 file limit; 0 for none).
+    #[arg(long, value_name = "BYTES", hide = true)]
+    translation_store_bytes: Option<u64>,
 }
 
 impl Update {
@@ -514,6 +518,7 @@ impl Update {
             download_dir: self.download_dir,
             efi: self.efi,
             macos: self.macos,
+            translation_store_bytes: self.translation_store_bytes,
             ..self.stick.request(Action::UpdateStela)
         }
     }

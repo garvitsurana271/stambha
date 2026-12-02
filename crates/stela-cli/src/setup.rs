@@ -1172,7 +1172,7 @@ impl Request {
         &self,
         environment: &Environment<'_>,
         record: Record,
-        (allowed, skips): (bool, bool),
+        (allowed, skips, resize_store): (bool, bool, bool),
     ) -> Result<String> {
         let image = match &self.efi {
             Some(path) => path.clone(),
@@ -1190,6 +1190,7 @@ impl Request {
                 image_path: &image,
                 ipsw: self.ipsw.as_deref().filter(|_| self.macos.is_none()),
                 download_dir: self.download_dir.as_deref(),
+                translation_store_bytes: self.translation_store_bytes.filter(|_| resize_store),
                 dry_run: self.dry_run,
                 yes: self.yes || allowed,
                 skips,
@@ -1286,7 +1287,7 @@ impl Request {
                     true => {
                         // The question above asked to change a newer stick.
                         // Finishing a switch leaves the device skips.
-                        text = self.update_stela(environment, record, (true, false))?;
+                        text = self.update_stela(environment, record, (true, false, false))?;
                         if self.dry_run {
                             text.push_str(&format!(
                                 "  then          the switch to macOS {} goes on once Stambha is \
@@ -1307,7 +1308,8 @@ impl Request {
             // The repair reports and ends the device skips; a dry run does
             // not reach it.
             Action::Repair if needs_update(environment, &record) => {
-                let mut text = self.update_stela(environment, record, (false, self.dry_run))?;
+                let mut text =
+                    self.update_stela(environment, record, (false, self.dry_run, false))?;
                 match self.dry_run {
                     true => text.push_str(
                         "  then          the repair checks the rest once Stambha is updated\n",
@@ -1324,7 +1326,7 @@ impl Request {
             // The device skips end once the whole update is done.
             Action::UpdateStela => {
                 let (esp, dry_run) = (record.esp.clone(), self.dry_run);
-                let mut text = self.update_stela(environment, record, (false, true))?;
+                let mut text = self.update_stela(environment, record, (false, true, true))?;
                 if let Some(build) = self.macos.take() {
                     let next = Request {
                         action: Action::UpdateOs,

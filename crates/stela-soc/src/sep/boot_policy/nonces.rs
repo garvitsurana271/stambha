@@ -19,10 +19,18 @@
 //! disables it again before `..._end`. Both are `_sep_command_with_fixed_output`
 //! with a zeroed 0x124-byte request and a 32-byte reply, the shape of the
 //! empty-body mutations: no ACM, nothing but the header. What a real SEP keeps
-//! across that window is not recovered; Stela's SEP keeps the proposal in host
-//! RAM, which a guest sleep does not touch, so both only require a live local
-//! proposal and change nothing. A power cycle inside the window loses it, as
-//! any proposal: `stop` and `end` then refuse and the update begins again.
+//! across that window is not recovered, but the window exists for a prepared
+//! update to survive a restart: a macOS that resumes its prepare after a
+//! reboot and finds the proposed digest changed gives up with
+//! MSU_ERR_BOOTPOLICY_NONCES_CHANGED (67). So Stela's SEP keeps every
+//! proposal durably in its store ([`Nonces::proposal`]), across a guest sleep
+//! and a power cycle alike; `start` and `stop` only require a live local
+//! proposal and change nothing.
+//!
+//! `begin` records its proposal durably before it answers, and withdraws it
+//! if the answer cannot be delivered, so no answered proposal is missing and
+//! no unanswered one stays. A store write whose outcome is uncertain poisons
+//! the store and is never answered (the store's contract).
 //!
 //! A real SEP always has a blessed local nonce: setup's first local nonce
 //! update commits it with the default LocalPolicy, and a volume "has no
@@ -39,8 +47,8 @@
 //! The native trust policy permits one unauthenticated proposal per nonce
 //! at a time, only for these empty bodies. A proposal belongs to its nonce's
 //! policy epoch ([`Nonces::policy_epoch`]): a commit or reset of that nonce,
-//! or an erase, requires a fresh transaction, so a stale proposal cannot
-//! commit. The other nonce's commit leaves it: a software update ends its
+//! or an erase, withdraws it in the same write and requires a fresh
+//! transaction, so a stale proposal cannot commit. The other nonce's commit leaves it: a software update ends its
 //! recoveryOS nonce update while its local one is still open. xART's own writes, among them the SEP nonce a software update
 //! generates while its local proposal is live, do not stale it. This
 //! conservative conflict refusal is not evidence of Apple's private SEP
@@ -116,28 +124,29 @@ pub(super) fn accepts(command: u32) -> bool {
     commands(command).is_some()
 }
 
-struct Proposal {
-    epoch: u64,
-    update: Update,
+/// The live proposal of `which` from the store: `None` when there is none,
+/// and a refusal when it is stale.
+fn stored<B: Backend>(store: &Nonces<B>, which: PolicyNonce) -> crate::Result<Option<Update>> {
+    let epoch = store.policy_epoch(which)?;
+    match store.proposal(which)? {
+        None => Ok(None),
+        Some((made, _)) if made != epoch => Err(refuse!(
+            "SEP policy nonce proposal predates a policy nonce change or erase"
+        )),
+        Some((_, nonce)) => Ok(Some(policy::begin_with(which, &nonce))),
+    }
 }
 
+/// The proposals themselves are durable in the store; only the staged first
+/// recoveryOS nonce is kept here, for the boot that set it.
 #[derive(Default)]
 pub(super) struct PolicyNonces {
-    local: Option<Proposal>,
-    recovery: Option<Proposal>,
     /// The nonce the next recoveryOS `begin` proposes instead of drawing
     /// one, used once ([`PolicyNonces::set_first_recovery`]).
     first_recovery: Option<Zeroizing<[u8; POLICY_NONCE_BYTES]>>,
 }
 
 impl PolicyNonces {
-    fn proposal(&mut self, which: PolicyNonce) -> &mut Option<Proposal> {
-        match which {
-            PolicyNonce::MacOs => &mut self.local,
-            PolicyNonce::Recovery => &mut self.recovery,
-        }
-    }
-
     /// Propose `nonce` at the next recoveryOS `begin` only: an install boot
     /// whose recoveryOS LocalPolicy setup had Apple sign for its digest.
     pub(super) fn set_first_recovery(&mut self, nonce: [u8; POLICY_NONCE_BYTES]) {
@@ -150,15 +159,10 @@ impl PolicyNonces {
         &self,
         store: &Nonces<B>,
     ) -> crate::Result<[u8; policy::DIGEST_BYTES]> {
-        let proposal = self.local.as_ref().ok_or(refuse!(
+        let update = stored(store, PolicyNonce::MacOs)?.ok_or(refuse!(
             "SEP LocalPolicy creation is outside a local policy nonce update"
         ))?;
-        if proposal.epoch != store.policy_epoch(PolicyNonce::MacOs)? {
-            return Err(refuse!(
-                "SEP policy nonce proposal predates a policy nonce change or erase"
-            ));
-        }
-        Ok(proposal.update.proposed_digest())
+        Ok(update.proposed_digest())
     }
 
     pub(super) fn request<B: Backend>(
@@ -194,19 +198,22 @@ impl PolicyNonces {
                 )));
             }
         }
-        let epoch = store.policy_epoch(nonce.which).map_err(unsupported)?;
         let header = reply_header(SUCCESS);
         // The live proposal of this nonce, refused as `absent` when there is
         // none, and when it is stale.
-        let live = |proposal: Option<&Proposal>, absent: stela_contracts::Refusal| match proposal {
-            None => Err(unsupported(absent)),
-            Some(proposal) if proposal.epoch != epoch => Err(unsupported(refuse!(
-                "SEP policy nonce proposal predates a policy nonce change or erase"
-            ))),
-            Some(_) => Ok(()),
+        let live = |store: &Nonces<B>, absent: stela_contracts::Refusal| {
+            stored(store, nonce.which)
+                .map_err(unsupported)?
+                .ok_or_else(|| unsupported(absent))
         };
         if command == nonce.begin {
-            if self.proposal(nonce.which).is_some() {
+            // A stale proposal can never commit, so it does not block.
+            let epoch = store.policy_epoch(nonce.which).map_err(unsupported)?;
+            if store
+                .proposal(nonce.which)
+                .map_err(unsupported)?
+                .is_some_and(|(made, _)| made == epoch)
+            {
                 return Err(unsupported(refuse!(
                     "SEP policy nonce update is already in progress"
                 )));
@@ -219,43 +226,57 @@ impl PolicyNonces {
                 Some(chosen) => policy::begin_with(nonce.which, chosen),
                 None => policy::begin(nonce.which, entropy).map_err(unsupported)?,
             };
-            // Output failure does not leave an invisible new proposal, nor
-            // spend the chosen nonce.
-            payload.output(&header).map_err(unsupported)?;
+            // Durable before the answer: an answered proposal survives a
+            // power cycle. A write whose outcome is uncertain poisons the
+            // store and is never answered.
+            store
+                .propose(nonce.which, Some(*update.proposed()))
+                .map_err(Refusal::unanswerable)?;
+            if let Err(reason) = payload.output(&header) {
+                // Undelivered: withdraw it rather than leave a proposal the
+                // guest never saw, and keep the chosen nonce for the next.
+                store
+                    .propose(nonce.which, None)
+                    .map_err(Refusal::unanswerable)?;
+                return Err(unsupported(reason));
+            }
             if chosen.is_some() {
                 self.first_recovery = None;
             }
-            *self.proposal(nonce.which) = Some(Proposal { epoch, update });
         } else if window {
             live(
-                self.proposal(nonce.which).as_ref(),
+                store,
                 refuse!("SEP policy nonce interruptible window has no proposal"),
             )?;
             payload.output(&header).map_err(unsupported)?;
         } else if command == nonce.end {
-            // Taken first: a stale proposal is spent, not left to block the
-            // next begin.
-            let proposal = self.proposal(nonce.which).take();
-            live(
-                proposal.as_ref(),
-                refuse!("SEP policy nonce end has no proposal"),
-            )?;
-            let proposal = proposal.unwrap();
-            // An error may mean the commit reached stable storage. Neither
-            // retry nor a failure answer is valid after this boundary.
-            policy::commit(store, proposal.update).map_err(Refusal::unanswerable)?;
+            let update = match live(store, refuse!("SEP policy nonce end has no proposal")) {
+                Ok(update) => update,
+                Err(refusal) => {
+                    // A stale proposal is spent, not left to block the next
+                    // begin.
+                    if store.proposal(nonce.which).map_err(unsupported)?.is_some() {
+                        store
+                            .propose(nonce.which, None)
+                            .map_err(Refusal::unanswerable)?;
+                    }
+                    return Err(refusal);
+                }
+            };
+            // One write commits the nonce and ends its proposal. An error may
+            // mean the commit reached stable storage. Neither retry nor a
+            // failure answer is valid after this boundary.
+            policy::commit(store, update).map_err(Refusal::unanswerable)?;
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else if command == nonce.reset {
-            // Withdraw the policy nonce and discard the live proposal. The
-            // store owns uncertain commit poisoning, including failed reset.
-            *self.proposal(nonce.which) = None;
+            // Withdraw the policy nonce and discard the live proposal in one
+            // write. The store owns uncertain commit poisoning, including
+            // failed reset.
             policy::reset(store, nonce.which).map_err(Refusal::unanswerable)?;
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else {
             let digest = if command == nonce.proposed {
-                let proposal = self.proposal(nonce.which).as_ref();
-                live(proposal, refuse!("SEP policy nonce has no proposal"))?;
-                proposal.unwrap().update.proposed_digest()
+                live(store, refuse!("SEP policy nonce has no proposal"))?.proposed_digest()
             } else {
                 match policy::committed_digest(store, nonce.which).map_err(unsupported)? {
                     Some(digest) => digest,

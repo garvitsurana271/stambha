@@ -154,14 +154,16 @@ fn recovered_recovery_commands_bind_the_durable_nonce_and_exact_reply_lengths() 
     let mut policy = BootPolicy::default();
     let mut store = store();
     let generation = store.generation().unwrap();
+    // The proposal is one durable write, the commit that ends it another.
     assert_eq!(success(&mut policy, &mut store, BEGIN).len(), HEADER_BYTES);
-    assert_eq!(store.generation(), Ok(generation));
+    assert_eq!(store.generation(), Ok(generation + 1));
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     let proposed = success(&mut policy, &mut store, PROPOSED_DIGEST);
     assert_eq!(proposed.len(), DIGEST_REPLY_BYTES);
     assert!(ask(&mut policy, &mut store, &mut command(BLESSED_DIGEST)).is_err());
     success(&mut policy, &mut store, END);
-    assert_eq!(store.generation(), Ok(generation + 1));
+    assert_eq!(store.generation(), Ok(generation + 2));
+    assert_eq!(store.proposal(PolicyNonce::Recovery), Ok(None));
     assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), proposed);
     assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
     assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
@@ -241,7 +243,67 @@ fn entropy_and_begin_output_failures_never_publish_a_proposal() {
     buffers.fail_output = true;
     assert!(ask(&mut policy, &mut store, &mut buffers).is_err());
     assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    // Withdrawn durably too: nothing comes back after a power cycle.
+    assert_eq!(store.proposal(PolicyNonce::Recovery), Ok(None));
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
     success(&mut policy, &mut store, BEGIN);
+}
+
+/// A software update's proposals survive a Stela power-off inside the
+/// update, as on a Mac, whose prepared update survives a restart: the
+/// resume after a reboot failed with MSU_ERR_BOOTPOLICY_NONCES_CHANGED
+/// (67) when they did not.
+#[test]
+fn a_live_proposal_survives_a_power_cycle_and_commits_after_it() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    success(&mut policy, &mut store, START_INTERRUPTIBLE);
+    let local = success(&mut policy, &mut store, LOCAL.proposed);
+    success(&mut policy, &mut store, BEGIN);
+    let recovery = success(&mut policy, &mut store, PROPOSED_DIGEST);
+    // Power off: a new store over the same backend and a new service.
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    let mut policy = BootPolicy::default();
+    assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), local);
+    assert_eq!(success(&mut policy, &mut store, PROPOSED_DIGEST), recovery);
+    assert_eq!(
+        policy.nonces.proposed_local(&store).unwrap()[..],
+        local[HEADER_BYTES..]
+    );
+    // Still one update per nonce.
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.begin)).is_err());
+    success(&mut policy, &mut store, END);
+    success(&mut policy, &mut store, STOP_INTERRUPTIBLE);
+    success(&mut policy, &mut store, LOCAL.end);
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), local);
+    assert_eq!(success(&mut policy, &mut store, BLESSED_DIGEST), recovery);
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
+}
+
+#[test]
+fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, BEGIN);
+    store
+        .commit_policy_nonce(PolicyNonce::Recovery, Some([9; 32]))
+        .unwrap();
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    let mut policy = BootPolicy::default();
+    assert!(ask(&mut policy, &mut store, &mut command(PROPOSED_DIGEST)).is_err());
+    assert!(ask(&mut policy, &mut store, &mut command(END)).is_err());
+    assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(Some([9; 32])));
+    success(&mut policy, &mut store, LOCAL.begin);
+    store.erase().unwrap();
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.proposed)).is_err());
+    assert!(ask(&mut policy, &mut store, &mut command(START_INTERRUPTIBLE)).is_err());
+    assert!(ask(&mut policy, &mut store, &mut command(LOCAL.end)).is_err());
+    assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
+    success(&mut policy, &mut store, LOCAL.begin);
 }
 
 #[test]

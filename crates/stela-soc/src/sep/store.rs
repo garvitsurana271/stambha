@@ -18,7 +18,11 @@ use stela_contracts::refuse;
 use stela_crypto::Sha256;
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 8] = b"STSEPN02";
+/// Version 3 adds the durable policy epochs and live policy nonce proposals
+/// after the policy nonces; a version 2 record still opens (epochs 0, no
+/// proposal), and every write is version 3.
+const MAGIC: &[u8; 8] = b"STSEPN03";
+const MAGIC_V2: &[u8; 8] = b"STSEPN02";
 const PURPOSE: &[u8] = b"sepos/nonce-store/v1";
 const SYSTEM_KEY_PURPOSE: &[u8] = b"keystore/system-key-root/v1";
 const POLICY_KEY_PURPOSE: &[u8] = b"bootpolicy/local-policy-signing/v1";
@@ -34,6 +38,10 @@ pub const POLICY_NONCE_BYTES: usize = 32;
 /// Two optional policy nonces follow the firmware commitment, each a presence
 /// byte and, when present, [`POLICY_NONCE_BYTES`].
 const POLICY_TAIL_BYTES: usize = 2 * (1 + POLICY_NONCE_BYTES);
+/// Version 3: each policy nonce's epoch, then each one's optional live
+/// proposal (a presence byte and, when present, its epoch and nonce).
+const EPOCH_BYTES: usize = 8;
+const PROPOSAL_TAIL_BYTES: usize = 2 * EPOCH_BYTES + 2 * (1 + EPOCH_BYTES + POLICY_NONCE_BYTES);
 /// The AP boot slots a Sandcat SEP keeps a committed manifest hash for: the
 /// AP's two (`AppleMobileApNonce::_getBootedSlotAndState` walks slots 0 and
 /// 1).
@@ -47,6 +55,7 @@ const MAX_BYTES: usize = HEADER_BYTES
     + 1
     + HASH_BYTES
     + POLICY_TAIL_BYTES
+    + PROPOSAL_TAIL_BYTES
     + AP_TAIL_BYTES
     + MAC_BYTES;
 
@@ -109,6 +118,10 @@ pub enum PolicyNonce {
     MacOs,
 }
 
+/// A live policy nonce proposal: the epoch of its nonce it was made in
+/// ([`Nonces::policy_epoch`]) and the proposed nonce.
+pub type Proposal = (u64, [u8; POLICY_NONCE_BYTES]);
+
 #[derive(Clone)]
 struct State {
     generation: u64,
@@ -116,7 +129,30 @@ struct State {
     firmware: Option<[u8; HASH_BYTES]>,
     recovery_policy: Option<[u8; POLICY_NONCE_BYTES]>,
     macos_policy: Option<[u8; POLICY_NONCE_BYTES]>,
+    /// Counts, per policy nonce ([`PolicyNonce`] order), the commits and
+    /// resets of it and the erases, durably as the proposals they guard are
+    /// ([`Nonces::policy_epoch`]).
+    policy_epochs: [u64; 2],
+    /// Per policy nonce, the live proposal of an update in progress: durable,
+    /// so a software update's proposal survives a power cycle inside its
+    /// interruptible window as the update itself does.
+    proposals: [Option<Proposal>; 2],
     ap_slots: BTreeMap<u8, [u8; HASH_BYTES]>,
+}
+
+impl State {
+    fn empty() -> Self {
+        Self {
+            generation: 0,
+            slots: BTreeMap::new(),
+            firmware: None,
+            recovery_policy: None,
+            macos_policy: None,
+            policy_epochs: [0; 2],
+            proposals: [None; 2],
+            ap_slots: BTreeMap::new(),
+        }
+    }
 }
 
 pub struct Nonces<B: Backend> {
@@ -125,10 +161,6 @@ pub struct Nonces<B: Backend> {
     system_key_root: Zeroizing<[u8; MAC_BYTES]>,
     policy_key_seed: Zeroizing<[u8; MAC_BYTES]>,
     state: Option<State>,
-    /// Counts, per policy nonce, this open store's commits and resets of it
-    /// and its erases, in RAM as the proposals they guard are
-    /// ([`Self::policy_epoch`]).
-    policy_epochs: [u64; 2],
 }
 
 impl<B: Backend> Nonces<B> {
@@ -143,11 +175,7 @@ impl<B: Backend> Nonces<B> {
         let policy_key_seed = roots.uid(POLICY_KEY_PURPOSE)?;
         let state = State {
             generation: 1,
-            slots: BTreeMap::new(),
-            firmware: None,
-            recovery_policy: None,
-            macos_policy: None,
-            ap_slots: BTreeMap::new(),
+            ..State::empty()
         };
         let record = encode(&state, &key);
         backend.commit(
@@ -163,7 +191,6 @@ impl<B: Backend> Nonces<B> {
             system_key_root,
             policy_key_seed,
             state: Some(state),
-            policy_epochs: [0; 2],
         })
     }
 
@@ -181,7 +208,6 @@ impl<B: Backend> Nonces<B> {
             system_key_root,
             policy_key_seed,
             state: Some(state),
-            policy_epochs: [0; 2],
         })
     }
 
@@ -236,10 +262,30 @@ impl<B: Backend> Nonces<B> {
     /// ends its recoveryOS nonce update while its local one is still open).
     /// xART's writes (the SEP nonce a software update's personalization
     /// generates, firmware and AP slot commitments) leave it, so they do not
-    /// stale a proposal that update made. Poisoned state refuses.
+    /// stale a proposal that update made. It is durable, as the proposals
+    /// are. Poisoned state refuses.
     pub(super) fn policy_epoch(&self, which: PolicyNonce) -> Result<u64> {
-        self.state()?;
-        Ok(self.policy_epochs[which as usize])
+        Ok(self.state()?.policy_epochs[which as usize])
+    }
+
+    /// The live proposal of the `which` policy nonce, with the epoch it was
+    /// made in, if an update of that nonce is in progress.
+    pub(super) fn proposal(&self, which: PolicyNonce) -> Result<Option<Proposal>> {
+        Ok(self.state()?.proposals[which as usize])
+    }
+
+    /// Durably record `nonce` as the `which` policy nonce's live proposal in
+    /// its current epoch, or withdraw the proposal (`None`). The committed
+    /// nonce and the epoch are unchanged.
+    pub(super) fn propose(
+        &mut self,
+        which: PolicyNonce,
+        nonce: Option<[u8; POLICY_NONCE_BYTES]>,
+    ) -> Result<()> {
+        let mut next = self.state()?.clone();
+        let epoch = next.policy_epochs[which as usize];
+        next.proposals[which as usize] = nonce.map(|nonce| (epoch, nonce));
+        self.update(next)
     }
 
     fn update(&mut self, mut next: State) -> Result<()> {
@@ -316,7 +362,10 @@ impl<B: Backend> Nonces<B> {
     }
 
     /// Commit a BootPolicy nonce (the SEP keeps the raw nonce; its SHA-384
-    /// digest is the policy's `ronh`/`lpnh`). `None` clears it.
+    /// digest is the policy's `ronh`/`lpnh`). `None` clears it. In the same
+    /// write the nonce's epoch advances and its proposal, which can no
+    /// longer commit, is withdrawn: an update's `end` commits its proposal
+    /// and ends it at once.
     pub fn commit_policy_nonce(
         &mut self,
         which: PolicyNonce,
@@ -327,15 +376,16 @@ impl<B: Backend> Nonces<B> {
             PolicyNonce::Recovery => next.recovery_policy = nonce,
             PolicyNonce::MacOs => next.macos_policy = nonce,
         }
-        // Before the write, whose failure may still have reached storage.
-        let epoch = &mut self.policy_epochs[which as usize];
+        let epoch = &mut next.policy_epochs[which as usize];
         *epoch = epoch.wrapping_add(1);
+        next.proposals[which as usize] = None;
         self.update(next)
     }
 
     /// Commit a first BootPolicy nonce where none is committed. No proposal
     /// can depend on an absent nonce, so unlike [`Self::commit_policy_nonce`]
-    /// this leaves the policy epoch: a live proposal still commits over it.
+    /// this leaves the policy epoch and the proposal: a live proposal still
+    /// commits over it.
     pub fn bless_policy_nonce(
         &mut self,
         which: PolicyNonce,
@@ -376,21 +426,15 @@ impl<B: Backend> Nonces<B> {
         Ok(self.state()?.ap_slots.get(&slot).copied())
     }
 
-    /// Erase every nonce, the firmware and AP slot commitments and the policy nonces, as an
-    /// Erase Install erases the SEP's anti-replay state; the generation keeps
-    /// counting.
+    /// Erase every nonce, the firmware and AP slot commitments, the policy
+    /// nonces and their proposals, as an Erase Install erases the SEP's
+    /// anti-replay state; the generation keeps counting and each policy
+    /// epoch advances.
     pub fn erase(&mut self) -> Result<()> {
-        self.state()?;
-        for epoch in &mut self.policy_epochs {
-            *epoch = epoch.wrapping_add(1);
-        }
+        let epochs = self.state()?.policy_epochs;
         self.update(State {
-            generation: 0,
-            slots: BTreeMap::new(),
-            firmware: None,
-            recovery_policy: None,
-            macos_policy: None,
-            ap_slots: BTreeMap::new(),
+            policy_epochs: epochs.map(|epoch| epoch.wrapping_add(1)),
+            ..State::empty()
         })
     }
 
@@ -415,6 +459,16 @@ fn encode(state: &State, key: &[u8; MAC_BYTES]) -> Vec<u8> {
     for nonce in [state.recovery_policy, state.macos_policy] {
         record.push(u8::from(nonce.is_some()));
         if let Some(nonce) = nonce {
+            record.extend_from_slice(&nonce);
+        }
+    }
+    for epoch in state.policy_epochs {
+        record.extend_from_slice(&epoch.to_be_bytes());
+    }
+    for proposal in state.proposals {
+        record.push(u8::from(proposal.is_some()));
+        if let Some((epoch, nonce)) = proposal {
+            record.extend_from_slice(&epoch.to_be_bytes());
             record.extend_from_slice(&nonce);
         }
     }
@@ -465,9 +519,11 @@ fn decode(head: Head, key: &[u8; MAC_BYTES]) -> Result<State> {
     mac.update(&bytes[..end]);
     mac.verify_slice(&bytes[end..])
         .map_err(|_| refuse!("SEP nonce store authentication failed"))?;
-    if &bytes[..MAGIC.len()] != MAGIC {
-        return Err(refuse!("SEP nonce store format is unsupported"));
-    }
+    let version3 = match &bytes[..MAGIC.len()] {
+        magic if magic == MAGIC => true,
+        magic if magic == MAGIC_V2 => false,
+        _ => return Err(refuse!("SEP nonce store format is unsupported")),
+    };
     let generation = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
     if generation == 0 || generation != head.generation {
         return Err(refuse!("SEP nonce store generation is stale or invalid"));
@@ -502,6 +558,38 @@ fn decode(head: Head, key: &[u8; MAC_BYTES]) -> Result<State> {
     };
     let recovery_policy = take_policy(bytes, &mut at, end)?;
     let macos_policy = take_policy(bytes, &mut at, end)?;
+    let mut policy_epochs = [0; 2];
+    let mut proposals = [None; 2];
+    if version3 {
+        let epoch = |at: usize| -> Result<u64> {
+            bytes
+                .get(at..at + EPOCH_BYTES)
+                .filter(|_| at + EPOCH_BYTES <= end)
+                .map(|epoch| u64::from_be_bytes(epoch.try_into().unwrap()))
+                .ok_or(refuse!("SEP nonce store policy epoch is invalid"))
+        };
+        for slot in &mut policy_epochs {
+            *slot = epoch(at)?;
+            at += EPOCH_BYTES;
+        }
+        for (which, slot) in proposals.iter_mut().enumerate() {
+            match bytes.get(at) {
+                Some(0) if at < end => at += 1,
+                Some(1) if at + 1 + EPOCH_BYTES + POLICY_NONCE_BYTES <= end => {
+                    let made = epoch(at + 1)?;
+                    // A proposal is never newer than its nonce's epoch.
+                    if made > policy_epochs[which] {
+                        return Err(refuse!("SEP nonce store policy proposal is invalid"));
+                    }
+                    let start = at + 1 + EPOCH_BYTES;
+                    let nonce = bytes[start..start + POLICY_NONCE_BYTES].try_into().unwrap();
+                    *slot = Some((made, nonce));
+                    at = start + POLICY_NONCE_BYTES;
+                }
+                _ => return Err(refuse!("SEP nonce store policy proposal is invalid")),
+            }
+        }
+    }
     let mut ap_slots = BTreeMap::new();
     if at != end {
         let count = bytes[at];
@@ -527,6 +615,8 @@ fn decode(head: Head, key: &[u8; MAC_BYTES]) -> Result<State> {
         firmware,
         recovery_policy,
         macos_policy,
+        policy_epochs,
+        proposals,
         ap_slots,
     })
 }
@@ -604,6 +694,94 @@ mod tests {
         let reopened = Nonces::open(&roots(), reopened.into_backend()).unwrap();
         assert_eq!(reopened.ap_slot(0), Ok(None));
     }
+    #[test]
+    fn policy_proposals_and_epochs_survive_reopen_and_commit_or_erase_ends_them() {
+        let mut store = Nonces::provision(&roots(), Memory::default()).unwrap();
+        assert_eq!(store.proposal(PolicyNonce::MacOs), Ok(None));
+        store.propose(PolicyNonce::MacOs, Some([9; 32])).unwrap();
+        store.commit_ap_slot(0, [5; 48]).unwrap();
+        let mut reopened = Nonces::open(&roots(), store.into_backend()).unwrap();
+        assert_eq!(
+            reopened.proposal(PolicyNonce::MacOs),
+            Ok(Some((0, [9; 32])))
+        );
+        assert_eq!(reopened.proposal(PolicyNonce::Recovery), Ok(None));
+        assert_eq!(reopened.ap_slot(0), Ok(Some([5; 48])));
+        // Blessing leaves the epoch and the proposal.
+        reopened
+            .bless_policy_nonce(PolicyNonce::MacOs, [1; 32])
+            .unwrap();
+        assert_eq!(
+            reopened.proposal(PolicyNonce::MacOs),
+            Ok(Some((0, [9; 32])))
+        );
+        // A commit advances only its own nonce's epoch and ends its proposal.
+        reopened
+            .propose(PolicyNonce::Recovery, Some([7; 32]))
+            .unwrap();
+        reopened
+            .commit_policy_nonce(PolicyNonce::MacOs, Some([9; 32]))
+            .unwrap();
+        let mut reopened = Nonces::open(&roots(), reopened.into_backend()).unwrap();
+        assert_eq!(reopened.policy_epoch(PolicyNonce::MacOs), Ok(1));
+        assert_eq!(reopened.policy_epoch(PolicyNonce::Recovery), Ok(0));
+        assert_eq!(reopened.proposal(PolicyNonce::MacOs), Ok(None));
+        assert_eq!(
+            reopened.proposal(PolicyNonce::Recovery),
+            Ok(Some((0, [7; 32])))
+        );
+        reopened.propose(PolicyNonce::MacOs, Some([3; 32])).unwrap();
+        assert_eq!(
+            reopened.proposal(PolicyNonce::MacOs),
+            Ok(Some((1, [3; 32])))
+        );
+        reopened.erase().unwrap();
+        let reopened = Nonces::open(&roots(), reopened.into_backend()).unwrap();
+        assert_eq!(reopened.proposal(PolicyNonce::MacOs), Ok(None));
+        assert_eq!(reopened.proposal(PolicyNonce::Recovery), Ok(None));
+        assert_eq!(reopened.policy_epoch(PolicyNonce::MacOs), Ok(2));
+        assert_eq!(reopened.policy_epoch(PolicyNonce::Recovery), Ok(1));
+    }
+
+    /// A version 2 record, as stores written before durable proposals hold.
+    fn version2(generation: u64, macos: [u8; 32], key: &[u8; MAC_BYTES]) -> Head {
+        let mut record = Vec::new();
+        record.extend_from_slice(MAGIC_V2);
+        record.extend_from_slice(&generation.to_be_bytes());
+        record.extend_from_slice(&1u16.to_be_bytes());
+        record.push(4);
+        record.extend_from_slice(&[6; NONCE_BYTES]);
+        record.push(0);
+        record.push(0);
+        record.push(1);
+        record.extend_from_slice(&macos);
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        mac.update(&record);
+        record.extend_from_slice(&mac.finalize().into_bytes());
+        Head { generation, record }
+    }
+
+    #[test]
+    fn a_version_2_store_opens_without_proposals_and_writes_version_3() {
+        let key = roots().uid(PURPOSE).unwrap();
+        let backend = Memory {
+            head: Some(version2(5, [8; 32], &key)),
+            ..Memory::default()
+        };
+        let mut store = Nonces::open(&roots(), backend).unwrap();
+        assert_eq!(store.read(4), Ok([6; NONCE_BYTES]));
+        assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(Some([8; 32])));
+        assert_eq!(store.policy_epoch(PolicyNonce::MacOs), Ok(0));
+        assert_eq!(store.proposal(PolicyNonce::MacOs), Ok(None));
+        store.propose(PolicyNonce::MacOs, Some([2; 32])).unwrap();
+        let backend = store.into_backend();
+        assert_eq!(&backend.head.as_ref().unwrap().record[..8], MAGIC);
+        let store = Nonces::open(&roots(), backend).unwrap();
+        assert_eq!(store.generation(), Ok(6));
+        assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(Some([8; 32])));
+        assert_eq!(store.proposal(PolicyNonce::MacOs), Ok(Some((0, [2; 32]))));
+    }
+
     #[test]
     fn wrong_machine_tampering_and_rollback_refuse_instead_of_reprovisioning() {
         let store = Nonces::provision(&roots(), Memory::default()).unwrap();

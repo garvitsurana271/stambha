@@ -409,3 +409,31 @@ fn rssi_monitor_without_firmware_rssi_events_watches_beacons_like_mac80211() {
     assert!(link.carrier());
     stop(&mut link, &model);
 }
+
+#[test]
+fn the_mt7921_and_mt7922_configure_without_the_beacon_filter_and_awake_update() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    // `mt7921_mcu_set_rxfilter` for MT_WF_RFCR_DROP_OTHER_BEACON, set: part
+    // of the beacon filter an MT7921/22 link is better off without.
+    let filter = [0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 1];
+    let sent = |model: &Model| {
+        model
+            .response
+            .lock()
+            .unwrap()
+            .client_commands
+            .iter()
+            .any(|command| command.windows(filter.len()).any(|window| window == filter))
+    };
+    for chip in [Chip::Mt7921, Chip::Mt7922] {
+        let (mut link, model, join, bss, _) = setup_link_on(chip);
+        associate(&mut link, &model, join, bss);
+        assert!(!sent(&model));
+        secure(&mut link);
+        link.service().unwrap();
+        assert!(link.carrier());
+        stop(&mut link, &model);
+    }
+}

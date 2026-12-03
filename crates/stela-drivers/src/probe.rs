@@ -1663,7 +1663,6 @@ struct WifiInputs<'a> {
 unsafe fn intel_wifi(
     services: &dyn NativeServices,
     address: Address,
-    device: u16,
     completion: Option<crate::bus::irq::MsiMessage>,
     wifi: &WifiInputs<'_>,
     regulatory: &Option<
@@ -1696,7 +1695,6 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
-                net::wifi::intel::identity::cnvi_bring_up(device),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {
@@ -1720,7 +1718,6 @@ unsafe fn intel_wifi(
         let _ = (
             services,
             address,
-            device,
             completion,
             clock,
             observations,
@@ -3048,7 +3045,6 @@ unsafe fn attach_native(
                 intel_wifi(
                     services,
                     address,
-                    function.device,
                     inputs.handoff.completion,
                     wifi,
                     &devices.regulatory,
@@ -4561,7 +4557,6 @@ mod tests {
             intel_wifi(
                 &services,
                 address,
-                0x2723,
                 None,
                 &WifiInputs {
                     clock: handoff.clock,

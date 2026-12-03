@@ -1051,6 +1051,20 @@ impl MountedControllers {
             crate::native_irq::ioapic::verify_owned_line(routing, &self.spans, &self.routes, line)?;
         Ok(&self.units[index].1)
     }
+
+    fn check_masked_line(
+        &self,
+        routing: &crate::native_irq::madt::Routing,
+        line: irq::LineRoute,
+    ) -> Result<(), irq::IrqError> {
+        crate::native_irq::ioapic::verify_owned_masked_line(
+            routing,
+            &self.spans,
+            &self.routes,
+            line,
+        )?;
+        Ok(())
+    }
 }
 
 struct MountedNotification {
@@ -1195,14 +1209,19 @@ impl Source {
         // Containment withholds an SMI pin as Unsupported, a pin whose
         // Remote IRR, Delivery Status or old vector stayed pending as Drain,
         // and a pin that would not read back cleared as Route.
-        for (gsi, error) in controllers.routes.iter().flat_map(|plan| plan.withheld()) {
-            match error {
-                irq::IrqError::Unsupported => crate::output::arguments(format_args!(
-                    "HOST IOAPIC GSI {gsi} left to firmware: SMI pin\n"
-                )),
-                error => crate::output::arguments(format_args!(
-                    "HOST IOAPIC GSI {gsi} withheld from devices: {error}\n"
-                )),
+        for plan in &controllers.routes {
+            for (gsi, error) in plan.withheld() {
+                match error {
+                    irq::IrqError::Unsupported => {
+                        let masked = plan.pin_masked(gsi).unwrap_or(false);
+                        crate::output::arguments(format_args!(
+                            "HOST IOAPIC GSI {gsi} left to firmware: SMI pin (masked={masked})\n"
+                        ));
+                    }
+                    error => crate::output::arguments(format_args!(
+                        "HOST IOAPIC GSI {gsi} withheld from devices: {error}\n"
+                    )),
+                }
             }
         }
         *self.ioapics.borrow_mut() = MountedIoapics::Ready(controllers);
@@ -1282,7 +1301,9 @@ impl Source {
         };
         for &irq in irqs {
             let line = routing.isa(irq).map_err(failed)?;
-            controllers.check_line(&routing, line).map_err(failed)?;
+            controllers
+                .check_masked_line(&routing, line)
+                .map_err(failed)?;
         }
         if routing.has_legacy_pic() {
             for &irq in irqs {

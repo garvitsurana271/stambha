@@ -1327,6 +1327,30 @@ fn firmware_containment_leaves_smi_pins_alone_and_clears_every_other_mode() {
     }
 }
 
+/// A masked firmware SMI pin still prevents claiming it for interrupt
+/// delivery (`verify_line`), yet satisfies `verify_masked_line` when its
+/// entry remains unchanged and masked. An unmasked SMI pin is refused by both.
+#[test]
+fn verify_masked_line_accepts_masked_smi_and_refuses_unmasked_smi() {
+    let (board, unit) = cohort_unit(24, 0, 0);
+    {
+        let mut hw = board.hw.lock().unwrap();
+        hw.regs[0x12] = MASK | SMI | 0x31;
+        hw.regs[0x13] = 1 << 24;
+        hw.regs[0x14] = SMI | 0x32;
+        hw.regs[0x15] = 1 << 24;
+    }
+    // SAFETY: sole controller, CPU and original firmware route model.
+    let plan = unsafe { unit.firmware_routes() }.unwrap();
+    // SAFETY: the fixture retains the exact original controller.
+    unsafe { plan.contain() }.unwrap();
+    assert_eq!(plan.pin_masked(1), Some(true));
+    assert_eq!(plan.pin_masked(2), Some(false));
+    assert_eq!(plan.verify_line(1), Err(IrqError::Unsupported));
+    assert_eq!(plan.verify_masked_line(1), Ok(()));
+    assert_eq!(plan.verify_masked_line(2), Err(IrqError::Unsupported));
+}
+
 /// Claiming a pin through `Unit` (such as ACPI SCI on GSI 9 under
 /// `--acpi-hardware`) must not cause `verify_contained` to fail or poison
 /// subsequent PCI containment checks, while unclaimed pins remain verified.

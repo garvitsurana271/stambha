@@ -154,6 +154,13 @@ impl Bulk {
         if self.retired() {
             return None;
         }
+        self.resident_bytes(file, length)
+    }
+
+    /// The `length` bytes already copied into memory from `file`, even
+    /// after [`Self::retire`]: bytes landed in RAM before retirement are
+    /// unaffected when a merge rewrites the pack file on disk.
+    pub fn resident_bytes(&self, file: u64, length: u64) -> Option<&[u8]> {
         let end = file.checked_add(length)?;
         self.spans.iter().find_map(|held| {
             let filled = held.filled.load(Ordering::Acquire);
@@ -269,7 +276,8 @@ pub fn wanted(segments: &[Pack<'_>], key: &Digest) -> Option<Wanted> {
 
 /// The bytes of each piece of `wanted` that lies in a segment left in the
 /// file, from `bulk`, the segments' file offsets being `offsets` (`None` for
-/// one held whole): `None` unless it holds every such piece.
+/// one held whole): `None` unless it holds every such piece. Already-loaded
+/// memory remains readable after [`Bulk::retire`].
 pub fn held<'b>(
     bulk: &'b Bulk,
     offsets: &[Option<u64>],
@@ -281,7 +289,7 @@ pub fn held<'b>(
         let (Some((at, bytes)), Some(base)) = (*piece, *offset) else {
             continue;
         };
-        *slot = Some(bulk.bytes(base.checked_add(at)?, bytes)?);
+        *slot = Some(bulk.resident_bytes(base.checked_add(at)?, bytes)?);
         any = true;
     }
     any.then_some(read)

@@ -18,7 +18,7 @@ use super::{
         self, LoadError, Requests,
         clc::{Environment as ClcEnvironment, Inputs as ClcInputs},
     },
-    identity::PciIdentity,
+    identity::{Chip, PciIdentity},
     mcu::device::Context,
     registers::MmioBar,
     ring::MmioQueue,
@@ -126,6 +126,15 @@ fn station_address(reported: Option<Mac>, entropy: &dyn Entropy) -> Option<(Mac,
     entropy.fill(&mut bytes).ok()?;
     bytes[0] = (bytes[0] & 0xfe) | 0x02;
     Some((Mac(bytes), true))
+}
+
+/// The band the first interface is created on. The MT7925 firmware takes
+/// `0xff`, no band yet. The MT7921/22 firmware has no such value: an
+/// interface left on `0xff` keeps its OMAC address unbound, so unicast
+/// frames to the station never arrive. Its interface sits on band 0, as in
+/// `mt76_connac_mcu_uni_add_dev`.
+fn first_interface_band(chip: Chip) -> u8 {
+    if chip == Chip::Mt7925 { 0xff } else { 0 }
 }
 
 /// `MT792x_MCU_INIT_RETRY_COUNT`: how many times a bring-up is tried, each
@@ -241,6 +250,7 @@ impl<C: 'static> Hardware<C> {
             )
         }
         .await?;
+        let chip = identity.chip;
         // Both images load before the controller claims the function.
         let prepared = Requests::new(&identity)
             .load(self.firmware)
@@ -267,7 +277,7 @@ impl<C: 'static> Hardware<C> {
             self.release_failed();
         }
         match self
-            .program(controller, installed, &prepared, address)
+            .program(controller, installed, &prepared, address, chip)
             .await
         {
             Ok(up) => Ok(up),
@@ -290,6 +300,7 @@ impl<C: 'static> Hardware<C> {
         installed: Result<(), bootstrap::Error>,
         prepared: &firmware::Prepared<'_>,
         address: Option<Mac>,
+        chip: Chip,
     ) -> Result<BroughtUp<C>, Failed<C>> {
         let steps: Result<_, AttachError> = async {
             installed?;
@@ -341,11 +352,12 @@ impl<C: 'static> Hardware<C> {
                 .ok_or(AttachError::NoAddress)?,
             };
             // `mt7925_add_interface`'s first interface: BSS, OMAC and WMM 0,
-            // no band yet, and the broadcast WCID `MT792x_WTBL_RESERVED - 0`.
+            // no band yet (see [`first_interface_band`]), and the broadcast
+            // WCID `MT792x_WTBL_RESERVED - 0`.
             let context = Context {
                 bss_index: 0,
                 omac_index: 0,
-                band_index: 0xff,
+                band_index: first_interface_band(chip),
                 wmm_index: 0,
                 link_index: 0,
                 broadcast_wcid: 19,
@@ -567,6 +579,13 @@ mod tests {
         let attempt = recovery(hardware, Mac([2, 0, 0, 0, 0, 1]));
         let bytes = core::mem::size_of_val(&attempt);
         assert!(bytes <= RECOVERY_ATTEMPT_BYTES, "{bytes} bytes");
+    }
+
+    #[test]
+    fn only_the_mt7925_first_interface_is_created_without_a_band() {
+        assert_eq!(first_interface_band(Chip::Mt7925), 0xff);
+        assert_eq!(first_interface_band(Chip::Mt7921), 0);
+        assert_eq!(first_interface_band(Chip::Mt7922), 0);
     }
 
     #[test]

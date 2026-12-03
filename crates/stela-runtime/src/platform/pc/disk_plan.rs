@@ -45,6 +45,17 @@ use stela_formats::payload::{
 pub use read_only::ReadOnly;
 
 const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+/// GPT name and FAT32 volume label of Stambha's self-hosted internal boot and
+/// cache partition.
+pub const STELA_SYS_NAME: &str = "STELA-SYS";
+pub const STELA_SYS_LABEL: &str = "STELA-SYS";
+/// Smallest FAT32 internal Stambha partition worth creating (2 GiB: holds boot
+/// files, firmware bundle, logs, and a 64 MiB+ translation store).
+pub const STELA_SYS_MIN_BYTES: u64 = 2 * GIB;
+/// Default FAT32 internal Stambha partition size (10 GiB: fits a 4095 MiB pack,
+/// 4095 MiB spare, pipeline store, firmware bundle, boot binaries, and logs).
+pub const STELA_SYS_DEFAULT_BYTES: u64 = 10 * GIB;
 /// The blocks from the disk's start whose bytes tell the disk the picker
 /// saw from another ([`seen`]): the MBR, with its disk signature, and the
 /// GPT header, with the disk's GUID and its entries' checksum.
@@ -163,9 +174,19 @@ pub struct Plan {
     /// when the table stays as it is.
     pub table: Vec<Write>,
     /// The blocks to zero: the partition's first MiB and the machine
-    /// state's tail, so the restore and the NOR start blank.
+    /// state's tail, so the restore and the NOR start blank, plus the FAT32
+    /// metadata region of any planned `STELA-SYS` partition.
     pub zero: Vec<Extent>,
     pub partition: Planned,
+    /// GPT role of [`Self::partition`] (`Role::AppleRegion` or `Role::Esp`).
+    pub role: Role,
+    /// Companion `STELA-SYS` partition created alongside `Stela macOS` in a
+    /// dual-partition plan, if any.
+    pub companion: Option<Planned>,
+    /// Precomputed FAT32 metadata writes (boot sector, FSInfo, backups, FAT
+    /// copies, root directory) for `STELA-SYS`, written after `zero` and read
+    /// back block by block.
+    pub format: Vec<Write>,
 }
 
 /// Where the picker put macOS.
@@ -245,6 +266,149 @@ impl fmt::Display for PlanError {
     }
 }
 
+/// What the picker confirmed for creating a standalone `STELA-SYS` EFI
+/// partition in unallocated free space (for existing macOS setups).
+#[derive(Clone, Copy, Debug)]
+pub struct StelaSysDecision<'a> {
+    pub serial: &'a str,
+    pub geometry: Disk,
+    pub ends: &'a Ends,
+    pub table: Option<&'a Table>,
+    pub first_lba: u64,
+    pub bytes: u64,
+    pub volume_serial: u32,
+    pub mode: Mode,
+}
+
+/// Validate `first_lba` and `bytes` against `table` for a new free-space
+/// partition on `geometry`.
+fn validate_free_placement(
+    table: &Table,
+    first_lba: u64,
+    bytes: u64,
+    block: u64,
+) -> Result<(u64, u64), PlanError> {
+    if bytes == 0 || !bytes.is_multiple_of(block) {
+        return Err(PlanError::Overlap);
+    }
+    let blocks = bytes / block;
+    let last_lba = first_lba
+        .checked_add(blocks - 1)
+        .ok_or(PlanError::Overlap)?;
+    if table
+        .partitions
+        .iter()
+        .any(|kept| kept.first_lba <= last_lba && first_lba <= kept.last_lba)
+    {
+        return Err(PlanError::Overlap);
+    }
+    Ok((blocks, last_lba))
+}
+
+/// Encode both GPT copies keeping the disk's own header fields (apart from
+/// checksums) and preserving its protective MBR when present.
+fn encode_table_writes(geometry: Disk, ends: &Ends, new: &Table) -> Result<Vec<Write>, PlanError> {
+    let block = geometry.block_bytes;
+    let entries = (geometry.entry_blocks() * block) as usize;
+    let (primary, backup) = (
+        &ends.head[block as usize..2 * block as usize],
+        &ends.tail[entries..],
+    );
+    shared::kept_layout(geometry, primary, backup)
+        .map_err(|(lba, why)| PlanError::Layout { lba, why })?;
+    let mut writes =
+        shared::encode_keeping(geometry, new, primary, backup).map_err(|error| match error {
+            PayloadError::Disk(why) => PlanError::Table(why),
+            _ => PlanError::Table("it cannot be encoded"),
+        })?;
+    if shared::protective(&ends.head[..block as usize]) {
+        writes.retain(|write| write.lba != 0);
+    }
+    Ok(writes)
+}
+
+/// Build the zero extent and ordered FAT32 metadata writes (`Boot`, `FSInfo`,
+/// backups, FAT copies, root volume label cluster) for `esp`.
+fn fat32_format(
+    esp: Planned,
+    block_bytes: u64,
+    label: &str,
+    volume_serial: u32,
+) -> Result<(Extent, Vec<Write>), PlanError> {
+    use super::fat32::format::{
+        ATTRIBUTE_VOLUME_ID, BACKUP_BOOT_SECTOR, END_OF_CHAIN, FATS, FSINFO_SECTOR, FormatError,
+        Geometry, MEDIA_ENTRY, ROOT_CLUSTER, volume_label,
+    };
+    let block = u32::try_from(block_bytes).map_err(|_| PlanError::Blocks(block_bytes))?;
+    let geometry = Geometry::new(esp.blocks, block).map_err(|error| match error {
+        FormatError::TooFewClusters { .. } => PlanError::TooSmall,
+        FormatError::TooLarge => PlanError::Table("the STELA-SYS partition is too large for FAT32"),
+        FormatError::SectorSize(_) => PlanError::Blocks(block_bytes),
+        FormatError::Label(_) => PlanError::Table("invalid STELA-SYS FAT32 label"),
+    })?;
+    let label_bytes =
+        volume_label(label).map_err(|_| PlanError::Table("invalid STELA-SYS FAT32 label"))?;
+    let boot = geometry
+        .boot_sector(esp.first_lba, &label_bytes, volume_serial)
+        .map_err(|_| PlanError::Table("the STELA-SYS partition is too large for FAT32"))?;
+    let free_clusters = u32::try_from(geometry.clusters - 1)
+        .map_err(|_| PlanError::Table("the STELA-SYS partition has too many clusters"))?;
+    let fsinfo = geometry.fsinfo(free_clusters, ROOT_CLUSTER + 1);
+
+    let sector_len =
+        usize::try_from(geometry.sector_bytes).map_err(|_| PlanError::Blocks(block_bytes))?;
+    let mut fat = vec![0u8; sector_len];
+    for (slot, entry) in
+        fat.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([MEDIA_ENTRY, END_OF_CHAIN, END_OF_CHAIN])
+    {
+        *slot = entry.to_le_bytes();
+    }
+
+    let cluster_len = usize::try_from(geometry.cluster_bytes())
+        .map_err(|_| PlanError::Table("STELA-SYS cluster exceeds addressable size"))?;
+    let mut root = vec![0u8; cluster_len];
+    root[..11].copy_from_slice(&label_bytes);
+    root[11] = ATTRIBUTE_VOLUME_ID;
+
+    let zero_extent = Extent {
+        lba: esp.first_lba,
+        blocks: geometry.data_sector() + geometry.cluster_sectors,
+    };
+    let at = |sector_index: u64| esp.first_lba + sector_index;
+    let mut writes = vec![
+        Write {
+            lba: at(0),
+            bytes: boot.clone(),
+        },
+        Write {
+            lba: at(FSINFO_SECTOR),
+            bytes: fsinfo.clone(),
+        },
+        Write {
+            lba: at(BACKUP_BOOT_SECTOR),
+            bytes: boot,
+        },
+        Write {
+            lba: at(BACKUP_BOOT_SECTOR + FSINFO_SECTOR),
+            bytes: fsinfo,
+        },
+    ];
+    for copy in 0..FATS {
+        writes.push(Write {
+            lba: at(geometry.fat_sector(copy)),
+            bytes: fat.clone(),
+        });
+    }
+    writes.push(Write {
+        lba: at(geometry.data_sector()),
+        bytes: root,
+    });
+    Ok((zero_extent, writes))
+}
+
 /// The plan that carries out `decision`. `entropy` gives the new
 /// partition's GUID. The table is written only for a new partition, which
 /// takes the first unused entry, every other partition keeping its own;
@@ -253,6 +417,82 @@ impl fmt::Display for PlanError {
 /// is as large as macOS needs ([`MIN_BYTES`]) is the picker's to offer
 /// and [`Plan::check`]'s to require.
 pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Result<Plan, PlanError> {
+    plan_with_stela_sys(decision, None, entropy)
+}
+
+/// Plan creating and FAT32-formatting a standalone `STELA-SYS` EFI partition
+/// in free space (e.g., for an existing macOS setup without re-installing).
+pub fn plan_stela_sys(
+    decision: &StelaSysDecision<'_>,
+    entropy: &mut dyn FnMut() -> Guid,
+) -> Result<Plan, PlanError> {
+    let StelaSysDecision {
+        serial,
+        geometry,
+        ends,
+        table,
+        first_lba,
+        bytes,
+        volume_serial,
+        mode,
+    } = *decision;
+    if serial.is_empty() {
+        return Err(PlanError::NoSerial);
+    }
+    let block = geometry.block_bytes;
+    if block == 0 || !MIB.is_multiple_of(block) {
+        return Err(PlanError::Blocks(block));
+    }
+    let [head, tail] = Ends::spans(geometry).ok_or(PlanError::Table("the disk is too small"))?;
+    if ends.head.len() as u64 != head.blocks * block
+        || ends.tail.len() as u64 != tail.blocks * block
+    {
+        return Err(PlanError::Ends);
+    }
+    if bytes < STELA_SYS_MIN_BYTES {
+        return Err(PlanError::TooSmall);
+    }
+    let mut new = table.ok_or(PlanError::NoTable)?.clone();
+    let (blocks, last_lba) = validate_free_placement(&new, first_lba, bytes, block)?;
+    let guid = entropy();
+    new.add(Partition {
+        type_guid: Role::Esp.type_guid(),
+        unique_guid: guid,
+        first_lba,
+        last_lba,
+        attributes: 0,
+        name: STELA_SYS_NAME.into(),
+    });
+    let esp = Planned {
+        guid,
+        first_lba,
+        blocks,
+    };
+    let table_writes = encode_table_writes(geometry, ends, &new)?;
+    let (zero_extent, format) = fat32_format(esp, block, STELA_SYS_LABEL, volume_serial)?;
+    Ok(Plan {
+        serial: serial.into(),
+        geometry,
+        seen: seen(&ends.head[..(SEEN_BLOCKS * block) as usize]),
+        ends: ends.clone(),
+        mode,
+        table: table_writes,
+        zero: vec![zero_extent],
+        partition: esp,
+        role: Role::Esp,
+        companion: None,
+        format,
+    })
+}
+
+/// Plan `decision` (`Stela macOS`), optionally paired with a `STELA-SYS`
+/// partition (`(esp_first_lba, esp_bytes, volume_serial)`) written atomically
+/// in the same GPT update during a fresh install.
+pub fn plan_with_stela_sys(
+    decision: &Decision<'_>,
+    stela_sys: Option<(u64, u64, u32)>,
+    entropy: &mut dyn FnMut() -> Guid,
+) -> Result<Plan, PlanError> {
     let Decision {
         serial,
         geometry,
@@ -278,6 +518,9 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
     let mut new = table.ok_or(PlanError::NoTable)?.clone();
     let (guid, first_lba, blocks) = match place {
         Place::Reuse(index) => {
+            if stela_sys.is_some() {
+                return Err(PlanError::Overlap);
+            }
             let partition = new
                 .partitions
                 .get(index)
@@ -290,20 +533,7 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
             )
         }
         Place::Free { first_lba, bytes } => {
-            if bytes == 0 || !bytes.is_multiple_of(block) {
-                return Err(PlanError::Overlap);
-            }
-            let blocks = bytes / block;
-            let last_lba = first_lba
-                .checked_add(blocks - 1)
-                .ok_or(PlanError::Overlap)?;
-            if new
-                .partitions
-                .iter()
-                .any(|kept| kept.first_lba <= last_lba && first_lba <= kept.last_lba)
-            {
-                return Err(PlanError::Overlap);
-            }
+            let (blocks, last_lba) = validate_free_placement(&new, first_lba, bytes, block)?;
             let guid = entropy();
             // In the first unused entry, the others left in theirs: the
             // partitions' numbers stay what the systems on the disk know
@@ -320,34 +550,64 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
         }
     };
     let split = machine_state::split(blocks * block).map_err(|_| PlanError::TooSmall)?;
-    let table = match place {
-        Place::Reuse(_) => Vec::new(),
-        Place::Free { .. } => {
-            // The disk's own headers, as the picker read them, but for
-            // their checksums: the layout another tool chose stays, and
-            // every partition lies in the blocks its headers name.
-            let entries = (geometry.entry_blocks() * block) as usize;
-            let (primary, backup) = (
-                &ends.head[block as usize..2 * block as usize],
-                &ends.tail[entries..],
-            );
-            shared::kept_layout(geometry, primary, backup)
-                .map_err(|(lba, why)| PlanError::Layout { lba, why })?;
-            let mut writes = shared::encode_keeping(geometry, &new, primary, backup).map_err(
-                |error| match error {
-                    PayloadError::Disk(why) => PlanError::Table(why),
-                    _ => PlanError::Table("it cannot be encoded"),
-                },
-            )?;
-            // The disk's own protective MBR stays: the one `encode` builds
-            // drops its disk signature and other bytes the systems on the
-            // disk wrote.
-            if shared::protective(&ends.head[..block as usize]) {
-                writes.retain(|write| write.lba != 0);
+    let (companion, mut zero, format) = match stela_sys {
+        Some((esp_first_lba, esp_bytes, volume_serial)) => {
+            if esp_bytes < STELA_SYS_MIN_BYTES {
+                return Err(PlanError::TooSmall);
             }
-            writes
+            let (esp_blocks, esp_last_lba) =
+                validate_free_placement(&new, esp_first_lba, esp_bytes, block)?;
+            let mut esp_guid = entropy();
+            while esp_guid == guid {
+                esp_guid = entropy();
+            }
+            new.add(Partition {
+                type_guid: Role::Esp.type_guid(),
+                unique_guid: esp_guid,
+                first_lba: esp_first_lba,
+                last_lba: esp_last_lba,
+                attributes: 0,
+                name: STELA_SYS_NAME.into(),
+            });
+            let esp = Planned {
+                guid: esp_guid,
+                first_lba: esp_first_lba,
+                blocks: esp_blocks,
+            };
+            let (esp_zero, esp_format) = fat32_format(esp, block, STELA_SYS_LABEL, volume_serial)?;
+            let zero = vec![
+                Extent {
+                    lba: first_lba,
+                    blocks: MIB / block,
+                },
+                Extent {
+                    lba: first_lba + split.namespace_bytes / block,
+                    blocks: split.state_bytes / block,
+                },
+                esp_zero,
+            ];
+            (Some(esp), zero, esp_format)
         }
+        None => (
+            None,
+            vec![
+                Extent {
+                    lba: first_lba,
+                    blocks: MIB / block,
+                },
+                Extent {
+                    lba: first_lba + split.namespace_bytes / block,
+                    blocks: split.state_bytes / block,
+                },
+            ],
+            Vec::new(),
+        ),
     };
+    let table = match (place, companion.is_some()) {
+        (Place::Reuse(_), false) => Vec::new(),
+        _ => encode_table_writes(geometry, ends, &new)?,
+    };
+    let _ = &mut zero;
     Ok(Plan {
         serial: serial.into(),
         geometry,
@@ -355,21 +615,15 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
         ends: ends.clone(),
         mode,
         table,
-        zero: vec![
-            Extent {
-                lba: first_lba,
-                blocks: MIB / block,
-            },
-            Extent {
-                lba: first_lba + split.namespace_bytes / block,
-                blocks: split.state_bytes / block,
-            },
-        ],
+        zero,
         partition: Planned {
             guid,
             first_lba,
             blocks,
         },
+        role: Role::AppleRegion,
+        companion,
+        format,
     })
 }
 
@@ -384,8 +638,11 @@ pub enum Step {
     Probe,
     /// Writing the partition table.
     Table,
-    /// Zeroing the partition's first MiB and the machine state.
+    /// Zeroing the partition's first MiB and the machine state, or FAT32
+    /// metadata of a `STELA-SYS` partition.
     Zero,
+    /// Writing the FAT32 filesystem metadata of a `STELA-SYS` partition.
+    Format,
     /// Making the writes durable.
     Flush,
     /// Reading the table and the zeroed blocks back.
@@ -400,6 +657,7 @@ impl Step {
             Self::Probe => "trying a write in the new partition",
             Self::Table => "writing the partition table",
             Self::Zero => "zeroing the partition's first MiB and machine state",
+            Self::Format => "formatting the STELA-SYS FAT32 filesystem",
             Self::Flush => "making the writes durable",
             Self::Verify => "reading the partition table back",
         }
@@ -678,7 +936,7 @@ fn read_ends(
     Ok(ends)
 }
 
-const MAGIC: &[u8; 8] = b"STELAPLN";
+const MAGIC: &[u8; 8] = b"STELAPL2";
 
 impl Plan {
     /// The partition as `stela.cfg`'s options name it.
@@ -791,11 +1049,22 @@ impl Plan {
             return;
         }
         let whole = self.span(partition.first_lba, partition.blocks);
-        say(&if self.table.is_empty() {
-            format!("PLAN the macOS partition: the Stela partition at {whole}, blanked")
+        let label = if self.role == Role::Esp {
+            "STELA-SYS"
         } else {
-            format!("PLAN the macOS partition: new, at {whole}")
+            "macOS"
+        };
+        say(&if self.table.is_empty() {
+            format!("PLAN the {label} partition: the Stela partition at {whole}, blanked")
+        } else {
+            format!("PLAN the {label} partition: new, at {whole}")
         });
+        if let Some(companion) = self.companion {
+            let companion_span = self.span(companion.first_lba, companion.blocks);
+            say(&format!(
+                "PLAN the STELA-SYS partition: new, at {companion_span}"
+            ));
+        }
         let mut number = 0;
         let mut write = |say: &mut dyn FnMut(&str), what: &str, lba, bytes: usize| {
             number += 1;
@@ -921,16 +1190,75 @@ impl Plan {
                 "the macOS partition lies outside the blocks the GPT gives partitions",
             ));
         }
+        let in_part = |part: Planned, lba: u64, blocks: u64| {
+            blocks != 0
+                && lba >= part.first_lba
+                && lba
+                    .checked_add(blocks)
+                    .is_some_and(|end| end <= part.first_lba + part.blocks)
+        };
         let bytes = partition.blocks * block;
-        if bytes < MIN_BYTES || machine_state::split(bytes).is_err() {
+        let valid_size = match self.role {
+            Role::AppleRegion => bytes >= MIN_BYTES && machine_state::split(bytes).is_ok(),
+            Role::Esp => bytes >= STELA_SYS_MIN_BYTES,
+            _ => {
+                return Err(refuse(
+                    partition.first_lba,
+                    "the plan names an unsupported partition role",
+                ));
+            }
+        };
+        if !valid_size {
             return Err(error(
                 Step::Check,
                 Some(partition.first_lba),
                 Cause::TooSmall { bytes },
             ));
         }
+        if let Some(esp) = self.companion {
+            let esp_last = esp
+                .first_lba
+                .checked_add(esp.blocks.saturating_sub(1))
+                .filter(|_| esp.blocks != 0)
+                .ok_or(refuse(
+                    esp.first_lba,
+                    "the STELA-SYS partition has no blocks",
+                ))?;
+            if esp.first_lba < usable.first || esp_last > usable.last {
+                return Err(refuse(
+                    esp.first_lba,
+                    "the STELA-SYS partition lies outside the blocks the GPT gives partitions",
+                ));
+            }
+            let esp_bytes = esp.blocks * block;
+            if esp_bytes < STELA_SYS_MIN_BYTES {
+                return Err(error(
+                    Step::Check,
+                    Some(esp.first_lba),
+                    Cause::TooSmall { bytes: esp_bytes },
+                ));
+            }
+            if esp.guid == partition.guid {
+                return Err(refuse(
+                    esp.first_lba,
+                    "the STELA-SYS and macOS partitions share a GUID",
+                ));
+            }
+            if esp.first_lba <= last_lba && partition.first_lba <= esp_last {
+                return Err(refuse(
+                    esp.first_lba,
+                    "the STELA-SYS partition overlaps the macOS partition",
+                ));
+            }
+        }
         let whole = self.span(partition.first_lba, partition.blocks);
         let table = if self.table.is_empty() {
+            if self.role != Role::AppleRegion || self.companion.is_some() {
+                return Err(refuse(
+                    partition.first_lba,
+                    "an unchanged partition table can only reuse a Stambha macOS partition",
+                ));
+            }
             let reused = existing
                 .partitions
                 .iter()
@@ -951,44 +1279,99 @@ impl Plan {
             ));
             None
         } else {
-            for (index, kept) in existing.partitions.iter().enumerate() {
-                if kept.first_lba <= last_lba && partition.first_lba <= kept.last_lba {
-                    return Err(error(
-                        Step::Check,
-                        Some(partition.first_lba),
-                        Cause::Overlap {
-                            entry: existing.slot(index) as usize + 1,
-                        },
-                    ));
+            let check_free = |target: Planned| -> Result<(), ApplyError> {
+                let target_last = target.first_lba + target.blocks - 1;
+                for (index, kept) in existing.partitions.iter().enumerate() {
+                    if kept.first_lba <= target_last && target.first_lba <= kept.last_lba {
+                        return Err(error(
+                            Step::Check,
+                            Some(target.first_lba),
+                            Cause::Overlap {
+                                entry: existing.slot(index) as usize + 1,
+                            },
+                        ));
+                    }
+                    if kept.unique_guid == target.guid {
+                        return Err(refuse(
+                            target.first_lba,
+                            "the new partition's GUID is a partition's on the disk",
+                        ));
+                    }
                 }
-                if kept.unique_guid == partition.guid {
-                    return Err(refuse(
-                        partition.first_lba,
-                        "the new partition's GUID is a partition's on the disk",
-                    ));
-                }
+                Ok(())
+            };
+            check_free(partition)?;
+            if let Some(esp) = self.companion {
+                check_free(esp)?;
             }
+            let min = if self.role == Role::Esp {
+                STELA_SYS_MIN_BYTES
+            } else {
+                MIN_BYTES
+            };
             say(&format!(
                 "PASS the new partition, {whole}, lies in free space: it overlaps none of the \
-                 disk's {} partitions and holds at least {MIN_BYTES} bytes",
+                 disk's {} partitions and holds at least {min} bytes",
                 existing.partitions.len()
             ));
             Some(self.check_table(&now, &existing, say)?)
         };
-        let inside = |lba: u64, blocks: u64| {
-            blocks != 0
-                && lba >= partition.first_lba
-                && lba
-                    .checked_add(blocks)
-                    .is_some_and(|end| end <= last_lba + 1)
-        };
         for extent in &self.zero {
-            if !inside(extent.lba, extent.blocks) {
+            let ok = in_part(partition, extent.lba, extent.blocks)
+                || self
+                    .companion
+                    .is_some_and(|esp| in_part(esp, extent.lba, extent.blocks));
+            if !ok {
                 return Err(refuse(
                     extent.lba,
-                    "a range to zero lies outside the macOS partition",
+                    if self.role == Role::Esp {
+                        "a range to zero lies outside the STELA-SYS partition"
+                    } else {
+                        "a range to zero lies outside the macOS partition"
+                    },
                 ));
             }
+        }
+        let format_target = if self.role == Role::Esp {
+            Some(partition)
+        } else {
+            self.companion
+        };
+        match format_target {
+            Some(esp) => {
+                if self.format.is_empty() {
+                    return Err(refuse(
+                        esp.first_lba,
+                        "the STELA-SYS plan has no FAT32 format writes",
+                    ));
+                }
+                for write in &self.format {
+                    let bytes_len = write.bytes.len() as u64;
+                    if bytes_len == 0 || !bytes_len.is_multiple_of(block) {
+                        return Err(refuse(
+                            write.lba,
+                            "a FAT32 format write is not whole blocks",
+                        ));
+                    }
+                    let blocks = bytes_len / block;
+                    let zeroed = self.zero.iter().any(|extent| {
+                        write.lba >= extent.lba && write.lba + blocks <= extent.lba + extent.blocks
+                    });
+                    if !in_part(esp, write.lba, blocks) || !zeroed {
+                        return Err(refuse(
+                            write.lba,
+                            "a FAT32 format write lies outside the zeroed region of STELA-SYS",
+                        ));
+                    }
+                }
+            }
+            None if !self.format.is_empty() => {
+                return Err(refuse(
+                    self.format[0].lba,
+                    "the plan formats a partition when no STELA-SYS partition was planned",
+                ));
+            }
+            None => {}
         }
         if table.is_some() {
             let probe = self.probe();
@@ -996,10 +1379,10 @@ impl Plan {
             let zeroed = self.zero.iter().any(|extent| {
                 probe.lba >= extent.lba && probe.lba + blocks <= extent.lba + extent.blocks
             });
-            if !inside(probe.lba, blocks) || !zeroed {
+            if !in_part(partition, probe.lba, blocks) || !zeroed {
                 return Err(refuse(
                     probe.lba,
-                    "the trial write would not be zeroed in the macOS partition",
+                    "the trial write would not be zeroed in the new partition",
                 ));
             }
         }
@@ -1071,7 +1454,11 @@ impl Plan {
         }
         let entries = (entry_blocks as usize) * block;
         let old = &now.head[2 * block..2 * block + entries];
-        let mut added = None;
+        let mut expected_parts = vec![(self.partition, self.role)];
+        if let Some(companion) = self.companion {
+            expected_parts.push((companion, Role::Esp));
+        }
+        let mut added = Vec::new();
         for (slot, (was, will)) in old
             .chunks(ENTRY_BYTES)
             .zip(primary_entries.chunks(ENTRY_BYTES))
@@ -1088,11 +1475,34 @@ impl Plan {
                     Cause::Entry { entry: slot + 1 },
                 ));
             }
-            if added.replace(slot).is_some() {
-                return Err(refuse(lba, "the plan adds more than one partition"));
+            if added.len() >= expected_parts.len() {
+                return Err(refuse(
+                    lba,
+                    if expected_parts.len() == 1 {
+                        "the plan adds more than one partition"
+                    } else {
+                        "the plan adds more partitions than planned"
+                    },
+                ));
             }
+            added.push(slot);
         }
-        let slot = added.ok_or(refuse(2, "the plan adds no partition"))?;
+        if added.is_empty() {
+            return Err(refuse(2, "the plan adds no partition"));
+        }
+        if added.len() != expected_parts.len() {
+            return Err(refuse(2, "the plan adds fewer partitions than planned"));
+        }
+        for (index, kept) in existing.partitions.iter().enumerate() {
+            say(&format!(
+                "PASS entry {} stays byte for byte: {:?}, type {}, LBA {}-{}",
+                existing.slot(index) + 1,
+                kept.name,
+                kept.type_guid,
+                kept.first_lba,
+                kept.last_lba
+            ));
+        }
         for (lba, was, will) in [
             (1, &now.head[block..2 * block], primary_header),
             (last, &now.tail[entries..], backup_header),
@@ -1119,42 +1529,45 @@ impl Plan {
                 "the plan's backup GPT is not its primary's copy",
             ));
         }
-        let partition = self.partition;
-        let new = planned
-            .partitions
-            .iter()
-            .zip(&planned.slots)
-            .find(|(_, found)| **found as usize == slot)
-            .map(|(new, _)| new)
-            .filter(|new| {
-                new.role() == Some(Role::AppleRegion)
-                    && new.unique_guid == partition.guid
-                    && new.first_lba == partition.first_lba
-                    && new.blocks() == partition.blocks
-                    && new.attributes == 0
-            })
-            .ok_or(refuse(
-                2 + (slot * ENTRY_BYTES / block) as u64,
-                "the entry the plan adds is not the planned Stambha partition",
-            ))?;
-        for (index, kept) in existing.partitions.iter().enumerate() {
+        for &(expected_part, expected_role) in &expected_parts {
+            let matching_slot = added
+                .iter()
+                .copied()
+                .find(|&slot| {
+                    planned
+                        .partitions
+                        .iter()
+                        .zip(&planned.slots)
+                        .find(|(_, found)| **found as usize == slot)
+                        .is_some_and(|(new, _)| {
+                            new.role() == Some(expected_role)
+                                && new.unique_guid == expected_part.guid
+                                && new.first_lba == expected_part.first_lba
+                                && new.blocks() == expected_part.blocks
+                                && new.attributes == 0
+                        })
+                })
+                .ok_or(refuse(
+                    2 + (added[0] * ENTRY_BYTES / block) as u64,
+                    "the entry the plan adds is not the planned Stambha partition",
+                ))?;
+            let new = planned
+                .partitions
+                .iter()
+                .zip(&planned.slots)
+                .find(|(_, found)| **found as usize == matching_slot)
+                .expect("slot just matched")
+                .0;
             say(&format!(
-                "PASS entry {} stays byte for byte: {:?}, type {}, LBA {}-{}",
-                existing.slot(index) + 1,
-                kept.name,
-                kept.type_guid,
-                kept.first_lba,
-                kept.last_lba
+                "PASS entry {}, unused on the disk, takes the new partition: {:?}, type {}, LBA \
+                 {}-{}",
+                matching_slot + 1,
+                new.name,
+                new.type_guid,
+                new.first_lba,
+                new.last_lba
             ));
         }
-        say(&format!(
-            "PASS entry {}, unused on the disk, takes the new partition: {:?}, type {}, LBA {}-{}",
-            slot + 1,
-            new.name,
-            new.type_guid,
-            new.first_lba,
-            new.last_lba
-        ));
         say(
             "PASS the primary and backup GPT headers change only their header and entries \
              checksums, bytes 16-19 and 88-91",
@@ -1310,17 +1723,21 @@ impl Plan {
             }
             say("PASS both GPT copies read back whole, alike and as planned");
         }
-        let mut matching = table
-            .partitions
-            .iter()
-            .filter(|partition| partition.unique_guid == self.partition.guid);
-        let planned = matching.next().is_some_and(|partition| {
-            partition.first_lba == self.partition.first_lba
-                && partition.blocks() == self.partition.blocks
-                && partition.role() == Some(Role::AppleRegion)
-        });
-        if !planned || matching.next().is_some() {
-            return Err(verify(None, Cause::Missing));
+        for (expected_part, expected_role) in core::iter::once((self.partition, self.role))
+            .chain(self.companion.map(|esp| (esp, Role::Esp)))
+        {
+            let mut matching = table
+                .partitions
+                .iter()
+                .filter(|partition| partition.unique_guid == expected_part.guid);
+            let planned = matching.next().is_some_and(|partition| {
+                partition.first_lba == expected_part.first_lba
+                    && partition.blocks() == expected_part.blocks
+                    && partition.role() == Some(expected_role)
+            });
+            if !planned || matching.next().is_some() {
+                return Err(verify(None, Cause::Missing));
+            }
         }
         let mut read = vec![0; (piece * block) as usize];
         for extent in &self.zero {
@@ -1345,6 +1762,15 @@ impl Plan {
                 self.span(extent.lba, extent.blocks)
             ));
         }
+        for write in &self.format {
+            self.write_back(
+                device,
+                Step::Format,
+                write,
+                "the STELA-SYS FAT32 metadata",
+                say,
+            )?;
+        }
         Ok(())
     }
 
@@ -1362,12 +1788,29 @@ impl Plan {
                 Mode::Check => 1,
             },
         );
+        number(
+            &mut bytes,
+            match self.role {
+                Role::AppleRegion => 0,
+                Role::Esp => 1,
+                _ => 255,
+            },
+        );
         number(&mut bytes, self.geometry.block_bytes);
         number(&mut bytes, self.geometry.blocks);
         bytes.extend_from_slice(&self.seen);
         bytes.extend_from_slice(&self.partition.guid.0);
         number(&mut bytes, self.partition.first_lba);
         number(&mut bytes, self.partition.blocks);
+        match self.companion {
+            Some(esp) => {
+                number(&mut bytes, 1);
+                bytes.extend_from_slice(&esp.guid.0);
+                number(&mut bytes, esp.first_lba);
+                number(&mut bytes, esp.blocks);
+            }
+            None => number(&mut bytes, 0),
+        }
         number(&mut bytes, self.serial.len() as u64);
         bytes.extend_from_slice(self.serial.as_bytes());
         for end in [&self.ends.head, &self.ends.tail] {
@@ -1379,11 +1822,13 @@ impl Plan {
             number(&mut bytes, extent.lba);
             number(&mut bytes, extent.blocks);
         }
-        number(&mut bytes, self.table.len() as u64);
-        for write in &self.table {
-            number(&mut bytes, write.lba);
-            number(&mut bytes, write.bytes.len() as u64);
-            bytes.extend_from_slice(&write.bytes);
+        for list in [&self.table, &self.format] {
+            number(&mut bytes, list.len() as u64);
+            for write in list {
+                number(&mut bytes, write.lba);
+                number(&mut bytes, write.bytes.len() as u64);
+                bytes.extend_from_slice(&write.bytes);
+            }
         }
         bytes
     }
@@ -1400,6 +1845,11 @@ impl Plan {
             1 => Mode::Check,
             _ => return None,
         };
+        let role = match rest.number()? {
+            0 => Role::AppleRegion,
+            1 => Role::Esp,
+            _ => return None,
+        };
         let geometry = Disk {
             block_bytes: rest.number()?,
             blocks: rest.number()?,
@@ -1409,6 +1859,15 @@ impl Plan {
             guid: Guid(rest.take(16)?.try_into().ok()?),
             first_lba: rest.number()?,
             blocks: rest.number()?,
+        };
+        let companion = match rest.number()? {
+            0 => None,
+            1 => Some(Planned {
+                guid: Guid(rest.take(16)?.try_into().ok()?),
+                first_lba: rest.number()?,
+                blocks: rest.number()?,
+            }),
+            _ => return None,
         };
         let serial_bytes = rest.number()?;
         let serial = String::from(core::str::from_utf8(rest.take(serial_bytes)?).ok()?);
@@ -1423,15 +1882,20 @@ impl Plan {
                 blocks: rest.number()?,
             });
         }
-        let mut table = Vec::new();
-        for _ in 0..rest.number()? {
-            let lba = rest.number()?;
-            let length = rest.number()?;
-            table.push(Write {
-                lba,
-                bytes: rest.take(length)?.to_vec(),
-            });
-        }
+        let take_writes = |rest: &mut Rest<'_>| -> Option<Vec<Write>> {
+            let mut writes = Vec::new();
+            for _ in 0..rest.number()? {
+                let lba = rest.number()?;
+                let length = rest.number()?;
+                writes.push(Write {
+                    lba,
+                    bytes: rest.take(length)?.to_vec(),
+                });
+            }
+            Some(writes)
+        };
+        let table = take_writes(&mut rest)?;
+        let format = take_writes(&mut rest)?;
         rest.0.is_empty().then_some(Self {
             serial,
             geometry,
@@ -1441,6 +1905,9 @@ impl Plan {
             table,
             zero,
             partition,
+            role,
+            companion,
+            format,
         })
     }
 }

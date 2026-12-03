@@ -281,6 +281,8 @@ fn storage(options: &str) -> Option<&str> {
 enum Item {
     /// Entry `n` of the startup choices.
     Choice(usize, ChoiceKind),
+    /// Install or synchronize internal `STELA-SYS` from this USB stick.
+    Internal(crate::internal_sync::SyncAction),
     /// One of the PC firmware's own boot entries.
     Firmware(Entry),
 }
@@ -340,6 +342,7 @@ impl<'a> Menu<'a> {
         held: Option<&'a str>,
         (disk, found): (Option<String>, bool),
         pending: &Pending,
+        internal_sync: Vec<crate::internal_sync::SyncAction>,
     ) -> Self {
         let mut pending = pending.clone();
         pending.replace_plan(None);
@@ -409,6 +412,9 @@ impl<'a> Menu<'a> {
                     .map(|(n, entry)| Item::Choice(n, entry.kind())),
             );
         }
+        for action in internal_sync {
+            items.push(Item::Internal(action));
+        }
         items.extend(entries::list().into_iter().map(Item::Firmware));
         let selected = match held {
             Some(_) => items
@@ -471,6 +477,7 @@ impl<'a> Menu<'a> {
     fn name(&self, item: &'a Item) -> &'a str {
         match item {
             Item::Choice(n, _) => &self.choices.entries[*n].name,
+            Item::Internal(action) => action.label(),
             Item::Firmware(entry) => &entry.name,
         }
     }
@@ -724,6 +731,52 @@ fn menu(volume: &mut FileSystem, choices: &Choices, mut menu: Menu<'_>) -> Optio
                     with_prefer(chosen(choices, *n, disk), menu.wifi_prefer.as_deref()).into(),
                 );
             }
+            Item::Internal(crate::internal_sync::SyncAction::CreatePartition) => {
+                let Some(plan) = crate::installer::choose_internal_stela() else {
+                    continue;
+                };
+                let dummy = format!("{}:{}", plan.serial, plan.partition.guid);
+                let disk = menu.disk.as_deref().unwrap_or(&dummy);
+                return Some(Chosen {
+                    options: chosen(choices, 0, Some(disk)),
+                    plan: Some(plan),
+                });
+            }
+            Item::Internal(
+                crate::internal_sync::SyncAction::Setup(handle)
+                | crate::internal_sync::SyncAction::Update(handle),
+            ) => {
+                let handle = *handle;
+                match crate::internal_sync::apply(volume, handle) {
+                    Ok(()) => {
+                        menu.items.remove(index);
+                        if !menu.items.is_empty() {
+                            menu.selected = menu.selected.min(menu.items.len() - 1);
+                        }
+                        menu.notice =
+                            Some("Internal Stambha synced - remove USB or reboot into STELA-SYS");
+                    }
+                    Err(error) => {
+                        output::arguments(format_args!("INTERNAL SYNC failed: {error}\n"));
+                        menu.notice = Some("Internal Stambha sync failed - see boot.log");
+                    }
+                }
+                continue;
+            }
+            Item::Internal(crate::internal_sync::SyncAction::CopyLog(handle)) => {
+                let handle = *handle;
+                match crate::internal_sync::copy_internal_log(volume, handle) {
+                    Ok(()) => {
+                        menu.notice =
+                            Some("Internal boot.log copied to USB (EFI/stela/internal.log)");
+                    }
+                    Err(error) => {
+                        output::arguments(format_args!("INTERNAL SYNC log copy failed: {error}\n"));
+                        menu.notice = Some("Copying internal boot.log failed - see boot.log");
+                    }
+                }
+                continue;
+            }
             Item::Firmware(entry) => {
                 output::arguments(format_args!("CHOICE firmware entry ({})\n", entry.name));
                 menu.notice = Some(entries::start(entry.number));
@@ -797,7 +850,13 @@ pub fn choose(
     if choices.timeout_seconds == 0 && pressed().is_none() {
         return with_prefer(first(volume, 0), prefer.as_deref()).into();
     }
-    let mut opened = Menu::new(&choices, None, (disk.clone(), found), pending);
+    let mut opened = Menu::new(
+        &choices,
+        None,
+        (disk.clone(), found),
+        pending,
+        crate::internal_sync::detect(volume),
+    );
     if opened.glance
         && !asked()
         && let Some(Item::Choice(n, _)) = opened.items.first()
@@ -873,6 +932,12 @@ pub fn hold(volume: &mut FileSystem, reason: &str, pending: &Pending) -> Option<
     let choices = read(volume)?;
     output::arguments(format_args!("HOLD {reason}\n"));
     let disk = startup_disk(volume, &choices, pending);
-    let held = Menu::new(&choices, Some(reason), disk, pending);
+    let held = Menu::new(
+        &choices,
+        Some(reason),
+        disk,
+        pending,
+        crate::internal_sync::detect(volume),
+    );
     menu(volume, &choices, held)
 }

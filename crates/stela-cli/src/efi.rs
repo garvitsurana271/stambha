@@ -40,6 +40,8 @@ const MOUNT: &str = "EFI/stela";
 pub(crate) const OPTIONS: &str = "EFI/stela/stela.cfg";
 /// `mount_interface::BOOT_LOG_FILE`.
 pub(crate) const BOOT_LOG: &str = "EFI/stela/boot.log";
+/// Copy of internal `STELA-SYS:\EFI\stela\boot.log` written to USB by `Copy internal boot.log to USB`.
+pub(crate) const INTERNAL_BOOT_LOG: &str = "EFI/stela/internal.log";
 const SOURCE: &str = "EFI/stela/source.bin";
 
 #[derive(Subcommand)]

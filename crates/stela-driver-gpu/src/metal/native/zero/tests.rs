@@ -504,3 +504,109 @@ fn layer_ranges_past_the_image_are_clamped() {
     image.write(color(0, 1, u32::MAX), [0; 3], [4, 4, 1]);
     assert_eq!(image.stale_in(color(0, 0, u32::MAX)), [(0, 0)]);
 }
+
+/// The tightly packed bytes of `rows` texel rows from `y`, full width, of a
+/// format with `block` (width, height, bytes) blocks.
+fn packed(width: u32, y: u32, rows: u32, block: (u32, u32, u64)) -> u64 {
+    let (bw, bh, bytes) = block;
+    let block_rows = (y + rows).div_ceil(bh) - y / bh;
+    u64::from(block_rows) * u64::from(width.div_ceil(bw)) * bytes
+}
+
+#[test]
+fn small_subresources_zero_in_one_memcpy() {
+    use super::{HOST_ZERO_MEMCPY_BYTES, HostZero, host_zero};
+    assert_eq!(
+        host_zero(1024 * 1024 * 4, [1024, 1024, 1]),
+        HostZero::Memcpy { bytes: 4 << 20 }
+    );
+    assert_eq!(
+        host_zero(HOST_ZERO_MEMCPY_BYTES, [2048, 512, 1]),
+        HostZero::Memcpy {
+            bytes: HOST_ZERO_MEMCPY_BYTES as usize
+        }
+    );
+    // A tall, narrow image whose strip would be no smaller stays whole.
+    assert_eq!(
+        host_zero(8 << 20, [1 << 16, 32, 1]),
+        HostZero::Memcpy { bytes: 8 << 20 }
+    );
+}
+
+#[test]
+fn a_64_mib_upload_zeroes_in_strips_of_about_2_mib() {
+    use super::{HOST_ZERO_STRIP_ROWS, HostZero, host_zero};
+    // 4096x4096 RGBA8: Stela's heap failed this as one 64 MiB buffer.
+    let plan = host_zero(64 << 20, [4096, 4096, 1]);
+    assert_eq!(
+        plan,
+        HostZero::Strips {
+            rows: HOST_ZERO_STRIP_ROWS,
+            bytes: 16384 * 132
+        }
+    );
+}
+
+#[test]
+fn every_strip_fits_the_zero_buffer_for_block_formats() {
+    use super::{HostZero, host_zero};
+    // (block width, height, bytes): RGBA8, RGBA32F, BC1, BC7, ASTC 5x5,
+    // 6x6, 10x10 and 12x12, 2-row and 8-row blocks.
+    let blocks = [
+        (1, 1, 4),
+        (1, 1, 16),
+        (4, 4, 8),
+        (4, 4, 16),
+        (5, 5, 16),
+        (6, 6, 16),
+        (10, 10, 16),
+        (12, 12, 16),
+        (2, 2, 8),
+        (8, 8, 16),
+    ];
+    for block in blocks {
+        for (width, height, depth) in [
+            (4096, 4096, 1),
+            (4099, 4097, 1),
+            (8191, 2053, 1),
+            (1027, 1301, 7),
+            (16384, 777, 1),
+        ] {
+            // A subresource stored tightly: the smallest memcpy size there is.
+            let slice = packed(width, 0, height, block);
+            let size = slice * u64::from(depth);
+            match host_zero(size, [width, height, depth]) {
+                HostZero::Memcpy { bytes } => assert!(bytes as u64 >= size),
+                HostZero::Strips { rows, bytes } => {
+                    assert_eq!(rows % 120, 0);
+                    assert_eq!(rows % block.1, 0, "{block:?}");
+                    let mut y = 0;
+                    while y < height {
+                        let strip = rows.min(height - y);
+                        let need = packed(width, y, strip, block);
+                        assert!(
+                            need <= bytes as u64,
+                            "{block:?} {width}x{height}x{depth} at row {y}: {need} > {bytes}"
+                        );
+                        y += strip;
+                    }
+                    assert!((bytes as u64) < size);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reserved_zeros_only_grow_and_stay_zero() {
+    use super::reserve_zeros;
+    let mut zeros = Vec::new();
+    reserve_zeros(&mut zeros, 100).unwrap();
+    assert_eq!(zeros.len(), 100);
+    reserve_zeros(&mut zeros, 10).unwrap();
+    assert_eq!(zeros.len(), 100);
+    reserve_zeros(&mut zeros, 300).unwrap();
+    assert!(zeros.len() == 300 && zeros.iter().all(|&b| b == 0));
+    // An impossible size fails instead of aborting.
+    assert!(reserve_zeros(&mut zeros, usize::MAX).is_err());
+}

@@ -1882,7 +1882,7 @@ impl NativeBackend {
             .as_ref()
             .ok_or(Error::Unsupported("host image copies"))?;
         let image_handle: vk::Image = handle(image.0);
-        let mut zeros = Vec::new();
+        let zeros = &mut self.zeroing.host_zeros;
         for (&(level, layer), extent) in stale.iter().zip(extents) {
             for aspect in [
                 super::vulkan::ImageAspects::COLOR,
@@ -1906,28 +1906,67 @@ impl NativeBackend {
                 unsafe {
                     copy.get_image_subresource_layout2(image_handle, &subresource, &mut layout)
                 };
-                zeros.resize(zeros.len().max(bytes.size as usize), 0);
-                let regions = [vk::MemoryToImageCopyEXT::default()
-                    .host_pointer(zeros.as_ptr().cast())
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: aspect,
-                        mip_level: level,
-                        base_array_layer: layer,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: extent[0],
-                        height: extent[1],
-                        depth: extent[2],
-                    })];
-                let info = vk::CopyMemoryToImageInfoEXT::default()
-                    .flags(vk::HostImageCopyFlagsEXT::MEMCPY)
-                    .dst_image(image_handle)
-                    .dst_image_layout(vk::ImageLayout::GENERAL)
-                    .regions(&regions);
-                // SAFETY: `zeros` holds the subresource's memcpy size; the
-                // region is the whole subresource, as a memcpy needs.
-                unsafe { copy.copy_memory_to_image(&info) }.map_err(failure)?;
+                let layers = vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: level,
+                    base_array_layer: layer,
+                    layer_count: 1,
+                };
+                match zero::host_zero(bytes.size, extent) {
+                    zero::HostZero::Memcpy { bytes } => {
+                        zero::reserve_zeros(zeros, bytes).map_err(|()| Error::OutOfMemory)?;
+                        let regions = [vk::MemoryToImageCopyEXT::default()
+                            .host_pointer(zeros.as_ptr().cast())
+                            .image_subresource(layers)
+                            .image_extent(vk::Extent3D {
+                                width: extent[0],
+                                height: extent[1],
+                                depth: extent[2],
+                            })];
+                        let info = vk::CopyMemoryToImageInfoEXT::default()
+                            .flags(vk::HostImageCopyFlagsEXT::MEMCPY)
+                            .dst_image(image_handle)
+                            .dst_image_layout(vk::ImageLayout::GENERAL)
+                            .regions(&regions);
+                        // SAFETY: `zeros` holds the subresource's memcpy
+                        // size; the region is the whole subresource, as a
+                        // memcpy needs.
+                        unsafe { copy.copy_memory_to_image(&info) }.map_err(failure)?;
+                    }
+                    zero::HostZero::Strips { rows, bytes } => {
+                        zero::reserve_zeros(zeros, bytes).map_err(|()| Error::OutOfMemory)?;
+                        for z in 0..extent[2].max(1) {
+                            let mut y = 0;
+                            while y < extent[1] {
+                                let height = rows.min(extent[1] - y);
+                                let regions = [vk::MemoryToImageCopyEXT::default()
+                                    .host_pointer(zeros.as_ptr().cast())
+                                    .image_subresource(layers)
+                                    .image_offset(vk::Offset3D {
+                                        x: 0,
+                                        y: y as i32,
+                                        z: z as i32,
+                                    })
+                                    .image_extent(vk::Extent3D {
+                                        width: extent[0],
+                                        height,
+                                        depth: 1,
+                                    })];
+                                let info = vk::CopyMemoryToImageInfoEXT::default()
+                                    .dst_image(image_handle)
+                                    .dst_image_layout(vk::ImageLayout::GENERAL)
+                                    .regions(&regions);
+                                // SAFETY: the region is tightly packed (no
+                                // row length or image height), starts on a
+                                // block row and spans whole rows of blocks;
+                                // `zeros` holds `host_zero`'s bound on its
+                                // packed size.
+                                unsafe { copy.copy_memory_to_image(&info) }.map_err(failure)?;
+                                y += height;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(entry) = self.zeroing.pending.images.get_mut(&image.0) {
                 entry.written(level, layer);

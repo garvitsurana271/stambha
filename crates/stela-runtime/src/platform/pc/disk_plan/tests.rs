@@ -1991,3 +1991,248 @@ fn a_partition_past_a_narrowed_last_usable_is_not_written() {
     );
     assert!(made.partition.first_lba + made.partition.blocks - 1 <= narrowed);
 }
+
+struct SparsePartition<'a>(&'a Sparse, Planned);
+
+impl stela_formats::payload::ReadAt for SparsePartition<'_> {
+    type Error = stela_contracts::Refusal;
+
+    fn len(&self) -> u64 {
+        self.1.blocks * self.0.block_bytes() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        let block = self.0.block_bytes() as u64;
+        let first_byte = offset;
+        let end_byte = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or_else(|| stela_contracts::refuse!("offset overflow"))?;
+        if end_byte > self.len() {
+            return Err(stela_contracts::refuse!("read past partition end"));
+        }
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let first_block = first_byte / block;
+        let last_block = (end_byte - 1) / block;
+        let all = self
+            .0
+            .bytes(self.1.first_lba + first_block, last_block - first_block + 1);
+        let start = (first_byte - first_block * block) as usize;
+        buffer.copy_from_slice(&all[start..start + buffer.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn stela_sys_plan_creates_and_formats_fat32_in_free_space() {
+    let table = layout(512);
+    let mut disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let esp_bytes = STELA_SYS_DEFAULT_BYTES;
+    let first_lba = FREE.0 * MIB / 512;
+    let mut next_guid = 0u8;
+    let made = plan_stela_sys(
+        &StelaSysDecision {
+            serial: SERIAL,
+            geometry: gpt::geometry(&disk.identity),
+            ends: &ends,
+            table: Some(&table),
+            first_lba,
+            bytes: esp_bytes,
+            volume_serial: 0x1234_5678,
+            mode: Mode::Install,
+        },
+        &mut || {
+            next_guid += 1;
+            Guid([next_guid; 16])
+        },
+    )
+    .unwrap();
+    assert_eq!(made.role, Role::Esp);
+    assert!(made.companion.is_none());
+    assert!(!made.format.is_empty());
+
+    made.apply(&mut disk).unwrap();
+    let read_table = gpt::read(&mut disk).unwrap();
+    assert_eq!(read_table.partitions.len(), table.partitions.len() + 1);
+    let added = read_table
+        .partitions
+        .iter()
+        .find(|p| p.unique_guid == made.partition.guid)
+        .unwrap();
+    assert_eq!(added.role(), Some(Role::Esp));
+    assert_eq!(added.name, STELA_SYS_NAME);
+    assert_eq!(added.first_lba, first_lba);
+    assert_eq!(added.blocks(), esp_bytes / 512);
+
+    // Every sector in the formatted FAT32 volume opens cleanly with Fat32::open.
+    let mut fat = super::super::fat32::Fat32::open(SparsePartition(&disk, made.partition)).unwrap();
+    assert!(fat.file("EFI/stela/stela.cfg").is_err());
+}
+
+#[test]
+fn dual_plan_creates_stela_sys_and_macos_atomically() {
+    let table = layout(512);
+    let mut disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let esp_first_lba = FREE.0 * MIB / 512;
+    let esp_bytes = STELA_SYS_DEFAULT_BYTES;
+    let macos_first_lba = esp_first_lba + esp_bytes / 512;
+    let macos_bytes = FREE.1 * MIB - esp_bytes;
+    let mut seq = 0u8;
+    let made = plan_with_stela_sys(
+        &decision(
+            &disk,
+            &ends,
+            Some(&table),
+            Place::Free {
+                first_lba: macos_first_lba,
+                bytes: macos_bytes,
+            },
+        ),
+        Some((esp_first_lba, esp_bytes, 0x89ab_cdef)),
+        &mut || {
+            seq += 1;
+            Guid([seq; 16])
+        },
+    )
+    .unwrap();
+    assert_eq!(made.role, Role::AppleRegion);
+    let companion = made.companion.unwrap();
+    assert_ne!(companion.guid, made.partition.guid);
+
+    made.apply(&mut disk).unwrap();
+    let read_table = gpt::read(&mut disk).unwrap();
+    assert_eq!(read_table.partitions.len(), table.partitions.len() + 2);
+    let found_macos = read_table
+        .partitions
+        .iter()
+        .find(|p| p.unique_guid == made.partition.guid)
+        .unwrap();
+    let found_esp = read_table
+        .partitions
+        .iter()
+        .find(|p| p.unique_guid == companion.guid)
+        .unwrap();
+    assert_eq!(found_macos.role(), Some(Role::AppleRegion));
+    assert_eq!(found_esp.role(), Some(Role::Esp));
+    assert_eq!(found_esp.name, STELA_SYS_NAME);
+
+    // STELA-SYS opens as a clean FAT32 filesystem and Stela macOS head/tail are zeroed.
+    let _fat = super::super::fat32::Fat32::open(SparsePartition(&disk, companion)).unwrap();
+    let split = machine_state::split(macos_bytes).unwrap();
+    assert!(
+        disk.bytes(macos_first_lba, MIB / 512)
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert!(
+        disk.bytes(
+            macos_first_lba + split.namespace_bytes / 512,
+            split.state_bytes / 512
+        )
+        .iter()
+        .all(|&b| b == 0)
+    );
+}
+
+#[test]
+fn stela_sys_plan_refuses_too_small_or_overlapping_space() {
+    let table = layout(512);
+    let disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let too_small = plan_stela_sys(
+        &StelaSysDecision {
+            serial: SERIAL,
+            geometry: gpt::geometry(&disk.identity),
+            ends: &ends,
+            table: Some(&table),
+            first_lba: FREE.0 * MIB / 512,
+            bytes: STELA_SYS_MIN_BYTES - MIB,
+            volume_serial: 1,
+            mode: Mode::Install,
+        },
+        &mut || guid(NEW),
+    );
+    assert_eq!(too_small, Err(PlanError::TooSmall));
+
+    // Overlaps Windows partition at LBA 2048..
+    let overlapping = plan_stela_sys(
+        &StelaSysDecision {
+            serial: SERIAL,
+            geometry: gpt::geometry(&disk.identity),
+            ends: &ends,
+            table: Some(&table),
+            first_lba: 2048,
+            bytes: STELA_SYS_MIN_BYTES,
+            volume_serial: 1,
+            mode: Mode::Install,
+        },
+        &mut || guid(NEW),
+    );
+    assert_eq!(overlapping, Err(PlanError::Overlap));
+
+    // Dual plan where STELA-SYS overlaps macOS partition.
+    let mut seq = 0u8;
+    let dual_overlap = plan_with_stela_sys(
+        &decision(
+            &disk,
+            &ends,
+            Some(&table),
+            Place::Free {
+                first_lba: FREE.0 * MIB / 512,
+                bytes: FREE.1 * MIB,
+            },
+        ),
+        Some((FREE.0 * MIB / 512, STELA_SYS_MIN_BYTES, 1)),
+        &mut || {
+            seq += 1;
+            Guid([seq; 16])
+        },
+    );
+    assert_eq!(dual_overlap, Err(PlanError::Overlap));
+}
+
+#[test]
+fn stela_sys_and_dual_plans_round_trip_through_encode_and_decode() {
+    let table = layout(512);
+    let disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let esp_first_lba = FREE.0 * MIB / 512;
+    let standalone = plan_stela_sys(
+        &StelaSysDecision {
+            serial: SERIAL,
+            geometry: gpt::geometry(&disk.identity),
+            ends: &ends,
+            table: Some(&table),
+            first_lba: esp_first_lba,
+            bytes: STELA_SYS_MIN_BYTES,
+            volume_serial: 42,
+            mode: Mode::Install,
+        },
+        &mut || guid(NEW),
+    )
+    .unwrap();
+    assert_eq!(Plan::decode(&standalone.encode()), Some(standalone));
+
+    let mut seq = 0u8;
+    let dual = plan_with_stela_sys(
+        &decision(
+            &disk,
+            &ends,
+            Some(&table),
+            Place::Free {
+                first_lba: esp_first_lba + STELA_SYS_MIN_BYTES / 512,
+                bytes: FREE.1 * MIB - STELA_SYS_MIN_BYTES,
+            },
+        ),
+        Some((esp_first_lba, STELA_SYS_MIN_BYTES, 99)),
+        &mut || {
+            seq += 1;
+            Guid([seq; 16])
+        },
+    )
+    .unwrap();
+    assert_eq!(Plan::decode(&dual.encode()), Some(dual));
+}

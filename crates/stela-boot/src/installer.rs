@@ -241,7 +241,19 @@ enum Focus {
     Install,
 }
 
+/// Which partition flow the picker is preparing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goal {
+    /// Installing macOS (paired automatically with `STELA-SYS` when creating a
+    /// new free-space partition and no `STELA-SYS` partition exists yet).
+    MacOs,
+    /// Creating a standalone `STELA-SYS` FAT32 partition in free space for an
+    /// existing macOS installation.
+    StelaSys,
+}
+
 struct Picker {
+    goal: Goal,
     disks: Vec<Disk>,
     page: Page,
     disk: usize,
@@ -259,6 +271,18 @@ struct Picker {
 /// if need be, and blank. `None` when the user leaves, or without a
 /// framebuffer or keyboard to choose with.
 pub fn choose() -> Option<Plan> {
+    choose_for(Goal::MacOs)
+}
+
+/// Choose unallocated free space for an internal `STELA-SYS` FAT32 boot and
+/// cache partition; `None` when the user leaves, or without a framebuffer or
+/// keyboard.
+#[expect(dead_code, reason = "called from boot menu in USB-to-internal sync")]
+pub fn choose_internal_stela() -> Option<Plan> {
+    choose_for(Goal::StelaSys)
+}
+
+fn choose_for(goal: Goal) -> Option<Plan> {
     let Some((screen, font)) = Framebuffer::from_firmware().zip(font::console()) else {
         output::arguments(format_args!(
             "INSTALLER refused: no framebuffer to draw on\n"
@@ -266,7 +290,11 @@ pub fn choose() -> Option<Plan> {
         return None;
     };
     let mut canvas = Canvas::new(screen, font);
-    let mut disks = disks();
+    let min_bytes = match goal {
+        Goal::MacOs => MIN_BYTES,
+        Goal::StelaSys => disk_plan::STELA_SYS_MIN_BYTES,
+    };
+    let mut disks = disks_for(min_bytes, goal);
     // Each disk that can be chosen answers a second or two of reads, so
     // the list can say which are too slow for macOS to start on.
     if disks.iter().any(|disk| disk.refusal.is_none()) {
@@ -286,6 +314,7 @@ pub fn choose() -> Option<Plan> {
         disk.caution = disk_speed::caution(disk.rotation, disk.speed);
     }
     let mut picker = Picker {
+        goal,
         disks,
         page: Page::Disks,
         disk: 0,
@@ -418,18 +447,37 @@ impl Picker {
                 ) => {
                     let (first, end) = self.aligned(segment);
                     let bytes = self.span_bytes((first, end));
-                    if bytes < MIN_BYTES {
-                        self.notice = Some(refuse!("macOS needs at least 60 GB"));
-                    } else {
-                        self.place = Some(Place::Free { first, end });
-                        self.size = bytes / MIB * MIB;
-                        self.page = Page::Size;
+                    match self.goal {
+                        Goal::StelaSys => {
+                            if bytes < disk_plan::STELA_SYS_MIN_BYTES {
+                                self.notice = Some(refuse!(
+                                    "STELA-SYS needs at least 2 GiB of unallocated space"
+                                ));
+                            } else {
+                                self.place = Some(Place::Free { first, end });
+                                let most = bytes / MIB * MIB;
+                                self.size = disk_plan::STELA_SYS_DEFAULT_BYTES
+                                    .clamp(disk_plan::STELA_SYS_MIN_BYTES, most);
+                                self.page = Page::Size;
+                            }
+                        }
+                        Goal::MacOs => {
+                            if bytes < MIN_BYTES {
+                                self.notice = Some(refuse!("macOS needs at least 60 GB"));
+                            } else {
+                                self.place = Some(Place::Free { first, end });
+                                self.size = bytes / MIB * MIB;
+                                self.page = Page::Size;
+                            }
+                        }
                     }
                 }
                 Some(Segment {
                     content: Content::Partition(n),
                     ..
-                }) if self.chosen().partition(n).role() == Some(Role::AppleRegion) => {
+                }) if self.goal == Goal::MacOs
+                    && self.chosen().partition(n).role() == Some(Role::AppleRegion) =>
+                {
                     self.place = Some(Place::Reuse(n));
                     self.focus = Focus::Back;
                     self.page = Page::Confirm;
@@ -439,7 +487,7 @@ impl Picker {
                     ..
                 }) => {
                     self.notice = Some(refuse!(
-                        "Choose free space: this build never deletes a partition"
+                        "Choose free space: this build never deletes or shrinks a partition"
                     ));
                 }
                 Some(Segment {
@@ -463,9 +511,33 @@ impl Picker {
             return (0, 0, 0);
         };
         let most = self.span_bytes((first, end)) / MIB * MIB;
-        // A round step: the power of two GB nearest a 32nd of the range.
-        let step = ((most - MIN_BYTES) / 32 / GB).max(1).next_power_of_two() * GB;
-        (MIN_BYTES, most, step)
+        match self.goal {
+            Goal::StelaSys => {
+                let least = disk_plan::STELA_SYS_MIN_BYTES;
+                let step = if most.saturating_sub(least) < 4 * 1024 * MIB {
+                    512 * MIB
+                } else {
+                    1024 * MIB
+                };
+                (least, most, step)
+            }
+            Goal::MacOs => {
+                // A round step: the power of two GB nearest a 32nd of the range.
+                let step = ((most - MIN_BYTES) / 32 / GB).max(1).next_power_of_two() * GB;
+                (MIN_BYTES, most, step)
+            }
+        }
+    }
+
+    fn dual_esp_bytes(&self) -> Option<u64> {
+        if self.goal != Goal::MacOs || !matches!(self.place, Some(Place::Free { .. })) {
+            return None;
+        }
+        if has_stela_sys(self.chosen()) {
+            return None;
+        }
+        (self.size >= MIN_BYTES + disk_plan::STELA_SYS_DEFAULT_BYTES)
+            .then_some(disk_plan::STELA_SYS_DEFAULT_BYTES)
     }
 
     fn press_size(&mut self, press: Press) -> Step {
@@ -528,27 +600,80 @@ impl Picker {
     /// The plan of the confirmed change, or of its check. Nothing is
     /// written here.
     fn plan(&mut self, mode: disk_plan::Mode) -> Result<Plan> {
-        let place = match self.place.ok_or(refuse!("nothing was chosen"))? {
-            Place::Reuse(n) => disk_plan::Place::Reuse(n),
-            Place::Free { first, .. } => disk_plan::Place::Free {
-                first_lba: first,
-                bytes: self.size,
-            },
-        };
+        let dual_esp = self.dual_esp_bytes();
+        let chosen_place = self.place.ok_or(refuse!("nothing was chosen"))?;
         let disk = &mut self.disks[self.disk];
         let ends = disk.ends()?;
-        let plan = disk_plan::plan(
-            &disk_plan::Decision {
-                serial: disk.serial.as_deref().unwrap_or_default(),
-                geometry: disk.geometry,
-                ends: &ends,
-                table: disk.table.as_ref(),
-                place,
-                name: NAME,
-                mode,
+        let serial = disk.serial.clone().unwrap_or_default();
+        let geometry = disk.geometry;
+        let volume_serial = u32::from_le_bytes(
+            disk.entropy()().0[..4]
+                .try_into()
+                .expect("4 bytes of guid entropy"),
+        );
+        let plan = match self.goal {
+            Goal::StelaSys => {
+                let Place::Free { first, .. } = chosen_place else {
+                    return Err(refuse!("STELA-SYS requires unallocated free space"));
+                };
+                disk_plan::plan_stela_sys(
+                    &disk_plan::StelaSysDecision {
+                        serial: &serial,
+                        geometry,
+                        ends: &ends,
+                        table: disk.table.as_ref(),
+                        first_lba: first,
+                        bytes: self.size,
+                        volume_serial,
+                        mode,
+                    },
+                    &mut disk.entropy(),
+                )
+            }
+            Goal::MacOs => match (chosen_place, dual_esp) {
+                (Place::Free { first, .. }, Some(esp_bytes)) => {
+                    let macos_first = first + esp_bytes / geometry.block_bytes;
+                    let macos_bytes = self.size - esp_bytes;
+                    disk_plan::plan_with_stela_sys(
+                        &disk_plan::Decision {
+                            serial: &serial,
+                            geometry,
+                            ends: &ends,
+                            table: disk.table.as_ref(),
+                            place: disk_plan::Place::Free {
+                                first_lba: macos_first,
+                                bytes: macos_bytes,
+                            },
+                            name: NAME,
+                            mode,
+                        },
+                        Some((first, esp_bytes, volume_serial)),
+                        &mut disk.entropy(),
+                    )
+                }
+                _ => {
+                    let place = match chosen_place {
+                        Place::Reuse(n) => disk_plan::Place::Reuse(n),
+                        Place::Free { first, .. } => disk_plan::Place::Free {
+                            first_lba: first,
+                            bytes: self.size,
+                        },
+                    };
+                    disk_plan::plan(
+                        &disk_plan::Decision {
+                            serial: &serial,
+                            geometry,
+                            ends: &ends,
+                            table: disk.table.as_ref(),
+                            place,
+                            name: NAME,
+                            mode,
+                        },
+                        &mut disk.entropy(),
+                    )
+                }
             },
-            &mut disk.entropy(),
-        )
+        }
         .map_err(|error| refuse!("{error}", %error))?;
         log(&plan, "chosen");
         Ok(plan)
@@ -629,8 +754,17 @@ fn bus(path: &str) -> &'static str {
     .map_or("Disk", |(_, bus)| bus)
 }
 
+fn has_stela_sys(disk: &Disk) -> bool {
+    disk.table.as_ref().is_some_and(|table| {
+        table
+            .partitions
+            .iter()
+            .any(|p| p.role() == Some(Role::Esp) && p.name == disk_plan::STELA_SYS_NAME)
+    })
+}
+
 /// Every writable whole disk of this PC but the one Stela started from.
-fn disks() -> Vec<Disk> {
+fn disks_for(min_bytes: u64, goal: Goal) -> Vec<Disk> {
     let started = boot_disk();
     let Ok(handles) = boot::find_handles::<BlockIO>() else {
         return Vec::new();
@@ -711,10 +845,27 @@ fn disks() -> Vec<Disk> {
         })
         .collect();
     let refusals: Vec<_> = (0..disks.len())
-        .map(|index| chosen_disk::picker_refusal(&candidates, index, MIN_BYTES))
+        .map(|index| chosen_disk::picker_refusal(&candidates, index, min_bytes))
         .collect();
     for (disk, refusal) in disks.iter_mut().zip(refusals) {
         disk.refusal = refusal;
+        if goal == Goal::StelaSys && disk.refusal.is_none() {
+            let has_gap = !disk.foreign
+                && disk.table.is_some()
+                && segments_of(disk).into_iter().any(|segment| {
+                    if segment.content != Content::Free {
+                        return false;
+                    }
+                    let unit = disk.mib_blocks();
+                    let first = segment.first.div_ceil(unit) * unit;
+                    let end = segment.end / unit * unit;
+                    end.saturating_sub(first) * disk.geometry.block_bytes
+                        >= disk_plan::STELA_SYS_MIN_BYTES
+                });
+            if !has_gap {
+                disk.refusal = Some("Needs at least 2 GiB of unallocated free space");
+            }
+        }
     }
     disks
 }
@@ -724,7 +875,7 @@ fn disks() -> Vec<Disk> {
 /// of its own is passed over, as is one the picker refuses: Stela could not
 /// find it again, or its drivers cannot reach it.
 pub fn installed() -> Vec<String> {
-    let disks = disks();
+    let disks = disks_for(MIN_BYTES, Goal::MacOs);
     let mut found = Vec::new();
     for disk in &disks {
         let (Some(serial), Some(table)) = (disk.serial.as_deref(), disk.table.as_ref()) else {
@@ -1122,7 +1273,11 @@ impl Picker {
 
     fn draw_size(&self, canvas: &mut Canvas, layout: &Layout) {
         let disk = self.chosen();
-        self.title(canvas, layout, "Size for macOS", &disk.model);
+        let heading = match self.goal {
+            Goal::MacOs => "Size for macOS",
+            Goal::StelaSys => "Size for STELA-SYS",
+        };
+        self.title(canvas, layout, heading, &disk.model);
         let bar = self.big_bar(layout);
         let block = disk.geometry.block_bytes;
         let new = match self.place {
@@ -1144,11 +1299,12 @@ impl Picker {
 
     fn draw_confirm(&self, canvas: &mut Canvas, layout: &Layout) {
         // Only a Stela partition chosen again is erased.
-        let destructive = matches!(self.place, Some(Place::Reuse(_)));
-        let title = if destructive {
-            "Erase and install macOS?"
-        } else {
-            "Install macOS?"
+        let destructive = self.goal == Goal::MacOs && matches!(self.place, Some(Place::Reuse(_)));
+        let dual_esp = self.dual_esp_bytes();
+        let title = match self.goal {
+            Goal::StelaSys => "Create internal STELA-SYS?",
+            Goal::MacOs if destructive => "Erase and install macOS?",
+            Goal::MacOs => "Install macOS?",
         };
         self.title(canvas, layout, title, "");
         let disk = self.chosen();
@@ -1160,19 +1316,39 @@ impl Picker {
         if let Some(serial) = &disk.serial {
             rows.push(("Serial", serial.clone(), ui::TEXT));
         }
-        if let Some(caution) = &disk.caution {
+        if self.goal == Goal::MacOs
+            && let Some(caution) = &disk.caution
+        {
             rows.push(("Speed", caution.clone(), ui::ORANGE));
         }
-        rows.push((
-            "macOS",
-            match self.place {
-                Some(Place::Reuse(n)) => {
-                    format!("{}, replaced", size(disk.partition(n).blocks() * block))
+        match self.goal {
+            Goal::StelaSys => {
+                rows.push((
+                    "STELA-SYS",
+                    format!("New {} FAT32 partition", size(self.size)),
+                    ui::TEXT,
+                ));
+            }
+            Goal::MacOs => {
+                if let Some(esp_bytes) = dual_esp {
+                    rows.push((
+                        "STELA-SYS",
+                        format!("New {} FAT32 partition", size(esp_bytes)),
+                        ui::TEXT,
+                    ));
                 }
-                _ => format!("New {} partition", size(self.size)),
-            },
-            ui::TEXT,
-        ));
+                rows.push((
+                    "macOS",
+                    match self.place {
+                        Some(Place::Reuse(n)) => {
+                            format!("{}, replaced", size(disk.partition(n).blocks() * block))
+                        }
+                        _ => format!("New {} partition", size(self.size - dual_esp.unwrap_or(0))),
+                    },
+                    ui::TEXT,
+                ));
+            }
+        }
         let card = 24 + rows.len().min(9) * 28;
         let top = layout.top + 36;
         canvas.panel(layout.left, top, layout.column, card, 8, ui::CARD);

@@ -845,9 +845,11 @@ fn load(
              firmware write; start the trial without choosing a disk"
         ));
     }
-    // The engine's drivers apply the plan to the `--storage` partition's
-    // disk and no other.
+    // The engine's drivers apply macOS plans to the `--storage` partition's
+    // disk and no other; a standalone `STELA-SYS` EFI plan targets whichever
+    // internal disk holds its unallocated space.
     if let Some(plan) = &pending.plan
+        && plan.role != stela_formats::payload::gpt::Role::Esp
         && !system
             .storage
             .as_ref()

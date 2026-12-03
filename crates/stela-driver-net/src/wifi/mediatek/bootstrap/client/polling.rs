@@ -216,6 +216,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     && event.payload.len() >= length
                     && event.payload[0] == s.profile.unwrap().interface.bss_index
                 {
+                    // The MT7921/22 firmware reports a beacon loss about 30 s
+                    // after a join although the link works, and each report
+                    // dropped the association.
+                    if chip != Chip::Mt7925 {
+                        events.push(Event::Unsupported(
+                            "firmware beacon loss event ignored on connac2",
+                        ));
+                        continue;
+                    }
                     let action = s.station.disconnect().map_err(Error::Station)?;
                     Self::action_guarded(s, action, now, source, policy, guard.as_deref_mut())?;
                     events.push(Event::ConnectionLost(f));

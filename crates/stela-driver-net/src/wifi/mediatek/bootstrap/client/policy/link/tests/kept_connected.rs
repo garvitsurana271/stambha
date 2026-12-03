@@ -554,6 +554,14 @@ fn a_lost_sae_association_resumes_its_pmksa_and_runs_sae_again_once_refused() {
         };
         handshake(&mut station, &own_rsn);
 
+        // The MT7921/22 firmware reports a BSS loss while the AP's beacons still
+        // arrive, so the event leaves the association alone there.
+        if chip != Chip::Mt7925 {
+            bss_lost(&model);
+            assert!(station.carrier());
+            continue;
+        }
+
         // The firmware loses the BSS: the station leaves and scans again after
         // its reconnect delay, then resumes the PMKSA by open-system
         // authentication instead of a commit.
@@ -698,6 +706,13 @@ fn a_protected_psk_association_opens_its_port_once_the_igtk_installs_and_again_f
         assert!(!station.carrier());
         ap.signed_reply(&sent_eapol(&model), 0x308);
         assert!(station.carrier());
+
+        // The MT7921/22 firmware's BSS-lost event is ignored (see above).
+        if chip != Chip::Mt7925 {
+            bss_lost(&model);
+            assert!(station.carrier());
+            continue;
+        }
 
         // The firmware loses the BSS. The AP's beacon arrives while the station
         // leaves, and the scan after the reconnect delay misses it: the station

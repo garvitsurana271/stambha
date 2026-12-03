@@ -313,12 +313,15 @@ const PMK_LIFETIME_US: u64 = 43_200_000_000;
 /// How many PMKSAs the station keeps, as `pmksa_cache_add` caps its list.
 const PMKSA_ENTRIES: usize = 32;
 /// The longest one firmware command may hold a station poll. Firmware
-/// answers in a few milliseconds; polls run from guest exits, which must end
-/// well inside the platform's exit bound (about 0.5 s), so a hung firmware
-/// costs the radio, never the machine. Every driver's runtime commands use
-/// this bound and report a command past it as a timeout, which loses the
-/// radio through `Stage::Lost`. Boot-time attach keeps its own longer waits.
-pub const RUNTIME_COMMAND_TIMEOUT_US: u64 = 50_000;
+/// answers most commands in a few milliseconds, but an MT7922 join command
+/// takes up to about 45 ms and some take longer, so a bound of 50 ms lost
+/// the radio on a join about one boot in three. Polls run from guest exits,
+/// which must end well inside the platform's exit bound (about 0.5 s), so a
+/// hung firmware costs the radio, never the machine. Every driver's runtime
+/// commands use this bound and report a command past it as a timeout, which
+/// loses the radio through `Stage::Lost`. Boot-time attach keeps its own
+/// longer waits.
+pub const RUNTIME_COMMAND_TIMEOUT_US: u64 = 200_000;
 /// wpa_supplicant's default `scan_interval` after a scan finds nothing.
 const SCAN_INTERVAL_US: u64 = 5_000_000;
 /// The delay before reconnecting once the AP drops the association.

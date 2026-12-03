@@ -1412,6 +1412,7 @@ fn rerun(f: &Fixture, configure: impl Fn(&mut Request)) -> Result<String> {
     let mut command = command(f, &f.esp);
     command.ipsw = None;
     command.model = None;
+    command.translation_store_bytes = None;
     configure(&mut command);
     command.dispatch(&environment(&f.host))
 }
@@ -2390,6 +2391,45 @@ fn stela_update_with_disabled_cache_creates_no_store() {
 }
 
 #[test]
+fn stela_update_with_larger_store_bound_grows_cfg_spare_and_existing_pack() {
+    let mut f = fixture(64 * GIB, false);
+    add_stela(&mut f);
+    let mut first = command(&f, &f.esp);
+    first.translation_store_bytes = Some(translations::MIN_PACK_BYTES);
+    setup(&environment(&f.host), first).unwrap();
+    let initial = record(&f).translations.unwrap();
+    let pack = translations::tests::write_pack(
+        &initial.directory(),
+        [4; 32],
+        translations::tests::SMALL_PACK,
+    );
+    let prefix = fs::read(&pack).unwrap();
+
+    let larger = 2 * translations::MIN_PACK_BYTES;
+    rerun(&f, |c| {
+        c.action = Action::UpdateStela;
+        c.translation_store_bytes = Some(larger);
+    })
+    .unwrap();
+
+    let grown = record(&f).translations.unwrap();
+    assert_eq!(grown.pack_bytes, larger);
+    assert!(grown.config_intact());
+    assert_eq!(
+        fs::read_to_string(grown.directory().join(translations::CONFIG)).unwrap(),
+        format!("bytes {larger}\n")
+    );
+    assert_eq!(
+        fs::metadata(grown.directory().join(translations::SPARE))
+            .unwrap()
+            .len(),
+        larger
+    );
+    assert_eq!(fs::metadata(&pack).unwrap().len(), larger);
+    assert_eq!(&fs::read(&pack).unwrap()[..prefix.len()], prefix.as_slice());
+}
+
+#[test]
 fn stela_update_replaces_the_loader_and_keeps_the_newest_pack() {
     let mut f = fixture(64 * GIB, false);
     add_stela(&mut f);
@@ -2707,6 +2747,7 @@ fn update_request(f: &Fixture, cache: &Path) -> Request {
     command.action = Action::UpdateStela;
     command.ipsw = None;
     command.model = None;
+    command.translation_store_bytes = None;
     command.download_dir = Some(cache.to_path_buf());
     // Another build than the setup's: every maintenance command works on
     // the setup's own build.

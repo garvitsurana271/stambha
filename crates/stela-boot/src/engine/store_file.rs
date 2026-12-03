@@ -3,7 +3,7 @@
 //! targets that carry a journal plan's writes to a file's device extents,
 //! queued through the staged partition while the guest runs or completed at
 //! once at a stop, and the slot that admits one writer at a time.
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, Ordering},
@@ -65,6 +65,7 @@ impl<T> Held<T> {
 #[derive(Default)]
 pub(super) struct Queued {
     at: Option<u64>,
+    pending: VecDeque<Command>,
     tags: Vec<u32>,
 }
 
@@ -85,28 +86,36 @@ impl Staged<'_> {
         commands: impl FnOnce() -> Result<Vec<Command>, String>,
     ) -> Result<bool, String> {
         if self.queued.at != Some(at) {
-            let mut tags = Vec::new();
-            for command in commands()? {
-                tags.push(
-                    self.device
-                        .start(command)
-                        .map_err(|error| format!("{error:?}"))?,
-                );
-            }
-            *self.queued = Queued { at: Some(at), tags };
-            return Ok(false);
+            *self.queued = Queued {
+                at: Some(at),
+                pending: commands()?.into(),
+                tags: Vec::new(),
+            };
         }
-        while let Some(&tag) = self.queued.tags.last() {
+        let mut index = 0;
+        while let Some(&tag) = self.queued.tags.get(index) {
             match self.device.finish(tag) {
-                None => return Ok(false),
+                None => index += 1,
                 Some(result) => {
                     result.map_err(|error| format!("{error:?}"))?;
-                    self.queued.tags.pop();
+                    self.queued.tags.swap_remove(index);
                 }
             }
         }
-        *self.queued = Queued::default();
-        Ok(true)
+        while self.device.room()
+            && let Some(command) = self.queued.pending.pop_front()
+        {
+            let tag = self
+                .device
+                .start(command)
+                .map_err(|error| format!("{error:?}"))?;
+            self.queued.tags.push(tag);
+        }
+        if self.queued.pending.is_empty() && self.queued.tags.is_empty() {
+            *self.queued = Queued::default();
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -128,17 +137,30 @@ fn ranges(
 impl Target for Staged<'_> {
     type Error = String;
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<bool, String> {
-        let block = u64::from(self.device.identity().block_size);
+        let block = u64::from(self.device.identity().block_size).max(1);
+        let limit = self.device.identity().features.max_transfer as u64;
+        let max_chunk = if limit == 0 {
+            u64::MAX
+        } else {
+            (limit / block * block).max(block)
+        };
         let extents = self.extents;
         self.run(offset, || {
-            Ok(ranges(extents, block, offset, bytes)?
-                .into_iter()
-                .map(|(lba, length, from)| Command::Write {
-                    lba,
-                    data: bytes[from..from + length as usize].to_vec(),
-                    fua: false,
-                })
-                .collect())
+            let mut commands = Vec::new();
+            for (lba, length, from) in ranges(extents, block, offset, bytes)? {
+                let mut done = 0u64;
+                while done < length {
+                    let piece = (length - done).min(max_chunk);
+                    let start = from + done as usize;
+                    commands.push(Command::Write {
+                        lba: lba + done / block,
+                        data: bytes[start..start + piece as usize].to_vec(),
+                        fua: false,
+                    });
+                    done += piece;
+                }
+            }
+            Ok(commands)
         })
     }
     /// A device without a write cache is sent no flush, as the block

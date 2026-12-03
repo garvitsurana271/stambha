@@ -3849,7 +3849,10 @@ fn start_devices(
                 medium,
                 preboot,
                 if options.input {
-                    Some(input::HostInput::new(inputs))
+                    Some(input::HostInput::new(
+                        inputs,
+                        options.trackpad == Some(stela_boot_core::options::GuestTrackpad::Off),
+                    ))
                 } else {
                     // Unused devices are released where their registers and
                     // DMA pages are mapped, as the adapters are.

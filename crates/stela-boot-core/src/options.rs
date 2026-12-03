@@ -494,23 +494,30 @@ pub const PACK_PRELOAD: &str = "--pack-preload";
 pub const HOST_CURSOR: &str = "--host-cursor";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
-/// touchpads (`--trackpad mt2|builtin`): a hand-written opt-in, in a
+/// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
 /// revision stays 13). A laptop with a precision touchpad takes `mt2`
-/// unasked ([`crate::laptop`]).
+/// unasked ([`crate::laptop`]); `off` skips host touchpads and keeps them
+/// off the guest.
 pub const TRACKPAD: &str = "--trackpad";
 
-/// The trackpad `--trackpad` cables: a Magic Trackpad 2 (05AC:0265), or
-/// the same device under the internal trackpad ID VoodooInput presents on
-/// macOS 12 and later (05AC:0281).
+/// The trackpad `--trackpad` cables: `off` skips host touchpads without
+/// cabling a guest trackpad; `mt2` cables a Magic Trackpad 2 (05AC:0265), or
+/// `builtin` the same device under the internal trackpad ID VoodooInput
+/// presents on macOS 12 and later (05AC:0281).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestTrackpad {
+    Off,
     Mt2,
     Builtin,
 }
 
 impl GuestTrackpad {
-    const NAMES: [(&'static str, Self); 2] = [("mt2", Self::Mt2), ("builtin", Self::Builtin)];
+    const NAMES: [(&'static str, Self); 3] = [
+        ("off", Self::Off),
+        ("mt2", Self::Mt2),
+        ("builtin", Self::Builtin),
+    ];
 
     pub fn parse(value: &str) -> Result<Self, Error> {
         Self::NAMES
@@ -1292,10 +1299,11 @@ impl System {
     }
 
     /// The trackpad this boot cables: `--trackpad`, on the hub `--input`
-    /// cables, so none without host input. The hub's disk-port count and
-    /// the cabling both read this, so they agree.
+    /// cables, so none without host input or when `--trackpad off`. The
+    /// hub's disk-port count and the cabling both read this, so they agree.
     pub fn guest_trackpad(&self) -> Option<GuestTrackpad> {
-        self.trackpad.filter(|_| self.input)
+        self.trackpad
+            .filter(|&kind| self.input && kind != GuestTrackpad::Off)
     }
 
     /// This boot starts the macOS the Preboot disk holds, which needs a GPU;

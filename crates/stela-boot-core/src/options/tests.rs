@@ -299,11 +299,18 @@ fn the_trackpad_is_cabled_only_beside_host_input() {
         ..cabled
     };
     assert_eq!(no_flag.guest_trackpad(), None);
+    let disabled = System {
+        input: true,
+        trackpad: Some(GuestTrackpad::Off),
+        ..System::default()
+    };
+    assert_eq!(disabled.guest_trackpad(), None);
 }
 
 #[test]
 fn options_round_trip_trackpad() {
     for (word, kind) in [
+        ("off", GuestTrackpad::Off),
         ("mt2", GuestTrackpad::Mt2),
         ("builtin", GuestTrackpad::Builtin),
     ] {

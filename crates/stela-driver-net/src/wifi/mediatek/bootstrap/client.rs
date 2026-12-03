@@ -589,22 +589,27 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     Self::set_timing(&mut s.controller, p)?;
                 }
                 Self::command(s, Command::StationRecord, &broadcast)?;
-                let beacon_filter = codec.beacon_filter(p).map_err(Error::Codec)?;
-                Self::send(s, &beacon_filter)?;
-                s.transport_facts
-                    .try_reserve(1)
-                    .map_err(|_| Error::NoMemory)?;
-                let filter = codec.filter(p, true).map_err(Error::Codec)?;
-                let fact = s
-                    .controller
-                    .state_mut()
-                    .mailbox
-                    .as_mut()
-                    .unwrap()
-                    .initial(&filter)
-                    .map_err(Error::Transport)?;
-                s.transport_facts.push(fact);
-                Self::command(s, Command::BssInfo, &p.awake().map_err(Error::Codec)?)?;
+                // With the beacon filter and the awake update sent after the
+                // association, an MT7921/22 link dropped about 30 s later;
+                // both only save power, so connac2 goes without them.
+                if s.controller.state().identity.chip == Chip::Mt7925 {
+                    let beacon_filter = codec.beacon_filter(p).map_err(Error::Codec)?;
+                    Self::send(s, &beacon_filter)?;
+                    s.transport_facts
+                        .try_reserve(1)
+                        .map_err(|_| Error::NoMemory)?;
+                    let filter = codec.filter(p, true).map_err(Error::Codec)?;
+                    let fact = s
+                        .controller
+                        .state_mut()
+                        .mailbox
+                        .as_mut()
+                        .unwrap()
+                        .initial(&filter)
+                        .map_err(Error::Transport)?;
+                    s.transport_facts.push(fact);
+                    Self::command(s, Command::BssInfo, &p.awake().map_err(Error::Codec)?)?;
+                }
                 s.profile = Some(p);
                 s.format_generation = Some(s.peer_generation);
                 Self::abort_channel(s)?;

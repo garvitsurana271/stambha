@@ -309,6 +309,31 @@ fn power_save_follows_the_authorized_port_like_ieee80211_recalc_ps_vif() {
 }
 
 #[test]
+fn the_mt7921_and_mt7922_send_no_bss_power_save_update_and_keep_the_link() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    for chip in [Chip::Mt7921, Chip::Mt7922] {
+        let (mut link, model, join, bss, _) = setup_link_on(chip);
+        associate(&mut link, &model, join, bss);
+        secure(&mut link);
+        link.service().unwrap();
+        let sent = || model.response.lock().unwrap().client_commands.len();
+        let before = sent();
+        // The update drops the link on these chips, so the station only notes
+        // the request and stays awake.
+        link.set_power_save(false);
+        link.service().unwrap();
+        assert_eq!(sent(), before);
+        link.set_power_save(true);
+        link.service().unwrap();
+        assert_eq!(sent(), before);
+        assert!(link.carrier());
+        stop(&mut link, &model);
+    }
+}
+
+#[test]
 fn unclaimed_actions_go_back_to_their_sender_like_ieee80211_rx_h_action_return() {
     if crate::test_process::isolate_model() {
         return;

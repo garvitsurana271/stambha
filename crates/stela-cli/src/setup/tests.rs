@@ -4813,6 +4813,21 @@ fn boot_log_prints_the_install_s_log_and_names_a_missing_one() {
     );
 }
 
+#[test]
+fn boot_log_includes_copied_internal_stela_sys_log() {
+    let mut f = fixture(64 * GIB, false);
+    add_installed_disk(&mut f, &[], &[]);
+    setup(&environment(&f.host), installed_command(&f)).unwrap();
+    let usb = crate::boot_log::tests::region(&["CHOICE 1 (macOS)\n"]);
+    fs::write(f.esp.join(efi::BOOT_LOG), &usb).unwrap();
+    let internal = crate::boot_log::tests::region(&["INTERNAL NVME BOOT OK\n"]);
+    fs::write(f.esp.join("EFI/stela/internal.log"), &internal).unwrap();
+    let text = rerun(&f, |c| c.action = Action::BootLog).unwrap();
+    assert!(text.contains("Boot log on the stick ("), "{text}");
+    assert!(text.contains("Internal STELA-SYS boot log ("), "{text}");
+    assert!(text.contains("INTERNAL NVME BOOT OK\n"), "{text}");
+}
+
 /// The Apple region of a one-partition install: 100 GiB, a sparse image.
 const SPLIT_BYTES: u64 = 100 * GIB;
 

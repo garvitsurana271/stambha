@@ -202,7 +202,7 @@ pub(super) fn boot_log(
     command: &Request,
 ) -> Result<String> {
     let path = record.esp.join(crate::efi::BOOT_LOG);
-    let usb = match fs::read(&path) {
+    let mut usb = match fs::read(&path) {
         Ok(region) => boot_log::read(&region)
             .with_context(|| format!("{} has no boot log", path.display()))
             .map(|log| shown(&format!("Boot log on the stick ({})", path.display()), &log)),
@@ -224,6 +224,17 @@ pub(super) fn boot_log(
             })
             .with_context(|| format!("cannot read {}: {error}", path.display())),
     };
+    let internal_path = record.esp.join(crate::efi::INTERNAL_BOOT_LOG);
+    if let Ok(region) = fs::read(&internal_path)
+        && let Ok(log) = boot_log::read(&region)
+        && let Ok(text) = &mut usb
+    {
+        text.push('\n');
+        text.push_str(&shown(
+            &format!("Internal STELA-SYS boot log ({})", internal_path.display()),
+            &log,
+        ));
+    }
     let install = install_log(environment, record, command);
     match (usb, install) {
         (Ok(usb), Ok(install)) => Ok(format!("{usb}\n{install}")),

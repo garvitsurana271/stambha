@@ -277,7 +277,6 @@ pub fn choose() -> Option<Plan> {
 /// Choose unallocated free space for an internal `STELA-SYS` FAT32 boot and
 /// cache partition; `None` when the user leaves, or without a framebuffer or
 /// keyboard.
-#[expect(dead_code, reason = "called from boot menu in USB-to-internal sync")]
 pub fn choose_internal_stela() -> Option<Plan> {
     choose_for(Goal::StelaSys)
 }
@@ -900,6 +899,26 @@ pub fn installed() -> Vec<String> {
         }
     }
     found
+}
+
+/// Partition GUIDs (`unique_guid.0`) of every `STELA-SYS` EFI partition found
+/// on non-USB disks connected to firmware.
+pub(crate) fn stela_sys_guids() -> Vec<[u8; 16]> {
+    let mut guids = Vec::new();
+    for disk in disks_for(disk_plan::STELA_SYS_MIN_BYTES, Goal::MacOs) {
+        if disk.bus == "USB" {
+            continue;
+        }
+        let Some(table) = disk.table.as_ref() else {
+            continue;
+        };
+        for partition in &table.partitions {
+            if partition.role() == Some(Role::Esp) && partition.name == disk_plan::STELA_SYS_NAME {
+                guids.push(partition.unique_guid.0);
+            }
+        }
+    }
+    guids
 }
 
 /// A partition type's name and colour.

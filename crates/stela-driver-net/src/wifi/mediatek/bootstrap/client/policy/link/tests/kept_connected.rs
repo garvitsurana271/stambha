@@ -1117,13 +1117,17 @@ fn a_runtime_command_answered_past_the_bound_loses_the_radio_once() {
                 ticks_per_microsecond: 1,
             },
         );
-        // The firmware answers the first poll's scan request 60 ms late, which
-        // the attach's 3 s would wait out: the poll ends the command instead.
+        // The firmware answers the first poll's scan request 10 ms past the
+        // bound, which the attach's 3 s would wait out: the poll ends the
+        // command instead.
         model.response.lock().unwrap().pause_next_index_us =
             crate::wifi::connection::keeper::RUNTIME_COMMAND_TIMEOUT_US + 10_000;
         let start = crate::Clock::ticks();
         assert!(!station.carrier());
-        assert!(crate::Clock::ticks() - start < 100_000);
+        assert!(
+            crate::Clock::ticks() - start
+                < crate::wifi::connection::keeper::RUNTIME_COMMAND_TIMEOUT_US + 50_000
+        );
         // The next poll finds the radio lost and reports why once.
         assert!(!station.carrier());
         let Some(reason) = station.lost().map(alloc::string::String::from) else {

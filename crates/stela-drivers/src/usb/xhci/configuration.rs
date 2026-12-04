@@ -231,6 +231,11 @@ pub(super) fn plan_with_controller(
         hid::CLASS => hid::plan(interface),
         cdc::COMMUNICATIONS => cdc::plan(interface, all),
         bluetooth::CLASS => bluetooth::Binding::new(device, interface).map(Plan::Bluetooth),
+        0xff if interface.subclass == iphone::SUBCLASS
+            && interface.protocol == iphone::PROTOCOL =>
+        {
+            iphone::plan(device, interface, all)
+        }
         0xff if bluetooth::broadcom::is_vendor_interface(device, interface) => {
             bluetooth::Binding::new(device, interface).map(Plan::Bluetooth)
         }
@@ -308,6 +313,16 @@ pub(super) fn select_with_controller(
     device: &mut Device,
     controller: Option<&Controller>,
 ) -> Result<(), &'static str> {
+    // An Apple phone that offers USB tethering must be asked for the
+    // configuration that carries it: the configurations that come first are
+    // for its still images and files, and the generic supported-function
+    // score does not know the tethering interface.
+    if let Some(index) = iphone::configuration(device)
+        && let Ok(configuration) = sanitize(&device.configurations[index], device.speed)
+    {
+        device.configuration = configuration;
+        return Ok(());
+    }
     let mut candidates = Vec::new();
     for index in 0..device.configurations.len() {
         let Ok(configuration) = sanitize(&device.configurations[index], device.speed) else {

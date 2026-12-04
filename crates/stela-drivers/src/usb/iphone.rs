@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Apple iPhone USB tethering, the interface Linux `ipheth` drives.
+//!
+//! The phone exposes a vendor-specific interface (class 0xff, subclass 0xfd,
+//! protocol 1) whose nonzero alternate setting carries one bulk IN and one
+//! bulk OUT endpoint. Attach reads the station address with vendor request
+//! 0x00, asks the phone for NCM receive framing with request 0x04, and then
+//! selects the bulk alternate setting (SET_INTERFACE). The carrier is vendor
+//! request 0x45: the phone reports it only after it has exchanged a transfer
+//! with the host (`confirmed_pairing` in `drivers/net/usb/ipheth.c`), so a
+//! completed bulk IN transfer, even an empty one, precedes the carrier check.
+//!
+//! RX is either legacy framing (two bytes of padding then one Ethernet frame)
+//! or CDC NCM transfer blocks (an NTH16 header directly followed by the
+//! phone's fixed-size NDP16 header and up to 22 datagram entries). TX is
+//! always a bare Ethernet frame without padding, as macOS sends it. The phone
+//! enables the link only after the user trusts the computer; this driver does
+//! not pair, so the host must have been trusted by the phone already. The
+//! state line (`Link::diagnostic`) says that when no transfer has arrived.
+//!
+//! Evidence: Linux `drivers/net/usb/ipheth.c` (probe, `ipheth_get_macaddr`,
+//! `ipheth_enable_ncm`, `ipheth_carrier_set`, `ipheth_rcvbulk_callback_legacy`
+//! and `_ncm`, `ipheth_tx`) and the CDC NCM 1.0 structures it uses.
+use super::descriptor::{Endpoint, Interface, RECIPIENT_INTERFACE, SET_INTERFACE, setup};
+use super::xhci::{Device, Operation, Plan, Shared, SlotId, TransferTicket};
+use crate::{
+    Deadline,
+    block::BlockError,
+    bus::dma::{DmaAllocator, DmaBuffer},
+    net::{Link, LinkError, MAX_FRAME, Mac},
+};
+use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
+
+/// Apple's USB vendor ID.
+pub const VENDOR: u16 = 0x05ac;
+/// The tethering interface's class, subclass and protocol.
+pub const CLASS: u8 = 0xff;
+pub const SUBCLASS: u8 = 0xfd;
+pub const PROTOCOL: u8 = 1;
+
+/// Vendor requests and their answer layout (Linux `IPHETH_CMD_*`).
+const GET_MACADDR: u8 = 0x00;
+const ENABLE_NCM: u8 = 0x04;
+const CARRIER: u8 = 0x45;
+const CARRIER_ON: u8 = 0x04;
+const CONTROL_LENGTH: u16 = 0x40;
+/// The legacy receive buffer begins with two bytes of padding.
+const IP_ALIGN: usize = 2;
+const LEGACY_RX_BYTES: usize = IP_ALIGN + MAX_FRAME;
+/// The phone caps an NCM receive block at 64 KiB.
+const NCM_RX_BYTES: usize = 64 * 1024;
+/// NTH16 (12 bytes) plus the fixed NDP16 (96 bytes) iOS always sends.
+const NTH16_SIZE: usize = 12;
+const NDP16_MAX_DPE: usize = 22;
+const NDP16_DPE_OFFSET: usize = NTH16_SIZE + 8;
+const NCM_HEADER: usize = NTH16_SIZE + 8 + NDP16_MAX_DPE * 4;
+const NTH16_SIGN: u32 = u32::from_le_bytes(*b"NCMH");
+const NDP16_SIGN: u32 = u32::from_le_bytes(*b"NCM0");
+/// How long one OUT transfer may stay outstanding before it is cancelled.
+const SEND_US: u64 = 1_000_000;
+/// How often the carrier is asked; Linux polls once a second.
+const CARRIER_US: u64 = 1_000_000;
+/// xHCI's Incompatible Device Error, which only retiring the slot ends.
+const INCOMPATIBLE_DEVICE: u32 = 22;
+
+/// How the phone frames received Ethernet traffic.
+#[derive(Clone, Copy, Debug)]
+enum Framing {
+    Legacy,
+    Ncm,
+}
+
+/// The interfaces and endpoints one phone uses.
+#[derive(Clone, Debug)]
+pub struct Binding {
+    interface: u8,
+    alternate: u8,
+    input: Endpoint,
+    output: Endpoint,
+}
+
+impl Binding {
+    /// The interface setting this binding selects.
+    pub(super) fn setting(&self) -> (u8, u8) {
+        (self.interface, self.alternate)
+    }
+
+    pub(super) fn endpoints(&self) -> Vec<Endpoint> {
+        vec![self.input, self.output]
+    }
+}
+
+fn is_tethering(interface: &Interface) -> bool {
+    (interface.class, interface.subclass, interface.protocol) == (CLASS, SUBCLASS, PROTOCOL)
+}
+
+/// The alternate setting of `interface` that carries its bulk pair, if any.
+fn bulk_setting<'a>(interface: &Interface, all: &'a [Interface]) -> Option<&'a Interface> {
+    all.iter().find(|setting| {
+        setting.number == interface.number
+            && setting.alternate != interface.alternate
+            && is_tethering(setting)
+            && setting.endpoints.iter().any(|e| e.kind() == 2 && e.is_in())
+            && setting
+                .endpoints
+                .iter()
+                .any(|e| e.kind() == 2 && !e.is_in())
+    })
+}
+
+/// The first configuration whose tethering interface this driver can take.
+/// Selection prefers it over the generic supported-function score so the
+/// phone's tethering configuration, not its image-transfer one, is chosen.
+pub(super) fn configuration(device: &Device) -> Option<usize> {
+    if !device.offers_tethering() {
+        return None;
+    }
+    device.configurations.iter().position(|configuration| {
+        let all = super::descriptor::interfaces(configuration);
+        all.iter()
+            .filter(|interface| interface.alternate == 0)
+            .any(|interface| is_tethering(interface) && bulk_setting(interface, &all).is_some())
+    })
+}
+
+pub(super) fn plan(
+    device: &Device,
+    interface: &Interface,
+    all: &[Interface],
+) -> Result<Plan, &'static str> {
+    let vendor = u16::from_le_bytes([device.descriptor[8], device.descriptor[9]]);
+    if vendor != VENDOR {
+        return Err("not an Apple USB device");
+    }
+    if !is_tethering(interface) {
+        return Err("not the iPhone tethering interface");
+    }
+    let setting = bulk_setting(interface, all)
+        .ok_or("iPhone tethering interface without its bulk alternate setting")?;
+    let input = setting
+        .endpoints
+        .iter()
+        .copied()
+        .find(|endpoint| endpoint.kind() == 2 && endpoint.is_in())
+        .ok_or("iPhone tethering interface without a bulk IN endpoint")?;
+    let output = setting
+        .endpoints
+        .iter()
+        .copied()
+        .find(|endpoint| endpoint.kind() == 2 && !endpoint.is_in())
+        .ok_or("iPhone tethering interface without a bulk OUT endpoint")?;
+    Ok(Plan::Iphone(Binding {
+        interface: setting.number,
+        alternate: setting.alternate,
+        input,
+        output,
+    }))
+}
+
+/// The OUT transfer the controller still owns.
+struct Sending {
+    ticket: TransferTicket,
+    bytes: usize,
+    deadline: Deadline,
+}
+
+/// What an endpoint reset under way is for.
+enum Reset {
+    /// A failed IN transfer, dropped once its endpoint is reset.
+    Input,
+    /// A failed or timed-out OUT transfer, reported once it is cancelled.
+    Output(BlockError),
+}
+
+pub struct UsbIphone {
+    controller: Shared,
+    id: SlotId,
+    binding: Binding,
+    framing: Framing,
+    mac: Mac,
+    receive: DmaBuffer,
+    /// Received frames of a block not yet taken.
+    pending: VecDeque<Vec<u8>>,
+    send: DmaBuffer,
+    queued: Option<TransferTicket>,
+    sending: Option<Sending>,
+    resetting: Option<(Operation, Reset)>,
+    sent_error: Option<BlockError>,
+    /// A bulk IN transfer has completed: the phone has opened the link.
+    confirmed: bool,
+    /// The carrier last reported by request 0x45.
+    up: bool,
+    next_carrier: Option<Deadline>,
+    /// Transfers and frames dropped as damaged, as usbnet counts `rx_errors`.
+    rx_dropped: u64,
+    pub location: String,
+}
+
+fn link_error(error: BlockError) -> LinkError {
+    LinkError::Adapter(format!("USB iPhone tethering: {error}"))
+}
+
+/// Split one completed IN transfer into the Ethernet frames it carries.
+fn decode(bytes: &[u8], framing: Framing, dropped: &mut u64) -> Vec<Vec<u8>> {
+    // The phone sends empty transfers periodically and a four-byte control
+    // frame first; neither is a damaged frame.
+    if bytes.is_empty() || (bytes.len() == 4 && bytes[0] == 0 && bytes[1] == 1) {
+        return Vec::new();
+    }
+    match framing {
+        Framing::Legacy => {
+            if bytes.len() <= IP_ALIGN {
+                *dropped = dropped.saturating_add(1);
+                return Vec::new();
+            }
+            let frame = &bytes[IP_ALIGN..];
+            if frame.len() > MAX_FRAME {
+                *dropped = dropped.saturating_add(1);
+                return Vec::new();
+            }
+            vec![frame.to_vec()]
+        }
+        Framing::Ncm => ncm_frames(bytes, dropped),
+    }
+}
+
+/// The Ethernet frames of an NCM transfer block, as `ipheth_rcvbulk_callback_ncm`
+/// reads the phone's fixed NTH16/NDP16 layout.
+fn ncm_frames(bytes: &[u8], dropped: &mut u64) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    if bytes.len() < NCM_HEADER {
+        *dropped = dropped.saturating_add(1);
+        return frames;
+    }
+    let header = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let table = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let table_header = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if header != NTH16_SIGN || usize::from(table) != NTH16_SIZE || table_header != NDP16_SIGN {
+        *dropped = dropped.saturating_add(1);
+        return frames;
+    }
+    for entry in 0..NDP16_MAX_DPE {
+        let at = NDP16_DPE_OFFSET + entry * 4;
+        let index = usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let length = usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]));
+        // A null datagram pointer ends the table (CDC NCM 1.0 3.3.1).
+        if index == 0 && length == 0 {
+            return frames;
+        }
+        if index < NCM_HEADER || index >= bytes.len() || length > bytes.len() - index {
+            // Earlier frames in this block were already consumed, as Linux
+            // delivers them before failing the callback.
+            *dropped = dropped.saturating_add(1);
+            return frames;
+        }
+        if length == 0 {
+            continue;
+        }
+        if length > MAX_FRAME {
+            *dropped = dropped.saturating_add(1);
+            continue;
+        }
+        frames.push(bytes[index..index + length].to_vec());
+    }
+    frames
+}
+
+impl UsbIphone {
+    pub(super) fn new(
+        controller: Shared,
+        device: &Device,
+        binding: Binding,
+        dma: &mut dyn DmaAllocator,
+    ) -> Result<Self, BlockError> {
+        let control = u16::from(binding.interface);
+        let (mac, framing) = {
+            let mut host = controller.borrow_mut();
+            let mut c = host.device(device.id)?;
+            let request = setup(0xc0, GET_MACADDR, 0, control, CONTROL_LENGTH);
+            let reply = c.control(request, &[])?;
+            if reply.len() < 6 {
+                return Err(BlockError::Unsupported(
+                    "iPhone tethering without a station address",
+                ));
+            }
+            let mut mac = Mac([0; 6]);
+            mac.0.copy_from_slice(&reply[..6]);
+            // A phone that names no usable unicast address still gets a link:
+            // the guest sends from this address and the phone's DHCP server
+            // does not care which one it is.
+            if !mac.is_valid() {
+                mac = Mac::random(device.location.as_bytes());
+            }
+            // The official Apple driver puts a phone in NCM mode; a phone
+            // that still refuses stays in the legacy framing it booted with.
+            let framing = match c.control(setup(0x41, ENABLE_NCM, 0, control, 0), &[]) {
+                Ok(_) => Framing::Ncm,
+                Err(_) => Framing::Legacy,
+            };
+            (mac, framing)
+        };
+        let (receive_bytes, receive_align) = match framing {
+            Framing::Legacy => (LEGACY_RX_BYTES, 2048),
+            Framing::Ncm => (NCM_RX_BYTES, NCM_RX_BYTES),
+        };
+        let receive = dma.allocate(receive_bytes, receive_align)?;
+        let send_align = MAX_FRAME
+            .checked_next_power_of_two()
+            .ok_or(BlockError::NoDmaMemory)?;
+        let send = dma.allocate(MAX_FRAME, send_align)?;
+        // Activate the bulk setting only after every bounded allocation
+        // succeeded, so a failed attach never changes the phone's setting.
+        {
+            let mut host = controller.borrow_mut();
+            let mut c = host.device(device.id)?;
+            if binding.alternate != 0 {
+                let request = setup(
+                    RECIPIENT_INTERFACE,
+                    SET_INTERFACE,
+                    u16::from(binding.alternate),
+                    control,
+                    0,
+                );
+                c.control(request, &[])?;
+            }
+        }
+        Ok(Self {
+            controller,
+            id: device.id,
+            binding,
+            framing,
+            mac,
+            receive,
+            pending: VecDeque::new(),
+            send,
+            queued: None,
+            sending: None,
+            resetting: None,
+            sent_error: None,
+            confirmed: false,
+            up: false,
+            next_carrier: None,
+            rx_dropped: 0,
+            location: format!("{} ({})", device.location, device.name()),
+        })
+    }
+
+    /// One look at the endpoint reset under way: whether none runs any more.
+    fn advance(&mut self) -> Result<bool, BlockError> {
+        let Some((operation, _)) = &mut self.resetting else {
+            return Ok(true);
+        };
+        let result = {
+            let mut host = self.controller.borrow_mut();
+            host.device(self.id)?.poll(operation)
+        };
+        let Some(result) = result else {
+            return Ok(false);
+        };
+        let (_, reset) = self.resetting.take().unwrap();
+        result?;
+        match reset {
+            Reset::Input => self.rx_dropped = self.rx_dropped.saturating_add(1),
+            Reset::Output(error) => {
+                self.sending = None;
+                self.sent_error = Some(error);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the send buffer is free, as `cdc::UsbNet::sent`.
+    fn sent(&mut self) -> Result<bool, LinkError> {
+        if let Some(error) = self.sent_error.take() {
+            return Err(link_error(error));
+        }
+        let output = self.binding.output;
+        let Some(sending) = &self.sending else {
+            return Ok(true);
+        };
+        let mut host = self.controller.borrow_mut();
+        let mut c = host.device(self.id).map_err(link_error)?;
+        let (error, clear) = match c.completed_ticket(&sending.ticket) {
+            Some(Ok(actual)) if actual != sending.bytes => {
+                self.sending = None;
+                return Err(LinkError::Adapter(String::from(
+                    "short USB iPhone OUT transfer",
+                )));
+            }
+            Some(Ok(_)) => {
+                self.sending = None;
+                return Ok(true);
+            }
+            Some(Err(
+                error @ BlockError::Device {
+                    status: INCOMPATIBLE_DEVICE,
+                },
+            )) => {
+                self.sending = None;
+                return Err(link_error(error));
+            }
+            Some(Err(error)) => (error, true),
+            None if sending.deadline.passed() => (BlockError::Timeout, false),
+            None => return Ok(false),
+        };
+        let operation = match clear {
+            true => c.start_clear(&output),
+            false => c.start_cancel(output.dci()),
+        }
+        .map_err(link_error)?;
+        drop(host);
+        self.resetting = Some((operation, Reset::Output(error)));
+        self.advance().map_err(link_error)?;
+        match self.sent_error.take() {
+            Some(error) => Err(link_error(error)),
+            None => Ok(false),
+        }
+    }
+
+    /// Submit or complete one receive transfer, queueing every frame it
+    /// carries. Any complete transfer, including an empty one, confirms the
+    /// phone has opened the link.
+    fn pump(&mut self) -> Result<(), LinkError> {
+        if !self.advance().map_err(link_error)? {
+            return Ok(());
+        }
+        if !self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut host = self.controller.borrow_mut();
+        let mut c = host.device(self.id).map_err(link_error)?;
+        let input = self.binding.input;
+        let capacity = self.receive.len();
+        if self.queued.is_none() {
+            self.queued = Some(
+                c.submit_ticket(input.dci(), self.receive.physical(), capacity)
+                    .map_err(link_error)?,
+            );
+        }
+        let Some(result) = c.completed_ticket(self.queued.as_ref().unwrap()) else {
+            return Ok(());
+        };
+        self.queued = None;
+        let bytes = match result {
+            Ok(bytes) => &self.receive.bytes()[..bytes],
+            Err(_) => {
+                let operation = c.start_clear(&input).map_err(link_error)?;
+                drop(host);
+                self.resetting = Some((operation, Reset::Input));
+                self.advance().map_err(link_error)?;
+                return Ok(());
+            }
+        };
+        self.confirmed = true;
+        let frames = decode(bytes, self.framing, &mut self.rx_dropped);
+        for frame in frames {
+            self.pending.push_back(frame);
+        }
+        Ok(())
+    }
+
+    /// Ask the phone for its carrier, at most once a second.
+    fn check_carrier(&mut self) {
+        let control = u16::from(self.binding.interface);
+        let mut host = self.controller.borrow_mut();
+        let clock = host.clock;
+        self.next_carrier = clock.try_deadline(CARRIER_US).ok();
+        let Ok(mut c) = host.device(self.id) else {
+            self.up = false;
+            return;
+        };
+        let request = setup(0xc0, CARRIER, 0, control, CONTROL_LENGTH);
+        self.up = match c.control(request, &[]) {
+            Ok(reply) if reply.len() == 1 => reply[0] == CARRIER_ON,
+            Ok(reply) if reply.len() >= 2 => reply[1] == CARRIER_ON,
+            _ => false,
+        };
+    }
+}
+
+impl Link for UsbIphone {
+    fn mac(&self) -> Mac {
+        self.mac
+    }
+
+    /// Linux waits for a transfer before trusting the carrier: the phone
+    /// shows the link only once it has opened the tethering data path.
+    fn carrier(&mut self) -> bool {
+        if self.pump().is_err() {
+            return false;
+        }
+        if !self.confirmed {
+            return false;
+        }
+        if self.next_carrier.is_none_or(|deadline| deadline.passed()) {
+            self.check_carrier();
+        }
+        self.up
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), LinkError> {
+        let idle = self.advance().map_err(link_error)?;
+        if frame.len() > MAX_FRAME {
+            return Err(LinkError::Adapter(String::from(
+                "frame above the Ethernet maximum",
+            )));
+        }
+        if !idle || !self.sent()? {
+            return Err(LinkError::Busy);
+        }
+        let mut host = self.controller.borrow_mut();
+        let clock = host.clock;
+        let mut c = host.device(self.id).map_err(link_error)?;
+        c.endpoint_ready(self.binding.output.dci())
+            .map_err(link_error)?;
+        let deadline = clock
+            .try_deadline(SEND_US)
+            .map_err(|_| LinkError::Adapter(String::from("USB iPhone send clock unavailable")))?;
+        // macOS sends the frame alone, without the legacy receive padding and
+        // without a zero-length packet after an exact packet multiple, as
+        // `ipheth_tx` does (`URB_ZERO_PACKET` stays clear).
+        self.send.bytes_mut()[..frame.len()].copy_from_slice(frame);
+        let output = self.binding.output;
+        let ticket = c
+            .submit_ticket(output.dci(), self.send.physical(), frame.len())
+            .map_err(link_error)?;
+        drop(host);
+        self.sending = Some(Sending {
+            ticket,
+            bytes: frame.len(),
+            deadline,
+        });
+        self.sent().map(|_| ())
+    }
+
+    fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        self.pump()?;
+        Ok(self.pending.pop_front())
+    }
+
+    fn diagnostic(&mut self) -> Option<String> {
+        let framing = match self.framing {
+            Framing::Legacy => "legacy",
+            Framing::Ncm => "NCM",
+        };
+        Some(format!(
+            "usb iphone {framing}, carrier {}, {}, {} frames waiting, {} dropped",
+            if self.up { "up" } else { "down" },
+            if self.confirmed {
+                "phone opened the link"
+            } else {
+                "waiting for the phone: unlock it, trust this computer and \
+                 turn on Personal Hotspot (pairing with a new computer is not \
+                 implemented)"
+            },
+            self.pending.len(),
+            self.rx_dropped,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

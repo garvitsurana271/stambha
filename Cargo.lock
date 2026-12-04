@@ -2356,6 +2356,7 @@ dependencies = [
  "sha2",
  "stela-contracts",
  "stela-crypto",
+ "stela-formats",
 ]
 
 [[package]]

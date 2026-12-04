@@ -69,6 +69,8 @@ pub struct SepFirmware {
     kexts: Option<stela_formats::local_policy::Kexts>,
     /// The recoveryOS policy nonce sepOS proposes first, once.
     recovery_policy_nonce: Option<[u8; 32]>,
+    /// The booted OS sepOS's BootPolicy reports, at each start.
+    current_os: Option<stela_soc_data::sep::CurrentOs>,
 }
 
 impl SepFirmware {
@@ -90,12 +92,18 @@ impl SepFirmware {
             inline: crate::inline_key::Engine::default(),
             kexts: None,
             recovery_policy_nonce: None,
+            current_os: None,
         }
     }
 
     /// Propose `nonce` at sepOS's first recoveryOS policy nonce `begin`.
     pub fn set_recovery_policy_nonce(&mut self, nonce: Option<[u8; 32]>) {
         self.recovery_policy_nonce = nonce;
+    }
+
+    /// Report `os` as the booted OS through sepOS's BootPolicy.
+    pub fn set_current_os(&mut self, os: Option<stela_soc_data::sep::CurrentOs>) {
+        self.current_os = os;
     }
 
     /// Grant `kexts` on the macOS LocalPolicies sepOS creates.
@@ -259,6 +267,7 @@ impl Firmware for SepFirmware {
             .with_services(store, self.observe, self.kexts)?
             .with_volume_keys(self.inline.clone(), self.rom.entropy())?
             .with_recovery_policy_nonce(self.recovery_policy_nonce.take())
+            .with_current_os(self.current_os)
             .with_booted_manifest(
                 evidence
                     .manifest

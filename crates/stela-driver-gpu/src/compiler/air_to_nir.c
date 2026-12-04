@@ -82,7 +82,7 @@ struct value {
    uint64_t offset, steps;
    /* Partial values have no vector def until every lane is defined. Missing
     * lanes are tracked symbolically and read undefined (whole_value). */
-   nir_def *lanes[4];
+   nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
    unsigned components, bits, aggregate_count;
    struct value **elements;
    /* Texture and sampler arguments, used only as texture call operands, and
@@ -263,13 +263,16 @@ named_md(struct translator *t, const char *name, LLVMValueRef *operands, unsigne
    return stela_air_named_md(&t->metadata, name, operands, count);
 }
 
+/* An integer scalar or vector. A vector is one NIR value of its lanes, 2 to
+ * 4, 8 or 16 (stela_air_vector_lanes), which every instruction holds as it
+ * does a narrower one; the backends split what their registers do not. */
 static bool
 shape(LLVMTypeRef type, unsigned *components, unsigned *bits)
 {
    *components = 1;
    if (LLVMGetTypeKind(type) == LLVMVectorTypeKind) {
       *components = LLVMGetVectorSize(type);
-      if (*components < 2 || *components > 4)
+      if (!stela_air_vector_lanes(*components))
          return false;
       type = LLVMGetElementType(type);
    }
@@ -289,7 +292,7 @@ float_shape(LLVMTypeRef type, unsigned *components, unsigned *bits)
       type = LLVMGetElementType(type);
    } else if (LLVMGetTypeKind(type) == LLVMVectorTypeKind) {
       *components = LLVMGetVectorSize(type);
-      if (*components < 2 || *components > 4)
+      if (!stela_air_vector_lanes(*components))
          return false;
       type = LLVMGetElementType(type);
    }
@@ -297,14 +300,26 @@ float_shape(LLVMTypeRef type, unsigned *components, unsigned *bits)
    return LLVMGetTypeKind(type) == LLVMFloatTypeKind || LLVMGetTypeKind(type) == LLVMHalfTypeKind;
 }
 
-/* A bfloat's 16 bits, which only conversions and memory read as a number:
- * its arithmetic is refused rather than taken for a half's. */
+/* A bfloat's 16 bits, which conversions, memory and arithmetic read as a
+ * number: its arithmetic is single precision's, never a half's. */
 static bool
 bfloat_shape(LLVMTypeRef type, unsigned *components, unsigned *bits)
 {
    *components = LLVMGetTypeKind(type) == LLVMVectorTypeKind ? LLVMGetVectorSize(type) : 1;
    *bits = 16;
    return stela_air_call_bfloat(type);
+}
+
+/* The operands of bfloat arithmetic: a bfloat scalar or vector, or a
+ * SIMD-group matrix of bfloats, whose arithmetic is its thread elements'. */
+static bool
+bfloat_arithmetic_shape(LLVMTypeRef type, unsigned *components, unsigned *bits)
+{
+   if (stela_air_matrix_type(type, bits)) {
+      *components = 2;
+      return LLVMGetTypeKind(LLVMGetElementType(type)) == LLVMBFloatTypeKind;
+   }
+   return bfloat_shape(type, components, bits);
 }
 
 static bool
@@ -527,7 +542,7 @@ whole_value(struct translator *t, const struct value *v)
 {
    if (v->def || !v->components)
       return v->def;
-   nir_def *lanes[4];
+   nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < v->components; i++)
       lanes[i] = v->lanes[i] ? v->lanes[i] : nir_undef(&t->b, 1, v->bits);
    return nir_vec(&t->b, lanes, v->components);
@@ -599,7 +614,7 @@ get_value(struct translator *t, LLVMValueRef llvm)
    if (components > 1 && (LLVMIsAConstantVector(llvm) ||
                          LLVMIsAConstantDataVector(llvm) ||
                          LLVMIsAConstantFP(llvm) || LLVMIsAConstantInt(llvm))) {
-      nir_def *elements[4];
+      nir_def *elements[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < components; i++) {
          LLVMValueRef element = LLVMGetAggregateElement(llvm, i);
          elements[i] = get_value(t, element);
@@ -2814,7 +2829,7 @@ vector_instruction(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
       }
       nir_def *lane = get_value(t, LLVMGetOperand(inst, 1));
       if (!lane) return false;
-      nir_def *lanes[4];
+      nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < a->components; i++)
          lanes[i] = i == channel ? lane : value_lane(t, a, i);
       return put_lanes(t, inst, lanes, a->components, a->bits);
@@ -2839,9 +2854,10 @@ vector_instruction(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
       }
       return put_value(t, inst, nir_vec2(&t->b, lanes[0], lanes[1]), 0);
    }
-   if (!b || a->components != b->components || a->bits != b->bits || !n || n > 4)
+   if (!b || a->components != b->components || a->bits != b->bits ||
+       (n != 1 && !stela_air_vector_lanes(n)))
       return fail(t, STELA_AIR_TYPE, "unsupported shuffle shape");
-   nir_def *lanes[4] = {0};
+   nir_def *lanes[NIR_MAX_VEC_COMPONENTS] = {0};
    for (unsigned i = 0; i < n; i++) {
       int mask = LLVMGetMaskValue(inst, i);
       if (mask < 0) continue; /* Undefined result lane stays symbolic. */
@@ -2893,7 +2909,7 @@ matrix_elements(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
       }
       if (!value_shape(LLVMTypeOf(inst), &components, &bits))
          return fail(t, STELA_AIR_TYPE, "SIMD-group matrix shuffles gather a vector of thread elements");
-      nir_def *lanes[4] = {0};
+      nir_def *lanes[NIR_MAX_VEC_COMPONENTS] = {0};
       for (unsigned i = 0; i < n; i++) {
          int mask = LLVMGetMaskValue(inst, i);
          if (mask > 1)
@@ -5071,6 +5087,84 @@ integer_funnel(struct translator *t, LLVMValueRef inst, LLVMValueRef callee,
    return put_value(t, inst, result, 0);
 }
 
+enum integer_reduction_operation {
+   INTEGER_REDUCE_ADD,
+   INTEGER_REDUCE_MUL,
+   INTEGER_REDUCE_AND,
+   INTEGER_REDUCE_OR,
+   INTEGER_REDUCE_XOR,
+   INTEGER_REDUCE_SMAX,
+   INTEGER_REDUCE_SMIN,
+   INTEGER_REDUCE_UMAX,
+   INTEGER_REDUCE_UMIN,
+};
+
+/* llvm.vector.reduce.<operation> of an integer vector: its lanes combined
+ * in order, which every operation's associativity makes exact. Bools combine
+ * as one-bit integers, true being -1 signed: a sum is their xor, a product,
+ * signed maximum or unsigned minimum their and, a signed minimum or unsigned
+ * maximum their or. */
+static bool
+integer_reduction(struct translator *t, LLVMValueRef inst, LLVMValueRef callee,
+                  enum integer_reduction_operation operation)
+{
+   unsigned components, bits;
+   LLVMValueRef operand = LLVMGetNumArgOperands(inst) == 1 ? LLVMGetOperand(inst, 0) : NULL;
+   LLVMTypeRef type = operand ? LLVMTypeOf(operand) : NULL;
+   if (!type || LLVMGetTypeKind(type) != LLVMVectorTypeKind || !shape(type, &components, &bits) ||
+       LLVMTypeOf(inst) != LLVMGetElementType(type) || !LLVMIsDeclaration(callee) ||
+       LLVMGetCalledFunctionType(inst) != LLVMGlobalGetValueType(callee) ||
+       LLVMGetNumOperandBundles(inst))
+      return fail(t, STELA_AIR_TYPE, "unsupported LLVM integer reduction signature");
+   nir_def *vector = get_value(t, operand);
+   if (!vector)
+      return false;
+   if (bits == 1) {
+      static const enum integer_reduction_operation bools[] = {
+         [INTEGER_REDUCE_ADD] = INTEGER_REDUCE_XOR, [INTEGER_REDUCE_MUL] = INTEGER_REDUCE_AND,
+         [INTEGER_REDUCE_AND] = INTEGER_REDUCE_AND, [INTEGER_REDUCE_OR] = INTEGER_REDUCE_OR,
+         [INTEGER_REDUCE_XOR] = INTEGER_REDUCE_XOR, [INTEGER_REDUCE_SMAX] = INTEGER_REDUCE_AND,
+         [INTEGER_REDUCE_SMIN] = INTEGER_REDUCE_OR, [INTEGER_REDUCE_UMAX] = INTEGER_REDUCE_OR,
+         [INTEGER_REDUCE_UMIN] = INTEGER_REDUCE_AND,
+      };
+      operation = bools[operation];
+   }
+   nir_builder *b = &t->b;
+   nir_def *result = nir_channel(b, vector, 0);
+   for (unsigned i = 1; i < components; i++) {
+      nir_def *lane = nir_channel(b, vector, i);
+      switch (operation) {
+      case INTEGER_REDUCE_ADD: result = nir_iadd(b, result, lane); break;
+      case INTEGER_REDUCE_MUL: result = nir_imul(b, result, lane); break;
+      case INTEGER_REDUCE_AND: result = nir_iand(b, result, lane); break;
+      case INTEGER_REDUCE_OR: result = nir_ior(b, result, lane); break;
+      case INTEGER_REDUCE_XOR: result = nir_ixor(b, result, lane); break;
+      case INTEGER_REDUCE_SMAX: result = nir_imax(b, result, lane); break;
+      case INTEGER_REDUCE_SMIN: result = nir_imin(b, result, lane); break;
+      case INTEGER_REDUCE_UMAX: result = nir_umax(b, result, lane); break;
+      case INTEGER_REDUCE_UMIN: result = nir_umin(b, result, lane); break;
+      }
+   }
+   return put_value(t, inst, result, 0);
+}
+
+/* A bitcast between a vector of bools and an integer of as many bits, lane
+ * 0 its lowest, as LLVM lays bool vectors out. */
+static nir_def *
+bool_bitcast(nir_builder *b, nir_def *value, unsigned components, unsigned bits)
+{
+   if (value->bit_size == 1) {
+      nir_def *packed = nir_imm_intN_t(b, 0, bits);
+      for (unsigned i = 0; i < value->num_components; i++)
+         packed = nir_ior(b, packed, nir_ishl_imm(b, nir_b2iN(b, nir_channel(b, value, i), bits), i));
+      return packed;
+   }
+   nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < components; i++)
+      lanes[i] = nir_i2b(b, nir_iand_imm(b, nir_ushr_imm(b, value, i), 1));
+   return nir_vec(b, lanes, components);
+}
+
 static bool same_pointer_resource(const struct value *a, const struct value *b);
 static const struct value *joined_pointer(const struct value *a, LLVMValueRef b_llvm,
                                            const struct value *b);
@@ -5131,7 +5225,7 @@ call_store(void *translator, LLVMValueRef pointer, nir_def *offset, nir_def *val
 
 /* LLVM's conversions to, from and between half, float and bfloat, which
  * converts through single precision: exactly, but from an integer, which
- * would round twice and is refused. */
+ * `stela_air_int_to_bfloat` rounds once. */
 static bool
 fp_conversion(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
 {
@@ -5141,13 +5235,17 @@ fp_conversion(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
    bool from_float = op != LLVMSIToFP && op != LLVMUIToFP;
    bool to_bfloat = stela_air_call_bfloat(result), from_bfloat = stela_air_call_bfloat(source);
    if (to_bfloat || from_bfloat) {
-      if (to_bfloat && !from_float)
-         return fail(t, STELA_AIR_TYPE, "integer to bfloat conversion");
+      if (to_bfloat && !from_float &&
+          (!shape(source, &source_components, &source_bits) ||
+           !bfloat_shape(result, &components, &bits) || components != source_components))
+         return fail(t, STELA_AIR_TYPE, "unsupported integer to bfloat conversion types");
       if (!fp_environment(t))
          return false;
       nir_def *a = get_value(t, LLVMGetOperand(inst, 0));
       if (!a)
          return false;
+      if (to_bfloat && !from_float)
+         return put_value(t, inst, stela_air_int_to_bfloat(&t->b, a, op == LLVMSIToFP), 0);
       nir_def *single = from_bfloat ? stela_air_bfloat_to_float(&t->b, a) : nir_f2f32(&t->b, a);
       if (to_bfloat)
          return put_value(t, inst, stela_air_float_to_bfloat(&t->b, single), 0);
@@ -7413,7 +7511,7 @@ mesh_call(struct translator *t, LLVMValueRef inst, LLVMValueRef callee, const ch
 static nir_def *
 frozen_lanes(struct translator *t, struct value *v)
 {
-   nir_def *lanes[4];
+   nir_def *lanes[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < v->components; i++) {
       lanes[i] = value_lane(t, v, i);
       if (!lanes[i])
@@ -7490,6 +7588,15 @@ precise_division(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
    nir_def *a = get_value(t, LLVMGetOperand(inst, 0)), *c = get_value(t, LLVMGetOperand(inst, 1));
    if (!a || !c || !fp_environment(t))
       return false;
+   /* A bfloat quotient or remainder is single precision's, rounded once
+    * more: correctly, as a float has more than twice a bfloat's 8 bits. */
+   unsigned components, bits;
+   if (bfloat_arithmetic_shape(LLVMTypeOf(LLVMGetOperand(inst, 0)), &components, &bits)) {
+      nir_def *value = stela_air_precise(&t->b, op == LLVMFDiv ? stela_air_precise_divide : stela_air_precise_fmod,
+                                         stela_air_bfloat_to_float(&t->b, a),
+                                         stela_air_bfloat_to_float(&t->b, c));
+      return put_value(t, inst, stela_air_float_to_bfloat(&t->b, value), 0);
+   }
    bool narrow = a->bit_size == 16;
    stela_air_precise_function *function =
       op == LLVMFDiv ? (narrow ? stela_air_half_divide : stela_air_precise_divide) :
@@ -7736,11 +7843,17 @@ instruction(struct translator *t, LLVMValueRef inst)
          return true;
       }
       if (!value_shape(source, &src_components, &src_bits) ||
-          !value_shape(LLVMTypeOf(inst), &components, &bits) || src_bits == 1 || bits == 1 ||
+          !value_shape(LLVMTypeOf(inst), &components, &bits) ||
           src_components * src_bits != components * bits)
          return fail(t, STELA_AIR_TYPE, "bitcast between unsupported or differently sized types");
+      /* Bools are bits only in vectors that bitcast to an integer, such as
+       * a <8 x i1> comparison's mask as an i8. */
+      bool bools = src_bits == 1 || bits == 1;
+      if (bools && (src_bits == bits || (src_bits == 1 ? components : src_components) != 1))
+         return fail(t, STELA_AIR_TYPE, "bitcast of bools other than between a vector and an integer");
       nir_def *value = get_value(t, LLVMGetOperand(inst, 0));
-      return value && put_value(t, inst, nir_bitcast_vector(&t->b, value, bits), 0);
+      return value && put_value(t, inst, bools ? bool_bitcast(&t->b, value, components, bits) :
+                                                 nir_bitcast_vector(&t->b, value, bits), 0);
    }
    if (op == LLVMCall) {
       LLVMValueRef callee = LLVMGetCalledValue(inst);
@@ -7751,11 +7864,23 @@ instruction(struct translator *t, LLVMValueRef inst)
          return true;
       /* Inlining leaves no call of a defined function but os_log's, whose
        * varargs do not inline, and dispatch only calls through other
-       * pointers than a table's. */
-      if (stela_air_defined_function(callee))
-         return fail(t, STELA_AIR_INSTRUCTION, "a function call was not inlined");
-      if (!LLVMIsAFunction(callee))
-         return fail(t, STELA_AIR_INSTRUCTION, "function pointers come only from visible function tables");
+       * pointers than a table's. What else is left, the refusal names. */
+      if (stela_air_defined_function(callee)) {
+         char callee_text[sizeof(t->error->detail)];
+         stela_air_uninlined_call(inst, callee_text, sizeof(callee_text));
+         return fail(t, STELA_AIR_INSTRUCTION, "a function call was not inlined: %s", callee_text);
+      }
+      if (!LLVMIsAFunction(callee)) {
+         char *type = LLVMPrintTypeToString(LLVMGetCalledFunctionType(inst));
+         char *pointer = LLVMPrintValueToString(callee);
+         const char *text = pointer + strspn(pointer, " ");
+         fail(t, STELA_AIR_INSTRUCTION,
+              "function pointers come only from visible function tables, not this call of %s through `%.96s`",
+              type, text);
+         LLVMDisposeMessage(pointer);
+         LLVMDisposeMessage(type);
+         return false;
+      }
       if (LLVMIsAFunction(callee)) {
          bool lowered;
          if (!memory_intrinsic(t, inst, LLVMGetIntrinsicID(callee), &lowered))
@@ -7822,6 +7947,25 @@ instruction(struct translator *t, LLVMValueRef inst)
             unsigned expected = LLVMLookupIntrinsicID(funnels[operation], strlen(funnels[operation]));
             if (expected && intrinsic == expected)
                return integer_funnel(t, inst, callee, intrinsic, (enum integer_funnel_operation)operation);
+         }
+      }
+      if (LLVMIsAFunction(callee)) {
+         unsigned intrinsic = LLVMGetIntrinsicID(callee);
+         static const char *const reductions[] = {
+            [INTEGER_REDUCE_ADD] = "llvm.vector.reduce.add",
+            [INTEGER_REDUCE_MUL] = "llvm.vector.reduce.mul",
+            [INTEGER_REDUCE_AND] = "llvm.vector.reduce.and",
+            [INTEGER_REDUCE_OR] = "llvm.vector.reduce.or",
+            [INTEGER_REDUCE_XOR] = "llvm.vector.reduce.xor",
+            [INTEGER_REDUCE_SMAX] = "llvm.vector.reduce.smax",
+            [INTEGER_REDUCE_SMIN] = "llvm.vector.reduce.smin",
+            [INTEGER_REDUCE_UMAX] = "llvm.vector.reduce.umax",
+            [INTEGER_REDUCE_UMIN] = "llvm.vector.reduce.umin",
+         };
+         for (unsigned operation = 0; intrinsic && operation < ARRAY_SIZE(reductions); operation++) {
+            unsigned expected = LLVMLookupIntrinsicID(reductions[operation], strlen(reductions[operation]));
+            if (expected && intrinsic == expected)
+               return integer_reduction(t, inst, callee, (enum integer_reduction_operation)operation);
          }
       }
       size_t name_length = 0;
@@ -7959,8 +8103,17 @@ instruction(struct translator *t, LLVMValueRef inst)
       if (!a)
          return false;
       nir_def *b = get_value(t, LLVMGetOperand(inst, 1));
-      if (!b || !float_shape(LLVMTypeOf(LLVMGetOperand(inst, 0)), &components, &bits))
-         return fail(t, STELA_AIR_TYPE, "only half and float arithmetic/comparison supported");
+      LLVMTypeRef operand = LLVMTypeOf(LLVMGetOperand(inst, 0));
+      bool bfloat = bfloat_arithmetic_shape(operand, &components, &bits);
+      if (!b || (!bfloat && !float_shape(operand, &components, &bits)))
+         return fail(t, STELA_AIR_TYPE, "only half, float and bfloat arithmetic/comparison supported");
+      /* A bfloat's sum, difference and product are single precision's
+       * rounded once more, which is correct, as a float has more than twice
+       * a bfloat's 8 bits; its comparisons are single precision's. */
+      if (bfloat) {
+         a = stela_air_bfloat_to_float(&t->b, a);
+         b = stela_air_bfloat_to_float(&t->b, b);
+      }
       nir_def *value = NULL;
       if (op == LLVMFAdd)
          value = nir_fadd(&t->b, a, b);
@@ -8024,6 +8177,8 @@ instruction(struct translator *t, LLVMValueRef inst)
          default: return fail(t, STELA_AIR_INSTRUCTION, "unknown floating comparison");
          }
       }
+      if (bfloat && op != LLVMFCmp)
+         value = stela_air_float_to_bfloat(&t->b, value);
       return put_value(t, inst, value, 0);
    }
    if (bits == 1 && (op == LLVMAdd || op == LLVMSub || op == LLVMMul ||

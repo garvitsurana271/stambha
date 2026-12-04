@@ -682,6 +682,7 @@ pub fn prepare<R: ReadAt>(
     request: &Request,
     options: &Options,
     sep_firmware: Option<&Decoded>,
+    sfr_manifest: Option<&Decoded>,
 ) -> Result<Installed> {
     let model = request.model;
     let (preboot, set, evidence) = select(container, request)?;
@@ -779,6 +780,7 @@ pub fn prepare<R: ReadAt>(
         static_trust_cache: trust_cache.input(),
         sep_firmware: sep.map(Decoded::input),
         boot_manifest: boot_manifest.as_ref().map(Decoded::input),
+        sfr_manifest: sfr_manifest.map(Decoded::input),
         cryptex1_manifest: cryptex1_manifest.as_ref().map(Decoded::input),
         extra_trust_caches: base_system_trust_cache
             .iter()
@@ -882,13 +884,40 @@ pub fn prepare_disk<R: ReadAt>(
                 bytes,
             }
         });
+    // The SFR manifest only serves a software update's firmware step: a
+    // machine whose iBootSystemContainer has none, or one that cannot be
+    // read, boots without `sfr-manifest-hash`.
+    let sfr_manifest = preboot::sfr_manifest(&mut *source)
+        .ok()
+        .flatten()
+        .map(|(path, bytes)| {
+            let digest = sha256(&bytes);
+            Decoded {
+                source: Source {
+                    component: "SFR manifest".into(),
+                    member: path,
+                    container_sha256: digest.clone(),
+                    payload_type: "im4m".into(),
+                    description: "the iBootSystemContainer's system firmware manifest".into(),
+                    decoded_bytes: bytes.len() as u64,
+                    decoded_sha256: digest,
+                },
+                bytes,
+            }
+        });
     let mut found = Vec::new();
     let mut failures = Vec::new();
     for (offset, _) in partitions {
         let result = Container::open(&mut *source, offset)
             .map_err(Error::from)
             .and_then(|mut container| {
-                prepare(&mut container, request, options, sep_firmware.as_ref())
+                prepare(
+                    &mut container,
+                    request,
+                    options,
+                    sep_firmware.as_ref(),
+                    sfr_manifest.as_ref(),
+                )
             });
         match result {
             Ok(installed) => found.push((offset, installed)),

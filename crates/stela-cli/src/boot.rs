@@ -1110,6 +1110,7 @@ impl Prepare {
             sep_firmware: sep.as_ref().map(input),
             boot_manifest: boot_manifest.as_ref().map(input),
             cryptex1_manifest: cryptex1_manifest.as_ref().map(input),
+            sfr_manifest: None,
             extra_trust_caches: cryptex_trust_caches
                 .iter()
                 .chain(&kext_code)

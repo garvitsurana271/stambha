@@ -97,6 +97,7 @@ pub fn prepare(path: &Path) -> Result<Preboot> {
         &installed::Request::default(),
         &Options::default(),
         None,
+        None,
     )?;
     ensure!(
         installed.bundle.manifest.processors != 0,

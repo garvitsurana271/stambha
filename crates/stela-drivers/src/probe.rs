@@ -21,7 +21,7 @@ use crate::{
         virtio::VirtioNet,
     },
     storage::{ahci, nvme, rtsx, sdhci, virtio},
-    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, xhci},
+    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, iphone::UsbIphone, xhci},
 };
 use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
@@ -406,6 +406,8 @@ pub enum Adapter {
     Realtek(Realtek),
     Usb(UsbNet),
     UsbVendor(UsbEthernet),
+    /// An Apple iPhone's USB tethering link (Linux ipheth).
+    UsbIphone(UsbIphone),
     Tg3(Box<native::Located<native::Tg3>>),
     Aqtion(Box<native::Located<net::aqtion::native::Attached>>),
     #[cfg(feature = "native-acpi")]
@@ -428,6 +430,7 @@ impl Adapter {
             Self::Atl1c(_) => "atl1c",
             Self::Realtek(_) => "realtek",
             Self::Usb(_) => "usb-cdc",
+            Self::UsbIphone(_) => "ipheth",
             Self::Tg3(_) => "tg3",
             Self::Aqtion(_) => "atlantic",
             #[cfg(feature = "native-acpi")]
@@ -462,6 +465,7 @@ impl Adapter {
             Self::Realtek(device) => &device.location,
             Self::Usb(device) => &device.location,
             Self::UsbVendor(device) => &device.location,
+            Self::UsbIphone(device) => &device.location,
             Self::Tg3(device) => &device.location,
             Self::Aqtion(device) => &device.location,
             #[cfg(feature = "native-acpi")]
@@ -486,6 +490,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.diagnostic(),
             Self::Pch(device) => device.diagnostic(),
             Self::UsbVendor(device) => device.diagnostic(),
+            Self::UsbIphone(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
             _ => None,
         }
@@ -530,6 +535,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.mac(),
             Self::Usb(device) => device.mac(),
             Self::UsbVendor(device) => device.mac(),
+            Self::UsbIphone(device) => device.mac(),
             Self::Tg3(device) => device.mac(),
             Self::Aqtion(device) => device.mac(),
             #[cfg(feature = "native-acpi")]
@@ -551,6 +557,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.carrier(),
             Self::Usb(device) => device.carrier(),
             Self::UsbVendor(device) => device.carrier(),
+            Self::UsbIphone(device) => device.carrier(),
             Self::Tg3(device) => device.carrier(),
             Self::Aqtion(device) => device.carrier(),
             #[cfg(feature = "native-acpi")]
@@ -572,6 +579,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.carrier_wait_us(),
             Self::Usb(device) => device.carrier_wait_us(),
             Self::UsbVendor(device) => device.carrier_wait_us(),
+            Self::UsbIphone(device) => device.carrier_wait_us(),
             Self::Tg3(device) => device.carrier_wait_us(),
             Self::Aqtion(device) => device.carrier_wait_us(),
             #[cfg(feature = "native-acpi")]
@@ -593,6 +601,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.signals(),
             Self::Usb(device) => device.signals(),
             Self::UsbVendor(device) => device.signals(),
+            Self::UsbIphone(device) => device.signals(),
             Self::Tg3(device) => device.signals(),
             Self::Aqtion(device) => device.signals(),
             #[cfg(feature = "native-acpi")]
@@ -649,6 +658,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.transmit(frame),
             Self::Usb(device) => device.transmit(frame),
             Self::UsbVendor(device) => device.transmit(frame),
+            Self::UsbIphone(device) => device.transmit(frame),
             Self::Tg3(device) => device.transmit(frame),
             Self::Aqtion(device) => device.transmit(frame),
             #[cfg(feature = "native-acpi")]
@@ -670,6 +680,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.receive(),
             Self::Usb(device) => device.receive(),
             Self::UsbVendor(device) => device.receive(),
+            Self::UsbIphone(device) => device.receive(),
             Self::Tg3(device) => device.receive(),
             Self::Aqtion(device) => device.receive(),
             #[cfg(feature = "native-acpi")]
@@ -691,6 +702,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.receive_reusing(frame),
             Self::Usb(device) => device.receive_reusing(frame),
             Self::UsbVendor(device) => device.receive_reusing(frame),
+            Self::UsbIphone(device) => device.receive_reusing(frame),
             Self::Tg3(device) => device.receive_reusing(frame),
             Self::Aqtion(device) => device.receive_reusing(frame),
             #[cfg(feature = "native-acpi")]
@@ -1426,6 +1438,8 @@ impl Devices {
             self.bluetooth.push(device);
         }
         self.nics.extend(found.links.into_iter().map(Adapter::Usb));
+        self.nics
+            .extend(found.iphone_links.into_iter().map(Adapter::UsbIphone));
         self.usb_vendor_warnings
             .extend(found.vendor_links.iter().filter_map(|link| {
                 let error = link.firmware_skipped.clone()?;

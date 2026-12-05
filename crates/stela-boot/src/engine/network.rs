@@ -41,7 +41,7 @@ use stela_soc::machine::AppleDevices;
 pub const RELAY_BUFFER: usize = 1 << 20;
 
 /// No adapter a native driver runs: what to connect, as the screen says it.
-const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, or a Realtek or ASIX USB adapter.";
+const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, a Realtek or ASIX USB adapter, or an iPhone that already trusts this computer for USB tethering.";
 /// What the screen says when DHCP gives the first adapter no lease.
 const NO_LEASE: &str = "No automatic network address. Connect Ethernet to a network with DHCPv4 or IPv6 router advertisements, or set an address with `stambha settings --ipv4 ADDRESS/PREFIX` on another computer. Stateful DHCPv6 is unsupported.";
 
@@ -1089,7 +1089,7 @@ impl GuestNetwork {
         // address, so an adapter without a usable one is put back and the
         // next is chosen; with none left, macOS starts without a network.
         let mut usable = alloc::vec![true; links.devices.len()];
-        let link = loop {
+        let mut link = loop {
             let Some(index) =
                 network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
             else {
@@ -1114,6 +1114,15 @@ impl GuestNetwork {
             super::ident::Kind::Network,
             format_args!("{}", link.device.location()),
         );
+        // The adapter's own state line, where its driver keeps one: the USB
+        // tethering link says which receive framing it negotiated and whether
+        // the phone has opened the data path yet.
+        if let Some(state) = link.diagnostic() {
+            output::arguments(format_args!(
+                "GUEST NETWORK adapter {} state: {state}\n",
+                link.device.location()
+            ));
+        }
         let guest_mac = link.mac();
         let mut spares = Vec::new();
         let mut at = 0;

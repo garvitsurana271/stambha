@@ -108,19 +108,27 @@ fn bulk_setting<'a>(interface: &Interface, all: &'a [Interface]) -> Option<&'a I
     })
 }
 
-/// The first configuration whose tethering interface this driver can take.
-/// Selection prefers it over the generic supported-function score so the
-/// phone's tethering configuration, not its image-transfer one, is chosen.
-pub(super) fn configuration(device: &Device) -> Option<usize> {
+/// The configurations, in order, whose tethering interface this driver
+/// can take. Selection prefers them over the generic supported-function
+/// score so the phone's tethering configuration, not its image-transfer
+/// one, is chosen; the first that also survives sanitization and plans is
+/// the one taken.
+pub(super) fn configurations(device: &Device) -> Vec<usize> {
     if !device.offers_tethering() {
-        return None;
+        return Vec::new();
     }
-    device.configurations.iter().position(|configuration| {
-        let all = super::descriptor::interfaces(configuration);
-        all.iter()
-            .filter(|interface| interface.alternate == 0)
-            .any(|interface| is_tethering(interface) && bulk_setting(interface, &all).is_some())
-    })
+    device
+        .configurations
+        .iter()
+        .enumerate()
+        .filter(|(_, configuration)| {
+            let all = super::descriptor::interfaces(configuration);
+            all.iter()
+                .filter(|interface| interface.alternate == 0)
+                .any(|interface| is_tethering(interface) && bulk_setting(interface, &all).is_some())
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 pub(super) fn plan(
@@ -191,6 +199,11 @@ pub struct UsbIphone {
     /// The carrier last reported by request 0x45.
     up: bool,
     next_carrier: Option<Deadline>,
+    /// The carrier request under way, started without waiting and looked at
+    /// again each service turn ([`UsbIphone::pump_carrier`]), so a phone
+    /// that stops answering cannot hold the controller for the request's
+    /// deadline.
+    carrier_check: Option<Operation>,
     /// Transfers and frames dropped as damaged, as usbnet counts `rx_errors`.
     rx_dropped: u64,
     pub location: String,
@@ -198,6 +211,16 @@ pub struct UsbIphone {
 
 fn link_error(error: BlockError) -> LinkError {
     LinkError::Adapter(format!("USB iPhone tethering: {error}"))
+}
+
+/// The carrier request's answer: the phone reports it in one byte, or in
+/// the second of a longer reply, as `ipheth_carrier_set` reads it.
+fn carrier_on(reply: &[u8]) -> bool {
+    match reply {
+        [on] => *on == CARRIER_ON,
+        [_, on, ..] => *on == CARRIER_ON,
+        _ => false,
+    }
 }
 
 /// Split one completed IN transfer into the Ethernet frames it carries.
@@ -340,6 +363,7 @@ impl UsbIphone {
             confirmed: false,
             up: false,
             next_carrier: None,
+            carrier_check: None,
             rx_dropped: 0,
             location: format!("{} ({})", device.location, device.name()),
         })
@@ -403,6 +427,11 @@ impl UsbIphone {
             None if sending.deadline.passed() => (BlockError::Timeout, false),
             None => return Ok(false),
         };
+        // A carrier request under way holds EP0, which the transfer's reset
+        // needs: it waits, the transfer kept for one of the next turns.
+        if self.carrier_check.is_some() {
+            return Ok(false);
+        }
         let operation = match clear {
             true => c.start_clear(&output),
             false => c.start_cancel(output.dci()),
@@ -440,6 +469,12 @@ impl UsbIphone {
         let Some(result) = c.completed_ticket(self.queued.as_ref().unwrap()) else {
             return Ok(());
         };
+        // A carrier request under way holds EP0, which a failed transfer's
+        // reset needs: the transfer stays queued with its error, read again
+        // once the request has ended, and the turn after takes the reset.
+        if result.is_err() && self.carrier_check.is_some() {
+            return Ok(());
+        }
         self.queued = None;
         let bytes = match result {
             Ok(bytes) => &self.receive.bytes()[..bytes],
@@ -459,22 +494,56 @@ impl UsbIphone {
         Ok(())
     }
 
-    /// Ask the phone for its carrier, at most once a second.
-    fn check_carrier(&mut self) {
+    /// Look at the carrier request under way, or start one. The request is
+    /// started without waiting and polled each turn, so a phone that stops
+    /// answering cannot hold the controller for the request's deadline:
+    /// while it runs, the last carrier answer stands. EP0 takes one
+    /// control transfer at a time, so the request waits for an endpoint
+    /// reset under way, and a reset for the request
+    /// ([`UsbIphone::pump`] and [`UsbIphone::sent`]).
+    fn pump_carrier(&mut self) {
+        if let Some(mut request) = self.carrier_check.take() {
+            let result = {
+                let mut host = self.controller.borrow_mut();
+                match host.device(self.id) {
+                    Ok(mut c) => c.poll(&mut request),
+                    // The phone left its port: its carrier is down.
+                    Err(_) => Some(Err(BlockError::Unsupported("USB device unavailable"))),
+                }
+            };
+            match result {
+                // Still under way: looked at again next turn.
+                None => self.carrier_check = Some(request),
+                Some(Ok(reply)) => self.up = carrier_on(&reply),
+                Some(Err(_)) => self.up = false,
+            }
+            return;
+        }
+        self.start_carrier();
+    }
+
+    /// Start the carrier request ([`UsbIphone::pump_carrier`]), when its
+    /// second has passed, no endpoint reset runs and EP0 is free.
+    fn start_carrier(&mut self) {
+        if self.resetting.is_some() || self.next_carrier.is_some_and(|deadline| !deadline.passed())
+        {
+            return;
+        }
         let control = u16::from(self.binding.interface);
         let mut host = self.controller.borrow_mut();
         let clock = host.clock;
-        self.next_carrier = clock.try_deadline(CARRIER_US).ok();
         let Ok(mut c) = host.device(self.id) else {
             self.up = false;
             return;
         };
         let request = setup(0xc0, CARRIER, 0, control, CONTROL_LENGTH);
-        self.up = match c.control(request, &[]) {
-            Ok(reply) if reply.len() == 1 => reply[0] == CARRIER_ON,
-            Ok(reply) if reply.len() >= 2 => reply[1] == CARRIER_ON,
-            _ => false,
+        let Ok(operation) = c.start_control(request, &[]) else {
+            // Another control transfer holds EP0: tried again next turn,
+            // without spending the carrier's second.
+            return;
         };
+        self.next_carrier = clock.try_deadline(CARRIER_US).ok();
+        self.carrier_check = Some(operation);
     }
 }
 
@@ -485,6 +554,8 @@ impl Link for UsbIphone {
 
     /// Linux waits for a transfer before trusting the carrier: the phone
     /// shows the link only once it has opened the tethering data path.
+    /// The carrier request runs one step a turn, never holding the
+    /// controller while it waits.
     fn carrier(&mut self) -> bool {
         if self.pump().is_err() {
             return false;
@@ -492,10 +563,18 @@ impl Link for UsbIphone {
         if !self.confirmed {
             return false;
         }
-        if self.next_carrier.is_none_or(|deadline| deadline.passed()) {
-            self.check_carrier();
-        }
+        self.pump_carrier();
         self.up
+    }
+
+    /// The phone's address is its own, read at attach, with no request
+    /// that changes it: taking the guest's station address succeeds
+    /// exactly when the guest already sends from this phone's address —
+    /// what a failover back to a recovered phone asks for, the guest's
+    /// address being the first adapter's — and any other address is
+    /// refused, as a spare the phone cannot be.
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        self.mac == mac
     }
 
     fn transmit(&mut self, frame: &[u8]) -> Result<(), LinkError> {

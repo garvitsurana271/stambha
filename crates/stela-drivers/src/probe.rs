@@ -508,6 +508,8 @@ impl Link for Adapter {
         match self {
             Self::Realtek(device) => device.adopt_station(mac),
             Self::UsbVendor(device) => device.adopt_station(mac),
+            // The phone takes no address but its own, as its driver says.
+            Self::UsbIphone(device) => device.adopt_station(mac),
             _ => false,
         }
     }

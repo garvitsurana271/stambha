@@ -316,12 +316,30 @@ pub(super) fn select_with_controller(
     // An Apple phone that offers USB tethering must be asked for the
     // configuration that carries it: the configurations that come first are
     // for its still images and files, and the generic supported-function
-    // score does not know the tethering interface.
-    if let Some(index) = iphone::configuration(device)
-        && let Ok(configuration) = sanitize(&device.configurations[index], device.speed)
-    {
+    // score does not know the tethering interface. The first tethering
+    // configuration whose interface also survives sanitization and plans is
+    // the one taken: a configuration whose bulk endpoints sanitization
+    // dropped, or whose tethering interface does not plan, is skipped —
+    // binding would reject it, and a later configuration may carry a usable
+    // one — and a phone with no such configuration falls to the score below.
+    for index in iphone::configurations(device) {
+        let Ok(configuration) = sanitize(&device.configurations[index], device.speed) else {
+            continue;
+        };
         device.configuration = configuration;
-        return Ok(());
+        let all = interfaces(&device.configuration);
+        let tethering = all
+            .iter()
+            .filter(|interface| primary(interface))
+            .any(|interface| {
+                matches!(
+                    plan_with_controller(device, interface, &all, controller),
+                    Ok(Plan::Iphone(_))
+                )
+            });
+        if tethering {
+            return Ok(());
+        }
     }
     let mut candidates = Vec::new();
     for index in 0..device.configurations.len() {

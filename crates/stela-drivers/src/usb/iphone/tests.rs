@@ -63,21 +63,49 @@ fn keyboard(value: u8) -> Vec<u8> {
 #[test]
 fn only_an_apple_device_with_the_tethering_triple_selects_that_configuration() {
     let offered = device(vec![still_image(1), tethering(3)]);
-    assert_eq!(configuration(&offered), Some(1));
+    assert_eq!(configurations(&offered), vec![1]);
     // A non Apple vendor that happens to expose ff/fd/01 is not a phone.
     let mut other = offered.clone();
     other.descriptor[8..10].copy_from_slice(&0x1234u16.to_le_bytes());
-    assert_eq!(configuration(&other), None);
+    assert!(configurations(&other).is_empty());
     // No tethering triple, no preference.
     let no_tethering = device(vec![still_image(1)]);
-    assert_eq!(configuration(&no_tethering), None);
+    assert!(configurations(&no_tethering).is_empty());
     // A tethering interface without its bulk alternate is not usable.
     let mut no_bulk = tethering(3);
     // Drop both endpoint descriptors and the alternate-1 interface.
     no_bulk.truncate(18);
     let total = no_bulk.len() as u16;
     no_bulk[2..4].copy_from_slice(&total.to_le_bytes());
-    assert_eq!(configuration(&device(vec![no_bulk])), None);
+    assert!(configurations(&device(vec![no_bulk])).is_empty());
+}
+
+/// A tethering configuration whose bulk endpoints carry no packet size:
+/// `sanitize` drops them, leaving the tethering interface unplannable.
+fn gutted_tethering(value: u8) -> Vec<u8> {
+    let mut bytes = tethering(value);
+    // The two 7-byte endpoint descriptors follow the 9-byte header and the
+    // two 9-byte interface descriptors; zero each one's wMaxPacketSize.
+    for offset in [27, 34] {
+        bytes[offset + 4..offset + 6].copy_from_slice(&0u16.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_gutted_tethering_configuration_does_not_hide_a_later_usable_one() {
+    // The raw descriptors still name ff/fd/01 with a bulk pair, so the
+    // preference must not stop at the first tethering configuration: it
+    // must take the later one whose interface survives sanitization and
+    // plans, which binding would accept.
+    let mut dev = device(vec![gutted_tethering(1), tethering(3)]);
+    model::select(&mut dev).unwrap();
+    assert_eq!(dev.configuration_value(), 3);
+    // A phone whose only tethering configuration is gutted falls through to
+    // the generic score, as before the preference existed.
+    let mut broken = device(vec![gutted_tethering(1)]);
+    model::select(&mut broken).unwrap();
+    assert_eq!(broken.configuration_value(), 1);
 }
 
 #[test]
@@ -317,4 +345,78 @@ fn a_stalled_ncm_request_keeps_the_legacy_framing_the_phone_booted_with() {
     padded.extend_from_slice(&frame);
     hardware.borrow_mut().extend_bulk(7, [padded]);
     assert_eq!(link.receive().unwrap(), Some(frame));
+}
+
+#[test]
+fn the_carrier_answer_is_read_as_linux_reads_it() {
+    assert!(carrier_on(&[CARRIER_ON]));
+    assert!(!carrier_on(&[0]));
+    // iOS answers with the carrier in the second byte of a longer reply.
+    assert!(carrier_on(&[0, CARRIER_ON, 0]));
+    assert!(!carrier_on(&[0, 0, 0]));
+    // No answer is no carrier.
+    assert!(!carrier_on(&[]));
+}
+
+#[test]
+fn a_silent_phone_does_not_hold_the_controller_while_its_carrier_is_asked() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let (controller, hardware) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[attach_configuration()],
+    );
+    let mut dev = model::addressed_device(&controller, vec![attach_configuration()]);
+    dev.descriptor[8..12].copy_from_slice(&[0xac, 0x05, 0x28, 0x12]);
+    model::select(&mut dev).unwrap();
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(&shared, dev, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    let link = &mut found.iphone_links[0];
+    // A completed transfer confirms the link before its carrier is trusted.
+    hardware
+        .borrow_mut()
+        .extend_bulk(7, [ncm_block(&[&[0x2a; 60]])]);
+    assert!(link.receive().unwrap().is_some());
+    // The phone stops answering the carrier request: the driver reports it
+    // down without waiting the request out, and each turn it leaves the
+    // controller free for the guest network's other polling.
+    hardware.borrow_mut().silence_control = Some(CARRIER);
+    assert!(!link.carrier());
+    assert!(link.carrier_check.is_some());
+    assert!(shared.try_borrow_mut().is_ok());
+    for _ in 0..3 {
+        assert!(!link.carrier());
+        assert!(shared.try_borrow_mut().is_ok());
+    }
+    // Still under way, not waited on.
+    assert!(link.carrier_check.is_some());
+}
+
+#[test]
+fn the_phone_takes_only_its_own_station_address_back() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let (controller, _hardware) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[attach_configuration()],
+    );
+    let mut dev = model::addressed_device(&controller, vec![attach_configuration()]);
+    dev.descriptor[8..12].copy_from_slice(&[0xac, 0x05, 0x28, 0x12]);
+    model::select(&mut dev).unwrap();
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(&shared, dev, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    let link = &mut found.iphone_links[0];
+    // A failover back to a recovered phone asks it for the guest's address,
+    // which is this link's own: taking it is a no-op that succeeds, so the
+    // phone is not refused and macOS is not stranded on a dead adapter.
+    let own = link.mac();
+    assert!(link.adopt_station(own));
+    // Any other address is refused: the phone cannot be told to use it.
+    assert!(!link.adopt_station(Mac([0x02, 0, 0, 0, 0, 1])));
 }

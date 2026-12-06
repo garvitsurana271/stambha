@@ -27,6 +27,68 @@ use core::ops::Range;
 /// GPU page).
 pub(super) const FILL_ALIGN: u64 = 4096;
 
+/// The largest subresource the host zeroes in one `MEMCPY` copy of its
+/// whole storage. A larger one goes in [`HostZero::Strips`], so zeroing never
+/// needs one contiguous host buffer the size of a big image: a
+/// 4096x4096 RGBA upload asked Stela's heap for 64 MiB at once, late in a
+/// busy session, and the heap's largest free block was 62 MiB.
+pub(super) const HOST_ZERO_MEMCPY_BYTES: u64 = 4 << 20;
+
+/// Texel rows per strip: a multiple of every block height a format has
+/// (1, 2, 4, 5, 6, 8, 10 and 12), so each strip but the last starts and ends
+/// on a block row.
+pub(super) const HOST_ZERO_STRIP_ROWS: u32 = 120;
+
+/// The tallest block: the last strip of an image whose height is not a
+/// multiple of its block height still copies whole blocks.
+const TALLEST_BLOCK_ROWS: u64 = 12;
+
+/// How the host zeroes one subresource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HostZero {
+    /// One `MEMCPY` copy of the subresource's whole storage, `bytes` long.
+    Memcpy { bytes: usize },
+    /// Tightly packed copies of `rows` texel rows of one depth slice at a
+    /// time, each from at most `bytes` of zeros.
+    Strips { rows: u32, bytes: usize },
+}
+
+/// How to zero a subresource of `extent` whose host memcpy size is
+/// `memcpy_size`. A strip's tightly packed bytes are bounded by the
+/// subresource's own storage: a slice's rows of blocks pack in at most
+/// `memcpy_size / (height * depth)` bytes per texel row, and the last strip
+/// rounds up by less than one tallest block.
+pub(super) fn host_zero(memcpy_size: u64, extent: [u32; 3]) -> HostZero {
+    let whole = HostZero::Memcpy {
+        bytes: memcpy_size as usize,
+    };
+    if memcpy_size <= HOST_ZERO_MEMCPY_BYTES {
+        return whole;
+    }
+    let rows = u64::from(extent[1].max(1)) * u64::from(extent[2].max(1));
+    let per_row = memcpy_size.div_ceil(rows);
+    let bytes = per_row * (u64::from(HOST_ZERO_STRIP_ROWS) + TALLEST_BLOCK_ROWS);
+    if bytes >= memcpy_size {
+        return whole;
+    }
+    HostZero::Strips {
+        rows: HOST_ZERO_STRIP_ROWS,
+        bytes: bytes as usize,
+    }
+}
+
+/// Grows `zeros`, which only ever holds zero, to at least `bytes`, or fails
+/// as out of memory rather than aborting Stela.
+pub(super) fn reserve_zeros(zeros: &mut Vec<u8>, bytes: usize) -> Result<(), ()> {
+    if zeros.len() < bytes {
+        zeros
+            .try_reserve_exact(bytes - zeros.len())
+            .map_err(|_| ())?;
+        zeros.resize(bytes, 0);
+    }
+    Ok(())
+}
+
 /// A buffer over part of a `VkDeviceMemory`, which zero fills write through.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Chunk {
@@ -77,6 +139,9 @@ pub(super) struct Zeroing {
     chunk_bytes: u64,
     log: fn(&str),
     reported: bool,
+    /// Zeros host image copies read from, kept and reused rather than
+    /// allocated per image: at most one strip or one small subresource.
+    pub host_zeros: Vec<u8>,
 }
 
 impl Zeroing {
@@ -88,6 +153,7 @@ impl Zeroing {
             chunk_bytes: (max_buffer_size / FILL_ALIGN * FILL_ALIGN).max(FILL_ALIGN),
             log,
             reported: false,
+            host_zeros: Vec::new(),
         }
     }
 

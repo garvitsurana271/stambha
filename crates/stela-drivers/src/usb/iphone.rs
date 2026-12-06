@@ -204,6 +204,9 @@ pub struct UsbIphone {
     /// that stops answering cannot hold the controller for the request's
     /// deadline.
     carrier_check: Option<Operation>,
+    /// Carrier requests that failed. A failure keeps the last answer, as
+    /// Linux `ipheth_carrier_set` does, and is counted for the state line.
+    carrier_errors: u64,
     /// Transfers and frames dropped as damaged, as usbnet counts `rx_errors`.
     rx_dropped: u64,
     pub location: String,
@@ -364,6 +367,7 @@ impl UsbIphone {
             up: false,
             next_carrier: None,
             carrier_check: None,
+            carrier_errors: 0,
             rx_dropped: 0,
             location: format!("{} ({})", device.location, device.name()),
         })
@@ -503,19 +507,20 @@ impl UsbIphone {
     /// ([`UsbIphone::pump`] and [`UsbIphone::sent`]).
     fn pump_carrier(&mut self) {
         if let Some(mut request) = self.carrier_check.take() {
-            let result = {
-                let mut host = self.controller.borrow_mut();
-                match host.device(self.id) {
-                    Ok(mut c) => c.poll(&mut request),
-                    // The phone left its port: its carrier is down.
-                    Err(_) => Some(Err(BlockError::Unsupported("USB device unavailable"))),
-                }
+            let mut host = self.controller.borrow_mut();
+            // The phone left its port: its carrier is down.
+            let Ok(mut c) = host.device(self.id) else {
+                self.up = false;
+                return;
             };
-            match result {
+            match c.poll(&mut request) {
                 // Still under way: looked at again next turn.
                 None => self.carrier_check = Some(request),
                 Some(Ok(reply)) => self.up = carrier_on(&reply),
-                Some(Err(_)) => self.up = false,
+                // A request that failed says nothing about the link: Linux
+                // `ipheth_carrier_set` returns on a `usb_control_msg` error
+                // without touching the carrier, and asks again next second.
+                Some(Err(_)) => self.carrier_errors = self.carrier_errors.saturating_add(1),
             }
             return;
         }
@@ -556,10 +561,14 @@ impl Link for UsbIphone {
     /// shows the link only once it has opened the tethering data path.
     /// The carrier request runs one step a turn, never holding the
     /// controller while it waits.
+    ///
+    /// A transfer that failed is recovered and counted, never returned as
+    /// a carrier change: [`Link::receive`] says a failed bus transfer is
+    /// dropped and counted, and only request 0x45 reports the phone's link.
+    /// A failed request keeps its last answer, as `ipheth_carrier_set`
+    /// does, so one bad turn cannot bounce macOS's address off the link.
     fn carrier(&mut self) -> bool {
-        if self.pump().is_err() {
-            return false;
-        }
+        let _ = self.pump();
         if !self.confirmed {
             return false;
         }
@@ -622,7 +631,7 @@ impl Link for UsbIphone {
             Framing::Legacy => "legacy",
             Framing::Ncm => "NCM",
         };
-        Some(format!(
+        let mut line = format!(
             "usb iphone {framing}, carrier {}, {}, {} frames waiting, {} dropped",
             if self.up { "up" } else { "down" },
             if self.confirmed {
@@ -634,7 +643,11 @@ impl Link for UsbIphone {
             },
             self.pending.len(),
             self.rx_dropped,
-        ))
+        );
+        if self.carrier_errors > 0 {
+            line.push_str(&format!(", {} carrier errors", self.carrier_errors));
+        }
+        Some(line)
     }
 }
 

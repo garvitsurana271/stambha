@@ -380,9 +380,9 @@ fn a_silent_phone_does_not_hold_the_controller_while_its_carrier_is_asked() {
         .borrow_mut()
         .extend_bulk(7, [ncm_block(&[&[0x2a; 60]])]);
     assert!(link.receive().unwrap().is_some());
-    // The phone stops answering the carrier request: the driver reports it
-    // down without waiting the request out, and each turn it leaves the
-    // controller free for the guest network's other polling.
+    // The phone stops answering the carrier request: no new answer, so the
+    // last one (down) stands, without waiting the request out. Each turn
+    // leaves the controller free for the guest network's other polling.
     hardware.borrow_mut().silence_control = Some(CARRIER);
     assert!(!link.carrier());
     assert!(link.carrier_check.is_some());
@@ -393,6 +393,44 @@ fn a_silent_phone_does_not_hold_the_controller_while_its_carrier_is_asked() {
     }
     // Still under way, not waited on.
     assert!(link.carrier_check.is_some());
+}
+
+#[test]
+fn a_failed_carrier_request_keeps_the_answer_the_phone_gave() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let (controller, hardware) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[attach_configuration()],
+    );
+    let mut dev = model::addressed_device(&controller, vec![attach_configuration()]);
+    dev.descriptor[8..12].copy_from_slice(&[0xac, 0x05, 0x28, 0x12]);
+    model::select(&mut dev).unwrap();
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(&shared, dev, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    let link = &mut found.iphone_links[0];
+    hardware
+        .borrow_mut()
+        .extend_bulk(7, [ncm_block(&[&[0x2a; 60]])]);
+    assert!(link.receive().unwrap().is_some());
+    // The last completed request said the link is up.
+    link.up = true;
+    // The next request fails instead of answering: Linux keeps the last
+    // answer (`ipheth_carrier_set` returns on a `usb_control_msg` error)
+    // and asks again next second, so the guest link does not bounce.
+    hardware.borrow_mut().stall_control = Some(CARRIER);
+    for _ in 0..4 {
+        assert!(link.carrier());
+        if link.carrier_check.is_none() {
+            break;
+        }
+    }
+    assert!(link.carrier_check.is_none());
+    assert!(link.up);
+    assert_eq!(link.carrier_errors, 1);
 }
 
 #[test]

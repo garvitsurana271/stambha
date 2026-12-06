@@ -47,6 +47,12 @@ const CRYPTEX_CURRENT: &str = "cryptex1/current";
 const SEP_FIRMWARE: &str = "SFR/current/sep-firmware.img4";
 /// The largest SEP firmware this reads.
 const SEP_FIRMWARE_LIMIT: u64 = 64 * 1024 * 1024;
+/// The manifest that admitted the system firmware the machine runs (the
+/// SFR ticket), on the same volume: libbootpolicy's default SFR manifest
+/// path (26B123 `_bootpolicy_default_sfr_manifest_path_value`).
+const SFR_MANIFEST: &str = "SFR/current/apticket.der";
+/// The largest SFR manifest this reads.
+const SFR_MANIFEST_LIMIT: u64 = 1024 * 1024;
 /// A SHA-384 in hexadecimal.
 const BOOT_HASH_CHARACTERS: usize = 96;
 const PEEK_BYTES: usize = 64;
@@ -437,22 +443,40 @@ pub fn cryptex1_ticket<R: ReadAt>(
 /// The SEP firmware image of the machine's iBootSystemContainer, with its
 /// path; `None` when `source` has no such partition or it has no image.
 pub fn sep_firmware<R: ReadAt>(source: &mut R) -> Result<Option<(String, Vec<u8>)>> {
+    isc_file(source, SEP_FIRMWARE, SEP_FIRMWARE_LIMIT)
+}
+
+/// The SFR manifest of the machine's iBootSystemContainer (an IM4M), with
+/// its path; `None` when `source` has no such partition or it has none.
+/// iBoot publishes its SHA-384 as `/chosen/secure-boot-hashes/
+/// sfr-manifest-hash`.
+pub fn sfr_manifest<R: ReadAt>(source: &mut R) -> Result<Option<(String, Vec<u8>)>> {
+    isc_file(source, SFR_MANIFEST, SFR_MANIFEST_LIMIT)
+}
+
+/// The file at `path` on the first iBootSystemContainer Preboot volume that
+/// holds it, with its full path; at most `limit` bytes.
+fn isc_file<R: ReadAt>(
+    source: &mut R,
+    path: &str,
+    limit: u64,
+) -> Result<Option<(String, Vec<u8>)>> {
     let isc = gpt::Guid::parse(ISC_PARTITION_TYPE).expect("constant GUID");
     let partitions = typed_partitions(&mut *source, isc)?.unwrap_or_default();
     for (offset, _) in partitions {
         let mut container = Container::open(&mut *source, offset)?;
         let preboot = container.volume_with_role(APFS_VOL_ROLE_PREBOOT)?;
         let device = &mut container.device;
-        let Ok(inode) = preboot.lookup(device, SEP_FIRMWARE, true) else {
+        let Ok(inode) = preboot.lookup(device, path, true) else {
             continue;
         };
-        if inode.size > SEP_FIRMWARE_LIMIT {
+        if inode.size > limit {
             return Err(PrebootError::Object(format!(
-                "{SEP_FIRMWARE} is larger than SEP firmware"
+                "{path} is larger than {limit} bytes"
             )));
         }
-        let path = format!("{}/{SEP_FIRMWARE}", preboot.name);
-        return Ok(Some((path, preboot.read(device, &inode)?)));
+        let full = format!("{}/{path}", preboot.name);
+        return Ok(Some((full, preboot.read(device, &inode)?)));
     }
     Ok(None)
 }

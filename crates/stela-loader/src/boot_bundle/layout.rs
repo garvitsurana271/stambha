@@ -205,7 +205,57 @@ impl Shaped {
             .unresolved
             .extend(platform_gaps(&shaped.tree, inputs));
         shaped.boot_manifest_object = shaped.boot_manifest_object(inputs, options, carveouts)?;
+        shaped.publish_sfr_manifest(inputs)?;
         Ok(shaped)
+    }
+
+    /// Publish the SFR manifest's SHA-384 as iBoot does for an installed
+    /// boot, `/chosen/secure-boot-hashes/sfr-manifest-hash`: the manifest
+    /// that admitted the system firmware the machine runs. A software
+    /// update's `_write_ibfw` (MacUpdateBrain 26B131) fails without it
+    /// ("Failed to fetch sfr-manifest-hash entry from IODeviceTree"), and
+    /// `_stage_fdr_ean` chooses its EAN bank by it. A tethered restore's
+    /// one ticket publishes it as the boot manifest instead
+    /// ([`boot_manifests::Object::admits_firmware`]).
+    fn publish_sfr_manifest(&mut self, inputs: &Inputs) -> Result<()> {
+        const HASHES: &str = "/chosen/secure-boot-hashes";
+        const SFR_MANIFEST_HASH: &str = "sfr-manifest-hash";
+        let Some(input) = &inputs.sfr_manifest else {
+            return Ok(());
+        };
+        // Only a software update reads it: a manifest that does not parse or
+        // names another board leaves a gap, never a boot that fails.
+        let manifest = match im4m::parse(input.bytes)
+            .and_then(|manifest| check_board(&manifest, &inputs.target).map(|()| manifest))
+        {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.unresolved.push(format!(
+                    "/chosen/secure-boot-hashes {SFR_MANIFEST_HASH}: {member} is not this \
+                     board's SFR manifest ({error}), so it is not published",
+                    member = input.source.member
+                ));
+                return Ok(());
+            }
+        };
+        require!(
+            self.tree.property(HASHES, SFR_MANIFEST_HASH).is_none(),
+            "/chosen/secure-boot-hashes {SFR_MANIFEST_HASH} is already published",
+            SFR_MANIFEST_HASH
+        );
+        self.tree.ensure_child("/chosen", "secure-boot-hashes")?;
+        self.tree
+            .set_property(HASHES, SFR_MANIFEST_HASH, manifest.digest.to_vec())?;
+        self.security.push(Decision {
+            path: HASHES.into(),
+            property: SFR_MANIFEST_HASH.into(),
+            value_hex: hex::encode(manifest.digest),
+            source: format!(
+                "SHA-384 of the iBootSystemContainer's SFR manifest ({member})",
+                member = input.source.member
+            ),
+        });
+        Ok(())
     }
 
     pub(super) fn record(&mut self, (decisions, gaps): (Vec<Decision>, Vec<String>)) {
@@ -377,15 +427,24 @@ impl Shaped {
     /// The boot manifest's object, reserved in the tree: the IM4M boot
     /// policy selected, unchanged. The payload tag belongs to the source
     /// input, not a guessed iBoot identity or name. A tethered restore loads
-    /// the IPSW's firmware under the same ticket. A SoC whose loaded-object
-    /// carveout is not placed publishes none ([`boot_manifest_region`]).
+    /// the IPSW's firmware under the same ticket, and so does a software
+    /// update's upgrade boot: its one personalization covers the iBoot that
+    /// `iboot1-precommitted` has LLB commit before it, iBEC and the update
+    /// ramdisk, and the ramdisk's patchd refuses a boot whose
+    /// `sfr-manifest-hash` is not that ticket's ("SFR ramdisk manifest
+    /// mismatch (stage1 != stage2)", MSU 1205, 2026-12-02). A SoC
+    /// whose loaded-object carveout is not placed publishes none
+    /// ([`boot_manifest_region`]).
     pub(super) fn boot_manifest_object(
         &mut self,
         inputs: &Inputs,
         options: &Options,
         carveouts: &[Placed],
     ) -> Result<Option<boot_manifests::Object>> {
-        let restore = options.boot_command == Some(handoff::BootCommand::TetheredRestore);
+        let restore = matches!(
+            options.boot_command,
+            Some(handoff::BootCommand::TetheredRestore | handoff::BootCommand::Upgrade)
+        );
         let id = carveouts::LOADED_OBJECTS;
         if inputs.boot_manifest.is_some() && !carveouts.iter().any(|carveout| carveout.id == id) {
             self.unresolved.push(format!(
@@ -769,6 +828,7 @@ pub(super) fn sources(inputs: &Inputs, ramdisk_source: Option<Source>) -> Vec<So
             .iter()
             .chain(&inputs.boot_manifest)
             .chain(&inputs.cryptex1_manifest)
+            .chain(&inputs.sfr_manifest)
             .chain(&inputs.extra_trust_caches)
             .map(source_of),
     );

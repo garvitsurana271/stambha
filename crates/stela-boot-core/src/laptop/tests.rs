@@ -154,11 +154,12 @@ fn without_acpi_hardware_a_laptop_takes_only_the_trackpad() {
     assert_eq!(options.check(), Ok(()));
     assert_eq!(plan.line(), TESTER_LINE);
     // The options given still stand.
-    let given = installed(" --battery --lid method --brightness-keys");
+    let given = installed(" --battery --lid method --brightness-keys --trackpad off");
     let plan = super::plan(&given, laptop());
     assert_eq!(plan.battery, Choice::Given("--battery"));
     assert_eq!(plan.lid, Choice::Given("--lid method"));
     assert_eq!(plan.brightness_keys, Choice::Given("--brightness-keys"));
+    assert_eq!(plan.trackpad, Choice::Given("--trackpad off"));
 }
 
 /// A laptop's line without `--acpi-hardware`: the touchpad alone.

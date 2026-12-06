@@ -137,6 +137,8 @@ pub struct HostInput {
     next_id: u64,
     /// `--trackpad`: precision touchpads give whole frames.
     touch_frames: bool,
+    /// `--trackpad off`: skip host touchpads instead of polling them.
+    touchpads_off: bool,
     /// Whether the guest trackpad maps a host touchpad's surface, not the
     /// MT2's own it was cabled with when none was there.
     trackpad_surface: bool,
@@ -153,7 +155,13 @@ pub struct HostInput {
 }
 
 impl HostInput {
-    pub fn new(inputs: Inputs) -> Self {
+    pub fn new(mut inputs: Inputs, touchpads_off: bool) -> Self {
+        if touchpads_off {
+            let skipped = take_touchpads(&mut inputs.devices);
+            if !skipped.is_empty() {
+                super::network::in_loader_root(inputs.root, || drop(skipped));
+            }
+        }
         for device in &inputs.devices {
             output::arguments(format_args!("INPUT host device {}\n", device.name()));
         }
@@ -179,6 +187,7 @@ impl HostInput {
             waits: input_pace::Waits::default(),
             held: HeldInputs::new(),
             touch_frames: false,
+            touchpads_off,
             trackpad_surface: false,
             new_surface: None,
             trackpad_seen: trackpad::Counters::default(),
@@ -206,7 +215,7 @@ impl HostInput {
         }
         self.trackpad_surface = surface.is_some();
         let identity = match kind {
-            GuestTrackpad::Mt2 => Identity::MagicTrackpad2,
+            GuestTrackpad::Off | GuestTrackpad::Mt2 => Identity::MagicTrackpad2,
             GuestTrackpad::Builtin => Identity::Builtin,
         };
         match surface {
@@ -235,6 +244,15 @@ impl HostInput {
     /// the first, when the guest trackpad spans the MT2's own size, gives
     /// it its surface at the next delivery.
     pub fn add(&mut self, mut devices: Vec<InputDevice>) {
+        if self.touchpads_off {
+            let skipped = take_touchpads(&mut devices);
+            if !skipped.is_empty()
+                && let Some(root) = (unsafe { RestoreRoot::try_enter(self.inputs.root) })
+            {
+                drop(skipped);
+                drop(root);
+            }
+        }
         if self.touch_frames {
             for device in &mut devices {
                 if let Some(surface) = frames(device)
@@ -538,6 +556,26 @@ impl HostInput {
             output::arguments(format_args!("INPUT {name} stopped and removed: {cause}\n"));
         }
     }
+}
+
+/// Remove host touchpads from `devices` when `--trackpad off` is given,
+/// returning them so the caller can drop them in the loader's root.
+fn take_touchpads(devices: &mut Vec<InputDevice>) -> Vec<InputDevice> {
+    let mut skipped = Vec::new();
+    let mut kept = Vec::with_capacity(devices.len());
+    for device in devices.drain(..) {
+        if device.touch_surface().is_some() || matches!(device, InputDevice::Touchpad(_)) {
+            output::arguments(format_args!(
+                "INPUT host device {} skipped (--trackpad off)\n",
+                device.name()
+            ));
+            skipped.push(device);
+        } else {
+            kept.push(device);
+        }
+    }
+    *devices = kept;
+    skipped
 }
 
 /// Set `device` to give whole frames if it is a precision touchpad, logging

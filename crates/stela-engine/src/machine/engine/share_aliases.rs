@@ -78,14 +78,57 @@ impl Marks {
 /// at, owners among them; read and written under its own lock, inside a
 /// shard's when both are held. An entry may outlive its slot: each is
 /// checked against the slot's block before it is used.
-#[derive(Default)]
 pub(super) struct Table {
     slots: BTreeMap<(usize, u64), u32>,
     owners: BTreeMap<usize, u32>,
+    /// Number of `slots` entries at which dead entries are next swept,
+    /// growing geometrically with live size so a large live working set
+    /// never triggers an O(N) sweep on every alias insert.
+    next_prune: usize,
 }
 
-/// Entries past which [`Table`] drops those whose slots went.
-const TABLE_BOUND: usize = 1 << 16;
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            next_prune: TABLE_BOUND,
+        }
+    }
+}
+
+impl Table {
+    /// Drop entries whose slots are no longer installed once `slots` reaches
+    /// `next_prune`, then advance `next_prune` geometrically above the
+    /// surviving live count. Returns whether a sweep ran.
+    pub(super) fn prune_if_needed(&mut self, blocks: &board::Blocks) -> bool {
+        if self.slots.len() < self.next_prune {
+            return false;
+        }
+        self.slots
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.owners
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.next_prune = self.slots.len().saturating_mul(2).max(TABLE_BOUND);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_seed(&mut self, count: usize, slot: u32) {
+        for i in 0..count {
+            self.slots.insert((i, 0), slot);
+            self.owners.insert(i, slot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> (usize, usize, usize) {
+        (self.slots.len(), self.owners.len(), self.next_prune)
+    }
+}
+
+/// Minimum `slots` entries before [`Table`] sweeps dead slots.
+pub(super) const TABLE_BOUND: usize = 1 << 16;
 
 /// What sharing did, for the beat's log (`PES SHARE ALIASES`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -442,14 +485,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .aliases
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if table.slots.len() > TABLE_BOUND {
-                table
-                    .slots
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-                table
-                    .owners
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-            }
+            table.prune_if_needed(&shared.blocks);
             table.slots.insert((code.0, pc & !PAGE), slot as u32);
         }
         drop(cache);

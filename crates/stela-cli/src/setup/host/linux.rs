@@ -506,6 +506,24 @@ impl Host for System {
         })
     }
 
+    fn partition_lba(&self, identifier: &str) -> Result<Option<(u64, u64)>> {
+        checked(identifier, true)?;
+        // sysfs keeps a partition's first sector and its length in sectors,
+        // which a firmware boot entry names.
+        let read = |name: &str| -> Result<Option<u64>> {
+            let path = Path::new("/sys/class/block").join(identifier).join(name);
+            match fs::read_to_string(&path) {
+                Ok(text) => Ok(text.trim().parse().ok()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+            }
+        };
+        Ok(match (read("start")?, read("size")?) {
+            (Some(start), Some(sectors)) => Some((start, sectors)),
+            _ => None,
+        })
+    }
+
     fn serial(&self, disk: &str) -> Result<Option<String>> {
         checked(disk, false)?;
         // A loop device has no hardware, and no serial number.

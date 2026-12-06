@@ -98,11 +98,13 @@ impl fmt::Display for ServiceError {
 /// read/write, with no other accessor. Each domain meets the [`DmaDomain`]
 /// contract for its kind. Every
 /// returned owner stays valid in every access context `probe`'s drivers use.
-/// A mount that supplies the ACPI namespace also grants `probe` port I/O to
+/// A mount whose [`i8042_available`](Self::i8042_available) returns `true`
+/// also grants `probe` port I/O to
 /// the i8042 at ports 0x60 and 0x64 when the namespace lists one or the FADT
 /// does not rule one out (Linux `acpi_parse_fadt`), with IRQ1
 /// and IRQ12 masked at every interrupt controller and no other user of
-/// those ports, and to the I/O window (BAR 4) of each Intel i801 SMBus host
+/// those ports, while a mount that supplies the ACPI namespace grants access
+/// to the I/O window (BAR 4) of each Intel i801 SMBus host
 /// it claims, with no other user than the AML its arbitration hands it to.
 /// Each firmware memory mapping is the one AML reaches the same firmware-owned
 /// RAM through: writable, live in every such context for the program, and
@@ -248,6 +250,14 @@ pub unsafe trait NativeServices {
     /// requires.
     #[cfg(feature = "native-acpi")]
     fn acpi(&self) -> Option<&'static crate::platform::acpi::Session>;
+
+    /// Whether the i8042 controller's ISA interrupts (IRQ 1 and 12) are
+    /// verified masked at every interrupt controller, so `probe` may touch
+    /// ports `0x60` and `0x64`.
+    #[cfg(feature = "native-acpi")]
+    fn i8042_available(&self) -> bool {
+        true
+    }
 
     /// Reserve memory resource `ordinal` of `device`'s `_CRS` from the
     /// mount's native broker, for a controller the namespace describes, as

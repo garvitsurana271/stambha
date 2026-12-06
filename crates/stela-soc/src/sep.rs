@@ -145,6 +145,15 @@ impl Sep {
         self
     }
 
+    /// Report `os` as the booted OS through sepOS's BootPolicy.
+    pub fn with_current_os(mut self, os: Option<stela_soc_data::sep::CurrentOs>) -> Self {
+        self.mailbox
+            .firmware_mut::<firmware::SepFirmware>()
+            .expect("SEP owns its firmware engine")
+            .set_current_os(os);
+        self
+    }
+
     /// Drain the `sks`/`pnon`/`scrd` traffic observed this run (`--sep-observe`).
     pub fn observations(&mut self) -> alloc::vec::Vec<alloc::string::String> {
         self.mailbox

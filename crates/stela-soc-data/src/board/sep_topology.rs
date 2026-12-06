@@ -30,6 +30,10 @@ pub struct SepDevice {
     /// The kext grant `/chosen/asmb` publishes, which the SEP's macOS
     /// LocalPolicies carry.
     pub kexts: Option<Kexts>,
+    /// The OS iBoot booted the AP into (`/chosen` `osenvironment`), which
+    /// BootPolicy reports. `None` when `/chosen` does not carry it or names
+    /// an environment whose type is not recovered.
+    pub current_os: Option<crate::sep::CurrentOs>,
 }
 
 /// The grant in `asmb`, which names its digests only with `lp-smb2` set.
@@ -163,6 +167,10 @@ pub(super) fn sep_device(
         .as_ref()
         .and_then(|node| node.child("asmb"))
         .and_then(|asmb| kexts(&asmb));
+    let current_os = chosen
+        .as_ref()
+        .and_then(|node| node.property("osenvironment"))
+        .and_then(crate::sep::CurrentOs::from_osenvironment);
     Ok(Some(SepDevice {
         ranges: [place(first)?, place(second)?],
         irqs,
@@ -175,6 +183,7 @@ pub(super) fn sep_device(
         security,
         ecid,
         kexts,
+        current_os,
     }))
 }
 
@@ -254,6 +263,7 @@ mod tests {
                 security: None,
                 ecid: None,
                 kexts: None,
+                current_os: None,
             })
         );
         assert_eq!(found.darts[0].instances[0].physical, 0x25d2c0000);

@@ -3490,6 +3490,7 @@ fn sep_native_nonzero_routes_read_firmware_and_preflight_owner_capacity() {
                 observe: false,
                 state: sep::state::Location::Volatile,
                 recovery_policy_nonce: None,
+                current_os: None,
             },
         )
     };
@@ -3648,6 +3649,7 @@ fn sep_rom_accepts_firmware_under_stela_policy_and_reaches_os_active() {
                     observe: false,
                     state: sep::state::Location::Volatile,
                     recovery_policy_nonce: None,
+                    current_os: None,
                 },
             )
             .unwrap();

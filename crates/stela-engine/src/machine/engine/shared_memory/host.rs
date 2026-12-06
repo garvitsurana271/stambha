@@ -5,7 +5,7 @@ pub use completion::HeldRamService;
 
 use super::super::publication;
 use super::*;
-use crate::machine::engine::{HostClock, OUTSIDE_KINDS};
+use crate::machine::engine::{HostClock, NativeView, OUTSIDE_KINDS};
 use crate::machine::{InstallError, NativeCode, NativeExit, Regime, mmu};
 use publication::{
     HostEffect, HostEffectCommand, HostEffectReceipt, WithPayload, WorkerId, WorkerServices,
@@ -381,6 +381,15 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     }
     fn pan_in_flags(&self) -> bool {
         self.local.pan_in_flags()
+    }
+    fn native_view(&mut self, from: &Regime, to: &Regime) -> Option<NativeView> {
+        // Native code runs on this BSP's local host alone (`execute`), whose
+        // regime `set_regime` keeps outside a source service.
+        if self.source_service() {
+            None
+        } else {
+            self.local.native_view(from, to)
+        }
     }
     fn code_invalidated(&mut self, page: Option<u64>) {
         if self.source_service() {

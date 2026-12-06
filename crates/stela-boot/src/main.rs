@@ -40,6 +40,7 @@ mod host_firmware;
 mod host_inventory;
 mod install_caution;
 mod installer;
+mod internal_sync;
 mod la57;
 mod layout;
 mod log_file;

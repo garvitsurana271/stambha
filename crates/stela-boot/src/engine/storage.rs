@@ -2203,7 +2203,7 @@ pub unsafe fn open(
         .collect();
     let required = named.len();
     let mut optional: Vec<(Named, Optional)> = store
-        .map(|guid| (Named::Unique(guid), Optional::Store))
+        .map(|guid| (Named::Host(guid), Optional::Store))
         .into_iter()
         .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
         .collect();
@@ -2446,7 +2446,9 @@ fn prepare(
         crate::status::fail("the disk was not prepared");
         refusal
     };
-    if !targets.iter().any(|target| plan.is_for(target)) {
+    if plan.role != stela_formats::payload::gpt::Role::Esp
+        && !targets.iter().any(|target| plan.is_for(target))
+    {
         return Err(stop(refuse!(
             "the disk chosen for macOS is not this boot's --storage; nothing was written to it"
         )));
@@ -2496,8 +2498,17 @@ fn prepare(
                 stela_contracts::masked::Tail(&plan.serial),
                 plan.partition.guid
             ));
+            if plan.role == stela_formats::payload::gpt::Role::Esp {
+                output::arguments(format_args!(
+                    "INSTALLER STELA-SYS created and formatted on {name}; rebooting\n"
+                ));
+                crate::status::done("STELA-SYS created and formatted - rebooting");
+                crate::stop::reboot();
+            }
             crate::status::done(if plan.table.is_empty() {
                 "its macOS partition is blank again"
+            } else if plan.companion.is_some() {
+                "its partition table holds STELA-SYS and the new macOS partition"
             } else {
                 "its partition table holds the new macOS partition"
             });
@@ -2513,7 +2524,7 @@ fn prepare(
                     "Only a trial write in its free space was made, and the partition table was \
                      not written. Keep the log before starting again"
                 }
-                Step::Zero | Step::Flush => {
+                Step::Zero | Step::Format | Step::Flush => {
                     "Its partition table holds the new partition. Start again and choose \
                      Install macOS"
                 }

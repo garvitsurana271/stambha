@@ -444,27 +444,26 @@ impl ReadAt for Span<'_, '_> {
 /// finds it, and the machine state's at its start and in its last bytes.
 fn partition_logs(read: &mut Reader<'_>, bytes: u64, place: &str) -> Logs {
     let mut logs = Logs::default();
-    match file_log(read, bytes) {
-        Ok(StickLog::Whole(log)) => logs
-            .usb
-            .push((format!("{place}, {}", crate::efi::BOOT_LOG), log)),
-        Ok(StickLog::Raw(log, error)) => {
-            logs.stick_notes.push(format!(
-                "{place}: {} has no usable header ({error}); its contents follow as they lie \
-                 in the file, not in the order they were written",
-                crate::efi::BOOT_LOG
-            ));
-            logs.usb.push((
-                format!("{place}, {}, raw contents", crate::efi::BOOT_LOG),
-                log,
-            ));
+    for (index, path) in [crate::efi::BOOT_LOG, crate::efi::INTERNAL_BOOT_LOG]
+        .into_iter()
+        .enumerate()
+    {
+        match file_log(read, bytes, path) {
+            Ok(StickLog::Whole(log)) => logs.usb.push((format!("{place}, {path}"), log)),
+            Ok(StickLog::Raw(log, error)) => {
+                logs.stick_notes.push(format!(
+                    "{place}: {path} has no usable header ({error}); its contents follow as they \
+                     lie in the file, not in the order they were written",
+                ));
+                logs.usb
+                    .push((format!("{place}, {path}, raw contents"), log));
+            }
+            // A volume that is no Stela stick has no log to miss.
+            Err(error) if index == 0 && stick(read, bytes) => logs.stick_notes.push(format!(
+                "{place} is a Stambha stick whose {path} could not be read: {error:#}",
+            )),
+            Err(_) => {}
         }
-        // A volume that is no Stela stick has no log to miss.
-        Err(error) if stick(read, bytes) => logs.stick_notes.push(format!(
-            "{place} is a Stambha stick whose {} could not be read: {error:#}",
-            crate::efi::BOOT_LOG
-        )),
-        Err(_) => {}
     }
     if bytes >= boot_log::PARTITION_BYTES
         && let Ok(log) = state_log(read, 0)
@@ -496,20 +495,16 @@ fn stick(read: &mut Reader<'_>, bytes: u64) -> bool {
     })
 }
 
-/// The USB's own log, [`crate::efi::BOOT_LOG`] on the FAT32 volume of a
-/// `bytes`-long partition: the region the file's length gives
-/// ([`boot_log::file_region`]), which `stela.efi` writes through its
-/// clusters. A file no boot has written is refused; one whose header does
-/// not decode is read raw.
-fn file_log(read: &mut Reader<'_>, bytes: u64) -> Result<StickLog> {
+/// One log file at `path` on the FAT32 volume of a `bytes`-long partition:
+/// the region the file's length gives ([`boot_log::file_region`]), which
+/// `stela.efi` writes through its clusters. A file no boot has written is
+/// refused; one whose header does not decode is read raw.
+fn file_log(read: &mut Reader<'_>, bytes: u64, path: &str) -> Result<StickLog> {
     let mut volume = Fat32::open(Span { read, bytes }).map_err(|error| anyhow!("{error}"))?;
-    let file = volume
-        .file(crate::efi::BOOT_LOG)
-        .map_err(|error| anyhow!("{error}"))?;
+    let file = volume.file(path).map_err(|error| anyhow!("{error}"))?;
     let region_bytes = boot_log::file_region(file.bytes).with_context(|| {
         format!(
-            "{} holds {} bytes, fewer than the log's {}",
-            crate::efi::BOOT_LOG,
+            "{path} holds {} bytes, fewer than the log's {}",
             file.bytes,
             boot_log::LOG_BYTES
         )
@@ -525,7 +520,7 @@ fn file_log(read: &mut Reader<'_>, bytes: u64) -> Result<StickLog> {
             break;
         }
     }
-    ensure!(done == region.len(), "{} ends early", crate::efi::BOOT_LOG);
+    ensure!(done == region.len(), "{path} ends early");
     match boot_log::read(&region) {
         Ok(log) => Ok(StickLog::Whole(log)),
         Err(error) => {
@@ -535,7 +530,7 @@ fn file_log(read: &mut Reader<'_>, bytes: u64) -> Result<StickLog> {
                 .filter(|&byte| byte != 0)
                 .collect();
             if stream.is_empty() {
-                bail!("{} has no boot log: {error}", crate::efi::BOOT_LOG);
+                bail!("{path} has no boot log: {error}");
             }
             Ok(StickLog::Raw(
                 Log {
@@ -1300,6 +1295,11 @@ pub(crate) mod tests {
     /// A 40 MiB FAT32 volume as setup's EFI partition holds it:
     /// `EFI/STELA/BOOT.LOG` holds `log` when given, in a contiguous chain.
     pub(crate) fn fat_volume(log: Option<&[u8]>) -> Vec<u8> {
+        fat_volume_with_internal(log, None)
+    }
+
+    /// Like [`fat_volume`], optionally also writing `EFI/STELA/INTERNAL.LOG`.
+    fn fat_volume_with_internal(log: Option<&[u8]>, internal: Option<&[u8]>) -> Vec<u8> {
         use stela_runtime::pc::fat32::format::{
             END_OF_CHAIN, FATS, Geometry, MEDIA_ENTRY, volume_label,
         };
@@ -1324,11 +1324,12 @@ pub(crate) mod tests {
         }
         let entry = |bytes: &mut [u8],
                      directory: u32,
+                     slot: usize,
                      name: &[u8; 11],
                      attributes: u8,
                      first: u32,
                      size: u32| {
-            let at = geometry.cluster_offset(directory) as usize;
+            let at = geometry.cluster_offset(directory) as usize + slot * 32;
             let entry = &mut bytes[at..at + 32];
             entry[..11].copy_from_slice(name);
             entry[11] = attributes;
@@ -1336,21 +1337,28 @@ pub(crate) mod tests {
             entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
             entry[28..32].copy_from_slice(&size.to_le_bytes());
         };
-        entry(&mut bytes, 2, b"EFI        ", DIRECTORY, 3, 0);
-        entry(&mut bytes, 3, b"STELA      ", DIRECTORY, 4, 0);
-        if let Some(log) = log {
-            let clusters = log.len().div_ceil(geometry.cluster_bytes() as usize) as u32;
-            for cluster in 5..5 + clusters {
-                let next = if cluster + 1 == 5 + clusters {
+        entry(&mut bytes, 2, 0, b"EFI        ", DIRECTORY, 3, 0);
+        entry(&mut bytes, 3, 0, b"STELA      ", DIRECTORY, 4, 0);
+        let mut next_cluster = 5u32;
+        for (slot, (name, data)) in [(b"BOOT    LOG", log), (b"INTERNALLOG", internal)]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(data) = data else { continue };
+            let start = next_cluster;
+            let clusters = data.len().div_ceil(geometry.cluster_bytes() as usize) as u32;
+            for cluster in start..start + clusters {
+                let next = if cluster + 1 == start + clusters {
                     END_OF_CHAIN
                 } else {
                     cluster + 1
                 };
                 set(&mut bytes, cluster, next);
             }
-            entry(&mut bytes, 4, b"BOOT    LOG", ARCHIVE, 5, log.len() as u32);
-            let at = geometry.cluster_offset(5) as usize;
-            bytes[at..at + log.len()].copy_from_slice(log);
+            entry(&mut bytes, 4, slot, name, ARCHIVE, start, data.len() as u32);
+            let at = geometry.cluster_offset(start) as usize;
+            bytes[at..at + data.len()].copy_from_slice(data);
+            next_cluster = start + clusters;
         }
         bytes
     }
@@ -1435,6 +1443,39 @@ pub(crate) mod tests {
         assert!(
             error.contains("no EFI/stela/boot.log on a FAT32 volume"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn boot_log_reads_copied_internal_log_on_fat_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usb-with-internal.img");
+        let usb_log = region(&["usb boot line\n"]);
+        let internal_log = region(&["internal nvme boot line\n"]);
+        let esp = fat_volume_with_internal(Some(&usb_log), Some(&internal_log));
+        disk_image(&path, &[(ESP, &esp)]);
+        let (found, _) = find(&path).unwrap();
+        let places: Vec<_> = found
+            .iter()
+            .map(|(place, log)| (place.as_str(), log.boots))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (
+                    "partition 5E1A0000-0000-4000-8000-000000000000, EFI/stela/boot.log",
+                    1
+                ),
+                (
+                    "partition 5E1A0000-0000-4000-8000-000000000000, EFI/stela/internal.log",
+                    1
+                ),
+            ]
+        );
+        assert_eq!(found[0].1.stream, b"=== STELA BOOT 1 ===\nusb boot line\n");
+        assert_eq!(
+            found[1].1.stream,
+            b"=== STELA BOOT 1 ===\ninternal nvme boot line\n"
         );
     }
 

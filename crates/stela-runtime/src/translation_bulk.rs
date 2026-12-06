@@ -396,6 +396,12 @@ impl FileRead {
         let start = at / block * block;
         let end = at.checked_add(bytes)?.next_multiple_of(block);
         let ranges = journal::device_ranges(extents, block, start, end - start)?;
+        let limit = device.identity().features.max_transfer as u64;
+        let max_chunk = if limit == 0 {
+            u64::MAX
+        } else {
+            (limit / block * block).max(block)
+        };
         let mut read = Self {
             buffer: vec![0; (end - start) as usize],
             skip: (at - start) as usize,
@@ -404,12 +410,17 @@ impl FileRead {
             failed: false,
         };
         for (lba, length, from) in ranges {
-            let command = Command::Read {
-                lba,
-                bytes: length as usize,
-            };
-            let tag = device.start_more(command).ok()?;
-            read.reads.push((tag, from));
+            let mut done = 0u64;
+            while done < length {
+                let piece = (length - done).min(max_chunk);
+                let command = Command::Read {
+                    lba: lba + done / block,
+                    bytes: piece as usize,
+                };
+                let tag = device.start_more(command).ok()?;
+                read.reads.push((tag, from + done as usize));
+                done += piece;
+            }
         }
         Some(read)
     }

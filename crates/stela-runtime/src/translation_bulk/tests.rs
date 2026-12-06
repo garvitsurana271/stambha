@@ -119,6 +119,9 @@ impl BlockDevice for Stick {
         let Command::Read { lba, bytes } = command else {
             return Err(BlockError::Unsupported("reads only"));
         };
+        if self.identity.features.max_transfer != 0 && bytes > self.identity.features.max_transfer {
+            return Err(BlockError::Device { status: 2 });
+        }
         let tag = self.next_tag;
         self.next_tag += 1;
         let start = self.busy_until.max(self.now);
@@ -761,6 +764,32 @@ fn a_launch_on_a_slow_stick_finds_its_records_in_memory() {
         assert!(after.p50 < before.p50, "{after:?} {before:?}");
         assert!(half.in_time > before.in_time, "{half:?} {before:?}");
     }
+}
+
+#[test]
+fn file_read_splits_at_device_max_transfer() {
+    let total = 32 * 1024usize;
+    let payload: Vec<u8> = (0..total).map(|index| (index * 37) as u8).collect();
+    let mut disk = Stick::new(payload.clone(), 1);
+    disk.identity.features.max_transfer = 4096;
+    let extents = [Extent {
+        offset: 0,
+        bytes: total as u64,
+    }];
+    let at = 700u64;
+    let len = 3 * 4096 + 1024;
+    let mut read = FileRead::start(&mut disk, &extents, at, len).expect("split reads start");
+    assert!(
+        disk.ran.len() >= 4,
+        "expected read to be split across <= 4096-byte commands"
+    );
+    while !read.poll(&mut disk) {
+        disk.now += 100_000;
+    }
+    assert_eq!(
+        read.bytes(),
+        Some(&payload[at as usize..at as usize + len as usize])
+    );
 }
 
 /// The bulk read size the boot uses (`stela-boot`'s `BULK_CHUNK`).

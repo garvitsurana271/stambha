@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The space manager: block allocation from the chunk bitmaps, the
+//! internal pool that holds those bitmaps, and the free queues.
+//!
+//! Ported from linux-apfs-rw `spaceman.c` (commit e9bd164b), Copyright (C)
+//! 2019 Ernesto A. Fernández <ernesto.mnd.fernandez@gmail.com>. Allocating a
+//! block copies its chunk's bitmap and chunk-info block into the internal
+//! pool unless this transaction already did; freed blocks, those old copies
+//! included, go to the free queue of their device under the new
+//! transaction, which keeps them allocated until a later transaction
+//! flushes the queue. As in linux-apfs-rw, each transaction starts by
+//! flushing what earlier transactions queued: no block the checkpoint it
+//! follows names is among them, so a crash before the commit loses nothing.
+use super::{
+    Result,
+    btree::TreeId,
+    le16, le32, le64, malformed, put16, put32, put64, refused,
+    txn::{Block, Txn, nx},
+};
+use crate::apfs::ApfsError;
+use crate::payload::WriteAt;
+use alloc::{format, vec, vec::Vec};
+
+const OBJECT_TYPE_SPACEMAN: u32 = 0x05;
+const OBJECT_TYPE_SPACEMAN_CIB: u32 = 0x07;
+const SM_FLAG_VERSIONED: u32 = 0x01;
+const IP_BM_INDEX_INVALID: u16 = 0xffff;
+/// `sizeof(chunk_info_block_t)` and `sizeof(chunk_info_t)`.
+const CIB_HEADER: usize = 40;
+const CHUNK_INFO: usize = 32;
+
+/// Offsets in `spaceman_phys_t`.
+const SM_BLOCK_SIZE: usize = 0x20;
+const SM_BLOCKS_PER_CHUNK: usize = 0x24;
+const SM_CHUNKS_PER_CIB: usize = 0x28;
+const SM_DEV_MAIN: usize = 0x30;
+const SM_DEV_TIER2: usize = 0x60;
+const SM_FLAGS: usize = 0x90;
+const SM_IP_BLOCK_COUNT: usize = 0x98;
+const SM_IP_BM_SIZE_IN_BLOCKS: usize = 0xa0;
+const SM_IP_BM_BLOCK_COUNT: usize = 0xa4;
+const SM_IP_BM_BASE: usize = 0xa8;
+const SM_IP_BASE: usize = 0xb0;
+const SM_FS_RESERVE_ALLOC_COUNT: usize = 0xc0;
+const SM_FQ: usize = 0xc8;
+const SFQ_BYTES: usize = 0x28;
+const SM_IP_BM_FREE_HEAD: usize = 0x140;
+const SM_IP_BM_FREE_TAIL: usize = 0x142;
+const SM_IP_BM_XID_OFFSET: usize = 0x144;
+const SM_IP_BITMAP_OFFSET: usize = 0x148;
+const SM_IP_BM_FREE_NEXT_OFFSET: usize = 0x14c;
+/// Offsets in `spaceman_device_t`.
+const DEV_BLOCK_COUNT: usize = 0x00;
+const DEV_CHUNK_COUNT: usize = 0x08;
+const DEV_CIB_COUNT: usize = 0x10;
+const DEV_CAB_COUNT: usize = 0x14;
+const DEV_FREE_COUNT: usize = 0x18;
+const DEV_ADDR_OFFSET: usize = 0x20;
+/// Offsets in `spaceman_free_queue_t`.
+const SFQ_COUNT: usize = 0x00;
+const SFQ_TREE_OID: usize = 0x08;
+const SFQ_OLDEST_XID: usize = 0x10;
+const SFQ_NODE_LIMIT: usize = 0x18;
+
+pub(super) const SFQ_IP: usize = 0;
+pub(super) const SFQ_MAIN: usize = 1;
+
+/// The space manager's state beside its ephemeral object.
+#[derive(Default)]
+pub(super) struct State {
+    /// Index of the space manager in the ephemeral objects.
+    index: usize,
+    blocks_per_chunk: u64,
+    chunks_per_cib: usize,
+    cib_count: usize,
+    addr_offset: usize,
+    ip_base: u64,
+    ip_blocks: u64,
+    /// The internal pool's allocation bitmap, one block per entry.
+    ip_bitmaps: Vec<Vec<u8>>,
+    ip_dirty: Vec<bool>,
+    /// The ranges this transaction freed, queued on commit.
+    freed: Vec<(u64, u64)>,
+    /// The node count of each free queue before this transaction flushed it.
+    pub(super) queue_nodes: [u64; 2],
+}
+
+fn sm<D>(txn: &Txn<D>) -> &[u8] {
+    &txn.ephemeral[txn.sm.index].data
+}
+
+fn sm_mut<D>(txn: &mut Txn<D>) -> &mut Vec<u8> {
+    let index = txn.sm.index;
+    &mut txn.ephemeral[index].data
+}
+
+/// The ephemeral object identifier of a free queue's tree.
+pub(super) fn free_queue_tree<D>(txn: &Txn<D>, queue: usize) -> Result<u64> {
+    le64(sm(txn), SM_FQ + queue * SFQ_BYTES + SFQ_TREE_OID)
+}
+
+/// Find and check the space manager, and read the internal pool's bitmaps
+/// (`apfs_read_spaceman` and `apfs_allocate_spaceman`).
+pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    let oid = le64(&txn.nx, nx::SPACEMAN_OID)?;
+    let Some(index) = txn.ephemeral.iter().position(|object| object.oid == oid) else {
+        return malformed("the space manager is missing from the checkpoint");
+    };
+    txn.sm.index = index;
+    let bs = txn.block_size;
+    let raw = sm(txn).to_vec();
+    let size = raw.len();
+    if le32(&raw, 24)? & 0xffff != OBJECT_TYPE_SPACEMAN {
+        return malformed("expected the space manager");
+    }
+    if le32(&raw, SM_BLOCK_SIZE)? as usize != bs {
+        return malformed("space manager block size");
+    }
+    let flags = le32(&raw, SM_FLAGS)?;
+    if flags & !SM_FLAG_VERSIONED != 0 {
+        return refused(format!("space manager flags {flags:#x}"));
+    }
+    let blocks_per_chunk = le32(&raw, SM_BLOCKS_PER_CHUNK)? as u64;
+    let chunks_per_cib = le32(&raw, SM_CHUNKS_PER_CIB)? as usize;
+    if blocks_per_chunk != 8 * bs as u64
+        || chunks_per_cib == 0
+        || chunks_per_cib > (bs - CIB_HEADER) / CHUNK_INFO
+    {
+        return malformed("space manager chunk geometry");
+    }
+    if le32(&raw, SM_DEV_MAIN + DEV_CAB_COUNT)? != 0 {
+        return refused("containers large enough to need chunk-info address blocks");
+    }
+    if le64(&raw, SM_DEV_TIER2 + DEV_BLOCK_COUNT)? != 0
+        || le64(&raw, SM_DEV_TIER2 + DEV_CHUNK_COUNT)? != 0
+    {
+        return refused("Fusion containers");
+    }
+    for queue in [SFQ_IP, SFQ_MAIN] {
+        let tree = free_queue_tree(txn, queue)?;
+        if !txn.ephemeral.iter().any(|object| object.oid == tree) {
+            return malformed("a free queue tree is missing from the checkpoint");
+        }
+    }
+    if le64(&raw, SM_FQ + 2 * SFQ_BYTES + SFQ_TREE_OID)? != 0 {
+        return refused("a tier-2 free queue");
+    }
+    let cib_count = le32(&raw, SM_DEV_MAIN + DEV_CIB_COUNT)? as usize;
+    let addr_offset = le32(&raw, SM_DEV_MAIN + DEV_ADDR_OFFSET)? as usize;
+    if addr_offset + cib_count * 8 > size {
+        return malformed("too many chunk-info blocks for the space manager");
+    }
+    let chunk_count = le64(&raw, SM_DEV_MAIN + DEV_CHUNK_COUNT)?;
+    if chunk_count.div_ceil(chunks_per_cib as u64) != cib_count as u64 {
+        return malformed("space manager chunk-info block count");
+    }
+    let ip_base = le64(&raw, SM_IP_BASE)?;
+    let ip_blocks = le64(&raw, SM_IP_BLOCK_COUNT)?;
+    let bitmap_count = le32(&raw, SM_IP_BM_SIZE_IN_BLOCKS)? as usize;
+    let ring = le32(&raw, SM_IP_BM_BLOCK_COUNT)? as usize;
+    if bitmap_count == 0
+        || bitmap_count > 200
+        || ip_blocks.div_ceil(8 * bs as u64) != bitmap_count as u64
+    {
+        return malformed("internal pool bitmap count");
+    }
+    if ring < 2 * bitmap_count || ring > 0xfffe {
+        return malformed("internal pool bitmap ring");
+    }
+    for (offset, entry, count) in [
+        (le32(&raw, SM_IP_BM_XID_OFFSET)? as usize, 8, bitmap_count),
+        (le32(&raw, SM_IP_BITMAP_OFFSET)? as usize, 2, bitmap_count),
+        (le32(&raw, SM_IP_BM_FREE_NEXT_OFFSET)? as usize, 2, ring),
+    ] {
+        if offset < SM_IP_BM_FREE_NEXT_OFFSET + 4 || offset + entry * count > size {
+            return malformed("space manager array offsets");
+        }
+    }
+    if le16(&raw, SM_IP_BM_FREE_HEAD)? as usize >= ring
+        || le16(&raw, SM_IP_BM_FREE_TAIL)? as usize >= ring
+    {
+        return malformed("internal pool free list");
+    }
+    let bm_base = le64(&raw, SM_IP_BM_BASE)?;
+    let mut ip_bitmaps = Vec::with_capacity(bitmap_count);
+    for i in 0..bitmap_count {
+        let offset = le16(&raw, le32(&raw, SM_IP_BITMAP_OFFSET)? as usize + 2 * i)?;
+        if offset as usize >= ring {
+            return malformed("internal pool bitmap offset");
+        }
+        ip_bitmaps.push(txn.read_block(bm_base + u64::from(offset))?);
+    }
+    txn.sm = State {
+        index,
+        blocks_per_chunk,
+        chunks_per_cib,
+        cib_count,
+        addr_offset,
+        ip_base,
+        ip_blocks,
+        ip_dirty: vec![false; bitmap_count],
+        ip_bitmaps,
+        freed: Vec::new(),
+        queue_nodes: [0; 2],
+    };
+    Ok(())
+}
+
+fn in_ip<D>(txn: &Txn<D>, paddr: u64) -> bool {
+    paddr >= txn.sm.ip_base && paddr < txn.sm.ip_base + txn.sm.ip_blocks
+}
+
+/// Take a free block of the internal pool (`apfs_ip_find_free` and
+/// `apfs_ip_mark_used`).
+fn ip_take<D>(txn: &mut Txn<D>) -> Result<u64> {
+    let bits = 8 * txn.block_size as u64;
+    for (i, bitmap) in txn.sm.ip_bitmaps.iter_mut().enumerate() {
+        let Some(bit) = first_zero(bitmap, bits) else {
+            continue;
+        };
+        let offset = i as u64 * bits + bit;
+        if offset >= txn.sm.ip_blocks {
+            break;
+        }
+        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
+        txn.sm.ip_dirty[i] = true;
+        return Ok(txn.sm.ip_base + offset);
+    }
+    refused("the space manager's internal pool is full")
+}
+
+fn first_zero(bitmap: &[u8], bits: u64) -> Option<u64> {
+    (0..bits).find(|&bit| bitmap[(bit / 8) as usize] & (1 << (bit % 8)) == 0)
+}
+
+fn cib_addr<D>(txn: &Txn<D>, index: usize) -> Result<u64> {
+    le64(sm(txn), txn.sm.addr_offset + index * 8)
+}
+
+/// One chunk's allocation state, loaded for a change.
+struct Chunk {
+    cib_index: usize,
+    cib_paddr: u64,
+    cib: Vec<u8>,
+    /// Offset of the chunk's `chunk_info_t` in the chunk-info block.
+    at: usize,
+    address: u64,
+    block_count: u64,
+    free: u32,
+    bitmap_paddr: u64,
+    bitmap: Vec<u8>,
+}
+
+fn load_cib<D: WriteAt>(txn: &mut Txn<D>, index: usize) -> Result<(u64, Vec<u8>, usize)> {
+    let paddr = cib_addr(txn, index)?;
+    let cib = txn.read_object(paddr)?;
+    if le32(&cib, 24)? & 0xffff != OBJECT_TYPE_SPACEMAN_CIB || le32(&cib, 32)? as usize != index {
+        return malformed("expected a chunk-info block");
+    }
+    let count = le32(&cib, 36)? as usize;
+    if count > txn.sm.chunks_per_cib {
+        return malformed("too many chunks in a chunk-info block");
+    }
+    Ok((paddr, cib, count))
+}
+
+fn load_chunk<D: WriteAt>(
+    txn: &mut Txn<D>,
+    cib_index: usize,
+    cib_paddr: u64,
+    cib: Vec<u8>,
+    chunk: usize,
+) -> Result<Chunk> {
+    let at = CIB_HEADER + chunk * CHUNK_INFO;
+    let address = le64(&cib, at + 8)?;
+    let block_count = u64::from(le32(&cib, at + 16)?);
+    let free = le32(&cib, at + 20)?;
+    let bitmap_paddr = le64(&cib, at + 24)?;
+    let expected = (cib_index * txn.sm.chunks_per_cib + chunk) as u64 * txn.sm.blocks_per_chunk;
+    if address != expected || block_count > txn.sm.blocks_per_chunk || u64::from(free) > block_count
+    {
+        return malformed("chunk-info fields");
+    }
+    let bitmap = if bitmap_paddr == 0 {
+        vec![0u8; txn.block_size]
+    } else {
+        txn.read_block(bitmap_paddr)?
+    };
+    Ok(Chunk {
+        cib_index,
+        cib_paddr,
+        cib,
+        at,
+        address,
+        block_count,
+        free,
+        bitmap_paddr,
+        bitmap,
+    })
+}
+
+/// Store a changed chunk (`apfs_chunk_alloc_free`): its bitmap and its
+/// chunk-info block are copied into the internal pool unless this
+/// transaction already did, and the free counts follow.
+fn store_chunk<D: WriteAt>(txn: &mut Txn<D>, mut chunk: Chunk, free: u32) -> Result<()> {
+    let bitmap_paddr = if chunk.bitmap_paddr != 0 && txn.is_new(chunk.bitmap_paddr) {
+        chunk.bitmap_paddr
+    } else {
+        let new = ip_take(txn)?;
+        if chunk.bitmap_paddr != 0 {
+            free_blocks(txn, chunk.bitmap_paddr, 1)?;
+        }
+        new
+    };
+    txn.dirty.insert(
+        bitmap_paddr,
+        Block {
+            data: chunk.bitmap,
+            object: false,
+        },
+    );
+    let cib = &mut chunk.cib;
+    if !txn.is_new(chunk.cib_paddr) {
+        let new = ip_take(txn)?;
+        free_blocks(txn, chunk.cib_paddr, 1)?;
+        chunk.cib_paddr = new;
+        put64(cib, 8, new);
+        put64(cib, 16, txn.xid);
+        let at = txn.sm.addr_offset + chunk.cib_index * 8;
+        put64(sm_mut(txn), at, new);
+    }
+    put64(cib, chunk.at, txn.xid);
+    put32(cib, chunk.at + 20, free);
+    put64(cib, chunk.at + 24, bitmap_paddr);
+    txn.dirty.insert(
+        chunk.cib_paddr,
+        Block {
+            data: chunk.cib,
+            object: true,
+        },
+    );
+    let free_at = SM_DEV_MAIN + DEV_FREE_COUNT;
+    let total = le64(sm(txn), free_at)?;
+    let Some(total) = total.checked_add_signed(i64::from(free) - i64::from(chunk.free)) else {
+        return malformed("the space manager's free count");
+    };
+    put64(sm_mut(txn), free_at, total);
+    Ok(())
+}
+
+/// Allocate one block of the main device (`apfs_spaceman_allocate_block`):
+/// from the last chunk with free space when `backwards`, as metadata is,
+/// else from the first. The block is not yet part of the transaction.
+pub(super) fn allocate<D: WriteAt>(txn: &mut Txn<D>, backwards: bool) -> Result<u64> {
+    let cib_count = txn.sm.cib_count;
+    for n in 0..cib_count {
+        let index = if backwards { cib_count - 1 - n } else { n };
+        let (cib_paddr, cib, count) = load_cib(txn, index)?;
+        for m in 0..count {
+            let chunk = if backwards { count - 1 - m } else { m };
+            if le32(&cib, CIB_HEADER + chunk * CHUNK_INFO + 20)? == 0 {
+                continue;
+            }
+            let mut loaded = load_chunk(txn, index, cib_paddr, cib, chunk)?;
+            let Some(bit) = first_zero(&loaded.bitmap, loaded.block_count) else {
+                return malformed("a chunk's free count disagrees with its bitmap");
+            };
+            loaded.bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
+            let paddr = loaded.address + bit;
+            let free = loaded.free - 1;
+            store_chunk(txn, loaded, free)?;
+            if txn.is_new(paddr) {
+                return malformed("allocated a block the transaction already uses");
+            }
+            return Ok(paddr);
+        }
+    }
+    refused("the container is full")
+}
+
+/// Mark blocks of the main device free in their chunks' bitmaps
+/// (`apfs_main_free`), a chunk at a time.
+fn release_main<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
+    let per_chunk = txn.sm.blocks_per_chunk;
+    let end = paddr
+        .checked_add(count)
+        .ok_or(ApfsError::Malformed("free range overflows"))?;
+    let mut block = paddr;
+    while block < end {
+        let chunk_index = block / per_chunk;
+        let cib_index = (chunk_index / txn.sm.chunks_per_cib as u64) as usize;
+        let chunk = (chunk_index % txn.sm.chunks_per_cib as u64) as usize;
+        if cib_index >= txn.sm.cib_count {
+            return malformed("a freed block lies past the space manager's chunks");
+        }
+        let (cib_paddr, cib, count) = load_cib(txn, cib_index)?;
+        if chunk >= count {
+            return malformed("a freed block lies past the space manager's chunks");
+        }
+        let mut loaded = load_chunk(txn, cib_index, cib_paddr, cib, chunk)?;
+        if loaded.bitmap_paddr == 0 {
+            return malformed("freeing a block of an all-free chunk");
+        }
+        let stop = end.min(loaded.address + loaded.block_count);
+        if stop <= block {
+            return malformed("a freed block lies past its chunk");
+        }
+        for freed in block..stop {
+            let bit = freed - loaded.address;
+            let byte = &mut loaded.bitmap[(bit / 8) as usize];
+            if *byte & (1 << (bit % 8)) == 0 {
+                return malformed("freeing a block that is already free");
+            }
+            *byte &= !(1 << (bit % 8));
+        }
+        let free = loaded.free + (stop - block) as u32;
+        store_chunk(txn, loaded, free)?;
+        block = stop;
+    }
+    Ok(())
+}
+
+/// Mark blocks of the internal pool free (`apfs_ip_mark_free`).
+fn release_ip<D>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
+    let bits = 8 * txn.block_size as u64;
+    for block in paddr..paddr + count {
+        let offset = block - txn.sm.ip_base;
+        let (index, bit) = ((offset / bits) as usize, offset % bits);
+        let byte = &mut txn.sm.ip_bitmaps[index][(bit / 8) as usize];
+        if *byte & (1 << (bit % 8)) == 0 {
+            return malformed("freeing an internal pool block that is already free");
+        }
+        *byte &= !(1 << (bit % 8));
+        txn.sm.ip_dirty[index] = true;
+    }
+    Ok(())
+}
+
+/// Free the blocks earlier transactions queued, the internal pool's queue
+/// first (`apfs_flush_free_queue`, which every linux-apfs-rw transaction
+/// runs as it starts). Those blocks belong to no checkpoint since the one
+/// this transaction follows.
+pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    for queue in [SFQ_IP, SFQ_MAIN] {
+        let tree = TreeId::FreeQueue(queue);
+        let at = SM_FQ + queue * SFQ_BYTES;
+        txn.sm.queue_nodes[queue] = txn.tree_node_count(tree)?;
+        let mut oldest = 0;
+        while let Some((key, value)) = txn.tree_first(tree)? {
+            let xid = le64(&key, 0)?;
+            let paddr = le64(&key, 8)?;
+            if xid >= txn.xid {
+                oldest = xid;
+                break;
+            }
+            let count = match value {
+                None => 1,
+                Some(value) => le64(&value, 0)?,
+            };
+            if count == 0
+                || in_ip(txn, paddr) != (queue == SFQ_IP)
+                || in_ip(txn, paddr + count - 1) != (queue == SFQ_IP)
+            {
+                return malformed("a free queue record");
+            }
+            if queue == SFQ_IP {
+                release_ip(txn, paddr, count)?;
+            } else {
+                release_main(txn, paddr, count)?;
+            }
+            txn.tree_remove(tree, &key)?;
+            let raw = sm_mut(txn);
+            let Some(queued) = le64(raw, at + SFQ_COUNT)?.checked_sub(count) else {
+                return malformed("a free queue's block count");
+            };
+            put64(raw, at + SFQ_COUNT, queued);
+        }
+        put64(sm_mut(txn), at + SFQ_OLDEST_XID, oldest);
+    }
+    Ok(())
+}
+
+/// Free `count` blocks from `paddr` (`apfs_free_queue_insert`): they join
+/// the free queue of their device under this transaction, and stay
+/// allocated in the bitmaps until a later transaction flushes the queue.
+pub(super) fn free_blocks<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
+    if count == 0 || in_ip(txn, paddr) != in_ip(txn, paddr + count - 1) {
+        return malformed("a freed range");
+    }
+    // A block this transaction allocated and now frees is never written.
+    for block in paddr..paddr + count {
+        txn.dirty.remove(&block);
+    }
+    txn.sm.freed.push((paddr, count));
+    Ok(())
+}
+
+/// Queue the ranges this transaction freed. linux-apfs-rw merges each range
+/// with the one freed just before it; merging them all in block order
+/// instead keeps a large removal within the queue's node limit. A block
+/// freed twice is refused.
+pub(super) fn queue_freed<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    let mut freed = core::mem::take(&mut txn.sm.freed);
+    freed.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (paddr, count) in freed {
+        match merged.last_mut() {
+            Some((base, length)) if paddr < *base + *length => {
+                return malformed("a block freed twice in one transaction");
+            }
+            Some((base, length))
+                if paddr == *base + *length && in_ip(txn, paddr) == in_ip(txn, *base) =>
+            {
+                *length += count;
+            }
+            _ => merged.push((paddr, count)),
+        }
+    }
+    for (paddr, count) in merged {
+        queue_insert(txn, paddr, count)?;
+    }
+    Ok(())
+}
+
+/// Add a range to its free queue (`apfs_free_queue_try_insert`).
+fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
+    let ip = in_ip(txn, paddr);
+    if ip != in_ip(txn, paddr + count - 1) {
+        return malformed("a freed range crosses the internal pool's boundary");
+    }
+    let queue = if ip { SFQ_IP } else { SFQ_MAIN };
+    let mut key = vec![0u8; 16];
+    put64(&mut key, 0, txn.xid);
+    put64(&mut key, 8, paddr);
+    // A single block is a ghost record, without a value.
+    let value = (count != 1).then(|| count.to_le_bytes().to_vec());
+    txn.tree_insert(TreeId::FreeQueue(queue), key, value)?;
+    let at = SM_FQ + queue * SFQ_BYTES;
+    let xid = txn.xid;
+    let raw = sm_mut(txn);
+    if le64(raw, at + SFQ_OLDEST_XID)? == 0 {
+        put64(raw, at + SFQ_OLDEST_XID, xid);
+    }
+    let queued = le64(raw, at + SFQ_COUNT)?;
+    put64(raw, at + SFQ_COUNT, queued + count);
+    let limit = u64::from(le16(raw, at + SFQ_NODE_LIMIT)?);
+    if txn.tree_node_count(TreeId::FreeQueue(queue))? > limit {
+        return refused("a free queue would exceed its node limit");
+    }
+    Ok(())
+}
+
+/// Write each internal-pool bitmap this transaction changed to a free
+/// block of the bitmap ring (`apfs_write_ip_bitmaps`).
+pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    let xid = txn.xid;
+    let raw = sm(txn).to_vec();
+    let bm_base = le64(&raw, SM_IP_BM_BASE)?;
+    let ring = le32(&raw, SM_IP_BM_BLOCK_COUNT)? as usize;
+    let xid_offset = le32(&raw, SM_IP_BM_XID_OFFSET)? as usize;
+    let bitmap_offset = le32(&raw, SM_IP_BITMAP_OFFSET)? as usize;
+    let next_offset = le32(&raw, SM_IP_BM_FREE_NEXT_OFFSET)? as usize;
+    for i in 0..txn.sm.ip_bitmaps.len() {
+        if !txn.sm.ip_dirty[i] {
+            continue;
+        }
+        let sm = sm_mut(txn);
+        put64(sm, xid_offset + 8 * i, xid);
+        // Free the old block at the tail of the list, then take the head.
+        let old = le16(sm, bitmap_offset + 2 * i)?;
+        let tail = le16(sm, SM_IP_BM_FREE_TAIL)?;
+        put16(sm, next_offset + 2 * tail as usize, old);
+        put16(sm, SM_IP_BM_FREE_TAIL, old);
+        let head = le16(sm, SM_IP_BM_FREE_HEAD)?;
+        let next = le16(sm, next_offset + 2 * head as usize)?;
+        if head as usize >= ring || next as usize >= ring || head == old {
+            return malformed("the internal pool's free bitmap list is empty or corrupt");
+        }
+        put16(sm, SM_IP_BM_FREE_HEAD, next);
+        put16(sm, next_offset + 2 * head as usize, IP_BM_INDEX_INVALID);
+        put16(sm, bitmap_offset + 2 * i, head);
+        let paddr = bm_base + u64::from(head);
+        if txn.is_new(paddr) {
+            return malformed("an internal pool bitmap block is already in use");
+        }
+        let bitmap = txn.sm.ip_bitmaps[i].clone();
+        txn.dirty.insert(
+            paddr,
+            Block {
+                data: bitmap,
+                object: false,
+            },
+        );
+        txn.sm.ip_dirty[i] = false;
+    }
+    Ok(())
+}
+
+/// Add `delta` to the blocks volumes allocated within their reserves
+/// (`sm_fs_reserve_alloc_count`).
+pub(super) fn add_reserved<D>(txn: &mut Txn<D>, delta: i64) -> Result<()> {
+    let raw = sm_mut(txn);
+    let Some(count) = le64(raw, SM_FS_RESERVE_ALLOC_COUNT)?.checked_add_signed(delta) else {
+        return malformed("the space manager's reserved allocation count");
+    };
+    put64(raw, SM_FS_RESERVE_ALLOC_COUNT, count);
+    Ok(())
+}
+
+/// The blocks volumes reserve and the blocks allocated within those
+/// reserves; tests set them up.
+#[cfg(test)]
+pub(super) fn reserves<D>(txn: &mut Txn<D>) -> &mut [u8] {
+    &mut sm_mut(txn)[SM_FS_RESERVE_ALLOC_COUNT - 8..SM_FS_RESERVE_ALLOC_COUNT + 8]
+}

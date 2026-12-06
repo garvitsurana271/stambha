@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The copy-on-write APFS writer (`stela_formats::apfs::write`) on real
+//! images: the Preboot fixture `hdiutil` made, and, when `STELA_MKAPFS`
+//! names apfsprogs' `mkapfs`, larger images made at test time. When
+//! `STELA_APFSCK` names apfsprogs' `apfsck`, every image a test writes is
+//! checked with it as well.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use stela_formats::apfs::{
+    ApfsError, Container, FileKind,
+    object::fletcher64,
+    volume::APFS_VOL_ROLE_PREBOOT,
+    write::{self, WriteError, Writer},
+};
+use stela_formats::payload::{ReadAt, WriteAt};
+
+/// The volume group of the Preboot fixture.
+const GROUP: &str = "A304C51B-D22F-4CDD-829D-3E30CB5BD87B";
+const NOW: u64 = 1_764_758_400_000_000_000;
+
+#[derive(Clone)]
+struct Memory(Vec<u8>);
+
+impl ReadAt for Memory {
+    type Error = &'static str;
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        let start = offset as usize;
+        buffer.copy_from_slice(self.0.get(start..start + buffer.len()).ok_or("past end")?);
+        Ok(())
+    }
+}
+
+impl WriteAt for Memory {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        let start = offset as usize;
+        self.0
+            .get_mut(start..start + bytes.len())
+            .ok_or("past end")?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// A device that fails every write after the first `budget`.
+struct Failing {
+    inner: Memory,
+    budget: usize,
+}
+
+impl ReadAt for Failing {
+    type Error = &'static str;
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        self.inner.read_at(offset, buffer)
+    }
+}
+
+impl WriteAt for Failing {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        if self.budget == 0 {
+            return Err("injected write failure");
+        }
+        self.budget -= 1;
+        self.inner.write_at(offset, bytes)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn gunzip(data: &[u8]) -> Vec<u8> {
+    assert_eq!(&data[..3], &[0x1f, 0x8b, 8]);
+    let mut start = 10;
+    if data[3] & 0x08 != 0 {
+        start += data[start..].iter().position(|&b| b == 0).unwrap() + 1;
+    }
+    miniz_oxide::inflate::decompress_to_vec(&data[start..data.len() - 8]).unwrap()
+}
+
+fn fixture() -> Memory {
+    Memory(gunzip(include_bytes!("fixtures/apfs/preboot.img.gz")))
+}
+
+fn sealed_fixture() -> Memory {
+    Memory(gunzip(include_bytes!("fixtures/apfs/sealed.img.gz")))
+}
+
+fn tool(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("apfs-write");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+/// Run apfsck, when there is one, on `image`; `flags` as apfsck takes them.
+fn apfsck(image: &Memory, name: &str, flags: &str) {
+    let Some(apfsck) = tool("STELA_APFSCK") else {
+        return;
+    };
+    let path = scratch(name);
+    std::fs::write(&path, &image.0).unwrap();
+    let output = Command::new(apfsck).arg(flags).arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "apfsck {flags} {name}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn preboot(image: &mut Memory) -> stela_formats::apfs::Volume {
+    Container::open(&mut *image, 0)
+        .unwrap()
+        .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+        .unwrap()
+}
+
+fn read_file(image: &mut Memory, path: &str) -> Vec<u8> {
+    let mut container = Container::open(&mut *image, 0).unwrap();
+    let volume = container.volume_with_role(APFS_VOL_ROLE_PREBOOT).unwrap();
+    let inode = volume.lookup(&mut container.device, path, false).unwrap();
+    volume.read(&mut container.device, &inode).unwrap()
+}
+
+fn names(image: &mut Memory, path: &str) -> Vec<String> {
+    let mut container = Container::open(&mut *image, 0).unwrap();
+    let volume = container.volume_with_role(APFS_VOL_ROLE_PREBOOT).unwrap();
+    let dir = volume.lookup(&mut container.device, path, false).unwrap();
+    let mut names: Vec<String> = volume
+        .entries(&mut container.device, dir.oid)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// A Cryptex1 like the one a software update leaves: `current` and the
+/// update's `proposed`, with different contents.
+fn cryptex_files(which: &str) -> Vec<(&'static str, Vec<u8>)> {
+    let version = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>ProductVersion</key><string>{which}</string></dict></plist>\n"
+    );
+    let image: Vec<u8> = (0..40_000u32)
+        .map(|i| (i * 31 + which.len() as u32) as u8)
+        .collect();
+    vec![
+        ("SystemVersion.plist", version.into_bytes()),
+        ("os.dmg", image),
+        (".root_hash", which.as_bytes().repeat(3)),
+    ]
+}
+
+fn populate_cryptex(image: &mut Memory, group: &str) {
+    let volume = preboot(image);
+    let mut writer = Writer::open(&mut *image, 0, &volume).unwrap();
+    writer.create_dir(group, "cryptex1", NOW).unwrap();
+    let cryptex = format!("{group}/cryptex1");
+    for which in ["current", "proposed"] {
+        writer.create_dir(&cryptex, which, NOW).unwrap();
+        let dir = format!("{cryptex}/{which}");
+        for (name, data) in cryptex_files(which) {
+            writer.create_file(&dir, name, &data, NOW).unwrap();
+        }
+        writer.create_dir(&dir, "usr", NOW).unwrap();
+    }
+    writer.commit(NOW).unwrap();
+}
+
+fn assert_cryptex(image: &mut Memory, group: &str, current: &str, proposed: &str) {
+    for (dir, which) in [("current", current), ("proposed", proposed)] {
+        for (name, data) in cryptex_files(which) {
+            let path = format!("{group}/cryptex1/{dir}/{name}");
+            assert_eq!(read_file(image, &path), data, "{path}");
+        }
+        let entries = names(image, &format!("{group}/cryptex1/{dir}"));
+        assert_eq!(
+            entries,
+            [".root_hash", "SystemVersion.plist", "os.dmg", "usr"]
+        );
+    }
+}
+
+#[test]
+fn swaps_current_and_proposed_on_the_preboot_fixture() {
+    let mut image = fixture();
+    apfsck(&image, "fixture-before.img", "-cw");
+    populate_cryptex(&mut image, GROUP);
+    apfsck(&image, "fixture-populated.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "current", "proposed");
+    // Everything the fixture held before still reads back.
+    assert_eq!(read_file(&mut image, "pattern.bin").len(), 300_000);
+
+    let volume = preboot(&mut image);
+    let cryptex = format!("{GROUP}/cryptex1");
+    write::swap_entries(
+        &mut image,
+        0,
+        &volume,
+        &cryptex,
+        "current",
+        "proposed",
+        NOW + 1,
+    )
+    .unwrap();
+    apfsck(&image, "fixture-swapped.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "proposed", "current");
+
+    // The inodes now carry their new names, and the volume's history
+    // names the writer.
+    let mut container = Container::open(&mut image, 0).unwrap();
+    let volume = container.volume_with_role(APFS_VOL_ROLE_PREBOOT).unwrap();
+    let device = &mut container.device;
+    let current = volume
+        .lookup(device, &format!("{cryptex}/current"), false)
+        .unwrap();
+    assert_eq!(current.name.as_deref(), Some("current"));
+    assert_eq!(current.kind, FileKind::Directory);
+    let proposed = volume
+        .lookup(device, &format!("{cryptex}/Proposed"), false)
+        .unwrap();
+    assert_eq!(proposed.name.as_deref(), Some("proposed"));
+    assert_ne!(current.oid, proposed.oid);
+
+    // Swapping back restores the first layout.
+    let volume = preboot(&mut image);
+    write::swap_entries(
+        &mut image,
+        0,
+        &volume,
+        &cryptex,
+        "proposed",
+        "current",
+        NOW + 2,
+    )
+    .unwrap();
+    apfsck(&image, "fixture-swapped-back.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "current", "proposed");
+}
+
+#[test]
+fn refusals_leave_the_device_unchanged() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let original = image.clone();
+    let volume = preboot(&mut image);
+    let swap = |image: &mut Memory, dir: &str, a: &str, b: &str| {
+        write::swap_entries(&mut *image, 0, &volume, dir, a, b, NOW)
+    };
+
+    assert!(matches!(
+        swap(&mut image, &cryptex, "current", "missing"),
+        Err(WriteError::NotFound(_))
+    ));
+    assert!(matches!(
+        swap(&mut image, "nowhere", "current", "proposed"),
+        Err(WriteError::NotFound(_))
+    ));
+    // Entries of different directories cannot be named in one swap.
+    assert!(matches!(
+        swap(&mut image, &cryptex, "current", "proposed/usr"),
+        Err(WriteError::Refused(_))
+    ));
+    assert!(matches!(
+        swap(&mut image, &cryptex, "current", "current"),
+        Err(WriteError::Refused(_))
+    ));
+    assert!(matches!(
+        swap(&mut image, &cryptex, "current", "CURRENT"),
+        Err(WriteError::Refused(_))
+    ));
+    // `current` in the group's directory is a symbolic link.
+    assert!(matches!(
+        swap(&mut image, &format!("{GROUP}/current"), "a", "b"),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(image.0, original.0);
+
+    // A volume read from an older state of the container.
+    let stale = preboot(&mut image);
+    let mut later = image.clone();
+    write::swap_entries(&mut later, 0, &stale, &cryptex, "current", "proposed", NOW).unwrap();
+    let before = later.clone();
+    assert!(matches!(
+        write::swap_entries(&mut later, 0, &stale, &cryptex, "current", "proposed", NOW),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(later.0, before.0);
+
+    let block_size = 4096;
+    let checksum = |block: &mut [u8]| {
+        let sum = fletcher64(block);
+        block[..8].copy_from_slice(&sum.to_le_bytes());
+    };
+    let volume_block = |image: &mut Memory| preboot(image).paddr as usize * block_size;
+
+    // An encrypted volume, one with snapshots, a sealed one, one with an
+    // unknown incompatible feature; the extent-preallocation flag is known.
+    for (offset, bit) in [
+        (0x108, None),
+        (0xd8, Some(1u64)),
+        (0x38, Some(0x20)),
+        (0x38, Some(0x200)),
+        (0x38, Some(0x80)),
+    ] {
+        let mut changed = image.clone();
+        let at = volume_block(&mut changed);
+        let block = &mut changed.0[at..at + block_size];
+        let field = u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap());
+        let field = match bit {
+            Some(bit) => field | bit,
+            None => field & !1,
+        };
+        block[offset..offset + 8].copy_from_slice(&field.to_le_bytes());
+        checksum(block);
+        let volume = Container::open(&mut changed, 0)
+            .unwrap()
+            .volumes()
+            .unwrap()
+            .remove(0);
+        let before = changed.clone();
+        let result = write::swap_entries(
+            &mut changed,
+            0,
+            &volume,
+            &cryptex,
+            "current",
+            "proposed",
+            NOW,
+        );
+        if bit == Some(0x80) {
+            assert_eq!(result, Ok(()));
+            continue;
+        }
+        assert!(
+            matches!(result, Err(WriteError::Refused(_))),
+            "{offset:#x}: {result:?}"
+        );
+        assert_eq!(changed.0, before.0);
+    }
+
+    // Block zero newer than every checkpoint of the descriptor area.
+    let mut dirty = image.clone();
+    let xid = u64::from_le_bytes(dirty.0[16..24].try_into().unwrap());
+    dirty.0[16..24].copy_from_slice(&(xid + 5).to_le_bytes());
+    checksum(&mut dirty.0[..block_size]);
+    let volume = preboot(&mut dirty);
+    let before = dirty.clone();
+    assert!(matches!(
+        write::swap_entries(&mut dirty, 0, &volume, &cryptex, "current", "proposed", NOW),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(dirty.0, before.0);
+
+    // A sealed volume made by Apple's sealer.
+    let mut sealed = sealed_fixture();
+    let volume = Container::open(&mut sealed, 0)
+        .unwrap()
+        .volumes()
+        .unwrap()
+        .remove(0);
+    let before = sealed.clone();
+    assert!(matches!(
+        Writer::open(&mut sealed, 0, &volume).err(),
+        Some(WriteError::Refused(_))
+    ));
+    assert_eq!(sealed.0, before.0);
+}
+
+#[test]
+fn an_interrupted_commit_keeps_the_previous_checkpoint() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    // Count the writes of a whole commit.
+    let mut counting = Failing {
+        inner: image.clone(),
+        budget: usize::MAX,
+    };
+    write::swap_entries(
+        &mut counting,
+        0,
+        &volume,
+        &cryptex,
+        "current",
+        "proposed",
+        NOW,
+    )
+    .unwrap();
+    let writes = usize::MAX - counting.budget;
+    assert!(writes > 4, "{writes} writes");
+    for budget in 0..writes {
+        let mut failing = Failing {
+            inner: image.clone(),
+            budget,
+        };
+        let result = write::swap_entries(
+            &mut failing,
+            0,
+            &volume,
+            &cryptex,
+            "current",
+            "proposed",
+            NOW,
+        );
+        assert!(
+            matches!(result, Err(WriteError::Io(_))),
+            "{budget}: {result:?}"
+        );
+        let mut after = failing.inner;
+        // Before the new checkpoint's superblock lands, the container is
+        // as it was; after it, the swap is complete.
+        let swapped = budget + 1 >= writes;
+        let (current, proposed) = if swapped {
+            ("proposed", "current")
+        } else {
+            ("current", "proposed")
+        };
+        assert_cryptex(&mut after, GROUP, current, proposed);
+        if budget % 7 == 0 || budget + 2 >= writes {
+            let flags = if swapped { "-w" } else { "-cw" };
+            apfsck(&after, &format!("interrupted-{budget}.img"), flags);
+        }
+        // Only block zero is stale after the last write fails: the next
+        // transaction starts from the new checkpoint and swaps back. Before
+        // that, every interrupted commit left block zero current.
+        let volume = preboot(&mut after);
+        let mut writer = Writer::open(&mut after, 0, &volume).unwrap();
+        assert_eq!(writer.recovered_from_unclean_unmount(), swapped, "{budget}");
+        writer
+            .swap_entries(&cryptex, "current", "proposed", NOW + 1)
+            .unwrap();
+        writer.commit(NOW + 1).unwrap();
+        assert!(block_zero_is_current(&mut after));
+        assert_cryptex(&mut after, GROUP, proposed, current);
+        if swapped {
+            apfsck(&after, &format!("interrupted-{budget}-next.img"), "-cw");
+        }
+    }
+}
+
+/// A container `mkapfs` makes, with `blocks` blocks of 4 KiB.
+fn mkapfs(name: &str, blocks: u64, flags: &[&str]) -> Option<Memory> {
+    let mkapfs = tool("STELA_MKAPFS")?;
+    let path = scratch(name);
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(blocks * 4096).unwrap();
+    drop(file);
+    let status = Command::new(mkapfs)
+        .args(flags)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    Some(Memory(std::fs::read(&path).unwrap()))
+}
+
+fn any_volume(image: &mut Memory) -> stela_formats::apfs::Volume {
+    Container::open(&mut *image, 0)
+        .unwrap()
+        .volumes()
+        .unwrap()
+        .remove(0)
+}
+
+fn read_any(image: &mut Memory, path: &str) -> Result<Vec<u8>, ApfsError> {
+    let mut container = Container::open(&mut *image, 0)?;
+    let volume = container.volumes()?.remove(0);
+    let inode = volume.lookup(&mut container.device, path, false)?;
+    volume.read(&mut container.device, &inode)
+}
+
+#[test]
+fn grows_and_swaps_on_mkapfs_images() {
+    for (name, flags) in [
+        ("ci", &[][..]),
+        ("cs", &["-s"][..]),
+        ("cs-ns", &["-s", "-z"][..]),
+    ] {
+        let Some(mut image) = mkapfs(&format!("mkapfs-{name}.img"), 16384, flags) else {
+            return;
+        };
+        apfsck(&image, &format!("mkapfs-{name}-fresh.img"), "-cuw");
+        let group = "5F0B7C4E-1D2A-4E3F-9A8B-7C6D5E4F3A2B";
+        // Enough entries to split the file-system tree and its object map
+        // over several levels, over a few transactions.
+        for round in 0..3 {
+            let volume = any_volume(&mut image);
+            let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+            if round == 0 {
+                writer.create_dir("/", group, NOW).unwrap();
+                writer.create_dir(group, "cryptex1", NOW).unwrap();
+                for which in ["current", "proposed"] {
+                    let dir = format!("{group}/cryptex1");
+                    writer.create_dir(&dir, which, NOW).unwrap();
+                    for (file, data) in cryptex_files(which) {
+                        writer
+                            .create_file(&format!("{dir}/{which}"), file, &data, NOW)
+                            .unwrap();
+                    }
+                }
+                writer.create_dir("/", "doomed", NOW).unwrap();
+                for i in 0..600 {
+                    let data = format!("doomed {i}");
+                    writer
+                        .create_file("doomed", &format!("Item-{i:04}.txt"), data.as_bytes(), NOW)
+                        .unwrap();
+                }
+            }
+            writer
+                .create_dir("/", &format!("bulk{round}"), NOW)
+                .unwrap();
+            for i in 0..700 {
+                let data = format!("file {round}/{i}").repeat(i % 5 + 1);
+                writer
+                    .create_file(
+                        &format!("bulk{round}"),
+                        &format!("Item-{i:04}.txt"),
+                        data.as_bytes(),
+                        NOW,
+                    )
+                    .unwrap();
+            }
+            writer.commit(NOW + round).unwrap();
+            apfsck(&image, &format!("mkapfs-{name}-round{round}.img"), "-cuw");
+        }
+        let volume = any_volume(&mut image);
+        write::swap_entries(
+            &mut image,
+            0,
+            &volume,
+            &format!("{group}/cryptex1"),
+            "current",
+            "proposed",
+            NOW,
+        )
+        .unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-swapped.img"), "-cuw");
+        for (dir, which) in [("current", "proposed"), ("proposed", "current")] {
+            for (file, data) in cryptex_files(which) {
+                let path = format!("{group}/cryptex1/{dir}/{file}");
+                assert_eq!(read_any(&mut image, &path).unwrap(), data, "{name}: {path}");
+            }
+        }
+        assert_eq!(
+            read_any(&mut image, "bulk2/Item-0699.txt").unwrap(),
+            "file 2/699".repeat(5).as_bytes()
+        );
+
+        // Every other one-block file: the freed blocks are not adjacent, so
+        // the free queue spans several nodes, which the next transaction
+        // flushes back into the bitmaps.
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        for i in (0..600).step_by(2) {
+            writer
+                .remove_tree("doomed", &format!("Item-{i:04}.txt"), NOW + 10)
+                .unwrap();
+        }
+        writer.commit(NOW + 10).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-half.img"), "-cuw");
+        assert!(read_any(&mut image, "doomed/Item-0000.txt").is_err());
+        assert_eq!(
+            read_any(&mut image, "doomed/Item-0001.txt").unwrap(),
+            b"doomed 1"
+        );
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        assert!(
+            writer.free_queue_nodes()[1] > 1,
+            "{:?}",
+            writer.free_queue_nodes()
+        );
+        writer.remove_tree("/", "doomed", NOW + 10).unwrap();
+        writer.commit(NOW + 10).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed.img"), "-cuw");
+        assert!(read_any(&mut image, "doomed/Item-0000.txt").is_err());
+        let volume = any_volume(&mut image);
+        let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+        writer
+            .remove_tree(&format!("{group}/cryptex1"), "proposed", NOW + 11)
+            .unwrap();
+        writer.commit(NOW + 11).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-old.img"), "-cuw");
+        assert_eq!(
+            read_any(&mut image, &format!("{group}/cryptex1/current/os.dmg")).unwrap(),
+            cryptex_files("proposed")[1].1
+        );
+        // 700 files at once: their blocks merge into a few queue records.
+        let volume = any_volume(&mut image);
+        write::remove_tree(&mut image, 0, &volume, "/", "bulk0", NOW + 12).unwrap();
+        apfsck(&image, &format!("mkapfs-{name}-removed-bulk.img"), "-cuw");
+        assert!(read_any(&mut image, "bulk0/Item-0001.txt").is_err());
+        assert_eq!(
+            read_any(&mut image, "bulk1/Item-0001.txt").unwrap(),
+            "file 1/1".repeat(2).as_bytes()
+        );
+    }
+}
+
+fn long_name(i: usize) -> String {
+    format!("{}{i:02}", "L".repeat(240))
+}
+
+#[test]
+fn swaps_that_grow_inodes_split_their_leaves() {
+    // Short-named files first, then long-named ones: their inodes sit in
+    // different leaves, so moving the long names onto the first leaf's
+    // inodes overflows it and splits it while the records are replaced.
+    let mut image = fixture();
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir("/", "split", NOW).unwrap();
+    for i in 0..24 {
+        writer
+            .create_file("split", &format!("s{i:02}"), b"short", NOW)
+            .unwrap();
+    }
+    for i in 0..24 {
+        writer
+            .create_file("split", &long_name(i), b"long", NOW)
+            .unwrap();
+    }
+    writer.create_dir("split", "dir", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    apfsck(&image, "split-populated.img", "-cw");
+
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    for i in 0..24 {
+        writer
+            .swap_entries("split", &format!("s{i:02}"), &long_name(i), NOW + 1)
+            .unwrap();
+    }
+    // A file and a directory exchange places too.
+    writer.swap_entries("split", "s00", "dir", NOW + 1).unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "split-swapped.img", "-cw");
+
+    for i in 1..24 {
+        assert_eq!(read_file(&mut image, &format!("split/s{i:02}")), b"long");
+        assert_eq!(
+            read_file(&mut image, &format!("split/{}", long_name(i))),
+            b"short"
+        );
+    }
+    assert_eq!(read_file(&mut image, "split/dir"), b"long");
+    assert_eq!(
+        read_file(&mut image, &format!("split/{}", long_name(0))),
+        b"short"
+    );
+    let mut container = Container::open(&mut image, 0).unwrap();
+    let volume = container.volume_with_role(APFS_VOL_ROLE_PREBOOT).unwrap();
+    let moved = volume
+        .lookup(&mut container.device, "split/s00", false)
+        .unwrap();
+    assert_eq!(moved.kind, FileKind::Directory);
+    assert_eq!(moved.name.as_deref(), Some("s00"));
+    let long = volume
+        .lookup(&mut container.device, "split/s05", false)
+        .unwrap();
+    assert_eq!(long.name.as_deref(), Some("s05"));
+}
+
+#[test]
+fn removes_the_old_cryptex_after_the_swap() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    write::swap_entries(&mut image, 0, &volume, &cryptex, "current", "proposed", NOW).unwrap();
+    let volume = preboot(&mut image);
+    write::remove_tree(&mut image, 0, &volume, &cryptex, "proposed", NOW + 1).unwrap();
+    apfsck(&image, "remove-proposed.img", "-cw");
+    assert_eq!(names(&mut image, &cryptex), ["current"]);
+    for (name, data) in cryptex_files("proposed") {
+        assert_eq!(
+            read_file(&mut image, &format!("{cryptex}/current/{name}")),
+            data
+        );
+    }
+    // The next transaction returns the freed blocks to the bitmaps.
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir(&cryptex, "proposed", NOW + 2).unwrap();
+    writer.commit(NOW + 2).unwrap();
+    apfsck(&image, "remove-proposed-next.img", "-cw");
+    assert_eq!(names(&mut image, &cryptex), ["current", "proposed"]);
+
+    // Removing what is not there changes nothing.
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    assert!(matches!(
+        write::remove_tree(&mut image, 0, &volume, &cryptex, "missing", NOW),
+        Err(WriteError::NotFound(_))
+    ));
+    assert_eq!(image.0, before.0);
+}
+
+#[test]
+fn removes_what_apple_wrote() {
+    // Files hdiutil's APFS wrote: extents and physical extent records of
+    // Apple's making, a sparse file, an extended attribute, a symbolic
+    // link and a directory tree.
+    let mut image = fixture();
+    let removals = [
+        ("/", "pattern.bin"),
+        ("/", "sparse"),
+        ("/", "empty"),
+        (GROUP, "current"),
+        (GROUP, "boot"),
+    ];
+    for (step, (dir, name)) in (0u64..).zip(removals) {
+        let volume = preboot(&mut image);
+        write::remove_tree(&mut image, 0, &volume, dir, name, NOW + step).unwrap();
+        apfsck(&image, &format!("remove-apple-{step}.img"), "-cw");
+    }
+    assert!(
+        !names(&mut image, "/")
+            .iter()
+            .any(|n| n == "pattern.bin" || n == "sparse")
+    );
+    assert_eq!(names(&mut image, GROUP), ["System"]);
+    let plist = read_file(
+        &mut image,
+        &format!("{GROUP}/System/Library/CoreServices/SystemVersion.plist"),
+    );
+    assert!(plist.windows(7).any(|w| w == b"FIXTURE"));
+    // A later transaction flushes the queued blocks.
+    populate_cryptex(&mut image, GROUP);
+    apfsck(&image, "remove-apple-after.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "current", "proposed");
+}
+
+/// The newest checkpoint's superblock in the descriptor area and the
+/// address of its first checkpoint-map block, as the reader finds them.
+fn newest_checkpoint(image: &mut Memory) -> (u64, u64) {
+    let superblock = Container::open(&mut *image, 0).unwrap().superblock;
+    let paddr = if superblock.paddr == 0 {
+        // Block zero is current: its own fields name the descriptor slot.
+        let block = &image.0[..4096];
+        let field = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+        let base = u64::from_le_bytes(block[0x70..0x78].try_into().unwrap());
+        base + u64::from((field(0x88) + field(0x8c) - 1) % field(0x68))
+    } else {
+        superblock.paddr
+    };
+    let block = &image.0[paddr as usize * 4096..][..4096];
+    let field = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    let base = u64::from_le_bytes(block[0x70..0x78].try_into().unwrap());
+    (paddr, base + u64::from(field(0x88)))
+}
+
+/// Block zero as the newest checkpoint left it, compared as apfsck does.
+fn block_zero_is_current(image: &mut Memory) -> bool {
+    let (paddr, _) = newest_checkpoint(image);
+    let checkpoint = &image.0[paddr as usize * 4096..][..4096];
+    checkpoint == &image.0[..4096]
+}
+
+/// `image` after a committed transaction whose block zero never landed, as
+/// a hard stop leaves it.
+fn lagging(mut image: Memory, group: &str) -> Memory {
+    let old_zero = image.0[..4096].to_vec();
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir(group, "after-crash", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    image.0[..4096].copy_from_slice(&old_zero);
+    assert!(!block_zero_is_current(&mut image));
+    image
+}
+
+#[test]
+fn writes_after_an_unclean_unmount() {
+    let mut clean = fixture();
+    populate_cryptex(&mut clean, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let mut image = lagging(clean, GROUP);
+    // apfsck reads such a container as Apple's driver does, as a crash.
+    apfsck(&image, "unclean-before.img", "-w");
+
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer
+        .swap_entries(&cryptex, "current", "proposed", NOW + 1)
+        .unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "unclean-swapped.img", "-cw");
+    assert!(block_zero_is_current(&mut image));
+    assert_cryptex(&mut image, GROUP, "proposed", "current");
+    assert_eq!(
+        names(&mut image, GROUP)
+            .iter()
+            .filter(|n| *n == "after-crash")
+            .count(),
+        1
+    );
+
+    // The next transaction starts from a clean container.
+    let volume = preboot(&mut image);
+    let writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(!writer.recovered_from_unclean_unmount());
+}
+
+#[test]
+fn an_unclean_container_with_a_corrupt_checkpoint_map_is_refused() {
+    let mut clean = fixture();
+    populate_cryptex(&mut clean, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let mut image = lagging(clean, GROUP);
+    let (_, map) = newest_checkpoint(&mut image);
+    image.0[map as usize * 4096 + 100] ^= 0x40;
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = write::swap_entries(&mut image, 0, &volume, &cryptex, "current", "proposed", NOW);
+    assert!(
+        matches!(&result, Err(WriteError::Refused(why)) if why.contains("checkpoint-map")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+
+    // An ephemeral object of that checkpoint under an older transaction id
+    // is refused the same way.
+    let mut image = lagging(fixture(), GROUP);
+    let (_, map) = newest_checkpoint(&mut image);
+    let block = &image.0[map as usize * 4096..][..4096];
+    let object = u64::from_le_bytes(block[40 + 32..40 + 40].try_into().unwrap()) as usize;
+    let object = &mut image.0[object * 4096..][..4096];
+    let xid = u64::from_le_bytes(object[16..24].try_into().unwrap());
+    object[16..24].copy_from_slice(&(xid - 1).to_le_bytes());
+    let sum = fletcher64(object);
+    object[..8].copy_from_slice(&sum.to_le_bytes());
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(&result, Some(WriteError::Refused(why)) if why.contains("ephemeral")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+}
+
+#[test]
+fn writes_after_an_unclean_unmount_on_mkapfs_images() {
+    let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {
+        return;
+    };
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    for name in ["a", "b"] {
+        writer.create_dir("/", name, NOW).unwrap();
+        writer
+            .create_file(name, "which", name.as_bytes(), NOW)
+            .unwrap();
+    }
+    writer.commit(NOW).unwrap();
+    let old_zero = image.0[..4096].to_vec();
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir("/", "c", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    image.0[..4096].copy_from_slice(&old_zero);
+    assert!(!block_zero_is_current(&mut image));
+
+    let volume = any_volume(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer.swap_entries("/", "a", "b", NOW + 1).unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "mkapfs-unclean-swapped.img", "-cuw");
+    assert!(block_zero_is_current(&mut image));
+    assert_eq!(read_any(&mut image, "a/which").unwrap(), b"b");
+    assert_eq!(read_any(&mut image, "b/which").unwrap(), b"a");
+    // The transaction block zero missed is kept.
+    let mut container = Container::open(&mut image, 0).unwrap();
+    let volume = container.volumes().unwrap().remove(0);
+    let dir = volume.lookup(&mut container.device, "c", false).unwrap();
+    assert_eq!(dir.kind, FileKind::Directory);
+}

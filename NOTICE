@@ -48,6 +48,9 @@ VoodooInput (acidanthera), the     GPL-2.0-only                       stela.efi
 emulated Magic Trackpad 2's
 reports and descriptors
 Intel drm_eld.h definitions        MIT                                stela.efi
+linux-apfs-rw (write paths ported   GPL-2.0-only                       stela.efi
+to crates/stela-formats/src/apfs/
+write*, feature apfs-write)
 Mesa 26.2.5 (NVK, NIR, NAK,        MIT; c11 threads BSL-1.0           stela.efi
 Vulkan runtime)
 Vulkan headers (The Khronos Group, Apache-2.0 (generated from the     stela.efi

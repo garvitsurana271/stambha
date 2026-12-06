@@ -47,7 +47,7 @@
 //! Controller save/restore requires observed U3 roots and acknowledged CSS/CRS;
 //! reset-on-resume profiles require fresh lifecycle publication. Hub over-current
 //! recovery remains a separate topology operation.
-use super::{audio, bluetooth, cdc, ethernet, hid, storage, storage::settle};
+use super::{audio, bluetooth, cdc, ethernet, hid, iphone, storage, storage::settle};
 use crate::{
     Clock, Deadline, Handoff,
     block::BlockError,
@@ -1248,6 +1248,8 @@ pub struct Found {
     pub storage: Vec<storage::UsbStorage>,
     pub inputs: Vec<hid::UsbInput>,
     pub links: Vec<cdc::UsbNet>,
+    /// Apple iPhone tethering links, one per configured phone.
+    pub iphone_links: Vec<iphone::UsbIphone>,
     /// Raw physical HCI transports; vendor firmware initialization is unverified.
     pub bluetooth: Vec<bluetooth::UsbHci>,
     /// Pre-HCI upload evidence; never promoted to HCI without rebind.

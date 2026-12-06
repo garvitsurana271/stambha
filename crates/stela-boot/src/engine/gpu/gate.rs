@@ -421,6 +421,11 @@ fn report(reason: &str) {
 /// answering, since the pump last looked ([`report`], [`driver_line`]).
 static LOSS_DUE: AtomicBool = AtomicBool::new(false);
 
+/// Whether a GPU loss check is pending for the next pump look.
+pub(super) fn loss_due() -> bool {
+    LOSS_DUE.load(Ordering::Acquire)
+}
+
 /// The kernel drivers' lines that a GPU stopped answering, each GPU's
 /// first, for the reason of a stop that follows.
 static SILENT: SilentLines<4, 320> = SilentLines::new();

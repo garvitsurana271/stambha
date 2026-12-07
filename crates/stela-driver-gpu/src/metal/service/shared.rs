@@ -2241,21 +2241,24 @@ impl CallerMemory for Deferrable<'_> {
     /// let go of: each is one large block, and its call, made again, reads
     /// it from the start. Then the platform's.
     fn reclaim(&mut self, bytes: usize) -> usize {
-        let released: Vec<Staging> = self.staging.map_or_else(Vec::new, |staging| {
+        // Taken out under the staging lock into a fixed array, as the heap
+        // may have no room for even a small list now, and freed once the
+        // lock is released. Staging never holds more than `STAGED`.
+        let mut released: [Option<Staging>; STAGED] = Default::default();
+        if let Some(staging) = self.staging {
             staging.with(|staging| {
                 let mut held = 0;
-                let count = staging
-                    .iter()
-                    .take_while(|staged| {
-                        let more = held < bytes;
-                        held += staged.held();
-                        more
-                    })
-                    .count();
-                staging.drain(..count).collect()
-            })
-        });
-        let freed: usize = released.iter().map(Staging::held).sum();
+                for slot in &mut released {
+                    if held >= bytes || staging.is_empty() {
+                        break;
+                    }
+                    let staged = staging.remove(0);
+                    held += staged.held();
+                    *slot = Some(staged);
+                }
+            });
+        }
+        let freed: usize = released.iter().flatten().map(Staging::held).sum();
         // Freed outside the staging lock.
         drop(released);
         if freed >= bytes {
@@ -2475,6 +2478,23 @@ mod tests {
         assert!(freed >= 8 + 5);
         assert!(staging.with(|staging| staging.is_empty()));
         assert!(platform.0 > 0);
+
+        // A full staging list goes whole, oldest first, without a list of
+        // its own: every block, then the platform.
+        let staging = Spin::new(
+            (1..=STAGED as u64)
+                .map(|record| staged(record, 8))
+                .collect(),
+        );
+        let mut platform = Platform(0);
+        let mut deferrable = Deferrable {
+            caller: &mut platform,
+            lock: None,
+            staging: Some(&staging),
+        };
+        assert!(deferrable.reclaim(8 * STAGED + 1) >= 8 * STAGED + 5);
+        assert!(staging.with(|staging| staging.is_empty()));
+        assert_eq!(platform.0, 1);
     }
 
     #[test]

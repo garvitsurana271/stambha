@@ -703,6 +703,30 @@ operands(const struct stela_air_call_context *c, LLVMValueRef call, enum operati
    return true;
 }
 
+/* A bfloat FMA, rounded once. The product of two bfloats, of 8 significant
+ * bits each, is exact in single precision, so TwoSum gives the exact error
+ * of adding the addend to it; the sum rounded to odd at 24 bits (moved one
+ * step toward that error when it is inexact and even) then rounds to a
+ * bfloat's 8 bits as the exact result does, as 24 is at least 8 + 2. A sum
+ * that is not finite is the single-precision one. */
+static nir_def *
+bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
+{
+   uint32_t control = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *product = nir_fmul(b, x, y);
+   nir_def *sum = nir_fadd(b, product, z);
+   nir_def *addend = nir_fsub(b, sum, product);
+   nir_def *error = nir_fadd(b, nir_fsub(b, product, nir_fsub(b, sum, addend)), nir_fsub(b, z, addend));
+   nir_def *inexact = nir_iand(b, nir_fneu_imm(b, error, 0.0), nir_fisfinite(b, sum));
+   b->fp_math_ctrl = control;
+   nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, sum, 1), 0);
+   /* Away from zero when the error has the sum's sign, else toward it. */
+   nir_def *away = nir_ige_imm(b, nir_ixor(b, sum, error), 0);
+   nir_def *odd = nir_bcsel(b, away, nir_iadd_imm(b, sum, 1), nir_iadd_imm(b, sum, -1));
+   return nir_bcsel(b, nir_iand(b, inexact, even), odd, sum);
+}
+
 static enum stela_air_call_status
 lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef callee,
       enum operation operation, enum signature sign, unsigned count, bool fast, nir_def **result)
@@ -741,6 +765,10 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
    for (unsigned i = 0; bfloat && i < count; i++) {
       if (s[i] && stela_air_call_bfloat(LLVMTypeOf(LLVMGetOperand(call, i))))
          s[i] = stela_air_bfloat_to_float(b, s[i]);
+   }
+   if (bfloat && operation == FMA && stela_air_call_bfloat(type)) {
+      *result = stela_air_float_to_bfloat(b, bfloat_fma(b, s[0], s[1], s[2]));
+      return STELA_AIR_CALL_LOWERED;
    }
    nir_def *second = NULL;
    bool narrow = s[0]->bit_size == 16 && approximate(operation);

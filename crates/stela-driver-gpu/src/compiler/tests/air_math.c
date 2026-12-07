@@ -626,6 +626,30 @@ bfloats_compute_in_single_precision(void)
    /* Functions: 1.5 * 2 + 0.5, |-3|, max(1, 2), 2^3. */
    CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
               "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR4000, bfloat 0xR3F00)", 0x4060);
+   /* An FMA rounds once: 1.5 * 1.0078125 = 1.51171875 lies halfway between
+    * 0x3fc1 and 0x3fc2, and an addend of -2^-30 takes the exact result below
+    * the midpoint, which single precision rounds back onto it. */
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR3F81, bfloat 0xRB080)", 0x3fc1);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR3F81, bfloat 0xR3080)", 0x3fc2);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xRBFC0, bfloat 0xR3F81, bfloat 0xR3080)", 0xbfc1);
+   /* The midpoint itself ties to even. */
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR3F81, bfloat 0xR0000)", 0x3fc2);
+   CHECK_FOLD("declare bfloat @llvm.fmuladd.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fmuladd.bf16(bfloat 0xR3FC0, bfloat 0xR3F81, bfloat 0xRB080)", 0x3fc1);
+   assert(fold_lane("declare <2 x bfloat> @llvm.fma.v2bf16(<2 x bfloat>, <2 x bfloat>, <2 x bfloat>)\n",
+                    "<2 x bfloat>", "bfloat",
+                    "call <2 x bfloat> @llvm.fma.v2bf16(<2 x bfloat> <bfloat 0xR3FC0, bfloat 0xR3FC0>, "
+                    "<2 x bfloat> <bfloat 0xR3F81, bfloat 0xR3F81>, <2 x bfloat> <bfloat 0xR0000, bfloat 0xRB080>)",
+                    1) == 0x3fc1);
+   /* Infinities and NaNs keep the single-precision result. */
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR7F80, bfloat 0xR3F80, bfloat 0xR3F80)", 0x7f80);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR7F7F, bfloat 0xR4000, bfloat 0xR3F80)", 0x7f80);
    CHECK_FOLD("declare bfloat @llvm.fabs.bf16(bfloat)\n", "bfloat",
               "call bfloat @llvm.fabs.bf16(bfloat 0xRC040)", 0x4040);
    /* fabs and copysign set the sign bit alone: a signaling NaN stays one. */

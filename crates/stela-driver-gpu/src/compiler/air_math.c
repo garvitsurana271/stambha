@@ -703,35 +703,62 @@ operands(const struct stela_air_call_context *c, LLVMValueRef call, enum operati
    return true;
 }
 
+/* A sum of an exact product and an addend, rounded to odd at 24 bits: TwoSum
+ * gives the exact error, and an inexact sum that is even moves one step
+ * toward it. A sum that is not finite is the single-precision one. */
+static nir_def *
+sum_to_odd(nir_builder *b, nir_def *product, nir_def *z)
+{
+   nir_def *sum = nir_fadd(b, product, z);
+   nir_def *addend = nir_fsub(b, sum, product);
+   nir_def *error = nir_fadd(b, nir_fsub(b, product, nir_fsub(b, sum, addend)), nir_fsub(b, z, addend));
+   nir_def *inexact = nir_iand(b, nir_fneu_imm(b, error, 0.0), nir_fisfinite(b, sum));
+   nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, sum, 1), 0);
+   /* Away from zero when the error has the sum's sign, else toward it. */
+   nir_def *away = nir_ige_imm(b, nir_ixor(b, sum, error), 0);
+   nir_def *odd = nir_bcsel(b, away, nir_iadd_imm(b, sum, 1), nir_iadd_imm(b, sum, -1));
+   return nir_bcsel(b, nir_iand(b, inexact, even), odd, sum);
+}
+
 /* A bfloat FMA, rounded once. The product of two bfloats, of 8 significant
- * bits each, is exact in single precision, so TwoSum gives the exact error
- * of adding the addend to it; the sum rounded to odd at 24 bits (moved one
- * step toward that error when it is inexact and even) then rounds to a
- * bfloat's 8 bits as the exact result does, as 24 is at least 8 + 2. A sum
- * that is not finite is the single-precision one. A product past single
- * precision's range (two bfloats near the top of their shared exponent
- * range), which the addend may still cancel, takes the fused
- * single-precision FMA instead, as do NaN and infinite operands. So does a
- * sum of zero, whose sign the product decides when single precision rounds
- * a tiny product to zero: -2^-80 * 2^-80 + 0 is -0, not +0. */
+ * bits each, is exact in single precision when it is normal, so the sum
+ * rounded to odd at 24 bits (sum_to_odd) then rounds to a bfloat's 8 bits as
+ * the exact result does, as 24 is at least 8 + 2.
+ *
+ * A product under 2^-126 may be rounded, or flushed to zero where Metal's
+ * denorms_disable flushes subnormals, so it is taken again scaled by 2^64,
+ * where it is normal: one factor of such a product is under 2^-63, and it
+ * alone is scaled. The scaled sum, rounded to odd, rounds to a bfloat at its
+ * own scale, below 2^-126 on the subnormal grid of 2^-133, and scales back
+ * exactly; only a subnormal result is then flushed. An addend of 2^-100 or
+ * more, or NaN, is the result itself: such a product is under half its least
+ * step. A product past single precision's range (two bfloats near the top of
+ * their shared exponent range), which the addend may still cancel, takes the
+ * fused single-precision FMA instead, as do NaN and infinite factors. */
 static nir_def *
 bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 {
    uint32_t control = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_no_fast_math;
    nir_def *product = nir_fmul(b, x, y);
-   nir_def *sum = nir_fadd(b, product, z);
-   nir_def *addend = nir_fsub(b, sum, product);
-   nir_def *error = nir_fadd(b, nir_fsub(b, product, nir_fsub(b, sum, addend)), nir_fsub(b, z, addend));
-   nir_def *inexact = nir_iand(b, nir_fneu_imm(b, error, 0.0), nir_fisfinite(b, sum));
+   nir_def *exact = sum_to_odd(b, product, z);
+   nir_def *finite = nir_fisfinite(b, product);
+   nir_def *normal = nir_iand(b, finite, nir_fge_imm(b, nir_fabs(b, product), 0x1p-126));
+   nir_def *smaller = nir_fge(b, nir_fabs(b, y), nir_fabs(b, x));
+   nir_def *factor = nir_fmul_imm(b, nir_bcsel(b, smaller, x, y), 0x1p64);
+   nir_def *scaled = sum_to_odd(b, nir_fmul(b, factor, nir_bcsel(b, smaller, y, x)),
+                                nir_fmul_imm(b, z, 0x1p64));
+   /* Under 2^-62 scaled, to a multiple of 2^-69 (2^-133 scaled back), the
+    * least step of 1.5 * 2^-46; a zero keeps the sum's sign. */
+   nir_def *grid = nir_fadd_imm(b, nir_fadd_imm(b, scaled, 0x1.8p-46), -0x1.8p-46);
+   nir_def *subnormal = nir_bcsel(b, nir_feq_imm(b, grid, 0.0), nir_iand_imm(b, scaled, 0x80000000), grid);
+   nir_def *rounded = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, scaled), 0x1p-62), subnormal,
+                                stela_air_bfloat_to_float(b, stela_air_float_to_bfloat(b, scaled)));
+   nir_def *tiny = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, z), 0x1p-100),
+                             nir_fmul_imm(b, rounded, 0x1p-64), z);
    nir_def *fused = nir_ffma(b, x, y, z);
-   nir_def *exact = nir_iand(b, nir_fisfinite(b, product), nir_fneu_imm(b, sum, 0.0));
    b->fp_math_ctrl = control;
-   nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, sum, 1), 0);
-   /* Away from zero when the error has the sum's sign, else toward it. */
-   nir_def *away = nir_ige_imm(b, nir_ixor(b, sum, error), 0);
-   nir_def *odd = nir_bcsel(b, away, nir_iadd_imm(b, sum, 1), nir_iadd_imm(b, sum, -1));
-   return nir_bcsel(b, exact, nir_bcsel(b, nir_iand(b, inexact, even), odd, sum), fused);
+   return nir_bcsel(b, normal, exact, nir_bcsel(b, finite, tiny, fused));
 }
 
 static enum stela_air_call_status

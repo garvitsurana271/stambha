@@ -33,6 +33,19 @@ static const char *versions =
    "!23 = !{!\"air.compile.denorms_disable\"}\n!24 = !{!\"air.compile.fast_math_enable\"}\n"
    "!25 = !{!\"air.compile.framebuffer_fetch_enable\"}\n";
 
+/* The same without air.compile.denorms_disable: single precision keeps its
+ * subnormals (gradual underflow). */
+static const char *versions_with_denormals =
+   "!air.version = !{!20}\n!air.language_version = !{!21}\n!llvm.ident = !{!22}\n"
+   "!air.compile_options = !{!24, !25}\n"
+   "!20 = !{i32 2, i32 9, i32 0}\n!21 = !{!\"Metal\", i32 4, i32 1, i32 0}\n"
+   "!22 = !{!\"Apple metal version 32023.922 (metalfe-32023.922.4)\"}\n"
+   "!24 = !{!\"air.compile.fast_math_enable\"}\n"
+   "!25 = !{!\"air.compile.framebuffer_fetch_enable\"}\n";
+
+/* Whether kernels translate with versions_with_denormals. */
+static bool keep_denormals;
+
 static const char *kernel_metadata =
    "!air.kernel = !{!2}\n!2 = !{ptr @kernel, !3, !4}\n!3 = !{}\n!4 = !{!40}\n"
    "!40 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\","
@@ -47,7 +60,7 @@ translate_rounded(const char *declarations, const char *body, const nir_shader_c
 {
    char definition[2048], all[2048];
    snprintf(definition, sizeof(definition), "define void @kernel(ptr addrspace(1) %%out) {\n%s}\n", body);
-   snprintf(all, sizeof(all), "%s%s", kernel_metadata, versions);
+   snprintf(all, sizeof(all), "%s%s", kernel_metadata, keep_denormals ? versions_with_denormals : versions);
    LLVMMemoryBufferRef input = stela_air_test_custom_bitcode(module, declarations, definition, all);
    const struct stela_air_options o = {
       .workgroup_size = {1, 1, 1}, .max_instructions = 10000,
@@ -197,6 +210,14 @@ f32(float value)
          fprintf(stderr, "%s: %#llx, expected %#llx\n", expression, (unsigned long long)folded,     \
                  (unsigned long long)(expected));                                                  \
       assert(folded == (uint64_t)(expected));                                                      \
+   } while (0)
+
+/* CHECK_FOLD where single precision keeps its subnormals. */
+#define CHECK_FOLD_DENORMALS(declaration, type, expression, expected)                              \
+   do {                                                                                            \
+      keep_denormals = true;                                                                       \
+      CHECK_FOLD(declaration, type, expression, expected);                                         \
+      keep_denormals = false;                                                                      \
    } while (0)
 
 static void
@@ -666,6 +687,31 @@ bfloats_compute_in_single_precision(void)
               "call bfloat @llvm.fma.bf16(bfloat 0xR1780, bfloat 0xR1780, bfloat 0xR8000)", 0x0000);
    CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
               "call bfloat @llvm.fma.bf16(bfloat 0xR3F80, bfloat 0xR3F80, bfloat 0xRBF80)", 0x0000);
+   /* A product under 2^-126, which Metal's denorms_disable flushes in single
+    * precision, still counts: 2^-126 * 0.5 + 2^-126 is 1.5 * 2^-126. A
+    * result just under 2^-126 that rounds to it is not flushed; a subnormal
+    * one is. */
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR0080, bfloat 0xR3F00, bfloat 0xR0080)", 0x00c0);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR21FF, bfloat 0xR1E00, bfloat 0xR0000)", 0x0080);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR1E40, bfloat 0xR1E00, bfloat 0xR0000)", 0x0000);
+   /* With gradual underflow, the same round once to a bfloat, subnormals
+    * included: 255 * 2^-134 ties to 2^-126, 0.75 * 2^-133 rounds to 2^-133,
+    * and 2^-134 + 2^-133 ties to 2 * 2^-133. */
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR0080, bfloat 0xR3F00, bfloat 0xR0080)", 0x00c0);
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR21FF, bfloat 0xR1E00, bfloat 0xR0000)", 0x0080);
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR1E40, bfloat 0xR1E00, bfloat 0xR0000)", 0x0001);
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR1E00, bfloat 0xR1E00, bfloat 0xR0001)", 0x0002);
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR9780, bfloat 0xR1780, bfloat 0xR0000)", 0x8000);
+   CHECK_FOLD_DENORMALS("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR3F81, bfloat 0xRB080)", 0x3fc1);
    CHECK_FOLD("declare bfloat @llvm.fabs.bf16(bfloat)\n", "bfloat",
               "call bfloat @llvm.fabs.bf16(bfloat 0xRC040)", 0x4040);
    /* fabs and copysign set the sign bit alone: a signaling NaN stays one. */

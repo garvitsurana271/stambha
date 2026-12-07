@@ -449,6 +449,11 @@ pub struct Service<B: Backend, C: Compiler> {
     /// hold: its bytes are read again before the call's next turn, and the
     /// call is answered `Pending`.
     library_wanted: Option<Span>,
+    /// Whether the shared service read the call served now's library before
+    /// its turn. One it let go of since (a span short of room reclaims
+    /// staged libraries) is read again, a piece at a time, before the
+    /// call's next turn, rather than whole on this one.
+    library_staged: bool,
     /// Whether a `GetBytes` call of a texture only host image copies reach
     /// is answered `Pending` once the GPU copy of its next band starts
     /// ([`StartedReadBack`]), for the shared service to finish outside the
@@ -514,6 +519,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             pins_reported: false,
             staged_library: None,
             library_wanted: None,
+            library_staged: false,
             reads_back: false,
             read_back_from: None,
             read_back_started: None,

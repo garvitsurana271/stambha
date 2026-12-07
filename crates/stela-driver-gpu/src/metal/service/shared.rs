@@ -1931,6 +1931,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             if staged {
                 turn.staged_library = self.staged_library(connection, record);
             }
+            turn.library_staged = staged;
             turn.read_back_from = read_back_from;
             let served = turn.serve(connection, record, &mut deferrable);
             turn.read_back_from = None;
@@ -1940,6 +1941,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 .take()
                 .map(|started| (started, self.read_backs.generation.current()));
             turn.staged_library = None;
+            turn.library_staged = false;
             if let Some(span) = turn.library_wanted.take() {
                 self.keep_library(connection, record, span);
             }

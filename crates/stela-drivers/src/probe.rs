@@ -3445,11 +3445,13 @@ fn attach_platform(
         // firmware kept is reported on its own, and the controller's
         // self-test finds ports that USB legacy emulation still traps.
         let smbus_hosts = devices.smbus_hosts.clone();
-        // The chassis type Linux's atkbd reads to skip GETID on laptops.
-        let chassis_type = crate::firmware::smbios::load(firmware)
-            .ok()
-            .and_then(|snapshot| snapshot.identity.chassis_type);
-        platform::attach_i8042(session, handoff.clock, chassis_type, &smbus_hosts, devices);
+        if services.i8042_available() {
+            // The chassis type Linux's atkbd reads to skip GETID on laptops.
+            let chassis_type = crate::firmware::smbios::load(firmware)
+                .ok()
+                .and_then(|snapshot| snapshot.identity.chassis_type);
+            platform::attach_i8042(session, handoff.clock, chassis_type, &smbus_hosts, devices);
+        }
         i2c::attach(services, session, handoff.clock, devices);
         power::attach_power(session, devices);
         typec::attach(services, session, ec.as_ref(), handoff.clock, devices);

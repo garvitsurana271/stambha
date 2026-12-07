@@ -171,6 +171,21 @@ pub(crate) fn wait() -> ! {
     }
 }
 
+/// Immediately restart the PC using the armed FADT reset register when
+/// available, then 8042 keyboard reset, then triple fault.
+pub(crate) fn reboot() -> ! {
+    crate::stop_record::disarm();
+    // SAFETY: no task resumes after a reboot; interrupts stay masked.
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    let power = ARMED
+        .load(Ordering::Acquire)
+        // SAFETY: `ARMED` follows the only write.
+        .then(|| unsafe { (*HARDWARE.0.get()).as_ref() })
+        .flatten();
+    let reset = power.and_then(|power| power.reset);
+    restart(reset);
+}
+
 /// Restart the PC: the FADT's reset register, then the 8042 keyboard
 /// controller's reset pulse, then a triple fault, each given half a second.
 pub(crate) fn restart(reset: Option<(ResetRegister, u8)>) -> ! {
@@ -179,6 +194,12 @@ pub(crate) fn restart(reset: Option<(ResetRegister, u8)>) -> ! {
         unsafe { write_reset(register, value) };
         spin(500);
     }
+    // Standard x86 PCI Reset Control Register (0xCF9): full cold/hard reset
+    // works even before ACPI FADT reset is armed.
+    Io.out8(0x0cf9, 0x02);
+    spin(10);
+    Io.out8(0x0cf9, 0x06);
+    spin(500);
     if Io.in8(KEYBOARD_STATUS) != 0xff {
         for _ in 0..100 {
             if Io.in8(KEYBOARD_STATUS) & KEYBOARD_INPUT_FULL == 0 {

@@ -1516,5 +1516,24 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
             .iter()
             .any(|u| u.contains("is not this board's SFR manifest"))
     );
+    let named = |bundle: &Bundle| {
+        bundle
+            .manifest
+            .sources
+            .iter()
+            .any(|s| s.component == "SfrManifest")
+    };
+    assert!(named(&published) && named(&other));
+    // An empty one: a gap and no input source, which a bundle reader refuses
+    // for having no bytes.
+    let empty = prepare(&inputs(Some(&[][..])), &options)?;
+    assert!(
+        empty
+            .manifest
+            .unresolved
+            .iter()
+            .any(|u| u.contains("is not this board's SFR manifest"))
+    );
+    assert!(!named(&empty));
     Ok(())
 }

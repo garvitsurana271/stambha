@@ -812,7 +812,9 @@ pub(super) fn hash_regions(regions: &mut [Region], files: &[(String, Vec<u8>)]) 
     Ok(())
 }
 
-/// Every input's source, in manifest order.
+/// Every input's source, in manifest order. An empty SFR manifest has none:
+/// it is optional, and a source of no bytes is refused when the bundle is
+/// read, so it leaves only the gap its publication records.
 pub(super) fn sources(inputs: &Inputs, ramdisk_source: Option<Source>) -> Vec<Source> {
     let mut sources = vec![inputs.kernel_collection.source.clone()];
     sources.extend(inputs.auxiliary_collection.iter().map(source_of));
@@ -828,7 +830,12 @@ pub(super) fn sources(inputs: &Inputs, ramdisk_source: Option<Source>) -> Vec<So
             .iter()
             .chain(&inputs.boot_manifest)
             .chain(&inputs.cryptex1_manifest)
-            .chain(&inputs.sfr_manifest)
+            .chain(
+                inputs
+                    .sfr_manifest
+                    .iter()
+                    .filter(|input| !input.bytes.is_empty()),
+            )
             .chain(&inputs.extra_trust_caches)
             .map(source_of),
     );

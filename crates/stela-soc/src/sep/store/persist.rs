@@ -6,6 +6,12 @@
 //! [`Backend`] contract an atomic, durable compare-and-replace of the head and
 //! record together, and detects rollback to an older *bank*.
 //!
+//! The head's extension ([`Head::extension`]) follows the record in the same
+//! bank: its magic, its length, the bytes and a checksum over them. A bank
+//! checksum covers the header and the record only, so a Stela that reads
+//! only the record finds the bank valid and ignores what follows; a torn
+//! extension fails the bank here, as a torn record does.
+//!
 //! Limit: a medium that is rolled back as a whole (both banks together)
 //! cannot be distinguished here, exactly as `store`'s HMAC cannot. True
 //! anti-rollback needs a monotonic secret the host does not have; this adapter
@@ -30,6 +36,17 @@ const BANKS: u64 = 2;
 /// block-aligned and torn writes fail the bank checksum.
 use stela_formats::machine_state::SEP_BANK_BYTES as BANK_BYTES;
 const MAX_RECORD: usize = BANK_BYTES - RECORD;
+/// The extension's header: magic and length; its checksum follows its bytes.
+const EXTENSION_MAGIC: &[u8; 8] = b"STXARTE1";
+const EXTENSION_HEADER: usize = 12;
+const EXTENSION_SUM: usize = 32;
+
+fn extension_checksum(header: &[u8], extension: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(header);
+    hash.update(extension);
+    hash.finalize().into()
+}
 
 /// The checksum guards a bank against torn writes; the record inside carries
 /// its own HMAC, which `store` verifies and binds to the generation.
@@ -52,14 +69,33 @@ fn parse(bank: &[u8]) -> Option<Head> {
     if bank[CHECKSUM] != checksum(bank, record) {
         return None;
     }
+    let mut extension = Vec::new();
+    let at = RECORD + length;
+    if bank.get(at..at + EXTENSION_MAGIC.len()) == Some(EXTENSION_MAGIC) {
+        let header = bank.get(at..at + EXTENSION_HEADER)?;
+        let bytes = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+        let start = at + EXTENSION_HEADER;
+        let body = bank.get(start..start + bytes)?;
+        let sum = bank.get(start + bytes..start + bytes + EXTENSION_SUM)?;
+        if sum != extension_checksum(header, body) {
+            return None;
+        }
+        extension = body.to_vec();
+    }
     Some(Head {
         generation: u64::from_be_bytes(bank[GENERATION].try_into().unwrap()),
         record: record.to_vec(),
+        extension,
     })
 }
 
 fn build(head: &Head) -> Result<Vec<u8>> {
-    if head.record.len() > MAX_RECORD {
+    let extension = if head.extension.is_empty() {
+        0
+    } else {
+        EXTENSION_HEADER + head.extension.len() + EXTENSION_SUM
+    };
+    if head.record.len() + extension > MAX_RECORD {
         return Err(refuse!("SEP nonce record exceeds the host bank"));
     }
     let mut bank = vec![0u8; BANK_BYTES];
@@ -69,6 +105,18 @@ fn build(head: &Head) -> Result<Vec<u8>> {
     bank[RECORD..RECORD + head.record.len()].copy_from_slice(&head.record);
     let sum = checksum(&bank, &head.record);
     bank[CHECKSUM].copy_from_slice(&sum);
+    if !head.extension.is_empty() {
+        let at = RECORD + head.record.len();
+        let mut header = [0u8; EXTENSION_HEADER];
+        header[..8].copy_from_slice(EXTENSION_MAGIC);
+        header[8..].copy_from_slice(&(head.extension.len() as u32).to_be_bytes());
+        let start = at + EXTENSION_HEADER;
+        let end = start + head.extension.len();
+        bank[at..start].copy_from_slice(&header);
+        bank[start..end].copy_from_slice(&head.extension);
+        bank[end..end + EXTENSION_SUM]
+            .copy_from_slice(&extension_checksum(&header, &head.extension));
+    }
     Ok(bank)
 }
 
@@ -247,6 +295,48 @@ mod tests {
         let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
         // The surviving bank is the one before slot 2 was added: slot 1 only.
         assert_eq!(reopened.read(1), Ok(first));
+    }
+
+    #[test]
+    fn a_pending_proposal_rides_beside_a_bank_an_older_stela_reads() {
+        use super::super::PolicyNonce;
+        let mut store =
+            Nonces::provision(&roots(), HostStore::new(Box::new(disk())).unwrap()).unwrap();
+        let slot = store.generate(7, &mut entropy).unwrap();
+        store.propose(PolicyNonce::MacOs, Some([9; 32])).unwrap();
+        let mut device = store.into_backend().into_device();
+        let mut both = [vec![0u8; BANK_BYTES], vec![0u8; BANK_BYTES]];
+        device.read(0, &mut both[0]).unwrap();
+        device.read(BANK_BYTES as u64 / 512, &mut both[1]).unwrap();
+        let generation = |bank: &[u8]| u64::from_be_bytes(bank[GENERATION].try_into().unwrap());
+        let newest = usize::from(generation(&both[1]) > generation(&both[0]));
+        let bank = both[newest].clone();
+        // The bank as a Stela that knows no extension reads it: magic, length
+        // and the checksum over header and record, then a version 2 record.
+        let length = u32::from_be_bytes(bank[LENGTH].try_into().unwrap()) as usize;
+        let record = &bank[RECORD..RECORD + length];
+        assert_eq!(&bank[..MAGIC.len()], MAGIC);
+        assert_eq!(bank[CHECKSUM], checksum(&bank, record));
+        assert_eq!(&record[..8], b"STSEPN02");
+        assert_eq!(&bank[RECORD + length..RECORD + length + 8], EXTENSION_MAGIC);
+        let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
+        assert_eq!(reopened.read(7), Ok(slot));
+        assert_eq!(
+            reopened.proposal(PolicyNonce::MacOs),
+            Ok(Some((0, [9; 32])))
+        );
+
+        // A torn extension fails its bank: the older bank, without the
+        // proposal, is the store.
+        let mut device = reopened.into_backend().into_device();
+        let mut torn = bank.clone();
+        torn[RECORD + length + EXTENSION_HEADER] ^= 1;
+        device
+            .write(newest as u64 * (BANK_BYTES as u64 / 512), &torn)
+            .unwrap();
+        let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
+        assert_eq!(reopened.read(7), Ok(slot));
+        assert_eq!(reopened.proposal(PolicyNonce::MacOs), Ok(None));
     }
 
     #[test]

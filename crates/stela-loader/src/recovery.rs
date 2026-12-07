@@ -649,11 +649,13 @@ pub fn prepare<R: ReadAt>(
     model: Option<&str>,
     options: &Options,
 ) -> Result<Recovered> {
-    prepare_with(container, found, model, options, None)
+    let selected = select(container, &found)?;
+    prepare_with(container, found, selected, model, options, None)
 }
 
-/// [`prepare`], with the SEP firmware to use when the recoveryOS's boot set
-/// has none: the iBootSystemContainer's, as for macOS
+/// [`prepare`] of the directory [`select`] chose (`selected`), with the SEP
+/// firmware to use when the recoveryOS's boot set has none: the
+/// iBootSystemContainer's, as for macOS
 /// (`installed::prepare_disk`). Without a SEPFW region, a recoveryOS kernel
 /// panics in `AppleSEPFirmware::_setupSepFirmwareMemoryRegion`
 /// (`REQUIRE fail: nullptr != _sep_firmware_memory`, 26B123 paired
@@ -661,11 +663,12 @@ pub fn prepare<R: ReadAt>(
 fn prepare_with<R: ReadAt>(
     container: &mut Container<R>,
     found: Found,
+    selected: (BootSet, Evidence),
     model: Option<&str>,
     options: &Options,
     sep_fallback: Option<&Decoded>,
 ) -> Result<Recovered> {
-    let (set, evidence) = select(container, &found)?;
+    let (set, evidence) = selected;
     let mut reader = Reader {
         container,
         volume: &found.volume,
@@ -812,11 +815,30 @@ pub fn prepare_disk<R: ReadAt>(
             return Err(refuse!("{count} containers hold a {label} (at {offsets}); NVRAM's boot-volume must name one", count, label = kind.label(), offsets = offsets.join(", ")).into());
         }
     };
-    let sep_fallback = isc_sep_firmware(&mut *source)?;
     let offset = found.offset;
+    let selected = select(&mut Container::open(&mut *source, offset)?, &found)?;
+    let sep_fallback = sep_fallback(&mut *source, &selected.0)?;
     let mut container = Container::open(&mut *source, offset)?;
-    let recovered = prepare_with(&mut container, found, model, options, sep_fallback.as_ref())?;
+    let recovered = prepare_with(
+        &mut container,
+        found,
+        selected,
+        model,
+        options,
+        sep_fallback.as_ref(),
+    )?;
     Ok((offset, recovered))
+}
+
+/// The SEP firmware a recoveryOS boots with when its boot set `set` has no
+/// `sepi` object: the iBootSystemContainer's on `source`, read only then. A
+/// copy that cannot be read leaves the recoveryOS without one, as before
+/// this fallback, instead of failing the boot.
+fn sep_fallback<R: ReadAt>(source: &mut R, set: &BootSet) -> Result<Option<Decoded>> {
+    if set.object(SEP_FIRMWARE_TYPE)?.is_some() {
+        return Ok(None);
+    }
+    Ok(isc_sep_firmware(source).ok().flatten())
 }
 
 /// The iBootSystemContainer's SEP firmware on `source`, the copy a boot set
@@ -991,6 +1013,43 @@ mod tests {
         // An APFS-typed partition is not searched.
         let mut main = on_gpt(&fixture(), apfs::PARTITION_TYPE, unique);
         assert!(isc_sep_firmware(&mut main).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreadable_iboot_system_container_does_not_fail_a_recovery_boot() {
+        let unique = Guid::parse("A1B2C3D4-0000-1111-2222-333344445557").unwrap();
+        // An iBootSystemContainer partition that holds no APFS container.
+        let mut broken = on_gpt(&vec![0x5a; 64 * 1024], apfs::ISC_PARTITION_TYPE, unique);
+        assert!(isc_sep_firmware(&mut broken).is_err());
+        let set = |payload_type: &[u8; 4]| BootSet {
+            volume_group: GROUP.into(),
+            boot_hash: "00".into(),
+            objects: vec![stela_formats::preboot::Object {
+                path: "object".into(),
+                payload_type: *payload_type,
+                bytes: 1,
+                oid: 1,
+            }],
+        };
+        // A set without `sepi` looks for the copy; one it cannot read is no
+        // error, and the recoveryOS goes without it as before.
+        assert!(sep_fallback(&mut broken, &set(b"krnl")).unwrap().is_none());
+        // A set with its own `sepi` does not read the disk at all.
+        struct Untouched;
+        impl ReadAt for Untouched {
+            type Error = &'static str;
+            fn len(&self) -> u64 {
+                0
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<(), Self::Error> {
+                panic!("the disk was read")
+            }
+        }
+        assert!(
+            sep_fallback(&mut Untouched, &set(b"sepi"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

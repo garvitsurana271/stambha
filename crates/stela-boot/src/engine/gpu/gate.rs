@@ -654,7 +654,7 @@ fn bundle(report: BundleReport) {
         }
         (Decision::StopMissing { attempted }, _) => stop(&bundle_repair::missing(attempted)),
         (Decision::StopFailed, BundleReport::Failed(failure)) => {
-            stop(&stela_boot_core::bundle_repair::failed_reason(&failure))
+            stop(&bundle_repair::failed(&failure))
         }
         // Only a failed report decides StopFailed.
         (Decision::StopFailed, _) => stop(

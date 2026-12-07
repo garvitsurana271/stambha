@@ -107,6 +107,13 @@ pub(super) fn decide(report: Report) -> Decision {
     decision
 }
 
+/// The stop's reason for a plugin the kext could not install
+/// (`Decision::StopFailed`), with this boot's record.
+#[cfg(feature = "nvk")]
+pub(super) fn failed(failure: &dyn core::fmt::Display) -> String {
+    bundle_repair::failed_reason(failure, this_record())
+}
+
 /// The stop's reason for a normal boot that finds the plugin missing
 /// (`Decision::StopMissing`): what the last repair reported, or why none
 /// can run.

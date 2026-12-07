@@ -365,13 +365,33 @@ const AGAIN: &str = "start another system on this PC (Linux, Windows or a live U
                      start; stambha log saves the boot logs for a report";
 
 /// The stop's reason for a normal boot whose kext could not install the
-/// plugin ([`Decision::StopFailed`]): the failure, then how to let the
-/// automatic repair run again, which already ran or cannot be recorded.
-pub fn failed_reason(failure: &dyn core::fmt::Display) -> String {
+/// plugin ([`Decision::StopFailed`]): the failure, then what NVRAM's
+/// `record` leaves to do. `stambha repair` ([`again`]) lets only an attempt
+/// run again; a request still waiting is the next start's, and a boot that
+/// recorded nothing asks by itself once NVRAM is read.
+pub fn failed_reason(failure: &dyn core::fmt::Display, record: Record) -> String {
+    let next = match record {
+        Record::Attempted | Record::Retried => format!(
+            "The automatic single-user repair already ran ({}); to try again, {AGAIN}",
+            record.name()
+        ),
+        Record::Pending | Record::Installed | Record::Retry => format!(
+            "NVRAM already holds a repair request ({}) this start did not take, as when NVRAM is \
+             not read before the boot (its NVRAM lines in the log say why); a start that reads \
+             it runs the repair, so stambha repair has nothing to add. stambha log saves the \
+             boot logs for a report",
+            record.name()
+        ),
+        Record::None | Record::Outdated | Record::Other => {
+            "The machine state's NVRAM was not read at this start, so no automatic repair can \
+             be recorded (its NVRAM lines in the log say why); a start that reads it asks for \
+             the repair by itself. stambha log saves the boot logs for a report"
+                .into()
+        }
+    };
     format!(
         "the StelaGPU kext could not install StelaGPU.bundle: {failure}; its StelaGPU lines \
-         above name the file. The automatic single-user repair already ran or cannot be \
-         recorded; to try again, {AGAIN}"
+         above name the file. {next}"
     )
 }
 

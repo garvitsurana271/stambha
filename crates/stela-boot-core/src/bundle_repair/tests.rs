@@ -889,17 +889,59 @@ fn the_result_round_trips_through_nvram_as_bounded_text_and_goes_with_the_record
 
 #[test]
 fn a_failed_installation_stops_with_its_failure_and_how_to_repair_again() {
-    let reason = failed_reason(&"writing Contents/MacOS/StelaGPU failed with errno 5");
-    assert!(
-        reason.contains(
-            "could not install StelaGPU.bundle: writing Contents/MacOS/StelaGPU failed with errno 5"
-        ),
-        "{reason}"
-    );
-    assert!(reason.contains("run stambha repair"), "{reason}");
-    assert!(reason.contains("stambha log"), "{reason}");
-    // As for a missing plugin: no console takes the manual remedy.
-    assert!(!reason.contains("--single-user"), "{reason}");
+    let failure = "writing Contents/MacOS/StelaGPU failed with errno 5";
+    let all = [
+        Record::None,
+        Record::Pending,
+        Record::Attempted,
+        Record::Installed,
+        Record::Retry,
+        Record::Retried,
+        Record::Outdated,
+        Record::Other,
+    ];
+    for record in all {
+        let reason = failed_reason(&failure, record);
+        assert!(
+            reason.contains(
+                "could not install StelaGPU.bundle: writing Contents/MacOS/StelaGPU failed with \
+                 errno 5"
+            ),
+            "{reason}"
+        );
+        assert!(reason.contains("stambha log"), "{reason}");
+        // As for a missing plugin: no console takes the manual remedy.
+        assert!(!reason.contains("--single-user"), "{reason}");
+        // stambha repair is advised only for an attempt, which it turns into
+        // a request; a request still waits, and no record asks by itself.
+        let mut vars = match record {
+            Record::None => variables(None),
+            Record::Pending => variables(Some(BUNDLE_REPAIR_PENDING)),
+            Record::Attempted => variables(Some(BUNDLE_REPAIR_ATTEMPTED)),
+            Record::Installed => variables(Some(BUNDLE_REPAIR_INSTALLED)),
+            Record::Retry => variables(Some(BUNDLE_REPAIR_RETRY)),
+            Record::Retried => variables(Some(BUNDLE_REPAIR_RETRIED)),
+            Record::Other => variables(Some(b"other")),
+            // An attempt that names no version, as 0.4.1 and older left.
+            Record::Outdated => {
+                let mut vars = variables(None);
+                vars.set(Partition::System, BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED)
+                    .unwrap();
+                vars
+            }
+        };
+        assert_eq!(Record::read(&vars), record);
+        let advised = reason.contains("run stambha repair");
+        assert_eq!(
+            advised,
+            matches!(record, Record::Attempted | Record::Retried),
+            "{record:?}: {reason}"
+        );
+        assert!(
+            !advised || again(&mut vars).unwrap(),
+            "{record:?}: {reason}"
+        );
+    }
 }
 
 #[test]

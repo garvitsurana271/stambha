@@ -53,6 +53,20 @@ pub(super) enum HostZero {
     Strips { rows: u32, bytes: usize },
 }
 
+impl HostZero {
+    /// Whether its zeros come from the buffer the backend keeps
+    /// ([`Zeroing::host_zeros`]): a strip or a small subresource. A larger
+    /// whole copy, of a short image whose strips would be no smaller, takes
+    /// a buffer of its own that goes with the copy, so one such image does
+    /// not hold its size for the rest of the session.
+    pub(super) fn kept(self) -> bool {
+        match self {
+            Self::Memcpy { bytes } => bytes as u64 <= HOST_ZERO_MEMCPY_BYTES,
+            Self::Strips { .. } => true,
+        }
+    }
+}
+
 /// How to zero a subresource of `extent` whose host memcpy size is
 /// `memcpy_size`. A strip's tightly packed bytes are bounded by the
 /// subresource's own storage: a slice's rows of blocks pack in at most

@@ -1912,8 +1912,11 @@ impl NativeBackend {
                     base_array_layer: layer,
                     layer_count: 1,
                 };
-                match zero::host_zero(bytes.size, extent) {
+                let how = zero::host_zero(bytes.size, extent);
+                match how {
                     zero::HostZero::Memcpy { bytes } => {
+                        let mut own = Vec::new();
+                        let zeros = if how.kept() { &mut *zeros } else { &mut own };
                         zero::reserve_zeros(zeros, bytes).map_err(|()| Error::OutOfMemory)?;
                         let regions = [vk::MemoryToImageCopyEXT::default()
                             .host_pointer(zeros.as_ptr().cast())

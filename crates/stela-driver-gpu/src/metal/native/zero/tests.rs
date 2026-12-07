@@ -534,6 +534,20 @@ fn small_subresources_zero_in_one_memcpy() {
 }
 
 #[test]
+fn only_strips_and_small_subresources_use_the_kept_zeros() {
+    use super::{HostZero, host_zero};
+    // A small whole copy and a large image's strips reuse the kept buffer.
+    assert!(host_zero(4 << 20, [1024, 1024, 1]).kept());
+    let strips = host_zero(64 << 20, [4096, 4096, 1]);
+    assert!(matches!(strips, HostZero::Strips { .. }) && strips.kept());
+    // A short, wide image is one whole copy too large to keep: 16384x128
+    // RGBA32F, 32 MiB, whose 120-row strip would be no smaller.
+    let wide = host_zero(32 << 20, [16384, 128, 1]);
+    assert_eq!(wide, HostZero::Memcpy { bytes: 32 << 20 });
+    assert!(!wide.kept());
+}
+
+#[test]
 fn a_64_mib_upload_zeroes_in_strips_of_about_2_mib() {
     use super::{HOST_ZERO_STRIP_ROWS, HostZero, host_zero};
     // 4096x4096 RGBA8: Stela's heap failed this as one 64 MiB buffer.

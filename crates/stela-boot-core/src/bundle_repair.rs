@@ -364,6 +364,17 @@ const AGAIN: &str = "start another system on this PC (Linux, Windows or a live U
                      the stick and run stambha repair, which lets the repair run again at the next \
                      start; stambha log saves the boot logs for a report";
 
+/// The stop's reason for a normal boot whose kext could not install the
+/// plugin ([`Decision::StopFailed`]): the failure, then how to let the
+/// automatic repair run again, which already ran or cannot be recorded.
+pub fn failed_reason(failure: &dyn core::fmt::Display) -> String {
+    format!(
+        "the StelaGPU kext could not install StelaGPU.bundle: {failure}; its StelaGPU lines \
+         above name the file. The automatic single-user repair already ran or cannot be \
+         recorded; to try again, {AGAIN}"
+    )
+}
+
 /// The stop's reason for a normal boot that finds the plugin missing
 /// ([`Decision::StopMissing`]): what the last repair boot reported
 /// (`result`, [`result`]), or why no repair can run, given NVRAM's `record`

@@ -653,16 +653,12 @@ fn bundle(report: BundleReport) {
             super::super::service::request_restart();
         }
         (Decision::StopMissing { attempted }, _) => stop(&bundle_repair::missing(attempted)),
-        (Decision::StopFailed, BundleReport::Failed(failure)) => stop(&format!(
-            "the StelaGPU kext could not install StelaGPU.bundle: {failure}; \
-             its StelaGPU lines above name the file"
-        )),
+        (Decision::StopFailed, BundleReport::Failed(failure)) => {
+            stop(&stela_boot_core::bundle_repair::failed_reason(&failure))
+        }
+        // Only a failed report decides StopFailed.
         (Decision::StopFailed, _) => stop(
-            "the StelaGPU kext could not install StelaGPU.bundle; its StelaGPU lines above say \
-             why. The automatic single-user repair already ran or cannot be recorded: run stambha \
-             repair from another system on this PC to let it run again, or boot macOS once \
-             with --single-user and remove the files in /Library/GPUBundles/StelaGPU.bundle \
-             there",
+            "the StelaGPU kext could not install StelaGPU.bundle; its StelaGPU lines above say why",
         ),
     }
 

@@ -888,6 +888,21 @@ fn the_result_round_trips_through_nvram_as_bounded_text_and_goes_with_the_record
 }
 
 #[test]
+fn a_failed_installation_stops_with_its_failure_and_how_to_repair_again() {
+    let reason = failed_reason(&"writing Contents/MacOS/StelaGPU failed with errno 5");
+    assert!(
+        reason.contains(
+            "could not install StelaGPU.bundle: writing Contents/MacOS/StelaGPU failed with errno 5"
+        ),
+        "{reason}"
+    );
+    assert!(reason.contains("run stambha repair"), "{reason}");
+    assert!(reason.contains("stambha log"), "{reason}");
+    // As for a missing plugin: no console takes the manual remedy.
+    assert!(!reason.contains("--single-user"), "{reason}");
+}
+
+#[test]
 fn the_stop_names_the_repairs_result_and_advice_the_cli_can_follow() {
     let reported = "step 3 (/sbin/mount -P 2) exited with status 66";
     for record in [Record::Attempted, Record::Retried] {

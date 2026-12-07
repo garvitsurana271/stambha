@@ -17,10 +17,7 @@ use stela_loader::{
     boot_bundle::{Manifest, Options},
     installed,
 };
-use {
-    stela_formats::apfs, stela_formats::apfs::Container, stela_formats::payload::ReadAt,
-    stela_formats::payload::gpt,
-};
+use {stela_formats::apfs, stela_formats::payload::ReadAt, stela_formats::payload::gpt};
 
 /// The serial the NVMe disk reports, which `stela.cfg` names.
 const SERIAL: &str = "STELA-PREBOOT-01";
@@ -87,18 +84,18 @@ pub fn prepare(path: &Path) -> Result<Preboot> {
         containers.len()
     );
     let partition = containers[0];
-    let mut container = Container::open(
-        open(partition.first_lba * BLOCK, partition.blocks() * BLOCK)?,
-        0,
-    )
-    .map_err(|e| anyhow::anyhow!("APFS container: {e}"))?;
-    let installed = installed::prepare(
-        &mut container,
+    // The whole disk, as the guest reads it (`installed::prepare_disk`), so
+    // the host takes the same iBootSystemContainer SEP firmware and SFR
+    // manifest, and their DeviceTree properties match.
+    let (offset, installed) = installed::prepare_disk(
+        &mut whole,
         &installed::Request::default(),
         &Options::default(),
-        None,
-        None,
     )?;
+    ensure!(
+        offset == partition.first_lba * BLOCK,
+        "the installed system is in the container at {offset:#x}, not the APFS partition's"
+    );
     ensure!(
         installed.bundle.manifest.processors != 0,
         "the installed system has no prepared CPU roster"

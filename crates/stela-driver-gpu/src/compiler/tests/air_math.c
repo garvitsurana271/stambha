@@ -658,6 +658,14 @@ bfloats_compute_in_single_precision(void)
               "call bfloat @llvm.fma.bf16(bfloat 0xR7F7F, bfloat 0xR4000, bfloat 0xRFF7F)", 0x7f7f);
    CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
               "call bfloat @llvm.fma.bf16(bfloat 0xRFF7F, bfloat 0xR4000, bfloat 0xR7F7F)", 0xff7f);
+   /* A product single precision rounds to zero keeps its sign in a zero sum;
+    * an exact zero sum is +0. */
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR9780, bfloat 0xR1780, bfloat 0xR0000)", 0x8000);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR1780, bfloat 0xR1780, bfloat 0xR8000)", 0x0000);
+   CHECK_FOLD("declare bfloat @llvm.fma.bf16(bfloat, bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.fma.bf16(bfloat 0xR3F80, bfloat 0xR3F80, bfloat 0xRBF80)", 0x0000);
    CHECK_FOLD("declare bfloat @llvm.fabs.bf16(bfloat)\n", "bfloat",
               "call bfloat @llvm.fabs.bf16(bfloat 0xRC040)", 0x4040);
    /* fabs and copysign set the sign bit alone: a signaling NaN stays one. */

@@ -88,6 +88,7 @@ pub(crate) fn emit(
             flags_live: false,
             target,
             zero_branch: None,
+            sharing: false,
         },
     );
     if let Some(profile) = profile

@@ -23,10 +23,16 @@
 //! block the previous checkpoint uses is written in place, so an interrupted
 //! commit leaves that checkpoint intact.
 //!
+//! A container that was not cleanly unmounted (block zero older than the
+//! newest valid checkpoint) is opened from that checkpoint, as Apple's
+//! driver mounts it, once its checkpoint map and ephemeral objects are
+//! verified; the commit writes block zero again
+//! ([`Writer::recovered_from_unclean_unmount`]).
+//!
 //! What is outside this writer's scope is refused before anything is
 //! written: Fusion containers, encrypted or sealed volumes, snapshots,
-//! containers not cleanly unmounted, unknown incompatible features and
-//! structures it does not implement ([`WriteError::Refused`]).
+//! unknown incompatible features and structures it does not implement
+//! ([`WriteError::Refused`]).
 use super::{ApfsError, Container, Volume, u16_at, u32_at, u64_at};
 use crate::payload::WriteAt;
 use alloc::string::String;

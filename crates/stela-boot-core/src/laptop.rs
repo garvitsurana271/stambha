@@ -181,6 +181,7 @@ pub fn plan(options: &System, facts: Facts) -> Plan {
     );
     let trackpad = choose(
         options.trackpad.map(|kind| match kind {
+            GuestTrackpad::Off => "--trackpad off",
             GuestTrackpad::Mt2 => "--trackpad mt2",
             GuestTrackpad::Builtin => "--trackpad builtin",
         }),

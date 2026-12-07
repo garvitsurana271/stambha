@@ -628,6 +628,17 @@ bfloats_compute_in_single_precision(void)
               "call bfloat @llvm.fma.bf16(bfloat 0xR3FC0, bfloat 0xR4000, bfloat 0xR3F00)", 0x4060);
    CHECK_FOLD("declare bfloat @llvm.fabs.bf16(bfloat)\n", "bfloat",
               "call bfloat @llvm.fabs.bf16(bfloat 0xRC040)", 0x4040);
+   /* fabs and copysign set the sign bit alone: a signaling NaN stays one. */
+   CHECK_FOLD("declare bfloat @llvm.fabs.bf16(bfloat)\n", "bfloat",
+              "call bfloat @llvm.fabs.bf16(bfloat 0xRFF81)", 0x7f81);
+   CHECK_FOLD("declare bfloat @air.fabs.bf16(bfloat)\n", "bfloat",
+              "call bfloat @air.fabs.bf16(bfloat 0xRFF81)", 0x7f81);
+   CHECK_FOLD("declare bfloat @llvm.copysign.bf16(bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.copysign.bf16(bfloat 0xR7F81, bfloat 0xRBF80)", 0xff81);
+   CHECK_FOLD("declare bfloat @llvm.copysign.bf16(bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.copysign.bf16(bfloat 0xR4040, bfloat 0xRBF80)", 0xc040);
+   CHECK_FOLD("declare bfloat @llvm.copysign.bf16(bfloat, bfloat)\n", "bfloat",
+              "call bfloat @llvm.copysign.bf16(bfloat 0xRC040, bfloat 0xR0000)", 0x4040);
    CHECK_FOLD("declare bfloat @air.fmax.bf16(bfloat, bfloat)\n", "bfloat",
               "call bfloat @air.fmax.bf16(bfloat 0xR3F80, bfloat 0xR4000)", 0x4000);
    CHECK_FOLD("declare bfloat @air.fast_exp2.bf16(bfloat)\n", "bfloat",

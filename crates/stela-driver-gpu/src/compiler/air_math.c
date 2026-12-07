@@ -730,6 +730,14 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
              STELA_AIR_CALL_FAILED;
    if (!c->fp_environment(c->translator) || !operands(c, call, operation, count, s))
       return STELA_AIR_CALL_FAILED;
+   /* fabs and copysign only set a bfloat's sign bit, as LLVM's and Metal's
+    * do: a NaN keeps its payload and its quiet bit, which rounding through
+    * single precision would set. */
+   if (bfloat && stela_air_call_bfloat(type) && (operation == FABS || operation == COPYSIGN)) {
+      nir_def *magnitude = nir_iand_imm(b, s[0], 0x7fff);
+      *result = operation == FABS ? magnitude : nir_ior(b, magnitude, nir_iand_imm(b, s[1], 0x8000));
+      return STELA_AIR_CALL_LOWERED;
+   }
    for (unsigned i = 0; bfloat && i < count; i++) {
       if (s[i] && stela_air_call_bfloat(LLVMTypeOf(LLVMGetOperand(call, i))))
          s[i] = stela_air_bfloat_to_float(b, s[i]);

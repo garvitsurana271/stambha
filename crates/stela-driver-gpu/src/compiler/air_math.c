@@ -708,7 +708,10 @@ operands(const struct stela_air_call_context *c, LLVMValueRef call, enum operati
  * of adding the addend to it; the sum rounded to odd at 24 bits (moved one
  * step toward that error when it is inexact and even) then rounds to a
  * bfloat's 8 bits as the exact result does, as 24 is at least 8 + 2. A sum
- * that is not finite is the single-precision one. */
+ * that is not finite is the single-precision one. A product past single
+ * precision's range (two bfloats near the top of their shared exponent
+ * range), which the addend may still cancel, takes the fused
+ * single-precision FMA instead, as do NaN and infinite operands. */
 static nir_def *
 bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 {
@@ -719,12 +722,14 @@ bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    nir_def *addend = nir_fsub(b, sum, product);
    nir_def *error = nir_fadd(b, nir_fsub(b, product, nir_fsub(b, sum, addend)), nir_fsub(b, z, addend));
    nir_def *inexact = nir_iand(b, nir_fneu_imm(b, error, 0.0), nir_fisfinite(b, sum));
+   nir_def *fused = nir_ffma(b, x, y, z);
+   nir_def *finite = nir_fisfinite(b, product);
    b->fp_math_ctrl = control;
    nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, sum, 1), 0);
    /* Away from zero when the error has the sum's sign, else toward it. */
    nir_def *away = nir_ige_imm(b, nir_ixor(b, sum, error), 0);
    nir_def *odd = nir_bcsel(b, away, nir_iadd_imm(b, sum, 1), nir_iadd_imm(b, sum, -1));
-   return nir_bcsel(b, nir_iand(b, inexact, even), odd, sum);
+   return nir_bcsel(b, finite, nir_bcsel(b, nir_iand(b, inexact, even), odd, sum), fused);
 }
 
 static enum stela_air_call_status

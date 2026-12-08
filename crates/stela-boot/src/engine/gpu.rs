@@ -1815,6 +1815,38 @@ fn claim(
     // The function-local reset it offers, which a driver that takes it over
     // whatever it offers leaves unused; read only, for the claim's line.
     let offers = function.reset_method().ok().flatten();
+    // Dump the extended capability list before the cold check, to diagnose
+    // which capability at offset 0x300 is causing the claim refusal.
+    output::arguments(format_args!(
+        "GPU {address} cold check: takeover={takeover:?} translated={translated} \
+         bus_reset={bus_reset}\n"
+    ));
+    output::arguments(format_args!("GPU {address} extended capabilities:\n"));
+    let mut cap_entries = Vec::new();
+    for entry in function.config().extended_capabilities().flatten() {
+        cap_entries.push((entry.offset, entry.id, entry.version));
+    }
+    for (offset, id, version) in &cap_entries {
+        output::arguments(format_args!(
+            "  offset={:04x} id={:04x} version={}\n",
+            offset, id, version
+        ));
+        if (*id == 0x0f || *id == 0x13 || *id == 0x1b)
+            && let Ok(ctrl) = function.config().read16(*offset + 4)
+        {
+            output::arguments(format_args!(
+                "    ctrl@{:04x}={:04x} status@{:04x}=",
+                offset + 4,
+                ctrl,
+                offset + 6
+            ));
+            if let Ok(status) = function.config().read16(*offset + 6) {
+                output::arguments(format_args!("{:04x}\n", status));
+            } else {
+                output::arguments(format_args!("read failed\n"));
+            }
+        }
+    }
     gpu::cold::check_candidate(function, timer.as_ref(), translated, bus_reset, takeover)
         .map_err(|error| cold_refusal(address, error))?;
     let owns_screen = match gop {
@@ -2569,6 +2601,23 @@ pub(super) fn claim_all(
         Refused::new(adapter, draws, reason, &format!("{why}"))
     };
     let stacks: Vec<_> = adapters.iter().map(GpuStack::select).collect();
+    for (index, adapter) in adapters.iter().enumerate() {
+        output::arguments(format_args!(
+            "GPU CLAIM {} {:04x}:{:04x} class={:02x}{:02x}{:02x} rev={:02x} vendor={:?} stack={}\n",
+            adapter.address,
+            adapter.vendor.pci_id(),
+            adapter.device,
+            adapter.class[0],
+            adapter.class[1],
+            adapter.class[2],
+            adapter.revision,
+            adapter.vendor,
+            match &stacks[index] {
+                Ok(stack) => alloc::format!("{} draws={}", stack.kernel.driver, stack.draws()),
+                Err(why) => alloc::format!("none: {why}"),
+            },
+        ));
+    }
     let driven = || {
         adapters
             .iter()
@@ -3621,25 +3670,30 @@ pub(super) fn market_name(index: usize) -> Option<&'static str> {
         .map(|gpu| gpu.market.as_str())
 }
 
-/// Why this boot gives macOS no Metal device, if it does not. WindowServer
-/// aborts without one and watchdogd
-/// then panics the system, so a boot of macOS stops here instead.
+/// Why this boot gives macOS no Metal device, if it does not and a bound
+/// GPU's output does not show the display. WindowServer aborts without a
+/// Metal device and watchdogd then panics the system, so such a boot of
+/// macOS stops here instead. With the display taken, macOS composites in
+/// software through the display, as a recoveryOS does, so the boot goes on.
 pub(super) fn no_metal_device() -> Option<&'static str> {
     #[cfg(feature = "nvk")]
-    return gate::shared().is_empty().then(|| {
-        let bound = installed().map_or(&[][..], |gpu| &gpu.start.bound[..]);
-        match (bound.is_empty(), bound.iter().any(|gpu| gpu.stack.draws())) {
-            (true, _) => "no GPU started; the lines above say why",
-            // Its stack has a kernel driver alone in this image.
-            (false, false) => {
-                "the GPU that started only shows a picture: this image has no Vulkan driver \
-                 for it, and macOS needs a GPU that draws"
+    return gate::shared()
+        .is_empty()
+        .then(|| {
+            let bound = installed().map_or(&[][..], |gpu| &gpu.start.bound[..]);
+            match (bound.is_empty(), bound.iter().any(|gpu| gpu.stack.draws())) {
+                (true, _) => "no GPU started; the lines above say why",
+                // Its stack has a kernel driver alone in this image.
+                (false, false) => {
+                    "the GPU that started only shows a picture: this image has no Vulkan driver \
+                      for it, and macOS needs a GPU that draws"
+                }
+                (false, true) => {
+                    "no Metal device opened on the GPUs that started; the lines above say why"
+                }
             }
-            (false, true) => {
-                "no Metal device opened on the GPUs that started; the lines above say why"
-            }
-        }
-    });
+        })
+        .filter(|_| display::taken_index().is_none());
     #[cfg(not(feature = "nvk"))]
     Some("this stela.efi was built without GPU drivers (the `nvk` feature)")
 }

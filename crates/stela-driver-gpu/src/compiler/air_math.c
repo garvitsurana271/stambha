@@ -296,8 +296,16 @@ floating_value(nir_builder *b, enum operation operation, nir_def **s, nir_def **
    case EXP2: return nir_fexp2(b, x);
    case SQRT: return nir_fsqrt(b, x);
    case RSQRT: return nir_frsq(b, x);
-   /* Metal's fract stays below 1. */
-   case FRACT: return nir_fmin(b, nir_ffract(b, x), imm(b, bits == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1, bits));
+   /* Metal's fract stays below 1. Its special values are OpenCL C's: a
+    * NaN is itself and an infinity gives a zero of its sign, where x -
+    * floor(x) is NaN for both and the bound, fmin's other operand, would
+    * answer it. */
+   case FRACT: {
+      nir_def *below = nir_fmin(b, nir_ffract(b, x), imm(b, bits == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1, bits));
+      nir_def *infinite = nir_iand(b, nir_inot(b, nir_fisfinite(b, x)), nir_inot(b, nir_fisnan(b, x)));
+      return nir_bcsel(b, nir_fisnan(b, x), x,
+                       nir_bcsel(b, infinite, nir_copysign(b, imm(b, 0.0, bits), x), below));
+   }
    case RINT: return nir_fround_even(b, x);
    case FLOOR: return nir_ffloor(b, x);
    case CEIL: return nir_fceil(b, x);
@@ -862,9 +870,9 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
       second = second ? nir_f2f16(b, second) : NULL;
    }
    /* fract stays below 1, which the float bound 1 - 2^-24 would round up
-    * to: a bfloat's is 1 - 2^-8. */
+    * to: a bfloat's is 1 - 2^-8. A NaN stays one. */
    if (bfloat && operation == FRACT)
-      *result = nir_fmin(b, *result, nir_imm_float(b, 0x1.fep-1));
+      *result = nir_bcsel(b, nir_fisnan(b, *result), *result, nir_fmin(b, *result, nir_imm_float(b, 0x1.fep-1)));
    /* x * 2^e is exact where it is normal, but NIR's ldexp flushes a
     * subnormal result in either mode. Taken 2^64 larger, x * 2^(e + 64) is
     * normal wherever the bfloat result is not zero, and a multiply scales

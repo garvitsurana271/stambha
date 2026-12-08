@@ -235,6 +235,16 @@ floating_functions_follow_metal(void)
               0x8000);
    CHECK_FOLD("declare float @air.fract.f32(float)\n", "float", "call float @air.fract.f32(float -0.25)",
               f32(0.75f));
+   /* fract's special values are OpenCL C's: a NaN is itself, an infinity a
+    * zero of its sign. */
+   CHECK_FOLD("declare float @air.fract.f32(float)\n", "float",
+              "call float @air.fract.f32(float 0x7FF8000000000000)", 0x7fc00000u);
+   CHECK_FOLD("declare float @air.fract.f32(float)\n", "float",
+              "call float @air.fract.f32(float 0x7FF0000000000000)", 0u);
+   CHECK_FOLD("declare float @air.fract.f32(float)\n", "float",
+              "call float @air.fract.f32(float 0xFFF0000000000000)", 0x80000000u);
+   CHECK_FOLD("declare half @air.fract.f16(half)\n", "half", "call half @air.fract.f16(half 0xH7E00)", 0x7e00);
+   CHECK_FOLD("declare half @air.fract.f16(half)\n", "half", "call half @air.fract.f16(half 0xHFC00)", 0x8000);
    CHECK_FOLD("declare float @air.fast_fmod.f32(float, float)\n", "float",
               "call float @air.fast_fmod.f32(float -7.0, float 3.0)", f32(-1.0f));
    CHECK_FOLD("", "float", "frem fast float -7.0, 3.0", f32(-1.0f));
@@ -825,6 +835,9 @@ bfloat_functions_round_at_a_bfloats_own_precision(void)
    check_bfloat_call("air.fract.bf16", 1, 0x4030, 0, 0x3f40, 0x3f40);
    check_bfloat_call("air.fract.bf16", 1, 0xbfa0, 0, 0x3f40, 0x3f40);
    check_bfloat_call("air.fract.bf16", 1, 0x3f7f, 0, 0x3f7f, 0x3f7f);
+   check_bfloat_call("air.fract.bf16", 1, 0x7fc0, 0, 0x7fc0, 0x7fc0);
+   check_bfloat_call("air.fract.bf16", 1, 0x7f80, 0, 0x0000, 0x0000);
+   check_bfloat_call("air.fract.bf16", 1, 0xff80, 0, 0x8000, 0x8000);
 
    /* Integral rounding at halves: rint ties to even, round away from zero;
     * negative halves keep a zero's sign. */

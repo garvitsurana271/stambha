@@ -539,6 +539,30 @@ mod tests {
         assert_eq!(&txn.vsb()[32..36], b"APSB");
     }
 
+    #[test]
+    fn object_map_records_newer_than_the_checkpoint_are_malformed() {
+        // A record of the file-system root past the checkpoint, and one of
+        // the new transaction for a block the transaction does not write.
+        for later in [2, 1] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            let root = txn.root(TreeId::Fs).unwrap();
+            let mapping = txn.omap_lookup(TreeId::VolOmap, root).unwrap().unwrap();
+            assert!(mapping.xid <= txn.checkpoint_xid);
+            let xid = txn.xid + later - 1;
+            assert!(xid > txn.checkpoint_xid);
+            let mut key = alloc::vec![0u8; 16];
+            put64(&mut key, 0, root);
+            put64(&mut key, 8, xid);
+            let mut value = alloc::vec![0u8; 16];
+            put32(&mut value, 4, txn.block_size as u32);
+            put64(&mut value, 8, mapping.paddr);
+            txn.tree_insert(TreeId::VolOmap, key, Some(value)).unwrap();
+            let result = txn.omap_lookup(TreeId::VolOmap, root);
+            assert!(is_malformed(&result), "{xid}: {result:?}");
+        }
+    }
+
     /// The first file extent record of the file `name` in the root.
     fn file_extent(txn: &mut txn::Txn<&mut Memory>, name: &str) -> (Vec<u8>, Vec<u8>) {
         let root = fs::resolve_dir(txn, "/").unwrap();

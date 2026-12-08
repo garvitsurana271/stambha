@@ -294,8 +294,10 @@ impl<D: WriteAt> Txn<D> {
             }
             Storage::Virtual => {
                 let paddr = self.node_paddr(tree, id)?;
-                spaceman::free_node(self, paddr)?;
+                // The mapping goes first: it is this transaction's while the
+                // node's copy is still among the blocks it writes.
                 self.omap_remove(TreeId::VolOmap, id)?;
+                spaceman::free_node(self, paddr)?;
                 self.vsb_add(vsb::ALLOC_COUNT, -1);
                 self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1);
                 Ok(())
@@ -676,6 +678,15 @@ impl<D: WriteAt> Txn<D> {
     }
 
     /// The newest mapping of `oid` in an object map.
+    ///
+    /// The reader looks a mapping up as of its checkpoint's transaction
+    /// (its `Omap::lookup`, as Apple's driver and linux-apfs-rw do). Here
+    /// the newest record must be one the reader takes as well, or one this
+    /// transaction staged: of the checkpoint's transaction or older, or of
+    /// the new transaction and mapping a block the transaction writes.
+    /// Any other record is newer than the checkpoint whose map holds it,
+    /// which copy-on-write never leaves; the map is malformed rather than
+    /// read differently from the reader.
     pub(super) fn omap_lookup(&mut self, omap: TreeId, oid: u64) -> Result<Option<Mapping>> {
         let mut key = vec![0u8; 16];
         put64(&mut key, 0, oid);
@@ -686,6 +697,11 @@ impl<D: WriteAt> Txn<D> {
         if le64(&key, 0)? != oid {
             return Ok(None);
         }
+        let xid = le64(&key, 8)?;
+        let paddr = le64(&value, 8)?;
+        if xid > self.checkpoint_xid && (xid != self.xid || !self.is_new(paddr)) {
+            return malformed("an object map record newer than its checkpoint");
+        }
         let flags = le32(&value, 0)?;
         if flags & (OMAP_VAL_DELETED | OMAP_VAL_SAVED) != 0 {
             return refused("object map records flagged deleted or saved");
@@ -693,11 +709,7 @@ impl<D: WriteAt> Txn<D> {
         if le32(&value, 4)? as usize != self.block_size {
             return refused("virtual objects larger than a block");
         }
-        Ok(Some(Mapping {
-            xid: le64(&key, 8)?,
-            flags,
-            paddr: le64(&value, 8)?,
-        }))
+        Ok(Some(Mapping { xid, flags, paddr }))
     }
 
     fn omap_value(&self, flags: u32, paddr: u64) -> Vec<u8> {

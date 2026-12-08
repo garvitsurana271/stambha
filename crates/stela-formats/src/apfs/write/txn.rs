@@ -133,6 +133,9 @@ pub(super) struct Txn<D> {
     pub(super) block_count: u64,
     /// The new transaction identifier.
     pub(super) xid: u64,
+    /// The transaction identifier of the checkpoint the transaction
+    /// follows: no record that checkpoint's object maps reach is newer.
+    pub(super) checkpoint_xid: u64,
     /// The container superblock of the newest checkpoint, being updated.
     pub(super) nx: Vec<u8>,
     pub(super) ephemeral: Vec<Ephemeral>,
@@ -167,6 +170,7 @@ impl<D: WriteAt> Txn<D> {
             block_size,
             block_count: superblock.block_count,
             xid: 0,
+            checkpoint_xid: superblock.xid,
             nx: Vec::new(),
             ephemeral: Vec::new(),
             dirty: BTreeMap::new(),

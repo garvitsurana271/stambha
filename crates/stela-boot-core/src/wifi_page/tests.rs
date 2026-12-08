@@ -189,19 +189,19 @@ fn the_unavailable_page_draws_its_lines_in_the_column() {
     }
 }
 
-/// Testers with a Wi-Fi chip the driver starts missed that a network is
-/// chosen with W: with none set up the menu and the log both say so.
+/// With no network set up the menu and the log both say where one is
+/// chosen: in macOS, or with W.
 #[test]
 fn with_no_network_set_up_the_line_and_the_log_say_to_press_w() {
     assert_eq!(
         status_line(None, None, false),
-        "Wi-Fi: press W to choose a network"
+        "Wi-Fi: choose a network in macOS, or press W"
     );
     let hint = hint_line(None, false).unwrap();
     assert_eq!(
         hint,
-        "CHOICE Wi-Fi: no network is set up; press W in this menu to choose one, or Wi-Fi \
-         stays off\n"
+        "CHOICE Wi-Fi: no network is set up; macOS's own Wi-Fi menu chooses one, or W in this \
+         menu, which Install macOS and --no-wifi-native need\n"
     );
     assert_eq!(hint_line(Some("home"), false), None);
     assert_eq!(hint_line(None, true), None);
@@ -697,4 +697,12 @@ fn the_tail_counts_characters() {
     assert_eq!(tail("caf\u{e9} 5G", 4), "\u{e9} 5G");
     assert_eq!(tail("lab", 10), "lab");
     assert_eq!(tail("lab", 0), "");
+}
+
+#[test]
+fn the_wifi_tile_names_the_network_joined_first_or_says_none_is_set_up() {
+    assert_eq!(tile_detail(Some("home"), None, false), "home");
+    assert_eq!(tile_detail(Some("home"), Some("cafe"), true), "cafe");
+    assert_eq!(tile_detail(None, Some("cafe"), true), "Saved networks");
+    assert_eq!(tile_detail(None, None, false), "Choose in macOS or here");
 }

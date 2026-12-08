@@ -2432,6 +2432,18 @@ impl<D: Drm> Display<D> {
         (self.buffers[2].framebuffer, self.stale[2].clone())
     }
 
+    /// Every buffer lacks every row: each is filled whole the next time it
+    /// is the hidden one. For a write the buffers' rows do not record, such
+    /// as a GPU composition the CPU drew over ending after its frame
+    /// flipped, whose older rows then show whenever that buffer is on
+    /// screen, until a frame's damage draws them again.
+    pub fn invalidate(&mut self) {
+        let every = 0..self.height as usize;
+        for stale in &mut self.stale {
+            *stale = every.clone();
+        }
+    }
+
     /// The GPU composed the rows [`Self::draw_rows`] named: queue the
     /// hidden buffer's flip for the next vertical blank.
     pub fn present_drawn(&mut self) -> Result<(), Error> {

@@ -82,7 +82,7 @@ pub fn run(options: Vec<u8>) -> Result<Vec<u8>> {
         ));
     }
     output::arguments(format_args!(
-        "STELA PAYLOAD VERIFIED members={} bytes={}; nothing was written\n",
+        "STAMBHA PAYLOAD VERIFIED members={} bytes={}; nothing was written\n",
         subset.members.len(),
         subset.total_bytes()
     ));
@@ -425,22 +425,56 @@ fn identify_text(bytes: &[u8]) -> Option<String> {
 }
 
 /// A whole disk's serial number, from its NVMe controller, its ATA
-/// IDENTIFY data or its USB device's serial number string. Other buses,
-/// such as virtio, report none. Each is read as Stela's own driver for that
-/// bus reads it after the firmware has exited, which finds the disk by it.
-/// SCSI disks' unit serial numbers (VPD page 0x80) are not read: no driver
-/// of Stela's reads them, so a disk named by one could not be found again.
+/// IDENTIFY data, its USB device's serial number string or an SD card's or
+/// eMMC's CID. Other buses, such as virtio, report none. Each is read as
+/// Stela's own driver for that bus reads it after the firmware has exited,
+/// which finds the disk by it. SCSI disks' unit serial numbers (VPD page
+/// 0x80) are not read: no driver of Stela's reads them, so a disk named by
+/// one could not be found again.
 pub(crate) fn disk_serial(handle: Handle, path: &str) -> Option<String> {
     nvme_identify(path)
+        .ok()
         .and_then(|data| identify_text(data.get(NVME_SERIAL)?))
         .or_else(|| ata_text(handle, ATA_SERIAL))
         .or_else(|| usb_string(path, |device| device.str_serial_number))
+        .or_else(|| card_serial(handle, path))
+}
+
+/// An SD card's or eMMC's serial number, from the CID its firmware's SD/MMC
+/// disk information gives, as Stela's SD/MMC driver names the card
+/// (`chosen_disk::card_serial`); the device path's `SD` or `eMMC` node
+/// tells which it is.
+fn card_serial(handle: Handle, path: &str) -> Option<String> {
+    use uefi::proto::media::disk_info::{DiskInfo, DiskInfoInterface};
+    let sd = path.contains("/SD(");
+    if !sd && !path.contains("/eMMC(") {
+        return None;
+    }
+    // SAFETY: the CID is only read.
+    let info = unsafe {
+        boot::open_protocol::<DiskInfo>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    if info.interface() != DiskInfoInterface::SDMMC {
+        return None;
+    }
+    let mut data = vec![0u8; ATA_IDENTIFY_BYTES];
+    let bytes = info.identify(&mut data).ok()?;
+    stela_boot_core::chosen_disk::card_serial(sd, data.get(..bytes)?)
 }
 
 /// A whole disk's model name, from the same sources as [`disk_serial`]
 /// (the USB device's product string).
 pub(crate) fn disk_model(handle: Handle, path: &str) -> Option<String> {
     nvme_identify(path)
+        .ok()
         .and_then(|data| identify_text(data.get(NVME_MODEL)?))
         .or_else(|| ata_text(handle, ATA_MODEL))
         .or_else(|| usb_string(path, |device| device.str_product))
@@ -487,10 +521,13 @@ fn usb_string(
     (!text.is_empty()).then(|| text.into())
 }
 
-/// The Identify Controller data of the NVMe controller `path` is on.
-fn nvme_identify(path: &str) -> Option<Vec<u8>> {
+/// The Identify Controller data of the NVMe controller `path` is on, or
+/// why there is none, for the log ([`serial_sources`]).
+fn nvme_identify(path: &str) -> core::result::Result<Vec<u8>, String> {
     use uefi::proto::nvme::{NvmeQueueType, NvmeRequestBuilder, pass_thru::NvmePassThru};
-    for controller in boot::find_handles::<NvmePassThru>().ok()? {
+    let controllers = boot::find_handles::<NvmePassThru>()
+        .map_err(|error| format!("no NVMe pass-through: {:?}", error.status()))?;
+    for controller in controllers {
         let Some(prefix) = device_path(controller) else {
             continue;
         };
@@ -508,18 +545,26 @@ fn nvme_identify(path: &str) -> Option<Vec<u8>> {
                 OpenProtocolAttributes::GetProtocol,
             )
         }
-        .ok()?;
+        .map_err(|error| format!("its NVMe pass-through: {:?}", error.status()))?;
         let request =
             NvmeRequestBuilder::new(pass_thru.io_align(), NVME_IDENTIFY, NvmeQueueType::ADMIN)
                 .with_cdw10(NVME_IDENTIFY_CONTROLLER)
                 .with_timeout(NVME_TIMEOUT)
                 .with_transfer_buffer(NVME_IDENTIFY_BYTES)
-                .ok()?
+                .map_err(|_| String::from("Identify's buffer cannot be laid out"))?
                 .build();
-        let response = pass_thru.controller().execute_command(request).ok()?;
-        return Some(response.transfer_buffer()?.to_vec());
+        let response = pass_thru
+            .controller()
+            .execute_command(request)
+            .map_err(|error| format!("Identify Controller: {:?}", error.status()))?;
+        return response
+            .transfer_buffer()
+            .map(|data| data.to_vec())
+            .ok_or(String::from("Identify Controller returned no data"));
     }
-    None
+    Err(String::from(
+        "its path has no NVMe node below an NVMe pass-through",
+    ))
 }
 
 /// A whole disk's nominal rotation rate, from its ATA IDENTIFY data (word
@@ -542,7 +587,7 @@ pub(crate) fn disk_rotation(handle: Handle) -> stela_drivers::block::Rotation {
 /// DEVICE through its controller's ATA pass-through, as some firmware's ATA
 /// drivers install no disk information.
 fn ata_identify(handle: Handle) -> Option<Vec<u8>> {
-    disk_info_identify(handle).or_else(|| ata_pass_thru_identify(handle))
+    disk_info_identify(handle).or_else(|| ata_pass_thru_identify(handle).ok())
 }
 
 /// The firmware's disk information's IDENTIFY data, for an AHCI or IDE
@@ -579,8 +624,9 @@ fn disk_info_identify(handle: Handle) -> Option<Vec<u8>> {
 /// What the firmware offers a disk none of [`disk_serial`]'s sources gave a
 /// serial number for, for the log: whether its device path reads as text
 /// (the NVMe and USB sources find their controller by it), its disk
-/// information's interface, and which pass-through or USB protocol leads to
-/// it.
+/// information's interface, which pass-through or USB protocol leads to
+/// it, and what an IDENTIFY through each pass-through that does got: the
+/// step that failed, or the serial field left blank.
 pub(crate) fn serial_sources(handle: Handle, path: &str) -> String {
     use uefi::proto::{media::disk_info::DiskInfo, nvme::pass_thru::NvmePassThru, usb::io::UsbIo};
     // SAFETY: only the interface is read.
@@ -616,13 +662,38 @@ pub(crate) fn serial_sources(handle: Handle, path: &str) -> String {
         }
         Err(_) => false,
     };
-    format!(
-        "path-text={} disk-info={info} ata-pass-thru={} nvme-pass-thru={} usb-io={}",
-        !path.is_empty(),
+    let (ata, nvme) = (
         leads(|path| boot::locate_device_path::<AtaPassThru>(path).is_ok()),
         leads(|path| boot::locate_device_path::<NvmePassThru>(path).is_ok()),
+    );
+    let mut sources = format!(
+        "path-text={} disk-info={info} ata-pass-thru={ata} nvme-pass-thru={nvme} usb-io={}",
+        !path.is_empty(),
         leads(|path| boot::locate_device_path::<UsbIo>(path).is_ok()),
-    )
+    );
+    let outcome =
+        |data: core::result::Result<Vec<u8>, String>, serial: fn(&[u8]) -> String| match data {
+            Ok(data) if serial(&data).is_empty() => {
+                format!("answered {} bytes, its serial blank", data.len())
+            }
+            Ok(data) => format!("answered {} bytes with a serial", data.len()),
+            Err(why) => why,
+        };
+    if ata {
+        let identify = outcome(ata_pass_thru_identify(handle), |data| {
+            stela_drivers::block::ata_string(data, ATA_SERIAL)
+        });
+        sources.push_str(&format!(" ata-identify=\"{identify}\""));
+    }
+    if nvme {
+        let identify = outcome(nvme_identify(path), |data| {
+            data.get(NVME_SERIAL)
+                .and_then(identify_text)
+                .unwrap_or_default()
+        });
+        sources.push_str(&format!(" nvme-identify=\"{identify}\""));
+    }
+    sources
 }
 
 /// The text of the IDENTIFY words `words` of the disk's ATA IDENTIFY data.
@@ -658,7 +729,9 @@ struct AtaPassThru {
 /// `EFI_ATA_PASS_THRU_MODE`.
 #[repr(C)]
 struct AtaPassThruMode {
-    _attributes: u32,
+    /// Bit 0 physical devices, bit 1 logical ones (a RAID volume), bit 2
+    /// non-blocking I/O.
+    attributes: u32,
     io_align: u32,
 }
 
@@ -686,8 +759,9 @@ const _: () = {
 /// What the disk answers ATA IDENTIFY DEVICE through the ATA pass-through
 /// of the controller its device path leads through, the port and port
 /// multiplier port the controller names for the rest of that path
-/// (`GetDevice`), as edk2's ATA bus driver asks it.
-fn ata_pass_thru_identify(handle: Handle) -> Option<Vec<u8>> {
+/// (`GetDevice`), as edk2's ATA bus driver asks it; or the step that
+/// failed, for the log ([`serial_sources`]).
+fn ata_pass_thru_identify(handle: Handle) -> core::result::Result<Vec<u8>, String> {
     /// `EFI_ATA_PASS_THRU_PROTOCOL_PIO_DATA_IN`.
     const PIO_DATA_IN: u8 = 0x04;
     /// `EFI_ATA_PASS_THRU_LENGTH_BYTES | EFI_ATA_PASS_THRU_LENGTH_SECTOR_COUNT`.
@@ -710,9 +784,10 @@ fn ata_pass_thru_identify(handle: Handle) -> Option<Vec<u8>> {
             OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .map_err(|_| String::from("no device path"))?;
     let mut remaining: &DevicePath = &path;
-    let controller = boot::locate_device_path::<AtaPassThru>(&mut remaining).ok()?;
+    let controller = boot::locate_device_path::<AtaPassThru>(&mut remaining)
+        .map_err(|_| String::from("no ATA pass-through leads to it"))?;
     // SAFETY: the controller's protocol, used only by this read.
     let mut ata = unsafe {
         boot::open_protocol::<AtaPassThru>(
@@ -724,13 +799,15 @@ fn ata_pass_thru_identify(handle: Handle) -> Option<Vec<u8>> {
             OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .map_err(|error| format!("its ATA pass-through: {:?}", error.status()))?;
     let ata: *mut AtaPassThru = &mut *ata;
     // SAFETY: the firmware's mode structure, when it gives one. The buffers
     // below are page aligned.
-    let mode = unsafe { (*ata).mode.as_ref() }?;
+    let mode =
+        unsafe { (*ata).mode.as_ref() }.ok_or(String::from("its ATA pass-through has no mode"))?;
+    let attributes = mode.attributes;
     if mode.io_align > 4096 {
-        return None;
+        return Err(format!("IoAlign {}", mode.io_align));
     }
     let (mut port, mut multiplier) = (0u16, 0u16);
     // SAFETY: the firmware's protocol; the node is the rest of the disk's
@@ -744,7 +821,7 @@ fn ata_pass_thru_identify(handle: Handle) -> Option<Vec<u8>> {
         )
     };
     if found.is_error() {
-        return None;
+        return Err(format!("GetDevice {found:?}, attributes {attributes:#x}"));
     }
     // edk2's ATA bus driver: the device bits, and the second device of an
     // IDE channel (port multiplier port 1) in bit 4.
@@ -770,8 +847,14 @@ fn ata_pass_thru_identify(handle: Handle) -> Option<Vec<u8>> {
     let status =
         unsafe { ((*ata).pass_thru)(ata, port, multiplier, &mut packet, core::ptr::null_mut()) };
     if status.is_error() {
-        return None;
+        // `EFI_ATA_STATUS_BLOCK`'s status and error registers.
+        let asb = asb.bytes();
+        return Err(format!(
+            "PassThru {status:?} at port {port} multiplier {multiplier:#x}, ATA status {:#04x} \
+             error {:#04x}, attributes {attributes:#x}",
+            asb[2], asb[3]
+        ));
     }
     let bytes = (packet.in_transfer_length as usize).min(ATA_IDENTIFY_BYTES);
-    Some(data.bytes()[..bytes].to_vec())
+    Ok(data.bytes()[..bytes].to_vec())
 }

@@ -2,7 +2,9 @@
 // Copyright (C) 2015 Intel Corporation
 //! Broadcom/Cypress USB PatchRAM initialization adapted from pinned Linux btbcm.
 //! Controller identification, exact Provider resources and acknowledged
-//! HCD commands are required. Success is historical protocol evidence, not
+//! HCD commands are required; with no patch file under any of its names the
+//! controller runs its ROM firmware, as btbcm leaves it, while any other
+//! resource error still fails. Success is historical protocol evidence, not
 //! vendor authentication, Bluetooth service readiness or physical validation.
 //! USB media and the distinct BCM4377 PCIe transport remain separate backends.
 pub mod diagnostics;
@@ -45,7 +47,10 @@ pub struct OwnedReport {
     pub address: [u8; 6],
     pub after_features: [u8; 9],
     pub after_local_name: Vec<u8>,
-    pub firmware: Box<FirmwareReceipt>,
+    /// The patch file downloaded; `None` when the provider had none under
+    /// any of the controller's names and it runs its ROM firmware, as
+    /// btbcm leaves it.
+    pub firmware: Option<Box<FirmwareReceipt>>,
     pub patch_commands: usize,
     pub command_credits: u8,
     /// Packets observed while initializing; the eventual host must deliver them.

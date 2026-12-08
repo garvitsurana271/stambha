@@ -4,6 +4,7 @@ use super::{ChildMetadataFailure, OriginalBirth, TaskBinding};
 use crate::{
     kernel::KernelOwner,
     pages::{self, Catalog, Provider},
+    task_stop::Detail,
     threads::KernelThreadPlatform,
 };
 use alloc::sync::Arc;
@@ -153,6 +154,22 @@ pub(crate) enum Error {
     WrongPhase,
     PublicationUncertain,
 }
+impl Error {
+    /// What a failed check names of this refusal.
+    pub(crate) fn detail(&self) -> Detail {
+        match self {
+            Self::Admission(refusal) => Detail::Work("admission", refusal.error()),
+            Self::Work(error) => Detail::Work("error", *error),
+            Self::Pin(_) => Detail::Text("error", "stack pin"),
+            Self::Pages(pages::AdmissionError::Work(error)) => Detail::Work("pages", *error),
+            Self::Pages(_) => Detail::Text("error", "stack page admission"),
+            Self::Catalog(_) => Detail::Text("error", "page catalog"),
+            Self::Source(value) => Detail::Signed("source status", i64::from(*value)),
+            Self::WrongPhase => Detail::Text("error", "wrong phase"),
+            Self::PublicationUncertain => Detail::Text("error", "publication uncertain"),
+        }
+    }
+}
 /// Missing metadata/identity never becomes no-publication by its errno.
 /// All ambiguous source metadata and original execution roots stay retained.
 pub(crate) enum BeginFailure<const N: usize> {
@@ -163,6 +180,19 @@ pub(crate) enum BeginFailure<const N: usize> {
         _binding: ManuallyDrop<Arc<TaskBinding<N>>>,
         _error: Error,
     },
+}
+
+impl<const N: usize> BeginFailure<N> {
+    /// Why the factory refused a new child, for the check that stops on it.
+    pub(crate) fn account(&self) -> (&'static str, Detail) {
+        match self {
+            Self::Metadata { _metadata } => _metadata.account(),
+            Self::Identity { _error, .. } => (
+                "the factory refused a new child's identity",
+                _error.detail(),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

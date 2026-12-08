@@ -7,6 +7,7 @@ mod buses;
 mod call_gates;
 mod coprocessors;
 mod memory_control;
+mod pcie;
 mod power;
 mod processors;
 pub mod t6000_pmgr;
@@ -23,6 +24,7 @@ pub use crate::pmu::{RtcAnchor, RtcEpoch};
 use crate::usb::trackpad::Trackpad;
 use crate::usb::{
     Function, Speed,
+    audio::Audio,
     ecm::Ecm,
     hci::Hci,
     hid::Peripheral,
@@ -32,10 +34,14 @@ use crate::usb::{
     trackpad,
 };
 pub use crate::usb::{
+    audio::Status as UsbAudioStatus,
     ecm::Counters as UsbNetworkCounters,
     hci::{
         Counters as UsbBluetoothCounters, Outbound, Traced as UsbBluetoothTrace,
-        bridge::{Counters as UsbBluetoothLendCounters, Fallback as UsbBluetoothFallback},
+        bridge::{
+            Counters as UsbBluetoothLendCounters, Fallback as UsbBluetoothFallback,
+            Note as UsbBluetoothNote,
+        },
         capture::Captured as UsbBluetoothCaptured,
     },
     host::{Descriptor as UsbDescriptor, MuxEndpoints},
@@ -243,6 +249,8 @@ pub struct AppleDevices {
     /// One wired-OR owner per physical DART input, across logical groups.
     dart_irqs: Vec<(AicInput, dart::SharedIrq)>,
     usb_masters: Vec<UsbMaster>,
+    /// The PCIe root complex of a `--wifi-native` boot.
+    pcie: Option<pcie::PcieMaster>,
     cpu_start: Option<CpuStarter>,
     reset_vectors: Vec<Option<DeviceId>>,
     /// Each PE's CLPC sampler counters (`platform::apple::core_counters`),
@@ -404,6 +412,10 @@ pub struct UsbCables {
     /// hub's last port at full speed; refused by a build without
     /// stela-soc's `trackpad` feature.
     pub trackpad: Option<trackpad::Config>,
+    /// A USB Audio Class 2.0 speaker (`crate::usb::audio`), on the hub's
+    /// last port, after the trackpad, so every other function keeps the
+    /// port it has without it (`--audio`).
+    pub audio: bool,
 }
 
 /// The USB Bluetooth controller on the native hub.
@@ -412,29 +424,40 @@ pub enum UsbBluetooth {
     /// A generic controller whose packets go to one of the host's.
     Host,
     /// Apple's internal USB Bluetooth module, answered by the controller
-    /// model: powered, with no radio, finding nothing.
-    Model,
+    /// model: powered, with no radio, finding nothing. The address, in HCI
+    /// order, is the last lent controller's, which bluetoothd's pairings are
+    /// bound to; without one, the board's model address.
+    Model(Option<[u8; 6]>),
     /// Apple's internal USB Bluetooth module with one of the host's
     /// controllers lent behind it (`crate::usb::hci::bridge`): the model
     /// answers its vendor commands, the host's controller the standard ones
     /// listed, and the model everything once the host's fails or stalls.
-    Bridged,
+    /// The address is the host controller's own, in HCI order, when its
+    /// driver read it: the model's power-on address then, so the guest
+    /// keeps the address its pairings are bound to even when the bridge
+    /// falls back before it reads it; otherwise the board's model address.
+    Bridged(Option<[u8; 6]>),
 }
 
 impl UsbCables {
     /// The disks the hub has ports for beside the keyboard and pointer and,
-    /// with `network`, `bluetooth` and `trackpad`, the Ethernet adapter,
-    /// Bluetooth controller and trackpad.
-    pub const fn disk_ports(network: bool, bluetooth: bool, trackpad: bool) -> usize {
-        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize - trackpad as usize
+    /// with `network`, `bluetooth`, `trackpad` and `audio`, the Ethernet
+    /// adapter, Bluetooth controller, trackpad and speaker.
+    pub const fn disk_ports(network: bool, bluetooth: bool, trackpad: bool, audio: bool) -> usize {
+        hub::MAX_PORTS
+            - 1
+            - network as usize
+            - bluetooth as usize
+            - trackpad as usize
+            - audio as usize
     }
 }
 
 /// The functions on the native hub's ports: the keyboard and pointer on
 /// port 1, then the Ethernet adapter and Bluetooth controller when there
 /// are any, then one mass storage device per host disk, then the trackpad
-/// when there is one, last so the others keep the ports they have without
-/// it.
+/// when there is one, then the speaker when there is one, each last so the
+/// others keep the ports they have without it.
 struct Attachments {
     input: Peripheral,
     /// Only a build with the trackpad model has one to cable.
@@ -443,11 +466,19 @@ struct Attachments {
     network: Option<Ecm>,
     bluetooth: Option<Hci>,
     disks: Vec<MassStorage>,
+    audio: Option<Audio>,
     /// Touch frames that came with no trackpad to take them.
     touch_dropped: u64,
 }
 
 impl Attachments {
+    /// The trackpad's port, from 0: the last but the speaker's.
+    fn trackpad_port(&self) -> Option<usize> {
+        use hub::Ports;
+        self.has_trackpad()
+            .then(|| self.count() - 1 - usize::from(self.audio.is_some()))
+    }
+
     /// Whether a trackpad is cabled.
     #[cfg(any(feature = "trackpad", test))]
     fn has_trackpad(&self) -> bool {
@@ -477,11 +508,13 @@ impl hub::Ports for Attachments {
             + usize::from(self.network.is_some())
             + usize::from(self.bluetooth.is_some())
             + self.disks.len()
+            + usize::from(self.audio.is_some())
     }
     fn speed(&self, port: usize) -> Speed {
         // The keyboard and pointer and the trackpad are full-speed HID
-        // functions behind the hub's transaction translator.
-        if port == 0 || (self.has_trackpad() && port + 1 == self.count()) {
+        // functions behind the hub's transaction translator; the speaker
+        // streams at high speed.
+        if port == 0 || self.trackpad_port() == Some(port) {
             Speed::Full
         } else {
             Speed::High
@@ -496,11 +529,13 @@ impl hub::Ports for Attachments {
         let network = self.network.iter_mut().map(|f| f as &mut dyn Function);
         let bluetooth = self.bluetooth.iter_mut().map(|f| f as &mut dyn Function);
         let disks = self.disks.iter_mut().map(|f| f as &mut dyn Function);
+        let audio = self.audio.iter_mut().map(|f| f as &mut dyn Function);
         let mut functions = input
             .chain(network)
             .chain(bluetooth)
             .chain(disks)
-            .chain(trackpad);
+            .chain(trackpad)
+            .chain(audio);
         functions.nth(port).expect("a port of the hub's count")
     }
     fn function_ref(&self, port: usize) -> &dyn Function {
@@ -512,11 +547,13 @@ impl hub::Ports for Attachments {
         let network = self.network.iter().map(|f| f as &dyn Function);
         let bluetooth = self.bluetooth.iter().map(|f| f as &dyn Function);
         let disks = self.disks.iter().map(|f| f as &dyn Function);
+        let audio = self.audio.iter().map(|f| f as &dyn Function);
         let mut functions = input
             .chain(network)
             .chain(bluetooth)
             .chain(disks)
-            .chain(trackpad);
+            .chain(trackpad)
+            .chain(audio);
         functions.nth(port).expect("a port of the hub's count")
     }
 }
@@ -764,6 +801,7 @@ impl AppleDevices {
             frame_presented: false,
             dart_irqs: Vec::new(),
             usb_masters: Vec::new(),
+            pcie: None,
             cpu_start: None,
             reset_vectors: Vec::new(),
             core_counters: Vec::new(),
@@ -1599,7 +1637,10 @@ impl Devices for AppleDevices {
                 3 => self.transfer_gfx(cpu, memory, now),
                 4 => self.transfer_sep(cpu, memory, now),
                 5 => self.transfer_dcp(cpu, memory, now),
-                _ => self.transfer_usb(cpu, memory, now),
+                // The PCIe functions share the last slot with USB.
+                _ => self
+                    .transfer_usb(cpu, memory, now)
+                    .and(self.transfer_pcie(cpu, memory, now)),
             };
             lap.end(&mut self.transfer_times, index + 1);
         }
@@ -1842,6 +1883,19 @@ impl AppleDevices {
             }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];
+            if let Some((surface, stream)) = master.surface
+                && let Some((asc, dart)) = self.bus.pair_mut::<Asc, Dart>(master.asc, surface)
+                && let Some(coprocessor) = asc.firmware_mut::<dcp::Coprocessor>()
+                && coprocessor.cursor_seen()
+            {
+                let mut access = Access::new(cpu, now, &mut self.latch);
+                coprocessor.look_at_cursor(&mut Port {
+                    iommu: dart,
+                    stream,
+                    memory,
+                    access: &mut access,
+                });
+            }
             let mut finished = Ok(false);
             let presenting = self
                 .bus

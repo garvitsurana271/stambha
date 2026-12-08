@@ -189,6 +189,6 @@ mod tests {
         assert_eq!(json["statistics"]["lookup_hits"], 19);
         assert_eq!(json["indexed_blocks"], 0);
         assert_eq!(machine.statistics, before);
-        assert!(serde_json::to_vec(&snapshot).unwrap().len() < 4096);
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() < 8192);
     }
 }

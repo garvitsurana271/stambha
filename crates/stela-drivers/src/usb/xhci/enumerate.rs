@@ -6,6 +6,43 @@ use super::*;
 /// the port took to settle in microseconds.
 type Debounced = Result<(bool, u64), BlockError>;
 
+/// Address Device's Block Set Address Request (xHCI 1.2b 6.4.3.4).
+const BSR: u32 = 1 << 9;
+
+/// How a try of [`Controller::connect_with`] addresses a USB 2.0 device,
+/// after Linux `hub_port_init`. The old scheme sends SET_ADDRESS first,
+/// then reads 8 bytes of the device descriptor. The new scheme, as Windows
+/// does, reads the device descriptor with a 64-byte request at the default
+/// address before SET_ADDRESS; some devices answer only that order.
+///
+/// Linux `USE_NEW_SCHEME` gives the new scheme to tries 0-1 and the old to
+/// tries 2-3. Here the order is the other way round: every device that
+/// enumerates today does so on try 0 with the old scheme and sees no
+/// change, and only a device that failed it twice gets the new one.
+/// SuperSpeed devices are addressed by the link, so they keep the old one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scheme {
+    Old,
+    New,
+}
+
+impl Scheme {
+    pub(super) fn for_try(attempt: usize, speed: u8) -> Self {
+        if attempt >= PORT_INIT_TRIES / 2 && matches!(speed, LOW_SPEED | FULL_SPEED | HIGH_SPEED) {
+            Self::New
+        } else {
+            Self::Old
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Old => "old scheme",
+            Self::New => "new scheme",
+        }
+    }
+}
+
 /// Linux `hub_port_debounce`: sample a port until its connection holds
 /// steady and say whether a device is there. `sample` returns the port's
 /// connection and connect change, clearing a change it reports.
@@ -271,10 +308,14 @@ fn usb2_child(hub: u8, parent: Attachment, port: u8, speed: u8) -> Attachment {
 }
 
 impl Reset {
+    /// `retry` after a try on this port failed: a USB 3 root port, which
+    /// enables by itself and is not reset for the first try, is hot-reset
+    /// then.
     async fn port(
         &mut self,
         a: &Access<'_>,
         connected: &mut Connected,
+        retry: bool,
     ) -> Result<Option<Attachment>, BlockError> {
         let root = |port, speed| Attachment {
             root_port: port,
@@ -288,7 +329,7 @@ impl Reset {
             Self::Root(port) => {
                 let clock = a.with(|c| c.clock);
                 let start = clock.now_us();
-                let speed = Controller::root_reset_with(a, *port).await;
+                let speed = Controller::root_reset_with(a, *port, retry).await;
                 connected.reset_us += clock.now_us().saturating_sub(start);
                 Ok(speed?.map(|speed| root(*port, speed)))
             }
@@ -390,10 +431,11 @@ impl Controller {
         attachment: Attachment,
         dma: &mut dyn DmaAllocator,
     ) -> Result<u8, (String, BlockError)> {
-        block_on(Self::address_with(
+        block_on(Self::address_scheme_with(
             &Access::blocking(self, Some(dma)),
             attachment,
             None,
+            Scheme::Old,
         ))
     }
 
@@ -408,21 +450,27 @@ impl Controller {
         parent_id: Option<SlotId>,
         dma: &mut dyn DmaAllocator,
     ) -> Result<u8, (String, BlockError)> {
-        block_on(Self::address_with(
+        block_on(Self::address_scheme_with(
             &Access::blocking(self, Some(dma)),
             attachment,
             parent_id,
+            Scheme::Old,
         ))
     }
 
+    /// Enables a slot and addresses the device at `attachment` by `scheme`.
+    /// The new scheme's Address Device sets BSR (xHCI 1.2b 4.6.5, 6.4.3.4):
+    /// the slot is enabled with the device left at the default address,
+    /// and no SET_ADDRESS is sent.
     #[expect(
         clippy::result_large_err,
         reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
     )]
-    pub(super) async fn address_with(
+    async fn address_scheme_with(
         a: &Access<'_>,
         attachment: Attachment,
         parent_id: Option<SlotId>,
+        scheme: Scheme,
     ) -> Result<u8, (String, BlockError)> {
         during(
             "validate original USB parent",
@@ -433,26 +481,70 @@ impl Controller {
         let input_address = a
             .with_dma(|c, dma| c.address_context(slot, generation, attachment, parent_id, dma))
             .map_err(|error| (format!("slot {slot} allocate contexts and EP0 ring"), error))??;
+        let block = scheme == Scheme::New;
+        let bsr = if block { BSR } else { 0 };
         let addressed = a
             .command(
                 input_address,
                 0,
-                ADDRESS_DEVICE << 10 | u32::from(slot) << 24,
+                ADDRESS_DEVICE << 10 | bsr | u32::from(slot) << 24,
             )
             .await;
         if let Err(error) = addressed {
             let _ = a.with(|c| c.disable_slot(slot, reset::Ownership::Vacant));
-            return Err((format!("slot {slot} Address Device"), error));
+            let what = if block { " (BSR=1)" } else { "" };
+            return Err((format!("slot {slot} Address Device{what}"), error));
         }
-        // Address Device sends SET_ADDRESS with BSR=0. The xHC does not
-        // time the device's recovery interval (xHCI 1.2b 4.6.5); USB 2.0
-        // 9.2.6.3 permits it to ignore Setup packets for another 2 ms.
-        during(
-            "USB address recovery",
-            a.minimum_wait(ADDRESS_RECOVERY_US).await,
-        )?;
+        if !block {
+            // Address Device sends SET_ADDRESS with BSR=0. The xHC does not
+            // time the device's recovery interval (xHCI 1.2b 4.6.5); USB 2.0
+            // 9.2.6.3 permits it to ignore Setup packets for another 2 ms.
+            during(
+                "USB address recovery",
+                a.minimum_wait(ADDRESS_RECOVERY_US).await,
+            )?;
+        }
         a.with(|c| c.slot(slot).unwrap().retiring = false);
         Ok(slot)
+    }
+
+    /// The new scheme's second Address Device, BSR=0, on a slot the first
+    /// left at the default address: it sends SET_ADDRESS. The input context
+    /// is built again with EP0's `max_packet` and, as Linux
+    /// `xhci_copy_ep0_dequeue_into_input_ctx` does, EP0's dequeue pointer
+    /// at the ring's enqueue position, since the default-address
+    /// GET_DESCRIPTOR already moved it past the ring's start.
+    async fn set_address_with(a: &Access<'_>, slot: u8, max_packet: u16) -> Result<(), BlockError> {
+        let input_address = a.with(|c| {
+            c.clear_input(slot)?;
+            let context = c.context();
+            let state = c.slot(slot)?;
+            let dequeue = state.endpoints[1]
+                .as_ref()
+                .ok_or(BlockError::Unsupported("USB EP0 ring absent"))?
+                .ring
+                .dequeue_pointer();
+            let words = state.context;
+            state.input.write(4, 0b11u32);
+            for (n, word) in words.iter().enumerate() {
+                state.input.write(context + 4 * n, *word);
+            }
+            let ep0 = 2 * context;
+            state.input.write(
+                ep0 + 4,
+                3 << 1 | CONTROL_TYPE << 3 | u32::from(max_packet) << 16,
+            );
+            state.input.write(ep0 + 8, dequeue);
+            state.input.write(ep0 + 16, 8u32);
+            Ok::<_, BlockError>(state.input.device_address())
+        })?;
+        a.command(
+            input_address,
+            0,
+            ADDRESS_DEVICE << 10 | u32::from(slot) << 24,
+        )
+        .await?;
+        a.minimum_wait(ADDRESS_RECOVERY_US).await
     }
 
     /// The new device's current, contexts and EP0 ring, ready for Address
@@ -747,14 +839,14 @@ impl Controller {
     ) -> Connected {
         let mut connected = Connected::default();
         let mut failure = None;
-        for _ in 0..PORT_INIT_TRIES {
+        for attempt in 0..PORT_INIT_TRIES {
             if let Some(id) = parent_id
                 && let Err(error) = a.with(|c| c.validate_topology_id(id))
             {
                 failures.push((format!("{location} original parent generation"), error));
                 return connected;
             }
-            let attachment = match reset.port(a, &mut connected).await {
+            let attachment = match reset.port(a, &mut connected, attempt > 0).await {
                 Ok(Some(attachment)) => attachment,
                 Ok(None) => return connected,
                 Err(error) => {
@@ -762,23 +854,26 @@ impl Controller {
                     return connected;
                 }
             };
-            match Self::identify_with(a, attachment, parent_id, location.clone()).await {
+            let scheme = Scheme::for_try(attempt, attachment.speed);
+            match Self::identify_with(a, attachment, parent_id, location.clone(), scheme).await {
                 Ok(device) => {
                     Self::adopt_with(a, device, attachment, location, devices, failures).await;
                     return connected;
                 }
-                Err(error) => failure = Some((attachment, error)),
+                Err(error) => failure = Some((attachment, scheme, error)),
             }
         }
-        if let Some((attachment, (operation, error))) = failure {
+        if let Some((attachment, scheme, (operation, error))) = failure {
             let portsc = a.with(|c| {
                 let at = c.port_offset(attachment.root_port);
                 c.registers.read32(at)
             });
             failures.push((
                 format!(
-                    "{location} speed={} root-portsc={portsc:#010x} {operation}",
-                    attachment.speed
+                    "{location} speed={} root-portsc={portsc:#010x} {operation} (last of \
+                     {PORT_INIT_TRIES} tries, {})",
+                    attachment.speed,
+                    scheme.name()
                 ),
                 error,
             ));
@@ -812,14 +907,22 @@ impl Controller {
         if !connected {
             return Ok(None);
         }
-        Self::root_reset_with(a, port).await
+        Self::root_reset_with(a, port, false).await
     }
 
     /// Reset a debounced root port and return its device's speed once the
     /// port is enabled, or `None` once nothing is connected.
+    ///
+    /// A USB 3 port's link trains and enables it without a reset, so the
+    /// first try sends none. `retry` hot-resets it (PR on a USB 3 port,
+    /// xHCI 1.2 4.19.5), as Linux `hub_port_init` resets the port before
+    /// every try: that resets the device a failed try left in an unknown
+    /// state and retires the failed try's upstream current reservation,
+    /// which a USB 3 port's next Address Device was otherwise refused for.
     pub(super) async fn root_reset_with(
         a: &Access<'_>,
         port: u8,
+        retry: bool,
     ) -> Result<Option<u8>, BlockError> {
         let started = a.with(|c| {
             c.check_minimum()?;
@@ -833,16 +936,17 @@ impl Controller {
             // Clear the remaining changes, so later changes are this driver's.
             c.write_port(port, portsc & PORT_CHANGES);
             let usb3 = c.port_major[usize::from(port - 1)] == 3;
+            let hot = usb3 && retry && !warm;
             if warm {
                 // Linux `hub_port_reset` warm-resets a SuperSpeed link stuck in
                 // SS.Inactive or Compliance Mode, or one that never trained.
                 c.write_port(port, WPR);
-            } else if !usb3 {
+            } else if !usb3 || hot {
                 c.write_port(port, PR);
             }
-            Ok::<_, BlockError>(Some((at, warm, usb3)))
+            Ok::<_, BlockError>(Some((at, warm, usb3, hot)))
         })?;
-        let Some((at, warm, usb3)) = started else {
+        let Some((at, warm, usb3, hot)) = started else {
             return Ok(None);
         };
         if warm {
@@ -854,7 +958,7 @@ impl Controller {
             }
             a.with(|c| c.write_port(port, WRC | PRC));
             a.minimum_wait(RESET_RECOVERY_US).await?;
-        } else if !usb3 {
+        } else if !usb3 || hot {
             if !a.wait(PORT_RESET_US, |r| r.read32(at) & PRC != 0).await {
                 return Err(BlockError::Timeout);
             }
@@ -875,7 +979,7 @@ impl Controller {
             if portsc & PED == 0 {
                 return Err(BlockError::Unsupported("root port did not enable"));
             }
-            if !usb3 || warm {
+            if !usb3 || warm || hot {
                 c.current_port_reset(None, port)?;
             }
             Ok(Some((portsc >> PORT_SPEED_SHIFT & PORT_SPEED_FIELD) as u8))
@@ -994,6 +1098,7 @@ impl Controller {
             attachment,
             None,
             location,
+            Scheme::Old,
         ))
     }
 
@@ -1013,6 +1118,7 @@ impl Controller {
             attachment,
             parent_id,
             location,
+            Scheme::Old,
         ))
     }
 
@@ -1025,9 +1131,10 @@ impl Controller {
         attachment: Attachment,
         parent_id: Option<SlotId>,
         location: String,
+        scheme: Scheme,
     ) -> Result<Device, (String, BlockError)> {
-        let slot = Self::address_with(a, attachment, parent_id).await?;
-        let described = Self::describe_with(a, slot, attachment, location).await;
+        let slot = Self::address_scheme_with(a, attachment, parent_id, scheme).await?;
+        let described = Self::describe_with(a, slot, attachment, location, scheme).await;
         if described.is_err() {
             // Best effort: a slot that will not disable stays enabled.
             let _ = a.with(|c| c.disable_slot(slot, reset::Ownership::Vacant));
@@ -1047,8 +1154,11 @@ impl Controller {
         slot: u8,
         attachment: Attachment,
         location: String,
+        scheme: Scheme,
     ) -> Result<Device, (String, BlockError)> {
-        let first = Self::enumeration_descriptor_with(a, slot, DEVICE_DESCRIPTOR, 0, 8).await?;
+        let length = if scheme == Scheme::New { 64 } else { 8 };
+        let first =
+            Self::enumeration_descriptor_with(a, slot, DEVICE_DESCRIPTOR, 0, length).await?;
         if first.len() < 8 {
             return during(
                 format!("slot {slot} device descriptor header"),
@@ -1061,7 +1171,15 @@ impl Controller {
             HIGH_SPEED => 64,
             _ => 512,
         };
-        if attachment.speed == FULL_SPEED && ep0 != expected && [8, 16, 32, 64].contains(&ep0) {
+        let full_speed_packet =
+            attachment.speed == FULL_SPEED && ep0 != expected && [8, 16, 32, 64].contains(&ep0);
+        if scheme == Scheme::New {
+            let max_packet = if full_speed_packet { ep0 } else { expected };
+            during(
+                format!("slot {slot} Address Device (BSR=0) max_packet={max_packet}"),
+                Self::set_address_with(a, slot, max_packet).await,
+            )?;
+        } else if full_speed_packet {
             during(
                 format!("slot {slot} Evaluate Context EP0 max_packet={ep0}"),
                 Self::set_control_packet_with(a, slot, ep0).await,

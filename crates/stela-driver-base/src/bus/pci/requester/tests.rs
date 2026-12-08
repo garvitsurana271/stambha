@@ -1604,7 +1604,7 @@ fn the_plan_names_each_control_it_stops() {
 #[test]
 fn a_stuck_ats_enable_is_said_to_be_held_outside_the_function() {
     let meaning = containment::stuck_control("ATS Control", 0x8000).unwrap();
-    assert!(meaning.starts_with("its Enable bit stays set after Stela cleared it"));
+    assert!(meaning.starts_with("its Enable bit stays set after Stambha cleared it"));
     assert!(meaning.contains("hypervisor"));
     assert_eq!(containment::stuck_control("ATS Control", 0x001f), None);
     assert_eq!(containment::stuck_control("PASID Control", 0x8000), None);

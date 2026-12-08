@@ -258,6 +258,19 @@ impl Ring {
         if self.young_parts == 0 { YOUNG } else { stream }
     }
 
+    /// Free parts kept in reserve while one part retires ahead of reuse:
+    /// two streams (`YOUNG` and `TENURED`) can both advance during a burst
+    /// without stalling on `Advance::Busy` while the retirement finishes.
+    fn reserve(&self) -> usize {
+        if self.parts >= 32 {
+            2
+        } else if self.young_parts > 0 {
+            1
+        } else {
+            0
+        }
+    }
+
     /// The latest generation given.
     pub(in crate::machine::engine) fn generation(&self) -> u32 {
         self.opened.load(Ordering::Acquire) - 1
@@ -375,13 +388,25 @@ impl Ring {
         // A swap, not a store: it reads the last take's compare-exchange,
         // and with it every writer counted before one.
         self.cursors[stream].swap(cursor(head(generation, next), 0), Ordering::SeqCst);
-        if plan.free.is_empty()
+        if plan.free.len() <= self.reserve()
             && plan.retiring.is_none()
             && let Some((part, why)) = self.choose(&mut plan)
         {
             return Advance::Retire(part, why);
         }
         Advance::Moved
+    }
+
+    /// Choose another part to retire if the free reserve is still short
+    /// after a retirement ended (e.g. a burst drained the spare parts while
+    /// the last retirement was under way).
+    pub(in crate::machine::engine) fn start_retirement(&self) -> Option<(u32, Why)> {
+        let mut plan = self.plan.lock().unwrap_or_else(|error| error.into_inner());
+        if plan.free.len() <= self.reserve() && plan.retiring.is_none() {
+            self.choose(&mut plan)
+        } else {
+            None
+        }
     }
 
     /// The part to take away next, marked going (see the module's rules).

@@ -309,7 +309,7 @@ pub(crate) unsafe fn release_firmware_units(
             found => {
                 initially_inactive = false;
                 output::arguments(format_args!(
-                    "UNSUPPORTED host IOMMU {kind} unit {:#x} segment {} left on by the firmware {found:?}{opt_in}: Stela turns it off and host devices DMA untranslated\n",
+                    "UNSUPPORTED host IOMMU {kind} unit {:#x} segment {} left on by the firmware {found:?}{opt_in}: Stambha turns it off and host devices DMA untranslated\n",
                     unit.base, unit.segment,
                 ));
             }

@@ -60,10 +60,20 @@ pub fn network_reason(remote_image: bool) -> &'static str {
 /// instead of at its first signing request.
 pub fn no_network(remote_image: bool, problem: &str) -> String {
     format!(
-        "{} {problem} The install did not start.",
-        network_reason(remote_image)
+        "{} {problem} The install did not start.{}",
+        network_reason(remote_image),
+        if remote_image { OFFLINE_HINT } else { "" }
     )
 }
+
+/// What an Online installer's stop adds: an Offline installer holds macOS
+/// and, as setup makes it, Apple's signing answers, so its install needs
+/// no network; setup makes one only on a USB of 32 GB or more
+/// (stela-cli `setup::FULL_MIN`), which a small stick (#58: 8 GB) is not.
+pub const OFFLINE_HINT: &str = " Without a network, make this USB again with `stambha` as an \
+    Offline installer, which holds macOS and Apple's signing answers, so its install needs no \
+    network; it needs a USB \
+    stick of 32 GB or more.";
 
 /// One HTTP POST to the signing service with `headers` besides its
 /// content type, without waiting: the response body once it has arrived,

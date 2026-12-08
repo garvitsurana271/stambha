@@ -146,7 +146,7 @@ fn bluetoothd_bring_up_completes_in_order() {
         let (status, _) = complete(&run(&mut model, opcode, &vec![0; length]), opcode);
         assert_eq!(status, UNKNOWN_COMMAND);
     }
-    assert_eq!(model.take_unknown(), [0xfce9, 0xfce2, 0xfd47]);
+    assert_eq!(opcodes(&model.take_unknown()), [0xfce9, 0xfce2, 0xfd47]);
     // The first LE scan: this board's scan capabilities send the main core's
     // parameters with the multi-core command (LE_StartScan 0x100257c2c): a
     // public own address, no filter, the 1M PHY, two cores, core 1, then
@@ -278,7 +278,7 @@ fn unknown_opcodes_answer_unknown_command_and_are_reported_once() {
             assert_eq!((status, returns.len()), (UNKNOWN_COMMAND, 0));
         }
     }
-    assert_eq!(model.take_unknown(), [0xfc4c, 0x0c7a]);
+    assert_eq!(opcodes(&model.take_unknown()), [0xfc4c, 0x0c7a]);
     assert!(model.take_unknown().is_empty());
     // A known command with the wrong length is invalid, not unknown, and
     // keeps its return parameters' length.
@@ -454,4 +454,40 @@ fn the_address_is_stable_unicast_and_locally_administered() {
         let lap = u32::from_le_bytes([a[0], a[1], a[2], 0]);
         assert!(!(0x9e8b00..=0x9e8b3f).contains(&lap));
     }
+}
+
+fn opcodes(unknown: &[Unknown]) -> Vec<u16> {
+    unknown.iter().map(|u| u.opcode).collect()
+}
+
+/// A refused Olympic or LE Meta command is named with its sub-command, once
+/// for each; the bytes after it, and every byte of another command, never.
+#[test]
+fn a_refused_vendor_command_names_its_sub_command_and_no_other_byte() {
+    let mut model = Model::new([1, 2, 3, 4, 5, 2]);
+    for packet in [
+        &[0xe9, 0xfc, 2, 0x06, 0xaa][..],
+        &[0xe9, 0xfc, 2, 0x06, 0xbb],
+        &[0xe9, 0xfc, 2, 0x35, 0xaa],
+        &[0xe2, 0xfc, 2, 0x3b, 0xaa],
+        &[0x47, 0xfd, 2, 0xcc, 0xaa],
+        &[0xe9, 0xfc, 0],
+    ] {
+        model.command(packet, 0);
+    }
+    let lines: Vec<_> = model
+        .take_unknown()
+        .iter()
+        .map(|unknown| alloc::format!("{unknown}"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "0xfce9 (OGF 0x3f OCF 0x0e9) sub-command 0x06",
+            "0xfce9 (OGF 0x3f OCF 0x0e9) sub-command 0x35",
+            "0xfce2 (OGF 0x3f OCF 0x0e2) sub-command 0x3b",
+            "0xfd47 (OGF 0x3f OCF 0x147)",
+            "0xfce9 (OGF 0x3f OCF 0x0e9)",
+        ]
+    );
 }

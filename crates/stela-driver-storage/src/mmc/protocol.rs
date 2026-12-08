@@ -5,7 +5,6 @@ use crate::{
     Clock,
     block::{Features, Identity, Transport},
 };
-use alloc::format;
 mod ddr;
 mod fast;
 mod hs;
@@ -443,18 +442,7 @@ impl<H: Host> Session<'_, H> {
         })
             .map(|i| bits(cid, 96 - i * 8, 8) as u8)
             .collect();
-        let serial = if sd {
-            bits(cid, 24, 32)
-        } else if bits(csd, 122, 4) <= 1 {
-            bits(cid, 16, 24)
-        } else {
-            bits(cid, 16, 32)
-        };
-        let serial = if !sd && mmc_version <= 1 {
-            format!("{:06x}-{serial:06x}", bits(cid, 104, 24))
-        } else {
-            format!("{:02x}-{serial:08x}", bits(cid, 120, 8))
-        };
+        let serial = card_serial(cid, (!sd).then_some(mmc_version));
         let identity = Identity {
             transport: Transport::SdMmc,
             location: self.host.location().into(),

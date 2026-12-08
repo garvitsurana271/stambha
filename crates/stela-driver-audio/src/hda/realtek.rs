@@ -22,7 +22,7 @@ mod managed;
 pub(super) use managed::State;
 pub use managed::{AmplifierLevel, RealtekCaptureGain, RealtekReport};
 mod headphone;
-pub use headphone::{RealtekAlc256Report, RealtekHeadphoneReport};
+pub use headphone::{OutputPins, RealtekAlc256Report, RealtekHeadphoneReport};
 mod dual_headphone;
 pub use dual_headphone::{RealtekDualHeadphoneReport, RealtekHeadphoneRoute};
 

@@ -19,7 +19,7 @@ use stela_driver_base::bus::{
         memory::CacheAttribute,
         pages::DmaPages,
     },
-    pci::{ConfigEffect, ConfigError, ConfigFailure, ConfigSpace},
+    pci::{ConfigEffect, ConfigError, ConfigFailure, ConfigSpace, regs},
 };
 
 /// PCI base address registers.
@@ -142,6 +142,61 @@ pub struct Placement {
     pub upstream: Vec<Port>,
 }
 
+/// What a function's interrupt registers read after its MSI was masked or
+/// enabled, for the owner to judge and a refusal to print.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MsiReadback {
+    /// The MSI capability's offset.
+    pub capability: u16,
+    /// Message Control.
+    pub control: u16,
+    pub command: u16,
+    /// Interrupt Pin: 0 where the function has no INTx.
+    pub pin: u8,
+}
+
+impl MsiReadback {
+    /// Whether a register read as all ones, as from a function that is gone.
+    pub fn failed(self) -> bool {
+        self.command == u16::MAX || self.control == u16::MAX
+    }
+
+    /// Whether the function can send neither its message nor INTx: MSI
+    /// Enable reads clear, and INTx Disable reads set or the function has no
+    /// INTx pin. One without a pin may hardwire INTx Disable to 0, as Lunar
+    /// Lake's GPU does. Linux's `pci_intx` never reads the bit back.
+    pub fn masked(self) -> bool {
+        !self.failed()
+            && self.control & Msi::ENABLE == 0
+            && (self.command & regs::COMMAND_INTX_DISABLE != 0
+                || !regs::intx_disable_required(self.pin))
+    }
+
+    /// Whether MSI Enable reads set.
+    pub fn enabled(self) -> bool {
+        !self.failed() && self.control & Msi::ENABLE != 0
+    }
+}
+
+impl core::fmt::Display for MsiReadback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "MSI capability {:#x}: Message Control reads {:04x} (enable {}, messages {}, 64-bit \
+             {}, per-vector mask {}), COMMAND reads {:04x} (INTx Disable {}), Interrupt Pin {}",
+            self.capability,
+            self.control,
+            self.control & Msi::ENABLE,
+            1 << (self.control >> 1 & 7),
+            u8::from(self.control & Msi::WIDE != 0),
+            self.control >> 8 & 1,
+            self.command,
+            u8::from(self.command & regs::COMMAND_INTX_DISABLE != 0),
+            self.pin,
+        )
+    }
+}
+
 /// A function's MSI capability (PCI Local Bus 3.0 6.8.1), one message at most.
 #[derive(Clone, Copy)]
 pub struct Msi {
@@ -181,6 +236,32 @@ impl Msi {
     pub fn disable<C: ConfigSpace>(self, config: &mut C) -> Result<(), ConfigError> {
         let control = self.control(config)? & !Self::ENABLE;
         config.write16(self.offset(Self::CONTROL, 2)?, control)
+    }
+
+    /// What the function's interrupt registers read now.
+    pub fn readback<C: ConfigSpace>(self, config: &C) -> Result<MsiReadback, ConfigError> {
+        Ok(MsiReadback {
+            capability: self.capability,
+            control: self.control(config)?,
+            command: config.read16(regs::COMMAND)?,
+            pin: config.read8(regs::INTERRUPT_PIN)?,
+        })
+    }
+
+    /// Ask for INTx off, then MSI off, and read both back; the caller judges
+    /// the answer ([`MsiReadback::masked`]). A COMMAND that reads as all
+    /// ones is answered as read, with nothing written.
+    pub fn mask<C: ConfigSpace>(self, config: &mut C) -> Result<MsiReadback, ConfigError> {
+        let command = config.read16(regs::COMMAND)?;
+        if command == u16::MAX {
+            return Ok(MsiReadback {
+                command,
+                ..self.readback(config)?
+            });
+        }
+        config.write16(regs::COMMAND, command | regs::COMMAND_INTX_DISABLE)?;
+        self.disable(config)?;
+        self.readback(config)
     }
 
     /// Set one message, disabled. Stop at the first failed exact-width access;

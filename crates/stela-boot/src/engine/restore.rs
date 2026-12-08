@@ -1136,11 +1136,11 @@ impl Experiment {
                     "{}\n",
                     match self.mode {
                         Mode::Install =>
-                            "INSTALL protocol complete; restart into recoveryOS (Stela)",
+                            "INSTALL protocol complete; restart into recoveryOS (Stambha)",
                         Mode::DevelopmentInstall => {
                             "DEVELOPMENT INSTALL protocol complete; TSS enabled, FDR offline/unprovisioned; installed boot remains unqualified"
                         }
-                        Mode::Update => "UPDATE protocol complete; reboot into macOS (Stela)",
+                        Mode::Update => "UPDATE protocol complete; reboot into macOS (Stambha)",
                         Mode::Study => {
                             "RESTORE STUDY protocol complete; installed boot is unqualified"
                         }

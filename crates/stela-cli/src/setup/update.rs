@@ -114,6 +114,7 @@ pub(super) struct UpdateOptions<'a> {
     pub(super) image_path: &'a Path,
     pub(super) ipsw: Option<&'a Path>,
     pub(super) download_dir: Option<&'a Path>,
+    pub(super) translation_store_bytes: Option<u64>,
     pub(super) dry_run: bool,
     /// `--yes`: put an older Stela on a stick without asking.
     pub(super) yes: bool,
@@ -134,6 +135,7 @@ pub(super) fn update_stela(
         image_path,
         ipsw,
         download_dir,
+        translation_store_bytes,
         dry_run,
         yes,
         skips,
@@ -147,6 +149,19 @@ pub(super) fn update_stela(
     if !dry_run {
         super::release::allow_older(environment, &record, yes, "put the older Stambha on it")?;
     }
+    let store_changed = if let Some(bytes) = translation_store_bytes {
+        let (store, _) = super::translations::choose(
+            environment.host,
+            &[record.volume.as_path()],
+            |_| 0,
+            Some(bytes),
+        )?;
+        let changed = store != record.translations;
+        record.translations = store;
+        changed
+    } else {
+        false
+    };
     let from_generation = record.generation();
     // Restore bundles of the new generation for every machine of the active
     // build while it has an install medium. Where their restore image comes
@@ -249,16 +264,22 @@ pub(super) fn update_stela(
         let spare = record
             .translations
             .as_ref()
-            .filter(|store| !store.config_intact() || !store.spare_ready());
+            .filter(|store| !store.config_intact() || !store.spare_ready() || store.needs_grow());
         if spare.is_some() {
             writeln!(text, "  translations   prepare the translation cache")?;
         }
-        if spare.is_some() || !requested.is_empty() {
+        if spare.is_some() || store_changed || !requested.is_empty() {
             if dry_run {
                 text.push_str("Dry run: nothing was changed.\n");
             } else {
                 if let Some(store) = spare {
                     store.publish()?;
+                }
+                if store_changed {
+                    if let Some(store) = &record.translations {
+                        store.grow_packs()?;
+                    }
+                    write_record(&esp, &record)?;
                 }
                 requested.provision(&esp, &image)?;
             }
@@ -353,6 +374,9 @@ pub(super) fn update_stela(
     // active. Failure leaves the old loader active.
     if let Some(store) = &record.translations {
         store.publish()?;
+        if store_changed {
+            store.grow_packs()?;
+        }
     }
     super::fdr::prepare(&record, false)?;
     let log = efi::keep_boot_log(environment.host, &esp, image.len() as u64);

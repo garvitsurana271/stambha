@@ -291,6 +291,8 @@ pub struct Ptp {
     received: Vec<Contact>,
     /// In frames mode, the pad's scan clock.
     frames: Option<ptp_frames::Clock>,
+    /// Whether the last emitted `Input::Touch` frame had active fingers or buttons.
+    frames_active: bool,
 }
 
 impl Ptp {
@@ -301,6 +303,7 @@ impl Ptp {
             expected: 0,
             received: Vec::new(),
             frames: None,
+            frames_active: false,
         }
     }
 
@@ -308,6 +311,7 @@ impl Ptp {
     /// place of the translator's motion, scrolling and taps, never both.
     pub fn set_frames(&mut self, on: bool) {
         self.frames = on.then(ptp_frames::Clock::default);
+        self.frames_active = false;
     }
 
     /// What the descriptor describes of the pad.
@@ -376,9 +380,13 @@ impl Ptp {
             let scale = &self.profile.scale;
             let time_us = clock.time_us(packet.scan_time, scale.scan_max(), now_us);
             let frame = ptp_frames::frame(&self.received, buttons, time_us, scale);
-            inputs.push(Input::Touch(frame));
             self.received.clear();
             self.expected = 0;
+            let active = frame.fingers().iter().any(|finger| finger.tip) || frame.buttons != 0;
+            if active || core::mem::replace(&mut self.frames_active, false) {
+                self.frames_active = active;
+                inputs.push(Input::Touch(frame));
+            }
             return;
         }
         let mut fingers: Vec<_> = self
@@ -398,6 +406,7 @@ impl Ptp {
     pub fn release(&mut self, inputs: &mut Vec<Input>) {
         self.expected = 0;
         self.received.clear();
+        self.frames_active = false;
         self.translator.release(inputs);
     }
 }

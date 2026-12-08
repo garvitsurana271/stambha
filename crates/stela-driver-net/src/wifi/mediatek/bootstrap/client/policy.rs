@@ -609,11 +609,11 @@ unsafe impl reg::OsPolicy for Os {
 }
 impl Check<'_> {
     fn receive(&self, ch: Channel) -> bool {
+        // As the snapshot was checked: a channel two adjacent rules hold
+        // together (5 GHz channel 144 in the EU) is enabled, as handle_channel
+        // enables it, though no single rule holds it.
         self.snapshot.get(ch).is_some()
-            && self
-                .country
-                .rule(u32::from(ch.frequency_mhz) * 1000, 20_000)
-                .is_some()
+            && self.country.channel(ch.frequency_mhz).flags & reg::channel::DISABLED == 0
     }
     fn tx(&self, ch: Channel, probe: bool) -> bool {
         if self.revoked {
@@ -744,6 +744,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
     pub fn station(&self) -> &Station {
         self.client.station()
     }
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        self.client.transmit_detail()
+    }
     pub fn country(&self) -> [u8; 2] {
         self.country.alpha2()
     }
@@ -869,6 +872,23 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
         if !self.revoked {
             for event in &events {
                 if let Event::Bss(bss) = event {
+                    // The association context needs the beacon (its TIM, its
+                    // kind); an active scan's probe response arriving after it
+                    // only names a hidden beacon and keeps it current.
+                    if bss.kind == scan::result::Kind::ProbeResponse
+                        && let Some(beacon) = self.observed.iter_mut().find(|b| {
+                            b.bss.bssid == bss.bssid
+                                && b.bss.channel == bss.channel
+                                && b.bss.kind == scan::result::Kind::Beacon
+                                && now
+                                    .checked_sub(b.seen)
+                                    .is_some_and(|age| age <= BSS_EXPIRE_US)
+                        })
+                    {
+                        beacon.bss.keep_name_of(bss);
+                        beacon.seen = now;
+                        continue;
+                    }
                     let name = self
                         .observed
                         .iter()
@@ -923,6 +943,13 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
             || observed.bss.bssid != join.bssid
         {
             return Err(PolicyError::Bss);
+        }
+        // AssociationContext refuses the AP's answer without a beacon; scan
+        // again for one rather than associate in vain.
+        if observed.bss.kind != scan::result::Kind::Beacon {
+            return Err(PolicyError::Client(Error::Station(
+                station::Error::Unsupported("no beacon heard yet, only a probe response"),
+            )));
         }
         let mut check = Check {
             snapshot: &self.snapshot,
@@ -1005,22 +1032,25 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
         let parameters = context.negotiated().edca();
         let effective = reg::wmm::station(&parameters, rule.wmm.as_ref())
             .map_err(|_| PolicyError::RestrictionMismatch)?;
-        self.client
-            .restrict_prepared_edca(&effective)
-            .map_err(PolicyError::Client)?;
-        for link in self.client.station().link_contexts().to_vec() {
-            let rule = self
-                .country
-                .rule(u32::from(link.channel().frequency_mhz) * 1000, 20_000)
-                .ok_or(PolicyError::RestrictionMismatch)?;
-            let effective = reg::wmm::station(&link.negotiated().edca(), rule.wmm.as_ref())
-                .map_err(|_| PolicyError::RestrictionMismatch)?;
+        // A chain already begun keeps what it was prepared with.
+        if self.client.completed_modern_requests() == 0 {
             self.client
-                .restrict_link_edca(
-                    link.affiliation().ok_or(PolicyError::Bss)?.link_id,
-                    &effective,
-                )
+                .restrict_prepared_edca(&effective)
                 .map_err(PolicyError::Client)?;
+            for link in self.client.station().link_contexts().to_vec() {
+                let rule = self
+                    .country
+                    .rule(u32::from(link.channel().frequency_mhz) * 1000, 20_000)
+                    .ok_or(PolicyError::RestrictionMismatch)?;
+                let effective = reg::wmm::station(&link.negotiated().edca(), rule.wmm.as_ref())
+                    .map_err(|_| PolicyError::RestrictionMismatch)?;
+                self.client
+                    .restrict_link_edca(
+                        link.affiliation().ok_or(PolicyError::Bss)?.link_id,
+                        &effective,
+                    )
+                    .map_err(PolicyError::Client)?;
+            }
         }
         let admission = self
             .authority

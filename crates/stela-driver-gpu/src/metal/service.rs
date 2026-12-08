@@ -273,6 +273,21 @@ impl Connection {
 /// GPU left ([`Service::loss`]).
 pub const REOPEN_FAILED: &str = "the lost device did not reopen: ";
 
+/// How the reason starts that a lost device is not reopened again
+/// ([`EARLY_LOSSES`]): the platform reads it as a session no GPU serves.
+pub const REOPEN_GIVEN_UP: &str = "the lost device is not reopened again: ";
+
+/// The command buffers a device completes before a loss of it no longer
+/// counts as early: a working WindowServer completes hundreds a second.
+pub const EARLY_LOSS_COMPLETIONS: u64 = 16;
+
+/// The devices lost early in a row ([`EARLY_LOSS_COMPLETIONS`]) after which
+/// the service reopens no more. Osage-Chan's RTX 4060 faulted on each
+/// reopened device's first WindowServer render, and each lost device kept
+/// its memory, about 100 MB, until the heap had no 32 MiB left and the boot
+/// stopped on that, minutes later, instead of on the GPU.
+pub const EARLY_LOSSES: u32 = 3;
+
 /// Command buffers whose commit failed since the service opened: each did
 /// none of its work, so what it would have drawn is missing or stale on
 /// screen. The guest's refusal names each one's label and pipelines.
@@ -402,6 +417,8 @@ pub struct Loss {
     pub failing_ticks: u64,
     /// The last such reopen's error.
     pub error: Option<String>,
+    /// Why the service reopens the lost device no more ([`EARLY_LOSSES`]).
+    pub given_up: Option<String>,
 }
 
 pub struct Service<B: Backend, C: Compiler> {
@@ -469,6 +486,10 @@ pub struct Service<B: Backend, C: Compiler> {
     keep_lost: bool,
     /// Lost devices let go with their memory kept, and its bytes.
     lost_kept: (u64, u64),
+    /// Devices lost in a row before completing [`EARLY_LOSS_COMPLETIONS`]
+    /// command buffers, and why reopens ended once [`EARLY_LOSSES`] were.
+    early_losses: u32,
+    given_up: Option<String>,
     /// The pipelines whose unlinked fragment inputs the log named, by
     /// their log line ([`Self::note_unlinked_varyings`]).
     unlinked_noted: alloc::collections::BTreeSet<String>,
@@ -523,6 +544,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             replaced: Vec::new(),
             keep_lost: false,
             lost_kept: (0, 0),
+            early_losses: 0,
+            given_up: None,
             unlinked_noted: alloc::collections::BTreeSet::new(),
             first_work_ticks: None,
             probing: None,
@@ -679,6 +702,32 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             self.probe_reopened();
             return;
         }
+        if self.given_up.is_some() {
+            return;
+        }
+        if self.early_losses + 1 >= EARLY_LOSSES
+            && self.device.completed_serial() < EARLY_LOSS_COMPLETIONS
+        {
+            let reason = format!(
+                "it was lost {EARLY_LOSSES} times in a row before completing \
+                 {EARLY_LOSS_COMPLETIONS} command buffers, the last time after {} of {} \
+                 submitted ({} lost devices still hold {} MB): the GPU fails the same way on \
+                 each reopen",
+                self.device.completed_serial(),
+                self.device.submitted_serial(),
+                self.lost_kept.0 + self.replaced.len() as u64,
+                (self.lost_kept.1
+                    + self
+                        .replaced
+                        .iter()
+                        .map(|lost| lost.memory().allocated)
+                        .sum::<u64>())
+                    >> 20,
+            );
+            self.refused.push(format!("{REOPEN_GIVEN_UP}{reason}"));
+            self.given_up = Some(reason);
+            return;
+        }
         if let Some(reason) = self.reopen_wait.as_mut().and_then(|wait| wait()) {
             let now = (self.device.clock())();
             self.waiting_from.get_or_insert(now);
@@ -772,6 +821,11 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             ));
         }
         let lost = core::mem::replace(&mut self.device, device);
+        self.early_losses = if lost.completed_serial() < EARLY_LOSS_COMPLETIONS {
+            self.early_losses + 1
+        } else {
+            0
+        };
         if self.keep_lost {
             self.lost_kept.0 += 1;
             self.lost_kept.1 += lost.memory().allocated;
@@ -814,6 +868,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 self.failed_at.wrapping_sub(self.failed_from)
             },
             error: self.reopen_error.clone(),
+            given_up: self.given_up.clone(),
         }
     }
 

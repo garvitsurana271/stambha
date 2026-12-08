@@ -38,6 +38,9 @@ pub(super) struct Identified {
     /// The graphics memory the firmware reserved for the GPU, as Linux's
     /// x86 early quirks find it, by base and size.
     pub(super) stolen: Option<(u64, u64)>,
+    /// Memory the firmware reserved for the GPU that its driver maps at its
+    /// own physical addresses, outside the BARs.
+    pub(super) direct: Vec<core::ops::Range<u64>>,
 }
 
 /// A function shown to Linux for a probe's searches, with the
@@ -67,8 +70,9 @@ pub(super) struct Observed<'a> {
     /// part asks ([`Before::register_page`]).
     pub(super) registers: &'a Mapping,
     /// The stack's register BAR, for the reads a stack's part maps itself:
-    /// amdgpu's IP discovery table.
-    #[cfg_attr(not(feature = "amdgpu"), allow(dead_code))]
+    /// amdgpu's IP discovery table, and where Meteor Lake's graphics memory
+    /// lies.
+    #[cfg_attr(not(any(feature = "amdgpu", feature = "intel")), allow(dead_code))]
     pub(super) register_bar: &'a owned::Resource,
 }
 
@@ -140,6 +144,7 @@ static NOUVEAU: Before = Before {
             parameters: None,
             searched: Vec::new(),
             stolen: None,
+            direct: Vec::new(),
         })
     },
     register_page: Protection::ReadOnly,
@@ -196,6 +201,7 @@ static AMDGPU: Before = Before {
             parameters: None,
             searched: Vec::new(),
             stolen: None,
+            direct: Vec::new(),
         })
     },
     // The IP discovery read writes the index registers in it.
@@ -364,7 +370,7 @@ fn amd_claim_notes(observed: &Observed<'_>, ips: Option<&[stela_boot_core::amd_d
         };
         output::arguments(format_args!(
             "GPU {address}: integrated, and the memory plan gave it no share of RAM: Linux's \
-             pages for it come from Stela's heap of {}M, {bound}; its VRAM carve-out \
+             pages for it come from Stambha's heap of {}M, {bound}; its VRAM carve-out \
              {carve_out}\n",
             mib(heap.total as u64),
         ));

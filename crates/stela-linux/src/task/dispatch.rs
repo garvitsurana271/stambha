@@ -1,6 +1,9 @@
 //! Single installed execution owner for the original Linux child callbacks.
 use super::{CTask, OriginalBirth, Rank};
-use crate::owner::RawOwner;
+use crate::{
+    owner::RawOwner,
+    task_stop::{Detail, fatal, fatal_with},
+};
 use alloc::boxed::Box;
 use core::{
     ffi::c_void,
@@ -96,16 +99,11 @@ impl Dispatch {
     }
 }
 
-#[inline(never)]
-fn fatal() -> ! {
-    // SAFETY: source publication cannot proceed without its exact kept owner.
-    unsafe { core::arch::asm!("ud2", options(noreturn)) }
-}
-
 fn dispatch() -> &'static Dispatch {
     let pointer = DISPATCH.load(Ordering::Acquire);
     if pointer.is_null() {
-        fatal();
+        // Source publication cannot proceed without its exact kept owner.
+        fatal("Linux called the task broker before it was installed");
     }
     // SAFETY: permanent unique actual owner graph kept before release-store.
     unsafe { &*pointer }
@@ -117,7 +115,7 @@ unsafe extern "C" fn stela_linux_task_stack_allocate(
     out: *mut bool,
 ) -> i32 {
     if out.is_null() {
-        fatal();
+        fatal("Linux allocated a child stack with no result");
     }
     // SAFETY: C lends writable storage for the duration of this call.
     unsafe { *out = false };
@@ -134,7 +132,10 @@ unsafe extern "C" fn stela_linux_task_native_thread_prepare(
 ) -> i32 {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "thread prepare"),
+        );
     }
     // SAFETY: The owner matches and C lends the task and retained entry argument.
     unsafe { (d.thread)(d.context, task, owner, entry, argument) }
@@ -147,7 +148,10 @@ unsafe extern "C" fn stela_linux_task_native_reserve_rank(
 ) -> i32 {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "rank reservation"),
+        );
     }
     // SAFETY: the owner matches and C lends the task and initialized rank.
     unsafe { (d.reserve_rank)(d.context, task, owner, rank) }
@@ -160,7 +164,10 @@ unsafe extern "C" fn stela_linux_task_native_publish(
 ) {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "publication"),
+        );
     }
     // SAFETY: The owner matches and C lends the task and initialized rank.
     unsafe { (d.publish)(d.context, task, owner, rank) }
@@ -169,7 +176,10 @@ unsafe extern "C" fn stela_linux_task_native_publish(
 unsafe extern "C" fn stela_linux_task_native_activate(task: *mut CTask, owner: *const RawOwner) {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "activation"),
+        );
     }
     // SAFETY: The owner matches and C is activating the published source task.
     unsafe { (d.activate)(d.context, task, owner) }
@@ -219,7 +229,10 @@ unsafe extern "C" fn stela_linux_task_native_source_tail(
 unsafe extern "C" fn stela_linux_task_native_pending(owner: *const RawOwner) -> bool {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "pending check"),
+        );
     }
     // SAFETY: The owner matches the calling supervisor and the dispatch retains its context.
     unsafe { (d.pending)(d.context) }
@@ -228,7 +241,10 @@ unsafe extern "C" fn stela_linux_task_native_pending(owner: *const RawOwner) -> 
 unsafe extern "C" fn stela_linux_task_native_process_one(owner: *const RawOwner) -> i32 {
     let d = dispatch();
     if d.owner != owner {
-        fatal();
+        fatal_with(
+            "Linux called the task broker for another kernel",
+            Detail::Text("call", "process"),
+        );
     }
     // SAFETY: The owner matches the calling supervisor and the dispatch retains its context.
     unsafe { (d.process)(d.context) }

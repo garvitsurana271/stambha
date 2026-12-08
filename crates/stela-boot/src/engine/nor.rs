@@ -4,7 +4,8 @@
 //! partition holds them, the boot log ([`boot_log`]), the board devices'
 //! flash ([`board_flash`]) and the PMU upcount's anchor ([`rtc_anchor`]),
 //! which the service stores every [`ANCHOR_SECONDS`](super::service) and at
-//! the stop. The image is loaded
+//! the stop, and the last lent Bluetooth controller's address
+//! ([`bluetooth_address`]). The image is loaded
 //! before the bundle, which hands the kernel its newest valid bank; every
 //! sector a committed program or erase changes is stored durably by the
 //! host's service, the guest not waiting, and at the stop, as is the
@@ -17,9 +18,9 @@ use crate::output;
 use alloc::{boxed::Box, format, vec::Vec};
 use stela_drivers::block::{BlockDevice, BlockError, Shared, Submission};
 use {
-    stela_formats::boot_bundle::Nvram, stela_runtime::pc::board_flash, stela_runtime::pc::boot_log,
-    stela_runtime::pc::machine_state, stela_runtime::pc::rtc_anchor,
-    stela_soc::machine::AppleDevices, stela_soc::machine::RtcAnchor,
+    stela_formats::boot_bundle::Nvram, stela_runtime::pc::bluetooth_address,
+    stela_runtime::pc::board_flash, stela_runtime::pc::boot_log, stela_runtime::pc::machine_state,
+    stela_runtime::pc::rtc_anchor, stela_soc::machine::AppleDevices, stela_soc::machine::RtcAnchor,
     stela_soc::machine::nor::persist, stela_soc::machine::sep_state, stela_soc_data::nor::CAPACITY,
     stela_soc_data::nor::Image,
 };
@@ -78,6 +79,30 @@ pub struct HostNor {
     stores: persist::Stores,
     /// The PMU upcount's anchor, when the partition holds its region.
     anchor: Option<AnchorStore>,
+    /// The last lent Bluetooth controller's address, when the partition
+    /// holds its region.
+    bluetooth: Option<bluetooth_address::Opened>,
+}
+
+/// The last lent Bluetooth controller's region ([`bluetooth_address`]), when
+/// the partition holds it and its device reads; otherwise say why there is
+/// none.
+fn open_bluetooth(disk: &Shared) -> Option<bluetooth_address::Opened> {
+    match bluetooth_address::open(disk) {
+        Ok(Some(opened)) => Some(opened),
+        Ok(None) => {
+            output::arguments(format_args!(
+                "BLUETOOTH ADDRESS off: the machine-state partition is smaller than the {:#x} \
+                 bytes the address needs\n",
+                bluetooth_address::PARTITION_BYTES
+            ));
+            None
+        }
+        Err(error) => {
+            output::arguments(format_args!("BLUETOOTH ADDRESS off: {error}\n"));
+            None
+        }
+    }
 }
 
 /// The RTC anchor's region ([`rtc_anchor`]): the anchor this boot started
@@ -239,11 +264,13 @@ impl HostNor {
         open_log(&disk, block, available);
         let board_flash = BoardFlash::open(&disk, block, available);
         let anchor = AnchorStore::open(&disk, block, available);
+        let bluetooth = open_bluetooth(&disk);
         (
             Self {
                 device,
                 stores: persist::Stores::new(),
                 anchor,
+                bluetooth,
             },
             image,
             Nvram { bank, proxy },
@@ -317,6 +344,34 @@ impl HostNor {
             store.waiting = Some(anchor);
         }
         AnchorStore::advance(&mut self.anchor, None);
+    }
+
+    /// The last lent Bluetooth controller's address, `lent` when this boot
+    /// lends one, which is kept for the boots that lend none. A failed store
+    /// costs those boots the address, not this one.
+    pub fn bluetooth_address(&mut self, lent: Option<[u8; 6]>) -> Option<[u8; 6]> {
+        let Some((device, saved)) = self.bluetooth.as_mut() else {
+            return lent;
+        };
+        let Some(lent) = lent else {
+            if saved.address().is_some() {
+                output::arguments(format_args!(
+                    "BLUETOOTH ADDRESS the last lent controller's is at hand, so macOS keeps \
+                     its pairings while none is lent\n"
+                ));
+            }
+            return saved.address();
+        };
+        match saved.keep(&mut **device, lent) {
+            Ok(false) => {}
+            Ok(true) => output::arguments(format_args!(
+                "BLUETOOTH ADDRESS the lent controller's is kept for boots that lend none\n"
+            )),
+            Err(error) => {
+                output::arguments(format_args!("BLUETOOTH ADDRESS refusal: {error}\n"));
+            }
+        }
+        Some(lent)
     }
 
     /// Move the stores on without waiting.

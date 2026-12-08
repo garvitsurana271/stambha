@@ -646,6 +646,127 @@ fn a_call_whose_host_call_no_task_took_runs_again_instead_of_failing() {
     *WITHDRAWING.lock().unwrap() = None;
 }
 
+/// A share of 1024M, 400M of it Linux's: seven 64M buffers of the guest's.
+fn small_share() -> Option<crate::metal::device::share::ShareState> {
+    Some(crate::metal::device::share::ShareState {
+        held: 400 << 20,
+        limit: 1024 << 20,
+    })
+}
+
+/// A shared service whose share seven 64M buffers fill, with a command
+/// buffer in flight, and those buffers.
+fn full_share(
+    stuck: u64,
+) -> (
+    Arc<SharedService<MockBackend, MockCompiler>>,
+    NonZeroU64,
+    vec::Vec<crate::metal::device::BufferId>,
+) {
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let device = service.device();
+    device.share_memory(small_share);
+    let options = crate::metal::abi::ResourceOptions {
+        storage_mode: StorageMode::Private,
+        cpu_cache_mode: crate::metal::abi::CpuCacheMode::DefaultCache,
+        hazard_tracking_mode: crate::metal::abi::HazardTrackingMode::Default,
+    };
+    let buffers = (0..7)
+        .map(|_| device.new_buffer(64 << 20, options).unwrap())
+        .collect();
+    let commands = device.new_command_buffer();
+    device.commit(commands).unwrap();
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    shared.set_memory_wait(0, stuck);
+    (shared, a, buffers)
+}
+
+fn large_buffer(memory: &mut Memory) -> u64 {
+    gate_call(
+        memory,
+        Operation::NewBuffer,
+        &crate::metal::service::wire::NewBufferRequest {
+            length: 64 << 20,
+            options: super::options(StorageMode::Private),
+        },
+        size_of::<crate::metal::service::wire::BufferResponse>(),
+    )
+}
+
+/// A call short of memory while the GPU works waits for that work outside
+/// its turn, however long it takes, holding no processor in a fence wait:
+/// with 38 command buffers of Setup's UI in flight on an Ice Lake UHD, the
+/// device's one short wait refused WindowServer's texture and ended it.
+#[test]
+fn a_call_short_of_memory_is_made_again_until_the_work_in_flight_frees_some() {
+    let (shared, a, buffers) = full_share(u64::MAX);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    for _ in 0..20 {
+        shared.serve(a, call, &mut memory).unwrap();
+        assert_eq!(status(&mut memory, call), Status::Pending);
+    }
+    assert!(!shared.jobs_waiting());
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let device = turn.device();
+        assert!(device.backend().waits.is_empty());
+        assert_eq!(device.memory().out_of_memory, 0);
+        device.destroy_buffer(buffers[0]).unwrap();
+        assert_eq!(device.memory().deferred_bytes, 64 << 20);
+    }
+    // Released, but the GPU may still read it.
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Pending);
+    shared.try_turn().unwrap().device().backend().finish();
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Ok);
+}
+
+/// Once all that was in flight at its first try is done and nothing was
+/// freed, a call short of memory fails, though newer work runs on.
+#[test]
+fn a_call_still_short_once_the_work_it_waited_for_is_done_fails() {
+    let (shared, a, _buffers) = full_share(u64::MAX);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Pending);
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let device = turn.device();
+        device.backend().finish();
+        device.poll().unwrap();
+        let commands = device.new_command_buffer();
+        device.commit(commands).unwrap();
+    }
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::OutOfMemory);
+}
+
+/// Work that never finishes, as when it waits for what the call itself
+/// holds up, keeps a call short of memory no longer than the bound.
+#[test]
+fn a_call_short_of_memory_fails_once_no_work_finishes_for_the_bound() {
+    const STUCK: Duration = Duration::from_millis(200);
+    let (shared, a, _buffers) = full_share(STUCK.as_nanos() as u64);
+    let mut memory = Memory::default();
+    let call = large_buffer(&mut memory);
+    let start = Instant::now();
+    loop {
+        shared.serve(a, call, &mut memory).unwrap();
+        if status(&mut memory, call) != Status::Pending {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(status(&mut memory, call), Status::OutOfMemory);
+    assert!(start.elapsed() >= STUCK);
+}
+
 /// The report says how long a parked call waited for its job: from its
 /// first `Pending` to the run that found the job done, with the job's own
 /// wait in the queue.
@@ -690,6 +811,358 @@ fn the_job_report_says_how_long_a_parked_call_waited_for_its_job() {
     );
     assert_eq!(report.longest_resumed_after, report.resumed_after);
     assert_eq!(report.longest_queued, report.queued);
+}
+
+/// The response the call at `record` wrote.
+fn response<R: Record>(memory: &mut Memory, record: u64) -> R {
+    let span = Span {
+        address: record,
+        length: size_of::<GateCall>() as u64,
+    };
+    let call: GateCall = wire::read(&GuestMemory::read(memory, span).unwrap()).unwrap();
+    wire::read(&GuestMemory::read(memory, call.response).unwrap()).unwrap()
+}
+
+/// A commit's record in `memory` of a render pass on `target` that draws
+/// three vertices with `pipeline`.
+fn drawing(memory: &mut Memory, pipeline: u64, target: u64) -> u64 {
+    use crate::metal::{
+        abi::{LoadAction, PrimitiveType, StoreAction},
+        service::wire::commands::{BeginRender, DrawPrimitives, PassAttachmentRecord, RenderCode},
+    };
+    let mut begin = BeginRender::default();
+    begin.color_attachments[0].attachment = PassAttachmentRecord {
+        texture: target,
+        load_action: LoadAction::Clear.raw(),
+        store_action: StoreAction::Store.raw(),
+        ..Default::default()
+    };
+    let draw = DrawPrimitives {
+        primitive: PrimitiveType::Triangle.raw(),
+        vertex_start: 0,
+        vertex_count: 3,
+        instance_count: 1,
+        base_instance: 0,
+    };
+    let mut stream = Stream::default();
+    stream
+        .push(RenderCode::Begin.raw(), &begin, &[])
+        .push(
+            RenderCode::SetPipeline.raw(),
+            &SetPipeline { pipeline },
+            &[],
+        )
+        .push(RenderCode::DrawPrimitives.raw(), &draw, &[])
+        .end();
+    let request = CommitRequest {
+        commands: memory.put(&stream.0),
+        queue: 1,
+    };
+    gate_call(memory, Operation::Commit, &request, size_of::<Value>())
+}
+
+/// Whether the commands submitted hold a draw of three vertices.
+fn drew(shared: &SharedService<MockBackend, MockCompiler>) -> bool {
+    let mut turn = shared.try_turn().unwrap();
+    submitted(&mut turn).iter().any(|command| {
+        matches!(
+            command,
+            Command::Draw {
+                vertex_count: 3,
+                ..
+            }
+        )
+    })
+}
+
+/// italiano's login (0.6.5 test 5): WindowServer's
+/// `newRenderPipelineState` of `glass_background_sdf_cr_lph` waited 55 s
+/// for its compile, drew no frame meanwhile, and was ended. A render
+/// pipeline creation that waited long enough for its job is answered while
+/// the job still runs; a commit drawing with it goes on and draws nothing,
+/// and once the job is done the next commit draws with what it made.
+#[test]
+fn a_render_pipeline_whose_compile_runs_on_is_answered_and_draws_once_made() {
+    use crate::metal::{
+        abi::TextureUsage,
+        service::wire::{RenderPipelineResponse, TextureDescriptorRecord, TextureResponse},
+    };
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, a, memory);
+    let mut function = |name| {
+        new_function(&mut service, a, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let target = TextureDescriptorRecord {
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..super::texture(StorageMode::Private)
+    };
+    let target: TextureResponse =
+        super::call(&mut service, a, Operation::NewTexture, &target, memory).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    service.device().backend().graphics_gate = Some(gate.clone());
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    // Any wait is long enough.
+    shared.set_background_after(1);
+
+    let mut memory = Memory::default();
+    let new_pipeline = gate_call(
+        &mut memory,
+        Operation::NewRenderPipeline,
+        &super::render_pipeline_request(vertex, fragment),
+        size_of::<RenderPipelineResponse>(),
+    );
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, new_pipeline), Status::Pending);
+    // The compile runs, and does not end.
+    let runner = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.run_job(0, 0).is_some())
+    };
+    while shared.job_queued() {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(1));
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(
+        status(&mut memory, new_pipeline),
+        Status::Ok,
+        "the creation waits for its compile no more"
+    );
+    let pipeline: RenderPipelineResponse = response(&mut memory, new_pipeline);
+    let report = shared.take_job_report();
+    assert_eq!((report.backgrounded, report.deferred), (1, 1));
+    assert!(!shared.job_queued(), "its job is not queued twice");
+
+    // Drawn with meanwhile: the commit is not held, and draws nothing.
+    let commit = drawing(&mut memory, pipeline.handle, target.handle);
+    shared.serve(a, commit, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, commit), Status::Ok);
+    assert!(!drew(&shared));
+    assert!(!runner.is_finished());
+
+    // Made: the next commit draws with it.
+    gate.store(true, Ordering::Release);
+    assert!(runner.join().unwrap());
+    let commit = drawing(&mut memory, pipeline.handle, target.handle);
+    shared.serve(a, commit, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, commit), Status::Ok);
+    assert!(drew(&shared));
+    let background = shared.background_report().expect("a report");
+    assert_eq!(
+        background,
+        "GPU BACKGROUND pipelines=1 made=1 pending=0 skipped_draws=1 jobs=1"
+    );
+    assert!(!shared.jobs_waiting());
+}
+
+/// bunnyzluver1997's black glass (0.6.5 test 6): a compile of a second is
+/// waited for, and the pipeline's first commit draws with it.
+#[test]
+fn a_render_pipeline_below_the_limit_is_waited_for_and_no_draw_is_left_out() {
+    use crate::metal::{
+        abi::TextureUsage,
+        deferred::BACKGROUND_AFTER_MILLIS,
+        service::wire::{RenderPipelineResponse, TextureDescriptorRecord, TextureResponse},
+    };
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, a, memory);
+    let mut function = |name| {
+        new_function(&mut service, a, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let target = TextureDescriptorRecord {
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..super::texture(StorageMode::Private)
+    };
+    let target: TextureResponse =
+        super::call(&mut service, a, Operation::NewTexture, &target, memory).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    service.device().backend().graphics_gate = Some(gate.clone());
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    // The platform's limit, in the test clock's nanoseconds.
+    shared.set_background_after(BACKGROUND_AFTER_MILLIS * 1_000_000);
+    let mut memory = Memory::default();
+    let new_pipeline = gate_call(
+        &mut memory,
+        Operation::NewRenderPipeline,
+        &super::render_pipeline_request(vertex, fragment),
+        size_of::<RenderPipelineResponse>(),
+    );
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    let runner = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.run_job(0, 0).is_some())
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        shared.serve(a, new_pipeline, &mut memory).unwrap();
+        assert_eq!(status(&mut memory, new_pipeline), Status::Pending);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    gate.store(true, Ordering::Release);
+    assert!(runner.join().unwrap());
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, new_pipeline), Status::Ok);
+    let pipeline: RenderPipelineResponse = response(&mut memory, new_pipeline);
+    let commit = drawing(&mut memory, pipeline.handle, target.handle);
+    shared.serve(a, commit, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, commit), Status::Ok);
+    assert!(drew(&shared));
+    assert_eq!(shared.background_report(), None);
+    assert_eq!(shared.take_job_report().backgrounded, 0);
+}
+
+/// italiano's login: behind the 45 s compile, the jobs of the pipelines
+/// WindowServer asked for next waited 83 s. A pipeline creation that ran
+/// long while another job waits is set aside on its stack: the waiting job
+/// runs and its call completes while the long one is between its slices,
+/// which then ends too.
+#[test]
+fn a_long_pipeline_job_is_set_aside_while_a_queued_one_runs() {
+    let mut service = service_on(MockBackend::new());
+    let (a, b) = (connect(&mut service), connect(&mut service));
+    let (pipeline_a, buffer_a) = pipeline(&mut service, a);
+    let (pipeline_b, buffer_b) = pipeline(&mut service, b);
+    // A's dispatch creates a pipeline that compiles for 40 slices.
+    service.device().backend().pipeline_steps = Some((40, threaded::pause));
+    let shared = SharedService::new(service, host(|_| {}));
+    shared.set_compile_stack(1);
+    shared.set_job_slicer(threaded::start);
+    shared.set_aside_stack(2, 1);
+    let mut memory_a = Memory::default();
+    let commit_a = dispatching(&mut memory_a, pipeline_a, buffer_a);
+    shared.serve(a, commit_a, &mut memory_a).unwrap();
+    assert_eq!(status(&mut memory_a, commit_a), Status::Pending);
+    let first = shared.run_job(0, 0).expect("A's job starts");
+    assert_eq!((first.started, first.set_aside), (true, false));
+
+    // B's dispatch compiles its AIR in a job of 3 slices.
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let compiler = turn.device().compiler_mut();
+        compiler.defer_next = true;
+        compiler.job_steps = Some((2, threaded::pause));
+    }
+    let mut memory_b = Memory::default();
+    let commit_b = dispatching(&mut memory_b, pipeline_b, buffer_b);
+    shared.serve(b, commit_b, &mut memory_b).unwrap();
+    assert_eq!(status(&mut memory_b, commit_b), Status::Pending);
+    let aside = shared.run_job(0, 0).expect("A's job runs on");
+    assert_eq!((aside.aside, aside.set_aside), (false, true));
+
+    // B's job runs, taking turns with the one set aside.
+    for aside in [false, true, false, true, false] {
+        let slice = shared.run_job(0, 0).expect("B's job runs");
+        assert_eq!(slice.aside, aside);
+    }
+    shared.serve(b, commit_b, &mut memory_b).unwrap();
+    assert_eq!(status(&mut memory_b, commit_b), Status::Ok);
+    assert!(
+        shared.job_between_slices(),
+        "A's job is set aside, not ended"
+    );
+    shared.serve(a, commit_a, &mut memory_a).unwrap();
+    assert_eq!(status(&mut memory_a, commit_a), Status::Pending);
+
+    // Alone, it takes every slice, and A's commit completes once it ends.
+    let mut slices = 0;
+    while let Some(slice) = shared.run_job(0, 0) {
+        assert!(slice.aside);
+        slices += 1;
+    }
+    assert_eq!(slices, 37);
+    shared.serve(a, commit_a, &mut memory_a).unwrap();
+    assert_eq!(status(&mut memory_a, commit_a), Status::Ok);
+    let report = shared.take_job_report();
+    assert_eq!((report.ran, report.set_aside), (2, 1));
+    let mut turn = shared.try_turn().unwrap();
+    assert_eq!(turn.device().backend().adopted, 1);
+    assert_eq!(turn.device().compiler_mut().adopted, 1);
+}
+
+/// Anto's i7-9700 (0.6.5 test 6): WindowServer's next pipeline waited 30 s
+/// for a short AIR compile, behind a second compile of 23 s, as one was set
+/// aside already, and WindowServer was ended. The second is set aside too,
+/// for AIR compiles alone: a third pipeline creation waits for one to end.
+#[test]
+fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
+    let mut service = service_on(MockBackend::new());
+    let clients = [(); 4].map(|()| connect(&mut service));
+    let made = clients.map(|client| pipeline(&mut service, client));
+    let shared = SharedService::new(service, host(|_| {}));
+    shared.set_compile_stack(1);
+    shared.set_job_slicer(threaded::start);
+    shared.set_aside_stack(2, 1);
+    shared.set_aside_stack(3, 1);
+    let mut memories = [(); 4].map(|()| Memory::default());
+    let mut commits = [0; 4];
+    let mut commit = |at: usize, air: bool| {
+        {
+            let mut turn = shared.try_turn().unwrap();
+            if air {
+                let compiler = turn.device().compiler_mut();
+                compiler.defer_next = true;
+                compiler.job_steps = Some((2, threaded::pause));
+            } else {
+                turn.device().backend().pipeline_steps = Some((40 + at as u32, threaded::pause));
+            }
+        }
+        let (pipeline, buffer) = made[at];
+        commits[at] = dispatching(&mut memories[at], pipeline, buffer);
+        shared
+            .serve(clients[at], commits[at], &mut memories[at])
+            .unwrap();
+        assert_eq!(status(&mut memories[at], commits[at]), Status::Pending);
+    };
+    // Two long creations, then a third: one is set aside, one runs.
+    for at in 0..3 {
+        commit(at, false);
+    }
+    for _ in 0..10 {
+        shared.run_job(0, 0).expect("a slice");
+    }
+    assert_eq!(shared.take_job_report().set_aside, 1);
+    // An AIR compile comes: the second is set aside, and it runs at once.
+    commit(3, true);
+    let (mut slices, mut set_aside) = (0, 0);
+    loop {
+        let report = shared.take_job_report();
+        set_aside += report.set_aside;
+        if report.ran != 0 {
+            break;
+        }
+        shared.run_job(0, 0).expect("a slice");
+        slices += 1;
+    }
+    assert!(slices <= 10, "{slices}");
+    assert_eq!(set_aside, 1);
+    shared
+        .serve(clients[3], commits[3], &mut memories[3])
+        .unwrap();
+    assert_eq!(status(&mut memories[3], commits[3]), Status::Ok);
+    // The third creation has not started, and every job still ends.
+    assert!(shared.job_queued());
+    assert!(!shared.queued_job_between_slices());
+    while shared.run_job(0, 0).is_some() {}
+    assert!(!shared.jobs_waiting());
+    assert_eq!(shared.take_job_report().ran, 3);
+    for at in 0..3 {
+        shared
+            .serve(clients[at], commits[at], &mut memories[at])
+            .unwrap();
+        assert_eq!(status(&mut memories[at], commits[at]), Status::Ok);
+    }
 }
 
 /// Calls of `job_waiting` the next test's host saw.

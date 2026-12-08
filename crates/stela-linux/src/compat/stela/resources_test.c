@@ -90,11 +90,22 @@ static void release(void *context, void *value)
     }
     pin->live=false;
 }
+/* The refused growth of the exec-state cache is reported to the owner; any
+ * other report stops the test. */
+static unsigned int growth_reports;
+static void growth_refused(void *context, const char *operation)
+{
+    (void)context;
+    assert(!strcmp(operation, "growth without backing from cache task_exec_state"));
+    growth_reports++;
+}
+static const struct stela_linux_services resource_services = {.unsupported = growth_refused};
+static const struct stela_linux_owner resource_owner = {.services = &resource_services};
 int main(void)
 {
     memory.cpu = aligned_alloc(BYTES, BYTES);
     assert(memory.cpu);
-    stela_linux_enter(&stela_linux_bare);
+    stela_linux_enter(&resource_owner);
     const struct stela_linux_page_ops ops={.validate=validate,.allocate=allocate,.release=release};
     struct stela_linux_page_reservation reservation={.generation=1,.physical_base=PHYSICAL,.cpu_base=memory.cpu,.page_count=PAGES};
     assert(!stela_linux_page_catalog_register(&reservation,&ops,&memory));
@@ -115,7 +126,8 @@ int main(void)
     free_uid(root);
     assert(refcount_read(&root_user.__count)==1);
     memory.exhausted=true;
-    assert(!alloc_task_exec_state(&init_user_ns));
+    assert(!growth_reports && !alloc_task_exec_state(&init_user_ns));
+    assert(growth_reports == 1);
     memory.exhausted=false;
     assert(refcount_read(&init_task_exec_state.count)==2);
     assert(stela_linux_page_catalog_unregister(2)==-EBUSY);

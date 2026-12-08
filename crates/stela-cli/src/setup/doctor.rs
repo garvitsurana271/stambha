@@ -44,6 +44,7 @@ use std::{
 };
 use stela_boot_core::chosen_disk::{Search, Stale};
 use stela_loader::{boot_selection, mount_interface, recovery};
+use stela_runtime::pc::storage::DiskKey;
 use {
     stela_formats::apfs, stela_formats::apfs::Container,
     stela_formats::apfs::volume::APFS_VOL_ROLE_UPDATE, stela_formats::payload::ReadAt,
@@ -424,10 +425,24 @@ fn parts(count: usize) -> String {
 fn chosen_search(host: &dyn Host, chosen: &str) -> Option<Result<String, Search>> {
     let (serial, guid) = chosen.trim().rsplit_once(':')?;
     let disks = host.disks().ok().filter(|disks| !disks.is_empty())?;
-    let with_serial: Vec<_> = disks
-        .iter()
-        .filter(|d| host.serial(&d.identifier).ok().flatten().as_deref() == Some(serial))
-        .collect();
+    let with_serial: Vec<_> = match DiskKey::of(serial) {
+        DiskKey::Serial(serial) => disks
+            .iter()
+            .filter(|d| host.serial(&d.identifier).ok().flatten().as_deref() == Some(serial))
+            .collect(),
+        // A disk the PC's firmware reported no serial for is named by its
+        // GPT's disk GUID, which this computer's tools do not give: the disk
+        // holding the partition, whose GUID was drawn fresh, stands for it.
+        DiskKey::DiskGuid(_) => disks
+            .iter()
+            .filter(|d| {
+                d.partitions.iter().any(|p| {
+                    host.partition(&p.identifier)
+                        .is_ok_and(|info| info.guid.eq_ignore_ascii_case(guid))
+                })
+            })
+            .collect(),
+    };
     let disk = match with_serial[..] {
         [] => return Some(Err(Search::NoDisk)),
         [disk] => disk,

@@ -116,6 +116,7 @@ mod tests {
             streams: 16,
             irq: 1,
             mappers: alloc::vec![(mapper, 0)],
+            runtime_mappers: alloc::vec::Vec::new(),
             apf: None,
             clock_gates: Vec::new(),
             power_gates: Vec::new(),

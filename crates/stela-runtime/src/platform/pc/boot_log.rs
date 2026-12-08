@@ -57,7 +57,7 @@
 //! version and starts a fresh log; it never reads one as the other.
 //!
 //! [`Writer`] opens the log once per boot, counts the boot and appends a
-//! `=== STELA BOOT n ===` line, with a note after it on what the boot is
+//! `=== STAMBHA BOOT n ===` line, with a note after it on what the boot is
 //! and when it started ([`Writer::open_noted`]). Appends wait in a bounded [`Pending`]
 //! buffer; a flush writes the changed ring blocks, makes them durable, then
 //! writes the header and makes it durable, so the header never counts bytes
@@ -86,6 +86,7 @@ use core::{
     convert::Infallible,
     fmt::{self, Write as _},
 };
+use stela_contracts::log_names::{self, BOOT_MARKER};
 use stela_crypto::Sha256;
 use stela_crypto::digest::Digest;
 use stela_drivers::block::{BlockDevice, BlockError, Finished, Request};
@@ -1000,7 +1001,7 @@ impl Writer {
     }
 
     /// [`Self::open`], with `note` after the marker on its line: what the
-    /// boot is and when it started (`=== STELA BOOT 12 === version=0.5.0
+    /// boot is and when it started (`=== STAMBHA BOOT 12 === version=0.6.5
     /// firmware_clock=2026-11-18 01:44:12`), so each boot in the log says
     /// so where it begins, whatever the ring kept of its first lines.
     pub fn open_noted(device: &mut dyn BlockDevice, note: &str) -> Result<Self, BlockError> {
@@ -1135,8 +1136,8 @@ impl Writer {
         if let Some(note) = noted {
             writer.begin_record(device)?;
             let marker = match note.trim() {
-                "" => format!("=== STELA BOOT {} ===\n", writer.boots),
-                note => format!("=== STELA BOOT {} === {note}\n", writer.boots),
+                "" => format!("{BOOT_MARKER}{} ===\n", writer.boots),
+                note => format!("{BOOT_MARKER}{} === {note}\n", writer.boots),
             };
             writer.append(marker.as_bytes());
         } else {
@@ -1656,10 +1657,10 @@ fn records(region: &[u8], header: &Header) -> Vec<BootStart> {
     starts
 }
 
-/// The boot whose marker `line` starts with: `=== STELA BOOT n ===` and the
-/// line's end or its note.
+/// The boot whose marker `line` starts with: `=== STAMBHA BOOT n ===`, or
+/// an older build's `=== STELA BOOT n ===`, and the line's end or its note.
 fn marker_of(line: &[u8]) -> Option<u64> {
-    let rest = line.strip_prefix(b"=== STELA BOOT ")?;
+    let rest = log_names::after_boot_marker_bytes(line)?;
     let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
     let boot = core::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
     let after = rest[digits..].strip_prefix(b" ===")?;
@@ -1672,7 +1673,7 @@ fn missing_line(bytes: u64, why: &str) -> Vec<u8> {
 }
 
 /// Why the newer loader's lines past an older loader's log are gone.
-const WRITTEN_OVER: &str = "an older Stela wrote its own log over them";
+const WRITTEN_OVER: &str = "an older loader wrote its own log over them";
 
 /// The log a loader older than the longer file started at the start of
 /// `region`, `smaller` bytes long, read after the log it found there, which
@@ -1804,17 +1805,22 @@ fn merged(region: &[u8], copy: &Header, smaller: u64) -> Log {
     if older.overwritten() != 0 {
         stream.extend_from_slice(&missing_line(
             older.overwritten(),
-            "the older Stela's log overwrote them with its own later lines",
+            "the older loader's log overwrote them with its own later lines",
         ));
     }
     let mut line_start = true;
     for line in older.stream.split_inclusive(|&byte| byte == b'\n') {
         match (line_start, marker_of(line)) {
             (true, Some(boot)) if (1..=small.boots).contains(&boot) => {
-                let digits = format!("{boot}").len();
-                stream
-                    .extend_from_slice(format!("=== STELA BOOT {}", boot + copy.boots).as_bytes());
-                stream.extend_from_slice(&line[15 + digits..]);
+                // The line keeps its marker's name, the older loader's.
+                let number = log_names::after_boot_marker_bytes(line).unwrap_or_default();
+                let digits = number
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                stream.extend_from_slice(&line[..line.len() - number.len()]);
+                stream.extend_from_slice(format!("{}", boot + copy.boots).as_bytes());
+                stream.extend_from_slice(&number[digits..]);
             }
             _ => stream.extend_from_slice(line),
         }
@@ -1921,15 +1927,16 @@ pub fn read_newest(
 }
 
 /// [`read_newest`] for an `enough` whose answer can change only once the
-/// bytes read hold another `marker`, as `device_starts::settled`'s does
-/// with each boot's marker line: it is asked only then, so a log read back
-/// through one long boot is asked of once, not once a chunk, and one whose
-/// marker the ring wrote over is read whole without asking. Every chunk
-/// holds an empty `marker`.
+/// bytes read hold another of `markers`, as `device_starts::settled`'s does
+/// with each boot's marker line, of either name: it is asked only then, so
+/// a log read back through one long boot is asked of once, not once a
+/// chunk, and one whose marker the ring wrote over is read whole without
+/// asking. With no `markers`, every chunk is asked of; each marker is not
+/// empty.
 pub fn read_newest_marked(
     device: &mut dyn BlockDevice,
     chunk: u64,
-    marker: &[u8],
+    markers: &[&str],
     enough: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<u8>, BlockError> {
     let identity = device.identity();
@@ -1985,11 +1992,15 @@ pub fn read_newest_marked(
         newest[start..start + read.len()].copy_from_slice(&read);
         // A marker that starts in the bytes just read, maybe ending in
         // those after them.
-        let around = (start + read.len() + marker.len().saturating_sub(1)).min(newest.len());
-        let marked = marker.is_empty()
-            || newest[start..around]
-                .windows(marker.len())
-                .any(|bytes| bytes == marker);
+        let marked = markers.is_empty()
+            || markers.iter().any(|marker| {
+                let marker = marker.as_bytes();
+                let around =
+                    (start + read.len() + marker.len().saturating_sub(1)).min(newest.len());
+                newest[start..around]
+                    .windows(marker.len().max(1))
+                    .any(|bytes| bytes == marker)
+            });
         if marked && enough(&newest[start..]) {
             break;
         }

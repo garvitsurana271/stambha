@@ -310,6 +310,22 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 .map_err(|e| Error::Bootstrap(super::super::Error::Mailbox(e)))?;
             let mut match_grant = None;
             for f in frames {
+                // The event rings carry TX-free notices too (an MT7902's
+                // ring 0 both), and one that comes while a grant is awaited
+                // is the last frame's: unapplied, its token stays out and
+                // the peer never drains.
+                if !f.drop
+                    && f.bytes
+                        .get(..4)
+                        .is_some_and(|b| u32::from_le_bytes(b.try_into().unwrap()) >> 27 == 6)
+                {
+                    let q = s.controller.state_mut().data_tx.as_mut().unwrap();
+                    let epoch = q.epoch();
+                    // SAFETY: this TX-free event came from the current
+                    // controller's own event rings.
+                    unsafe { q.apply_tx_free(epoch, &f.bytes) }.map_err(Error::Ring)?;
+                    continue;
+                }
                 s.asynchronous.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 s.asynchronous.push(f);
                 let retained = s.asynchronous.last().unwrap();

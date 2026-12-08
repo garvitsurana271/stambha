@@ -329,7 +329,7 @@ fn descriptors(mac: Mac, model: Model) -> Descriptors {
         other_speed: Some((qualifier, configuration(FULL_SPEED_PACKET, 32))),
         strings: vec![
             String::from("Stela"),
-            String::from("Stela USB Ethernet"),
+            String::from("Stambha USB Ethernet"),
             format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
             format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}"),
         ],
@@ -401,6 +401,11 @@ impl Ecm {
         }
     }
 
+    /// The carrier the guest sees ([`Self::set_carrier`]).
+    pub fn carrier(&self) -> bool {
+        self.state.carrier
+    }
+
     pub fn counters(&self) -> Counters {
         self.state.counters
     }
@@ -464,6 +469,11 @@ impl Ecm {
     /// Whether the guest's receive queue has room for another frame.
     pub fn has_room(&self) -> bool {
         self.state.inbound.len() < self.state.queue_frames()
+    }
+
+    /// Whether the guest has at least one outbound frame queued to send.
+    pub fn has_outbound(&self) -> bool {
+        !self.state.outbound.is_empty()
     }
 
     /// The next frame the guest sent, for the host network.

@@ -26,9 +26,9 @@ const HIDDEN: &str = "<ssid>";
 
 /// Which of the host's adapters macOS's network takes, given each one's
 /// `carriers` now and whether it is `wireless`, in probe order: the first
-/// with carrier; else, when a Wi-Fi network is configured (`--wifi`), the
-/// first Wi-Fi adapter, whose keeper joins that network once the guest
-/// owns it; else the first. A Wi-Fi adapter has no carrier before its
+/// with carrier; else, when a Wi-Fi network is configured (`--wifi`) or
+/// macOS's own Wi-Fi menu is to choose one, the first Wi-Fi adapter, whose
+/// keeper joins that network once the guest owns it; else the first. A Wi-Fi adapter has no carrier before its
 /// keeper runs, so on a laptop whose Ethernet port precedes its Wi-Fi and
 /// has no cable, the first adapter was always the empty port and macOS
 /// had no network although Wi-Fi was configured.
@@ -87,6 +87,40 @@ pub fn guest_switch(
     spares_up_since_ms
         .iter()
         .position(|&since| steady(since, now_ms, SPARE_STEADY_MS))
+}
+
+/// How long the choice of macOS's adapter waits for a wired link while no
+/// network is configured ([`wired_wait`]): a PHY's negotiation takes up to
+/// about 3 s from its adapter's start.
+pub const WIRED_WAIT_MS: u64 = 4_000;
+
+/// Whether the choice of macOS's adapter waits for a wired link: no adapter
+/// has `carriers` yet, the Wi-Fi chip has no network of its own to join, so
+/// a cable is to win, and a wired adapter is there that cannot take over
+/// later ([`guest_switch`]) because its driver does not write the guest's
+/// station address (`adopts`).
+pub fn wired_wait(carriers: &[bool], wireless: &[bool], adopts: &[bool]) -> bool {
+    !carriers.contains(&true)
+        && wireless.contains(&true)
+        && wireless
+            .iter()
+            .zip(adopts)
+            .any(|(&wireless, &adopts)| !wireless && !adopts)
+}
+
+/// Which spare macOS's network goes back to with no link anywhere: from a
+/// wired adapter down for [`SWITCH_AFTER_MS`], the Wi-Fi chip it came from
+/// (`wireless_spares`), which macOS's own Wi-Fi menu then scans and joins
+/// with. Left on the port, every join after a cable was pulled was refused.
+pub fn wifi_home(
+    now_ms: u64,
+    down_since_ms: Option<u64>,
+    wireless: bool,
+    wireless_spares: &[bool],
+) -> Option<usize> {
+    (!wireless && steady(down_since_ms, now_ms, SWITCH_AFTER_MS))
+        .then(|| wireless_spares.iter().position(|&wireless| wireless))
+        .flatten()
 }
 
 /// [`guest_adapter`] among the adapters whose station address is `usable`,

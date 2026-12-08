@@ -5135,6 +5135,54 @@
   },
   {
     "package": "stela-loader",
+    "test": "original_mac_mini_m2_leaves_the_wifi_port_to_its_clients",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-loader",
+    "test": "original_mac_mini_m2_parses_with_its_own_wifi_hardware_presented",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_places_without_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_places_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_wifi_path_that_does_not_place_falls_back",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-runtime",
+    "test": "mac_mini_m2_mounts_with_its_own_wifi_hardware",
+    "source": "crates/stela-runtime/tests/native_wifi_placement.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR", "STELA_TEST_HPM_IMAGE"],
+    "reason": "requires the original Mac mini M2 DeviceTree (j473ap.adt) in STELA_TEST_M2_DT_DIR and an M2 board's USB-C HPM image in STELA_TEST_HPM_IMAGE"
+  },
+  {
+    "package": "stela-loader",
     "test": "original_t602x_boards_keep_their_external_pipe_and_memory_cache",
     "source": "crates/stela-loader/src/devices/tests.rs",
     "kind": "oracle",

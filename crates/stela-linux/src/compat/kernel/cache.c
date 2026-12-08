@@ -1133,8 +1133,8 @@ static void policy_and_creation(void)
 	void *object = kmem_cache_alloc(cache, no_retry);
 	assert(object && page_attempts() == attempts + 2);
 	kmem_cache_free(cache, object);
-	/* RETRY_MAYFAIL grows with one fallible attempt, as NORETRY does, and
-	 * is no refusal. */
+	/* RETRY_MAYFAIL grows with one fallible attempt, as NORETRY does. The
+	 * growth that got no page is reported once, the served one never. */
 	assert(!kmem_cache_shrink(cache) && !cache->slabs);
 	const gfp_t retry_may_fail = GFP_KERNEL | __GFP_RETRY_MAYFAIL;
 	attempts = page_attempts();
@@ -1142,10 +1142,11 @@ static void policy_and_creation(void)
 	stela_test_pages_refuse(true);
 	assert(!kmem_cache_alloc(cache, retry_may_fail));
 	assert(page_attempts() == attempts + 1 && !cache->slabs);
+	assert(refusals() == refused_before + 1);
 	stela_test_pages_refuse(false);
 	object = kmem_cache_alloc(cache, retry_may_fail);
 	assert(object && page_attempts() == attempts + 2);
-	assert(refusals() == refused_before);
+	assert(refusals() == refused_before + 1);
 	kmem_cache_free(cache, object);
 	const gfp_t unsupported_requests[] = {
 		GFP_KERNEL | __GFP_HIGH, GFP_KERNEL | __GFP_MEMALLOC,

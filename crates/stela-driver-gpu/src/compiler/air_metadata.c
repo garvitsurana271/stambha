@@ -227,6 +227,56 @@ stela_air_metadata_constructed(LLVMValueRef global)
           !stela_air_log_only(global);
 }
 
+static const char *
+linkage_name(LLVMLinkage linkage)
+{
+   switch (linkage) {
+   case LLVMExternalLinkage: return "external";
+   case LLVMAvailableExternallyLinkage: return "available_externally";
+   case LLVMLinkOnceAnyLinkage: return "linkonce";
+   case LLVMLinkOnceODRLinkage: return "linkonce_odr";
+   case LLVMWeakAnyLinkage: return "weak";
+   case LLVMWeakODRLinkage: return "weak_odr";
+   case LLVMAppendingLinkage: return "appending";
+   case LLVMInternalLinkage: return "internal";
+   case LLVMPrivateLinkage: return "private";
+   case LLVMExternalWeakLinkage: return "extern_weak";
+   case LLVMCommonLinkage: return "common";
+   default: return "other";
+   }
+}
+
+/* A refused global's shape, for its refusal: its name, value type, address
+ * space, linkage, constness, initializer and what else marks it, so a log
+ * of a module no one can send says which construct to support. */
+static bool
+refuse_global(struct stela_air_metadata *t, LLVMValueRef global)
+{
+   size_t name_bytes;
+   const char *name = LLVMGetValueName2(global, &name_bytes);
+   LLVMValueRef initializer = LLVMGetInitializer(global);
+   const char *section = LLVMGetSection(global);
+   char *type = LLVMPrintTypeToString(LLVMGlobalGetValueType(global));
+   const char *value = !initializer                 ? "none"
+                       : LLVMIsPoison(initializer) ? "poison"
+                       : LLVMIsUndef(initializer)  ? "undef"
+                       : LLVMIsNull(initializer)   ? "zero"
+                       : LLVMIsAConstantExpr(initializer) ? "expression"
+                                                           : "value";
+   fail(t, STELA_AIR_TARGET,
+        "unsupported global storage or initializer ABI: @%.*s %.40s in address space %u, %s %s, "
+        "initializer %s%s%s%s%s%s",
+        (int)(name_bytes > 48 ? 48 : name_bytes), name ? name : "", type ? type : "?",
+        LLVMGetPointerAddressSpace(LLVMTypeOf(global)), linkage_name(LLVMGetLinkage(global)),
+        LLVMIsGlobalConstant(global) ? "constant" : "global", value,
+        LLVMIsThreadLocal(global) ? ", thread_local" : "",
+        LLVMIsExternallyInitialized(global) ? ", externally_initialized" : "",
+        section && *section ? ", section \"" : "", section && *section ? section : "",
+        section && *section ? "\"" : "");
+   LLVMDisposeMessage(type);
+   return false;
+}
+
 /* Threadgroup memory is an internal AS3 global, undefined or zeroed as
  * Apple's compiler gives atomics, which Metal never initializes; constant
  * data is an initialized internal or private AS2 constant, or a global
@@ -250,7 +300,7 @@ stela_air_metadata_global(struct stela_air_metadata *t, LLVMValueRef global,
                (t->constructed && stela_air_metadata_constructed(global));
    if ((!threadgroup && !data) || LLVMIsThreadLocal(global) || LLVMIsExternallyInitialized(global) ||
        (section && *section))
-      return fail(t, STELA_AIR_TARGET, "unsupported global storage or initializer ABI");
+      return refuse_global(t, global);
    size_t metadata_count;
    LLVMValueMetadataEntry *metadata = LLVMGlobalCopyAllMetadata(global, &metadata_count);
    LLVMDisposeValueMetadataEntries(metadata);

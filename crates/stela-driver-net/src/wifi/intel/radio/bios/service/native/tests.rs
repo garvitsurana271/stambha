@@ -8,7 +8,7 @@ static EMPTY: HandoffProvider<'static> = HandoffProvider::new(None);
 
 fn bios(observations: Observations) -> NativeBios {
     // SAFETY: no session, so nothing is evaluated.
-    unsafe { NativeBios::new(None, None, &EMPTY, observations, false) }
+    unsafe { NativeBios::new(None, None, &EMPTY, observations) }
 }
 
 #[test]

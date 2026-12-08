@@ -103,7 +103,7 @@ pub(crate) fn rate_format(fw: &Firmware<'_>, family: Family) -> Result<RateForma
     let expected = match family {
         Family::Ax200 => 9..=9,
         Family::Ax210 => 10..=10,
-        Family::Bz | Family::Sc => 11..=12,
+        Family::Bz | Family::Sc => 10..=12,
     };
     if !expected.contains(&tx.command_version) {
         return Err(Error::CommandVersion(tx.command_version));
@@ -111,8 +111,9 @@ pub(crate) fn rate_format(fw: &Firmware<'_>, family: Family) -> Result<RateForma
     let tlc = lookup(5, 0xf7)?.notification_version;
     let rx = lookup(0, 0xc1)?.notification_version;
     // iwlmld reads only format 3, and this firmware has no RX_NO_DATA_NOTIF
-    // for ops.c to check.
-    if family >= Family::Bz {
+    // for ops.c to check. A Bz MAC with a radio before Wi-Fi 7 has iwlmvm's
+    // TX_CMD 10, and the AX210 family's format 2 with it.
+    if family >= Family::Bz && tx.command_version >= 11 {
         return if tlc >= 4 && rx >= 6 && tx.notification_version >= 9 {
             Ok(RateFormat::V3)
         } else {

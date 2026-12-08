@@ -297,13 +297,13 @@ pub(super) fn reach(host: &dyn Host, esp: &Path) -> Result<PathBuf> {
         Search::Found(volume, _) => Ok(volume),
         Search::Missing { usb, reasons } if reasons.is_empty() => bail!(
             "the stick's {} volume, which holds macOS and its boot files, is missing from {usb}",
-            super::create::USB_VOLUME
+            super::create::USB_VOLUME_NAMED
         ),
         Search::Missing { reasons, .. } => bail!(
             "the stick's {} volume, which holds macOS and its boot files, is not mounted, and \
              stambha could not mount it:\n{reasons}Mount it, or plug the stick in again, and run \
              stambha again",
-            super::create::USB_VOLUME
+            super::create::USB_VOLUME_NAMED
         ),
     }
 }
@@ -647,7 +647,10 @@ pub(super) fn write(options: WriteOptions<'_>) -> Result<Written> {
     let mut piece_blocks = Vec::new();
     let mut written = Written::default();
     let mut offset = 0;
-    let progress = crate::progress::Phase::bytes("Copying macOS to the stick", total * 2);
+    // Every byte is written and then read back; the bar counts both passes
+    // but shows the image's own size, which is what lands on the stick.
+    let progress =
+        crate::progress::Phase::passes("Copying macOS to the stick and checking it", total, 2);
     for (index, &size) in sizes.iter().enumerate() {
         let name = piece_name(index);
         let path = directory.join(&name);

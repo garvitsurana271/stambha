@@ -20,10 +20,11 @@
 //! leaves the disk as it was.
 //!
 //! Disks are listed as the engine finds them after boot (`pc::storage`): by
-//! serial number, so one without a serial cannot be chosen, and the USB
-//! Stela started from is left out. Filesystems are never resized, and
-//! another system's space is never taken: free space is made in that
-//! system, as Windows' Disk Management shrinks a volume.
+//! serial number, or, for a disk the firmware reports no serial for, by its
+//! GPT's disk GUID (`storage::DiskKey`), so one with neither cannot be
+//! chosen, and the USB Stela started from is left out. Filesystems are
+//! never resized, and another system's space is never taken: free space is
+//! made in that system, as Windows' Disk Management shrinks a volume.
 use crate::Refusal;
 use crate::Result;
 use crate::{
@@ -50,6 +51,7 @@ use {
     stela_formats::payload::gpt::Guid, stela_formats::payload::gpt::Role,
     stela_formats::payload::gpt::Table, stela_runtime::pc::disk_plan,
     stela_runtime::pc::disk_plan::Plan, stela_runtime::pc::machine_state,
+    stela_runtime::pc::storage,
 };
 
 const MIB: u64 = 1 << 20;
@@ -59,8 +61,11 @@ const MIN_BYTES: u64 = disk_plan::MIN_BYTES;
 const _: () = assert!(MIN_BYTES == gpt::DEFAULT_MIN_APPLE_BYTES + machine_state::MINIMUM_BYTES);
 /// The messages name the system's minimum, in decimal GB as disks are sold.
 const _: () = assert!(gpt::DEFAULT_MIN_APPLE_BYTES == 60 * GB);
-/// The new partition's GPT name.
+/// The new partition's GPT name, which partitions made before the rename
+/// carry too, so it stays as it was (`disk_writes` writes the same).
 const NAME: &str = "Stela macOS";
+/// What the picker calls a macOS partition.
+const LABEL: &str = "Stambha macOS";
 
 /// One disk of this PC.
 struct Disk {
@@ -102,6 +107,24 @@ impl Disk {
         MIB.checked_div(self.geometry.block_bytes)
             .unwrap_or(1)
             .max(1)
+    }
+
+    /// The disk as the picker judges it, `controller` why Stela's drivers
+    /// cannot reach it.
+    fn candidate(&self, controller: Option<&'static str>) -> chosen_disk::Candidate<'_> {
+        chosen_disk::Candidate {
+            serial: self.serial.as_deref(),
+            disk_guid: self.table.as_ref().map(|table| table.disk_guid),
+            bytes: self.bytes(),
+            size: chosen_disk::size_refusal(self.geometry),
+            controller,
+        }
+    }
+
+    /// What the plan and the USB's record name it by
+    /// (`chosen_disk::disk_key`): its serial, or its GPT's disk GUID.
+    fn key(&self) -> Option<String> {
+        self.candidate(None).key()
     }
 
     fn partition(&self, index: usize) -> &gpt::Partition {
@@ -172,7 +195,7 @@ impl Disk {
 
     /// GUIDs for a new partition or table on this disk.
     fn entropy(&self) -> impl FnMut() -> Guid + use<> {
-        let serial = self.serial.clone().unwrap_or_default();
+        let serial = self.key().unwrap_or_default();
         let mut seed = 0u64;
         move || {
             seed += 1;
@@ -271,7 +294,7 @@ pub fn choose() -> Option<Plan> {
     // the list can say which are too slow for macOS to start on.
     if disks.iter().any(|disk| disk.refusal.is_none()) {
         let (width, height) = canvas.size();
-        canvas.fill(0, 0, width, height, ui::BACKGROUND);
+        canvas.backdrop();
         canvas.text_centred(
             width / 2,
             height / 2,
@@ -296,9 +319,11 @@ pub fn choose() -> Option<Plan> {
         notice: None,
     };
     for disk in &picker.disks {
+        // `named_by`: what Stela's drivers find the disk by once the
+        // firmware has exited, its serial or its GPT's disk GUID.
         output::arguments(format_args!(
             "INSTALLER disk {} {} serial={} bytes={} rotation={} random_us={} \
-             sequential_kib_s={} table={} refusal={:?}\n",
+             sequential_kib_s={} table={} refusal={:?} named_by={}\n",
             disk.bus,
             disk.model,
             stela_contracts::masked::Tail(disk.serial.as_deref().unwrap_or_default()),
@@ -307,7 +332,8 @@ pub fn choose() -> Option<Plan> {
             disk.speed.map_or(0, |speed| speed.random_us),
             disk.speed.map_or(0, |speed| speed.sequential_kib_s),
             disk.table.as_ref().map_or(0, |t| t.partitions.len()),
-            disk.refusal
+            disk.refusal,
+            disk.candidate(None).named_by()
         ));
     }
     loop {
@@ -537,9 +563,10 @@ impl Picker {
         };
         let disk = &mut self.disks[self.disk];
         let ends = disk.ends()?;
+        let key = disk.key().unwrap_or_default();
         let plan = disk_plan::plan(
             &disk_plan::Decision {
-                serial: disk.serial.as_deref().unwrap_or_default(),
+                serial: &key,
                 geometry: disk.geometry,
                 ends: &ends,
                 table: disk.table.as_ref(),
@@ -560,7 +587,7 @@ impl Picker {
 fn log(plan: &Plan, how: &str) {
     output::arguments(format_args!(
         "INSTALLER plan for {}:{} ({how}, {}) first_lba={} blocks={} table_writes={}: nothing is \
-         written now; Stela's drivers {} after the firmware has exited\n",
+         written now; Stambha's drivers {} after the firmware has exited\n",
         stela_contracts::masked::Tail(&plan.serial),
         plan.partition.guid,
         match plan.mode {
@@ -575,6 +602,13 @@ fn log(plan: &Plan, how: &str) {
             disk_plan::Mode::Check => "check it and write nothing",
         },
     ));
+    let key = storage::DiskKey::of(&plan.serial);
+    if matches!(key, storage::DiskKey::DiskGuid(_)) {
+        output::arguments(format_args!(
+            "INSTALLER the firmware reported no serial number for the chosen disk: Stambha's \
+             drivers find it by its {key}, with the size and first blocks read now\n"
+        ));
+    }
 }
 
 /// Open `handle`'s block I/O, without taking it from its driver.
@@ -656,14 +690,6 @@ fn disks() -> Vec<Disk> {
             blocks: media.last_block().checked_add(1).unwrap_or(0),
         };
         let serial = disk_serial(handle, &path);
-        // What a disk without a serial number offers, which says why.
-        if serial.is_none() {
-            output::arguments(format_args!(
-                "INSTALLER disk {} without a serial number: {}\n",
-                bus(&path),
-                serial_sources(handle, &path)
-            ));
-        }
         let rotation = disk_rotation(handle);
         let mut disk = Disk {
             media: media.media_id(),
@@ -691,6 +717,22 @@ fn disks() -> Vec<Disk> {
                 Err(_) => disk.foreign = true,
             }
         }
+        // What a disk without a serial number offers, which says why, and
+        // what names it instead.
+        if disk.serial.is_none() {
+            output::arguments(format_args!(
+                "INSTALLER disk {} without a serial number: {}; {}\n",
+                disk.bus,
+                serial_sources(handle, &path),
+                match disk.table.as_ref() {
+                    Some(table) => format!(
+                        "named by its {} instead",
+                        storage::DiskKey::DiskGuid(table.disk_guid)
+                    ),
+                    None => String::from("no GPT disk GUID names it either"),
+                }
+            ));
+        }
         // Why Stela's own drivers cannot reach the disk, if they cannot.
         disk.refusal = crate::pci_io::disk_controller(handle)
             .and_then(|function| stela_drivers::probe::disk_refusal(&function));
@@ -700,15 +742,11 @@ fn disks() -> Vec<Disk> {
         disks.push(disk);
     }
     // Stela's own drivers must reach each disk, and find it again by a
-    // serial number no other listed disk reports.
+    // serial number no other listed disk reports, or by a GPT disk GUID no
+    // other listed disk holds.
     let candidates: Vec<_> = disks
         .iter()
-        .map(|disk| chosen_disk::Candidate {
-            serial: disk.serial.as_deref(),
-            bytes: disk.bytes(),
-            size: chosen_disk::size_refusal(disk.geometry),
-            controller: disk.refusal,
-        })
+        .map(|disk| disk.candidate(disk.refusal))
         .collect();
     let refusals: Vec<_> = (0..disks.len())
         .map(|index| chosen_disk::picker_refusal(&candidates, index, MIN_BYTES))
@@ -720,31 +758,20 @@ fn disks() -> Vec<Disk> {
 }
 
 /// Stela's macOS partitions on this PC's disks, each as the record names
-/// one (`SERIAL:GUID`), in the disks' order. A disk without a serial number
-/// of its own is passed over, as is one the picker refuses: Stela could not
-/// find it again, or its drivers cannot reach it.
+/// one (`SERIAL:GUID`, the disk by its serial or its GPT's disk GUID), in
+/// the disks' order. A disk the picker refuses is passed over: Stela could
+/// not find it again by a serial or disk GUID of its own, or its drivers
+/// cannot reach it.
 pub fn installed() -> Vec<String> {
     let disks = disks();
     let mut found = Vec::new();
     for disk in &disks {
-        let (Some(serial), Some(table)) = (disk.serial.as_deref(), disk.table.as_ref()) else {
+        let (None, Some(key), Some(table)) = (disk.refusal, disk.key(), disk.table.as_ref()) else {
             continue;
         };
-        let alone = disks
-            .iter()
-            .filter(|other| other.serial.as_deref() == Some(serial))
-            .count()
-            == 1;
-        if !alone
-            || disk.refusal.is_some()
-            || serial.is_empty()
-            || serial.contains(char::is_whitespace)
-        {
-            continue;
-        }
         for partition in &table.partitions {
             if partition.role() == Some(Role::AppleRegion) {
-                found.push(format!("{serial}:{}", partition.unique_guid));
+                found.push(format!("{key}:{}", partition.unique_guid));
             }
         }
     }
@@ -755,7 +782,7 @@ pub fn installed() -> Vec<String> {
 fn kind(partition: &gpt::Partition) -> (&'static str, u32) {
     if let Some(role) = partition.role() {
         return match role {
-            Role::AppleRegion => (NAME, ui::BLUE),
+            Role::AppleRegion => (LABEL, ui::BLUE),
             Role::Esp => ("EFI System", 0x7d818b),
             role => (role.name(), OTHER),
         };
@@ -828,7 +855,7 @@ fn segment_label(disk: &Disk, segment: Segment) -> (String, &'static str, u32) {
 impl Picker {
     fn draw(&self, canvas: &mut Canvas) {
         let (width, height) = canvas.size();
-        canvas.fill(0, 0, width, height, ui::BACKGROUND);
+        canvas.backdrop();
         let top = canvas.header() + 16;
         let column = width.saturating_sub(32).min(720);
         let layout = Layout {
@@ -844,7 +871,7 @@ impl Picker {
             Page::Confirm => self.draw_confirm(canvas, &layout),
         }
         if let Some(notice) = &self.notice {
-            canvas.text_centred(width / 2, height - 76, &notice.to_string(), 1, ui::ORANGE);
+            canvas.text_centred(width / 2, height - 76, &notice.to_string(), 1, ui::WARN);
         }
         let keys: &[(&str, &str)] = match self.page {
             Page::Partitions => &[("Enter", "Install in free space"), ("Esc", "Back")],
@@ -1157,8 +1184,11 @@ impl Picker {
         // Two disks of one model differ by size or serial number.
         let disk_line = format!("{}, {}", disk.model, size(disk.bytes()));
         rows.push(("Disk", disk_line, ui::TEXT));
-        if let Some(serial) = &disk.serial {
-            rows.push(("Serial", serial.clone(), ui::TEXT));
+        match (&disk.serial, &disk.table) {
+            (Some(serial), _) => rows.push(("Serial", serial.clone(), ui::TEXT)),
+            // What finds the disk again when it reports no serial.
+            (None, Some(table)) => rows.push(("Disk GUID", table.disk_guid.to_string(), ui::TEXT)),
+            (None, None) => {}
         }
         if let Some(caution) = &disk.caution {
             rows.push(("Speed", caution.clone(), ui::ORANGE));

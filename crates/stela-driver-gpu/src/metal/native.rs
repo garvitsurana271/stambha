@@ -3266,6 +3266,18 @@ impl Backend for NativeBackend {
         self.deferral.deferred()
     }
 
+    fn may_defer(&self) -> bool {
+        self.deferral.deferring()
+    }
+
+    fn set_background(&mut self, background: bool) {
+        self.deferral.set_background(background);
+    }
+
+    fn clear_deferred(&mut self) {
+        self.deferral.clear_deferred();
+    }
+
     fn take_job(&mut self) -> Option<crate::metal::deferred::Job> {
         self.deferral.take()
     }

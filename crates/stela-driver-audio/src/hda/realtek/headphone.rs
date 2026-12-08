@@ -68,6 +68,24 @@ const FALLBACK_HEADPHONE: u8 = 0x21;
 /// where Linux's heap sort leaves them in no set order; its
 /// `reorder_outputs` moves no first pin.
 fn outputs(pins: impl IntoIterator<Item = (u8, u32, u32)>) -> (Option<u8>, Option<u8>) {
+    let parsed = parse(pins);
+    (parsed.headphone, parsed.speaker)
+}
+
+/// The outputs `snd_hda_parse_pin_defcfg` assigns, first pin of each role.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputPins {
+    /// `alc_get_hp_pin`'s headphone, as [`outputs`] picks it.
+    pub headphone: Option<u8>,
+    /// The first speaker, as [`outputs`] picks it.
+    pub speaker: Option<u8>,
+    /// The first line out, where line outs kept that role (a desktop's
+    /// rear jack); `None` where speakers or headphones served as them.
+    pub line: Option<u8>,
+}
+
+/// [`outputs`] with the line out too.
+fn parse(pins: impl IntoIterator<Item = (u8, u32, u32)>) -> OutputPins {
     let mut line = Vec::new();
     let mut speakers = Vec::new();
     let mut headphones = Vec::new();
@@ -146,10 +164,41 @@ fn outputs(pins: impl IntoIterator<Item = (u8, u32, u32)>) -> (Option<u8>, Optio
     }
     let first = |list: &[(u8, u8)]| list.first().map(|&(node, _)| node);
     let line_as = |role: bool| role.then(|| first(&line)).flatten();
-    (
-        first(&headphones).or_else(|| line_as(headphone_line)),
-        first(&speakers).or_else(|| line_as(speaker_line)),
-    )
+    OutputPins {
+        headphone: first(&headphones).or_else(|| line_as(headphone_line)),
+        speaker: first(&speakers).or_else(|| line_as(speaker_line)),
+        line: line_as(!speaker_line && !headphone_line),
+    }
+}
+
+impl CodecGraph {
+    /// The output pins of this codec's audio function group, as Linux's
+    /// generic parser (`snd_hda_parse_pin_defcfg`, without parser flags)
+    /// assigns them from their configuration defaults, the PC-beep pin 1Dh
+    /// skipped as `alc269_ignore` does. Digital pins are no line out,
+    /// speaker or headphone, so an HDMI codec has none.
+    pub fn output_pins(&self) -> OutputPins {
+        let Some(group) = self
+            .groups
+            .iter()
+            .find(|group| group.function_type & 255 == 1)
+        else {
+            return OutputPins::default();
+        };
+        parse(
+            group
+                .widgets
+                .iter()
+                .filter(|widget| widget.kind == WidgetKind::Pin)
+                .filter_map(|widget| {
+                    Some((
+                        widget.node,
+                        widget.pin_default?,
+                        widget.pin_capabilities.unwrap_or(0),
+                    ))
+                }),
+        )
+    }
 }
 // These are fixed endpoints in the ALC256/257 donor procedure, not selectable
 // register banks or arbitrary graph NIDs. The public caller chooses only hp_pin.
@@ -619,7 +668,7 @@ impl<R: Registers, T: Timer> Controller<R, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::outputs;
+    use super::{OutputPins, outputs, parse};
 
     const OUT: u32 = 1 << 4;
     const IN: u32 = 1 << 5;
@@ -687,5 +736,23 @@ mod tests {
         assert_eq!(outputs([(0x21, 0x0221_1020, 0)]), (Some(0x21), None));
         // A headphone is no speaker.
         assert_eq!(outputs([(0x21, 0x0221_1020, OUT)]), (Some(0x21), None));
+    }
+
+    #[test]
+    fn a_desktops_rear_line_out_keeps_its_role() {
+        // Rear green line out at 14h, front headphone at 1Bh.
+        assert_eq!(
+            parse([(0x14, 0x0101_4010, OUT), (0x1b, 0x0221_401f, OUT)]),
+            OutputPins {
+                headphone: Some(0x1b),
+                speaker: None,
+                line: Some(0x14),
+            }
+        );
+        // An ALC256 laptop's speaker serves as its line out: no line out.
+        assert_eq!(
+            parse([(0x14, 0x9017_0110, OUT), (0x21, 0x0321_1030, OUT)]).line,
+            None
+        );
     }
 }

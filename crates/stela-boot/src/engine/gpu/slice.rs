@@ -222,6 +222,23 @@ pub(super) fn in_job() -> bool {
             .is_some_and(|slot| slot.fiber.load(Ordering::Relaxed) != 0)
 }
 
+/// The compile stack of the job this processor runs a slice of now.
+pub(super) fn running_top() -> Option<u64> {
+    if !in_job() {
+        return None;
+    }
+    SLOTS
+        .get(host::processor() as usize)
+        .map(|slot| slot.top.load(Ordering::Relaxed))
+}
+
+/// The compile stack of the slice this processor ran last.
+pub(super) fn last_top() -> u64 {
+    SLOTS
+        .get(host::processor() as usize)
+        .map_or(0, |slot| slot.top.load(Ordering::Relaxed))
+}
+
 /// The C library's core for the job this processor runs a slice of.
 pub(super) fn job_core() -> Option<c_uint> {
     if SLICING.load(Ordering::Relaxed) == 0 {

@@ -237,7 +237,7 @@ fn final_enable_failure_keeps_the_published_prefix_without_cleanup() {
     function.config().fail_after_enable = true;
     assert_eq!(
         prepare_model(&mut function, &timer, bar).unwrap_err(),
-        AttachError::ConfigurationRejected
+        Rejection::wrote(Site::CommandNotAccepted, regs::COMMAND, 0x0406u16, u16::MAX)
     );
     let config = function.config();
     assert!(
@@ -280,7 +280,7 @@ fn rejected_decode_stops_preparation() {
     function.config().reject_command = true;
     assert_eq!(
         prepare_model(&mut function, &timer, bar).unwrap_err(),
-        AttachError::ConfigurationRejected
+        Rejection::wrote(Site::DecodeNotCleared, regs::COMMAND, 0x0400u16, 0x0406)
     );
     assert!(
         function
@@ -294,11 +294,11 @@ fn rejected_decode_stops_preparation() {
 
 #[test]
 fn rejected_controls_disable_mastering() {
-    for failure in 0..3 {
+    // A TCSEL that keeps its bits is kept, not refused (below).
+    for failure in [0, 2] {
         let (mut function, timer, bar) = fixture(3);
         match failure {
             0 => function.config().reject_power = true,
-            1 => function.config().reject_vendor_control = true,
             _ => {
                 function
                     .config()
@@ -309,10 +309,9 @@ fn rejected_controls_disable_mastering() {
         let result = prepare_model(&mut function, &timer, bar).unwrap_err();
         assert_eq!(
             result,
-            if failure == 0 {
-                AttachError::PowerTransition
-            } else {
-                AttachError::ConfigurationRejected
+            match failure {
+                0 => AttachError::PowerTransition,
+                _ => Rejection::wrote(Site::CommandNotAccepted, regs::COMMAND, 0x0406u16, 0x0400),
             }
         );
         assert_eq!(
@@ -399,5 +398,30 @@ fn nvidia_controls_inside_an_msi_body_are_left_out() {
             .writes
             .iter()
             .any(|(offset, bytes, _, _)| *bytes == 1 || (0x4c..0x56).contains(offset))
+    );
+}
+
+/// Linux clears TCSEL with `update_pci_byte` and never reads it back: a
+/// TCSEL that keeps 0xf7 where 0xf0 was written is kept for the log.
+#[test]
+fn tcsel_that_keeps_its_bits_is_kept_as_linux_does() {
+    let (mut function, timer, bar) = fixture(3);
+    function.config().reject_vendor_control = true;
+    let prepared = prepare_model(&mut function, &timer, bar).unwrap();
+    assert_eq!(
+        prepared
+            .control_readbacks()
+            .iter()
+            .copied()
+            .collect::<alloc::vec::Vec<_>>(),
+        [ControlReadback {
+            offset: TCSEL,
+            wrote: 0xf0,
+            read: 0xf7,
+        }]
+    );
+    assert_ne!(
+        function.config().get16(regs::COMMAND) & regs::COMMAND_MASTER,
+        0
     );
 }

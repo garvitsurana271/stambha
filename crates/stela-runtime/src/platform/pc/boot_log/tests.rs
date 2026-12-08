@@ -80,8 +80,8 @@ fn a_device_that_keeps_no_writes_fails_the_check() {
     assert_eq!(
         writer.verify(&mut disk),
         Err(Unkept::Head {
-            stored: 0x15,
-            written: 0x1a
+            stored: 0x17,
+            written: 0x1c
         })
     );
     let mut blank = Recorder::new(HEADER_BYTES + 4096, 512);
@@ -131,7 +131,7 @@ fn a_resumed_log_continues_the_same_boot() {
     assert_eq!(log.boots, 1);
     assert_eq!(
         text(&log),
-        "=== STELA BOOT 1 ===\nbefore the takeover\nafter it\n"
+        "=== STAMBHA BOOT 1 ===\nbefore the takeover\nafter it\n"
     );
 }
 
@@ -146,7 +146,7 @@ fn boots_append_markers_on_512_and_4096_byte_blocks() {
         writer.flush(&mut disk).unwrap();
         assert_eq!(
             text(&disk.log().unwrap()),
-            "=== STELA BOOT 1 ===\nfirst line\n"
+            "=== STAMBHA BOOT 1 ===\nfirst line\n"
         );
         // Small flushes rewrite the tail block from memory, never
         // reading it back.
@@ -171,11 +171,11 @@ fn boots_append_markers_on_512_and_4096_byte_blocks() {
         assert_eq!(log.boots, 2);
         assert_eq!(log.head, log.stream.len() as u64);
         assert!(
-            text(&log).ends_with("cut off\n=== STELA BOOT 2 ===\n"),
+            text(&log).ends_with("cut off\n=== STAMBHA BOOT 2 ===\n"),
             "{}",
             text(&log)
         );
-        assert_eq!(log.stream.len(), 21 + 11 + 320 + 7 + 1 + 21);
+        assert_eq!(log.stream.len(), 23 + 11 + 320 + 7 + 1 + 23);
     }
 }
 
@@ -186,7 +186,7 @@ fn the_ring_wraps_and_the_reader_keeps_order() {
         let ring = 2 * u64::from(block);
         let mut disk = Recorder::new(HEADER_BYTES + ring, block);
         let mut writer = Writer::open(&mut disk).unwrap();
-        let mut stream: Vec<u8> = b"=== STELA BOOT 1 ===\n".to_vec();
+        let mut stream: Vec<u8> = b"=== STAMBHA BOOT 1 ===\n".to_vec();
         for line in 0..(3 * ring / 10) {
             let bytes = format!("line {line:04}\n");
             stream.extend_from_slice(bytes.as_bytes());
@@ -204,7 +204,7 @@ fn the_ring_wraps_and_the_reader_keeps_order() {
         // tail block.
         let mut again = Writer::open(&mut disk).unwrap();
         again.flush(&mut disk).unwrap();
-        stream.extend_from_slice(b"=== STELA BOOT 2 ===\n");
+        stream.extend_from_slice(b"=== STAMBHA BOOT 2 ===\n");
         assert_eq!(
             disk.log().unwrap().stream,
             stream[stream.len() - ring as usize..]
@@ -337,10 +337,10 @@ fn a_pending_overflow_is_reported_in_the_stream() {
         writer.append(format!("line {line:02}\n").as_bytes());
     }
     writer.flush(&mut disk).unwrap();
-    // The marker (21 bytes) and 10 lines of 8 bytes; 64 are kept.
+    // The marker (23 bytes) and 10 lines of 8 bytes; 64 are kept.
     assert_eq!(
         text(&disk.log().unwrap()),
-        "[boot log dropped 37 bytes]\n\
+        "[boot log dropped 39 bytes]\n\
              line 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nline 09\n"
     );
 }
@@ -397,7 +397,7 @@ fn a_blank_or_invalid_header_starts_a_fresh_log_and_the_reader_refuses_it() {
         assert_eq!(writer.boots(), 1);
         writer.flush(&mut disk).unwrap();
         // The old ring bytes are not taken as log data.
-        assert_eq!(text(&disk.log().unwrap()), "=== STELA BOOT 1 ===\n");
+        assert_eq!(text(&disk.log().unwrap()), "=== STAMBHA BOOT 1 ===\n");
     }
     assert_eq!(
         read(&good[..HEADER_BYTES as usize]),
@@ -591,7 +591,7 @@ fn a_version_1_log_is_converted_keeping_its_newest_lines_in_order() {
             let log = disk.log().unwrap();
             assert_eq!(log.ring_bytes, kept as u64);
             assert!(log.head >= head, "{head} {block}");
-            let marker = "\n=== STELA BOOT 5 ===\n";
+            let marker = "\n=== STAMBHA BOOT 5 ===\n";
             let converted = log.stream.strip_suffix(marker.as_bytes()).unwrap();
             if !removed {
                 let newest = &stream[stream.len().saturating_sub(kept)..];
@@ -633,7 +633,7 @@ fn a_boot_keeps_its_first_lines_once_the_ring_has_overwritten_them() {
             writer.append(chunk);
             writer.flush(&mut disk).unwrap();
         }
-        let mut stream = b"=== STELA BOOT 1 ===\n".to_vec();
+        let mut stream = b"=== STAMBHA BOOT 1 ===\n".to_vec();
         stream.extend_from_slice(&body);
         let log = disk.log().unwrap();
         assert_eq!(
@@ -673,7 +673,7 @@ fn a_boot_keeps_its_first_lines_once_the_ring_has_overwritten_them() {
         let mut third = open_small(&mut disk, true);
         third.flush(&mut disk).unwrap();
         let log = disk.log().unwrap();
-        assert_eq!(log.starts[1].first, b"=== STELA BOOT 2 ===\nshort boot\n");
+        assert_eq!(log.starts[1].first, b"=== STAMBHA BOOT 2 ===\nshort boot\n");
         assert!(log.starts[1].last.is_empty());
         // The stream holds boots 2 and 3 whole: only boot 1 is told apart.
         assert_eq!(log.kept_starts().count(), 1);
@@ -700,7 +700,7 @@ fn a_resumed_boot_goes_on_with_its_first_lines() {
     let after = lines(100, 600);
     engine.append(&after);
     engine.flush(&mut disk).unwrap();
-    let mut stream = b"=== STELA BOOT 1 ===\n".to_vec();
+    let mut stream = b"=== STAMBHA BOOT 1 ===\n".to_vec();
     stream.extend_from_slice(&before);
     stream.extend_from_slice(&after);
     let log = disk.log().unwrap();
@@ -756,7 +756,7 @@ fn a_boot_s_record_costs_one_write_and_no_line_more() {
     );
     let log = disk.log().unwrap();
     assert!(log.starts[0].last.len() > LAST_BYTES as usize - 80);
-    assert!(log.stream.ends_with(b"=== STELA BOOT 2 ===\n"));
+    assert!(log.stream.ends_with(b"=== STAMBHA BOOT 2 ===\n"));
 }
 
 /// The blocks of record `index`'s room in the small layout.
@@ -815,7 +815,7 @@ fn a_record_s_room_is_written_only_once_the_header_names_its_boot() {
         assert!(
             start
                 .first
-                .starts_with(b"=== STELA BOOT 4 ===\nline 001000\n")
+                .starts_with(b"=== STAMBHA BOOT 4 ===\nline 001000\n")
         );
         assert!(log.starts.iter().all(|start| start.boot != 1));
     }
@@ -838,7 +838,7 @@ fn a_failed_store_writes_its_record_in_the_next() {
             disk.writes_left = None;
             writer.flush(&mut disk).unwrap();
             let log = disk.log().unwrap();
-            let mut stream = b"=== STELA BOOT 1 ===\n".to_vec();
+            let mut stream = b"=== STAMBHA BOOT 1 ===\n".to_vec();
             stream.extend_from_slice(&lines(0, 400));
             assert_eq!(
                 log.starts[0].first,
@@ -883,7 +883,7 @@ fn a_failed_store_s_lines_are_written_by_the_next() {
             disk.writes_left = None;
             writer.append(&lines(3100, 10));
             writer.flush(&mut disk).unwrap();
-            let mut stream = b"=== STELA BOOT 1 ===\n".to_vec();
+            let mut stream = b"=== STAMBHA BOOT 1 ===\n".to_vec();
             stream.extend_from_slice(&lines(0, 3110));
             let log = disk.log().unwrap();
             let ring = SMALL.ring_bytes as usize;
@@ -954,7 +954,7 @@ fn a_long_log_file_keeps_each_boot_s_first_lines_whole() {
     let [start] = &log.starts[..] else {
         panic!("{}", log.starts.len());
     };
-    let mut expected = b"=== STELA BOOT 1 ===\n".to_vec();
+    let mut expected = b"=== STAMBHA BOOT 1 ===\n".to_vec();
     expected.extend_from_slice(&head);
     assert!(start.first.len() > head.len() && start.first.starts_with(&expected));
     assert_eq!(log.kept_starts().count(), 1);
@@ -996,7 +996,7 @@ fn a_log_laid_out_again_in_a_longer_file_keeps_its_lines_and_records() {
     assert!(log.stream.starts_with(&old.stream));
     assert!(
         log.stream
-            .ends_with(b"=== STELA BOOT 11 ===\nafter the change\n")
+            .ends_with(b"=== STAMBHA BOOT 11 ===\nafter the change\n")
     );
     assert_eq!(log.starts.len(), 9);
     assert!(!log.starts[7].last.is_empty());
@@ -1065,7 +1065,7 @@ fn a_smaller_log_an_older_loader_started_in_the_file_is_grown_in_place() {
         assert_eq!(log.overwritten(), small.overwritten());
         assert!(log.stream.starts_with(&small.stream));
         let marker = format!(
-            "=== STELA BOOT {} ===\nafter the older loader\n",
+            "=== STAMBHA BOOT {} ===\nafter the older loader\n",
             older_boots + 1
         );
         assert!(log.stream.ends_with(marker.as_bytes()));
@@ -1097,7 +1097,7 @@ fn a_boot_s_marker_carries_its_note_and_its_record_is_read_with_it() {
     writer.flush(&mut disk).unwrap();
     let log = disk.log().unwrap();
     assert!(log.stream.starts_with(
-        b"=== STELA BOOT 1 === version=9.9.9 firmware_clock=2026-11-18 01:44:12\nline 000000\n"
+        b"=== STAMBHA BOOT 1 === version=9.9.9 firmware_clock=2026-11-18 01:44:12\nline 000000\n"
     ));
     let [start] = &log.starts[..] else {
         panic!("{}", log.starts.len());
@@ -1105,11 +1105,11 @@ fn a_boot_s_marker_carries_its_note_and_its_record_is_read_with_it() {
     assert!(
         start
             .first
-            .starts_with(b"=== STELA BOOT 1 === version=9.9.9")
+            .starts_with(b"=== STAMBHA BOOT 1 === version=9.9.9")
     );
     // Another boot's number with a note does not pass for this one's.
     let at = SMALL.record_at(1) as usize;
-    disk.disk.bytes[at..at + 22].copy_from_slice(b"=== STELA BOOT 10 === ");
+    disk.disk.bytes[at..at + 24].copy_from_slice(b"=== STAMBHA BOOT 10 === ");
     assert!(disk.log().unwrap().starts.is_empty());
 }
 
@@ -1146,7 +1146,7 @@ fn a_header_that_does_not_decode_is_read_from_its_copy() {
         assert!(log.stream.starts_with(&before.stream));
         assert!(
             log.stream
-                .ends_with(b"=== STELA BOOT 4 ===\nafter the torn header\n")
+                .ends_with(b"=== STAMBHA BOOT 4 ===\nafter the torn header\n")
         );
         // A newer version's header is its own: the log starts fresh.
         disk.disk.bytes[8..12].copy_from_slice(&9u32.to_le_bytes());
@@ -1175,7 +1175,7 @@ fn as_a_released_loader_writes(disk: &mut Recorder, stream: &[u8], boots: u64) {
 fn released_boots(boots: u64, lines_each: usize) -> Vec<u8> {
     let mut stream = Vec::new();
     for boot in 1..=boots {
-        stream.extend_from_slice(format!("=== STELA BOOT {boot} ===\n").as_bytes());
+        stream.extend_from_slice(format!("=== STAMBHA BOOT {boot} ===\n").as_bytes());
         stream.extend_from_slice(&lines(boot as usize * 1_000_000, lines_each));
     }
     stream
@@ -1225,7 +1225,7 @@ fn the_boots_before_an_older_loader_s_log_are_kept_with_it() {
         // place of those it did, then the older loader's boots numbered on.
         let text = String::from_utf8(log.stream.clone()).unwrap();
         let gap = text
-            .find("bytes are missing here: an older Stela wrote its own log over them]\n")
+            .find("bytes are missing here: an older loader wrote its own log over them]\n")
             .expect("the gap is said");
         let newest = String::from_utf8(newer.stream[newer.stream.len() - 1000..].to_vec()).unwrap();
         let newest = &newest[newest.find('\n').unwrap() + 1..];
@@ -1233,10 +1233,10 @@ fn the_boots_before_an_older_loader_s_log_are_kept_with_it() {
         let older_text = String::from_utf8(older.stream.clone()).unwrap();
         let mut numbered = 0;
         for boot in 1..=older_boots {
-            if !older_text.contains(&format!("=== STELA BOOT {boot} ===\n")) {
+            if !older_text.contains(&format!("=== STAMBHA BOOT {boot} ===\n")) {
                 continue;
             }
-            let marker = format!("=== STELA BOOT {} ===\n", 20 + boot);
+            let marker = format!("=== STAMBHA BOOT {} ===\n", 20 + boot);
             let at = text.find(&marker).unwrap_or_else(|| panic!("{marker}"));
             assert!(at > gap);
             numbered += 1;
@@ -1245,7 +1245,7 @@ fn the_boots_before_an_older_loader_s_log_are_kept_with_it() {
         assert!(numbered + 2 >= older_boots, "{numbered}");
         assert!(log.stream.ends_with(&stream[stream.len() - 1000..]));
         assert_eq!(
-            text.contains("the older Stela's log overwrote them"),
+            text.contains("the older loader's log overwrote them"),
             older_boots == 12
         );
         // The newest lines read back are the same.
@@ -1262,7 +1262,7 @@ fn the_boots_before_an_older_loader_s_log_are_kept_with_it() {
         let after = disk.log().unwrap();
         assert_eq!(after.boots, 21 + older_boots);
         let marker = format!(
-            "=== STELA BOOT {} ===\nafter the older loader\n",
+            "=== STAMBHA BOOT {} ===\nafter the older loader\n",
             21 + older_boots
         );
         let laid_out = after
@@ -1335,13 +1335,13 @@ fn long_boots(ring: u64, boots: &[usize]) -> Recorder {
 /// chunk gives.
 #[test]
 fn reading_back_to_a_marked_boot_asks_once_a_marker_comes_not_once_a_chunk() {
-    use super::super::device_starts::{self, BOOT, settled};
+    use super::super::device_starts::{self, BOOTS, settled};
     // A short boot and a long one, its marker 1.5 MiB back; a boot longer
     // than the ring.
     for boots in [&[64 << 10, 1536 << 10][..], &[3 << 20][..]] {
         let mut disk = long_boots(2 << 20, boots);
         let asked = core::cell::Cell::new(0);
-        let newest = read_newest_marked(&mut disk, 64 << 10, BOOT.as_bytes(), |read| {
+        let newest = read_newest_marked(&mut disk, 64 << 10, &BOOTS, |read| {
             asked.set(asked.get() + read.len());
             settled(read)
         })
@@ -1363,7 +1363,7 @@ fn reading_back_to_a_marked_boot_asks_once_a_marker_comes_not_once_a_chunk() {
 /// between two reads among them.
 #[test]
 fn reading_back_to_a_marked_boot_stops_where_asking_every_chunk_does() {
-    use super::super::device_starts::{BOOT, START, STARTED, settled};
+    use super::super::device_starts::{BOOTS, START, STARTED, settled};
     let mut disk = Recorder::new(HEADER_BYTES + (64 << 10), 512);
     for (boot, marked) in [(0, true), (1, false), (2, true), (3, false), (4, false)] {
         let mut writer = Writer::open(&mut disk).unwrap();
@@ -1378,13 +1378,13 @@ fn reading_back_to_a_marked_boot_stops_where_asking_every_chunk_does() {
     let mut chunks = alloc::vec![1, 512, 700, 1000, 1536, 4099, 1 << 20];
     // The first read ends 5 bytes into the newest marker line, then into
     // the one of the boot that settles it.
-    for boot in ["=== STELA BOOT 5 ", "=== STELA BOOT 3 "] {
+    for boot in ["=== STAMBHA BOOT 5 ", "=== STAMBHA BOOT 3 "] {
         let at = text.find(boot).unwrap();
         chunks.push((stream.len() - at - 5) as u64);
     }
     for chunk in chunks {
         let every = read_newest(&mut disk, chunk, settled).unwrap();
-        let marked = read_newest_marked(&mut disk, chunk, BOOT.as_bytes(), settled).unwrap();
+        let marked = read_newest_marked(&mut disk, chunk, &BOOTS, settled).unwrap();
         assert_eq!(marked, every, "chunk {chunk}");
         assert!(settled(&marked), "chunk {chunk}");
         assert!(stream.ends_with(&marked));
@@ -1413,10 +1413,10 @@ fn marked_boots(ring: u64, boots: &[(usize, bool)]) -> Recorder {
 /// the ring wrote over every marked boot, both read it whole.
 #[test]
 fn reading_back_a_wrapped_ring_stops_where_asking_every_chunk_does() {
-    use super::super::device_starts::{BOOT, settled};
+    use super::super::device_starts::{BOOTS, settled};
     let settles: alloc::vec::Vec<_> = (0..9).map(|boot| (250 + 9 * boot, boot % 3 == 0)).collect();
     let gone: alloc::vec::Vec<_> = (0..9).map(|boot| (250 + 9 * boot, boot == 0)).collect();
-    for (boots, settling) in [(settles, Some("=== STELA BOOT 7 ")), (gone, None)] {
+    for (boots, settling) in [(settles, Some("=== STAMBHA BOOT 7 ")), (gone, None)] {
         let mut disk = marked_boots(16 << 10, &boots);
         let log = disk.log().unwrap();
         assert!(
@@ -1425,13 +1425,13 @@ fn reading_back_a_wrapped_ring_stops_where_asking_every_chunk_does() {
         );
         let text = String::from_utf8(log.stream.clone()).unwrap();
         let mut chunks = alloc::vec![1, 512, 700, 1000, 1536, 4099, 1 << 20];
-        for boot in ["=== STELA BOOT 9 "].into_iter().chain(settling) {
+        for boot in ["=== STAMBHA BOOT 9 "].into_iter().chain(settling) {
             let at = text.find(boot).unwrap();
             chunks.push((log.stream.len() - at - 5) as u64);
         }
         for chunk in chunks {
             let every = read_newest(&mut disk, chunk, settled).unwrap();
-            let marked = read_newest_marked(&mut disk, chunk, BOOT.as_bytes(), settled).unwrap();
+            let marked = read_newest_marked(&mut disk, chunk, &BOOTS, settled).unwrap();
             assert_eq!(marked, every, "chunk {chunk}");
             assert_eq!(settled(&marked), settling.is_some(), "chunk {chunk}");
             assert!(log.stream.ends_with(&marked));
@@ -1440,4 +1440,21 @@ fn reading_back_a_wrapped_ring_stops_where_asking_every_chunk_does() {
             }
         }
     }
+}
+
+/// A boot's marker line an older build wrote, before the rename, starts
+/// its boot as this build's does, so a stick's log of both reads whole.
+#[test]
+fn a_marker_of_either_name_starts_its_boot() {
+    for name in ["STAMBHA", "STELA"] {
+        let marker = |rest: &str| format!("=== {name} BOOT {rest}");
+        assert_eq!(marker_of(marker("12 ===\n").as_bytes()), Some(12));
+        assert_eq!(
+            marker_of(marker("12 === version=0.6.1\n").as_bytes()),
+            Some(12)
+        );
+        assert_eq!(marker_of(marker("12 ===x\n").as_bytes()), None);
+        assert_eq!(marker_of(marker("x ===\n").as_bytes()), None);
+    }
+    assert_eq!(marker_of(b"=== OTHER BOOT 12 ===\n"), None);
 }

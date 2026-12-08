@@ -14,9 +14,10 @@ use reports::*;
 use run::*;
 use stela_contracts::refuse;
 mod start;
-pub(crate) use start::entry;
+pub(crate) use start::{entry, in_takeover};
 mod aml;
 mod amx_profile;
+mod audio;
 mod battery;
 mod bluetooth;
 mod boot_image;
@@ -72,7 +73,7 @@ use core::{
     arch::x86_64::{__cpuid, __cpuid_count},
     cell::RefCell,
     fmt,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use host::{Config, RamRange};
 use stela_boot_core::{
@@ -1019,10 +1020,53 @@ pub(super) fn write_guest_output(taken: console_lines::Queued, more: impl FnMut(
         writing.write(guest_dropped, more, |fragment| {
             guest_line(fragment);
             session::console_line(&fragment.text);
-            GUEST_WATCH.try_with(|watch| watch.line(now, &fragment.text, fragment.beginning));
+            let crashes = GUEST_WATCH.try_with(|watch| {
+                watch.line(now, &fragment.text, fragment.beginning);
+                watch.driver_crashes()
+            });
+            if let Some(crashes) = crashes
+                && crashes > DRIVER_CRASHES.swap(crashes, Ordering::Relaxed)
+            {
+                driver_crashed(crashes);
+            }
         });
     });
     session::minute();
+}
+
+/// How many times macOS's kernel said its Wi-Fi driver has crashed, for the
+/// chip to stop the crashes before the kernel panics (`network`).
+static DRIVER_CRASHES: AtomicU32 = AtomicU32::new(0);
+
+/// macOS's Wi-Fi driver crashed: where its process last faulted, the crash
+/// last. Addresses as the process had them; the PC of its last access to
+/// the chip is in `IOPCIDevice::MemoryRead32` or a sibling, which gives the
+/// shared cache's slide.
+fn driver_crashed(crashes: u32) {
+    let (access, faults) = stela_engine::machine::engine::user_faults::take();
+    output::arguments(format_args!(
+        "WIFI NATIVE driver crash {crashes}: last chip access at pc={access:#x}, last faults:\n"
+    ));
+    for fault in faults {
+        output::arguments(format_args!(
+            "WIFI NATIVE driver fault pc={:#x} lr={:#x} far={:#x} esr={:#x} frames={:x?}\n",
+            fault.pc, fault.lr, fault.address, fault.syndrome, fault.frames
+        ));
+    }
+    match stela_engine::machine::engine::user_faults::take_abort() {
+        Some(abort) => output::arguments(format_args!(
+            "WIFI NATIVE driver ended itself by system call {} ({:#x}, {:#x}) lr={:#x} frames={:x?}: {}\n",
+            abort.call,
+            abort.arguments[0],
+            abort.arguments[1],
+            abort.lr,
+            abort.frames,
+            abort.reason
+        )),
+        None => output::arguments(format_args!(
+            "WIFI NATIVE driver made no system call that ends it\n"
+        )),
+    }
 }
 
 /// The guest console's panic and quiet watch (`guest_watch`), fed the lines
@@ -1048,6 +1092,16 @@ fn watch_millis() -> u64 {
         0 => 0,
         hz => output::now() / (hz / 1000).max(1),
     }
+}
+
+/// Whether this boot presents macOS's own Wi-Fi hardware
+/// (`stela_boot_core::wifi_native`), so a panic in its drivers is recorded
+/// for the next boot ([`watch_guest`]).
+static NATIVE_WIFI: AtomicBool = AtomicBool::new(false);
+
+/// This boot presents macOS's own Wi-Fi hardware.
+fn native_wifi_presented() {
+    NATIVE_WIFI.store(true, Ordering::Relaxed);
 }
 
 /// Run on after a guest panic (`--keep-running-on-panic`).
@@ -1086,6 +1140,33 @@ pub(super) fn watch_guest() -> Option<Stop> {
                 ));
             }
             output::store_soon();
+            None
+        }
+        Event::NativeWifi(driver) => {
+            use stela_boot_core::wifi_native::Record;
+            if NATIVE_WIFI.load(Ordering::Relaxed) {
+                // The record the next boot reads back (`log_file`), stored
+                // with the panic's own lines.
+                output::arguments(format_args!(
+                    "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot \
+                     turns native Wi-Fi off (--wifi-native tries it again)\n",
+                    driver.id()
+                ));
+                output::arguments(format_args!(
+                    "{}",
+                    Record {
+                        driver,
+                        kept: false
+                    }
+                    .line()
+                ));
+                output::store_soon();
+            } else {
+                output::arguments(format_args!(
+                    "GUEST PANIC names {} while native Wi-Fi is off: nothing is recorded\n",
+                    driver.id()
+                ));
+            }
             None
         }
         Event::Stop(panic) => {
@@ -1334,6 +1415,14 @@ fn run_machine<H: Host>(
              correct engine\n"
         ));
     }
+    if let Some(pages) = options.refill_cap() {
+        let (_, unhit) = machine.refill_limits();
+        machine.set_refill_limits(pages, unhit);
+        output::arguments(format_args!(
+            "REFILL CAP {pages} (--refill-cap): a TLBI of everything walks again at most \
+             {pages} pages of each forgotten context's key\n"
+        ));
+    }
     let hle = stela_engine::hle::Config::boot(options.hle, &options.hle_off);
     if options.hle {
         output::arguments(format_args!("HLE {}\n", hle.describe(&options.hle_off)));
@@ -1386,23 +1475,22 @@ fn run_machine<H: Host>(
         ));
     }
     if options.host_cursor() {
-        if options.guest_trackpad().is_some() {
-            output::arguments(format_args!(
-                "HOST CURSOR off: --trackpad's touch frames move the guest's own pointer, \
-                 which the host cannot follow\n"
-            ));
-        } else {
-            let shared = &stela_soc::dcp::host_cursor::HOST_CURSOR;
-            shared.enable();
-            machine
-                .devices
-                .with(|devices| devices.set_display_host_cursor(shared));
-            output::arguments(format_args!(
-                "HOST CURSOR on: mouse motion is accelerated on the host and given to the \
-                 guest's absolute pointer; the display shows the pointer at the host's position \
-                 at each vblank once it has learned the hotspot\n"
-            ));
-        }
+        let shared = &stela_soc::dcp::host_cursor::HOST_CURSOR;
+        shared.enable();
+        machine
+            .devices
+            .with(|devices| devices.set_display_host_cursor(shared));
+        output::arguments(format_args!(
+            "HOST CURSOR on: mouse motion is accelerated on the host and given to the \
+             guest's absolute pointer; the display shows the pointer at the host's position \
+             at each vblank once it has learned the hotspot{}\n",
+            if options.guest_trackpad().is_some() {
+                "; one finger alone on the touchpad moves it too, the guest trackpad seeing \
+                 that finger still, and two or more fingers reach the guest trackpad"
+            } else {
+                ""
+            }
+        ));
     }
     machine.set_monitor_tracing(options.monitor_trace);
     if options.monitor_trace {
@@ -1449,6 +1537,7 @@ fn run_machine<H: Host>(
             input: host_input,
             usb: host_usb,
             bluetooth: host_bluetooth,
+            audio: options.audio.then(audio::GuestAudio::new),
         },
         guest_network,
         host_nor,
@@ -1591,7 +1680,7 @@ fn finish<H: Host>(
             });
             if let Some(message) = &panicked {
                 output::arguments(format_args!(
-                    "STELA FATAL macOS panicked: {}\n",
+                    "STAMBHA FATAL macOS panicked: {}\n",
                     stela_contracts::masked::mask_line(message)
                 ));
             } else if let Some(message) = guest_panic() {

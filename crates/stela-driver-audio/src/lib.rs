@@ -141,8 +141,11 @@ pub enum Error {
         id: u16,
         version: u8,
     },
+    /// A processing pipe, SPIB or DRSM control routes or holds stream DMA
+    /// (`value` is the control read at `offset`).
     ProcessingOwned {
         offset: usize,
+        value: u32,
     },
     UnsupportedLink {
         offset: usize,

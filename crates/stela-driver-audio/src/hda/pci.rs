@@ -12,8 +12,11 @@
 //! Copyright 1997 -- 2000 Martin Mares <mj@ucw.cz>
 //!
 //! Platform ACPI power resources, firmware/AML/SMM arbitration and coherent DMA
-//! mappings remain prerequisites. DSP/GPU controllers require additional owners
-//! and are absent from this attachment table.
+//! mappings remain prerequisites. GPU controllers require additional owners
+//! and are absent from this attachment table. Intel's Skylake-and-later
+//! controllers are admitted in their DSP classes too, as plain HD Audio, as
+//! Linux's sound/hda/core/intel-dsp-config.c `snd_intel_dsp_driver_probe`
+//! selects the legacy driver for them ([`DSP_CLASSES`]).
 use super::{
     Config, CorbReset, MmioRegisters, PositionPolicy, ProbePolicy, Registers, ResetPolicy,
     StreamTagPolicy,
@@ -28,6 +31,17 @@ pub use power::PowerError;
 pub use registers::{BindingFailure, OwnedBindingResult, PciRegisters};
 
 pub const CLASS: [u8; 3] = [0x04, 0x03, 0x00];
+/// The classes an Intel controller with its DSP enabled shows
+/// (`snd_intel_dsp_driver_probe`): 04/01/00, "DSP is present", and
+/// 04/03/80, "use DSP or legacy mode". Linux runs the listed Skylake-and-later
+/// IDs in either one as plain HD Audio unless a SoundWire link or a digital
+/// microphone in NHLT asks for the DSP (`FLAG_SOF_ONLY_IF_DMIC_OR_SOUNDWIRE`,
+/// `FLAG_SST_ONLY_IF_DMIC`, or no entry at all), and always with
+/// `snd_intel_dspcfg.dsp_driver=1`. The codec on the HD Audio link then plays
+/// the speakers and the headphone jack; what only the DSP reaches is lost:
+/// the digital microphones, and speakers on SoundWire or I2S, where the link
+/// has no analog codec and the controller finds no output.
+pub const DSP_CLASSES: [[u8; 3]; 2] = [[0x04, 0x01, 0x00], [0x04, 0x03, 0x80]];
 const INTEL: u16 = 0x8086;
 // Exact AZX_DRIVER_SKL | AZX_DCAPS_INTEL_SKYLAKE conventional subset in
 // pinned intel.c/pci_ids.h. This is not a range or a DSP/graphics admission.
@@ -107,7 +121,13 @@ impl Control {
         };
         usize::from(offset)..usize::from(offset + bytes)
     }
-    fn apply(self, config: &mut impl ConfigSpace) -> Result<(), AttachError> {
+    /// Linux `azx_init_pci` writes each control and goes on whatever it
+    /// reads back: `update_pci_byte` never reads it again, and the SCH snoop
+    /// word's read-back is only printed. A control that keeps another value
+    /// (an AMD 1022:15e3 reads its ATI snoop byte at 0x42 as 0 after the
+    /// write) is returned for the log, not refused. A word that reads all
+    /// ones after the write is a function that went away, and is refused.
+    fn apply(self, config: &mut impl ConfigSpace) -> Result<Option<ControlReadback>, AttachError> {
         match self {
             Self::Byte {
                 offset,
@@ -116,12 +136,17 @@ impl Control {
             } => {
                 let previous = config.read8(offset)?;
                 if previous == u8::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(Site::ControlUnreadable, offset, previous));
                 }
                 let next = previous & !mask | value;
                 config.write8(offset, next)?;
-                if config.read8(offset)? != next {
-                    return Err(AttachError::ConfigurationRejected);
+                let observed = config.read8(offset)?;
+                if observed != next {
+                    return Ok(Some(ControlReadback {
+                        offset,
+                        wrote: next.into(),
+                        read: observed.into(),
+                    }));
                 }
             }
             Self::Word {
@@ -131,20 +156,79 @@ impl Control {
             } => {
                 let previous = config.read16(offset)?;
                 if previous == u16::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(Site::ControlUnreadable, offset, previous));
                 }
                 let next = previous & !mask | value;
                 if next == previous {
-                    return Ok(());
+                    return Ok(None);
                 }
                 config.write16(offset, next)?;
                 let observed = config.read16(offset)?;
-                if observed == u16::MAX || observed != next {
-                    return Err(AttachError::ConfigurationRejected);
+                if observed == u16::MAX {
+                    return Err(Rejection::wrote(
+                        Site::ControlNotAccepted,
+                        offset,
+                        next,
+                        observed,
+                    ));
+                }
+                if observed != next {
+                    return Ok(Some(ControlReadback {
+                        offset,
+                        wrote: next.into(),
+                        read: observed.into(),
+                    }));
                 }
             }
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// An identity control (TCSEL, a snoop byte or word, NVIDIA coherence) that
+/// read back other than written, kept as Linux keeps it ([`Control::apply`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControlReadback {
+    pub offset: u16,
+    pub wrote: u32,
+    pub read: u32,
+}
+
+impl core::fmt::Debug for ControlReadback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "control at {:#04x} wrote {:#x} read {:#x}",
+            self.offset, self.wrote, self.read
+        )
+    }
+}
+
+/// The controls of one preparation that read back other than written: at
+/// most three, NVIDIA's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlReadbacks([Option<ControlReadback>; 3]);
+
+impl ControlReadbacks {
+    fn push(&mut self, readback: ControlReadback) {
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(readback);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ControlReadback> {
+        self.0.iter().flatten()
+    }
+
+    /// Apply `controls` in order, keeping what each read back.
+    fn apply(controls: &[Control], config: &mut impl ConfigSpace) -> Result<Self, AttachError> {
+        let mut readbacks = Self::default();
+        for control in controls {
+            if let Some(readback) = control.apply(config)? {
+                readbacks.push(readback);
+            }
+        }
+        Ok(readbacks)
     }
 }
 impl Setup {
@@ -202,6 +286,8 @@ pub struct Identity {
     pub dma_address_bits: u8,
     pub position_policy: PositionPolicy,
     pub probe_policy: ProbePolicy,
+    /// The class it was found in: [`CLASS`], or one of [`DSP_CLASSES`].
+    pub class: [u8; 3],
     setup: Setup,
 }
 
@@ -230,11 +316,82 @@ pub enum AttachError {
     InvalidCapabilities(CapabilityRefusal),
     MappedPreflightRequired,
     PowerNotReady,
-    ActiveDma { offset: usize },
+    ActiveDma {
+        offset: usize,
+    },
     MmioPreflight(crate::Error),
     UnsupportedPowerManagement,
     PowerTransition,
-    ConfigurationRejected,
+    /// A configuration register refused a step; which one, and what it held.
+    ConfigurationRejected(Rejection),
+}
+
+/// The configuration step a function refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Site {
+    /// A BAR read all ones before decode was changed.
+    BarUnreadable,
+    /// The Command register read all ones.
+    CommandUnreadable,
+    /// Clearing Memory and Bus Master decode did not stick.
+    DecodeNotCleared,
+    /// The Intel clock-gating register read all ones.
+    ClockGateUnreadable,
+    /// An identity snoop/TCSEL control read all ones before its write.
+    ControlUnreadable,
+    /// An identity snoop word read all ones after its write: the function
+    /// went away. Other read-backs are kept ([`ControlReadback`]).
+    ControlNotAccepted,
+    /// MSI or MSI-X Message Control read all ones.
+    InterruptUnreadable,
+    /// MSI or MSI-X enable did not clear.
+    InterruptNotDisabled,
+    /// The final Memory/Bus Master/INTx-disable Command did not stick.
+    CommandNotAccepted,
+    /// Bus mastering was asked of a function whose Command lacks Memory
+    /// decode or INTx disable.
+    BusMasterPrecondition,
+    /// The Bus Master change did not read back as written.
+    BusMasterNotAccepted,
+}
+
+/// A refused configuration step with the register offset, the value written
+/// (when the step wrote one) and the value read, printed in hex.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rejection {
+    pub site: Site,
+    pub offset: u16,
+    pub wrote: Option<u32>,
+    pub read: u32,
+}
+
+impl Rejection {
+    pub(crate) fn read(site: Site, offset: u16, read: impl Into<u32>) -> AttachError {
+        AttachError::ConfigurationRejected(Self {
+            site,
+            offset,
+            wrote: None,
+            read: read.into(),
+        })
+    }
+    pub(crate) fn wrote<V: Into<u32>>(site: Site, offset: u16, wrote: V, read: V) -> AttachError {
+        AttachError::ConfigurationRejected(Self {
+            site,
+            offset,
+            wrote: Some(wrote.into()),
+            read: read.into(),
+        })
+    }
+}
+
+impl core::fmt::Debug for Rejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?} at {:#04x}", self.site, self.offset)?;
+        if let Some(wrote) = self.wrote {
+            write!(f, " wrote {wrote:#x}")?;
+        }
+        write!(f, " read {:#x}", self.read)
+    }
 }
 
 /// Which capability check refused the function, with the offsets and IDs
@@ -243,9 +400,6 @@ pub enum AttachError {
 pub enum CapabilityRefusal {
     /// The Status register reads all ones: the function is gone.
     StatusUnreadable,
-    /// No capability list, where an identity control needs the PCIe
-    /// capability to own its register.
-    NoList,
     /// MSI-X Message Control at `offset` reads all ones.
     MsixUnreadable { offset: u16 },
     /// The PCIe capability at `offset` has no sized layout.
@@ -258,9 +412,10 @@ pub enum CapabilityRefusal {
     ControlOverlap { control: u16, offset: u16, id: u8 },
     /// Capability `id` appears again at `offset`.
     Duplicate { offset: u16, id: u8 },
-    /// The PCH snoop control needs the endpoint's PCIe capability ending
-    /// at Device Control; the PCIe capability found, if any.
-    PcieOwnerMissing { found: Option<u16> },
+    /// No PCIe capability owns the PCH snoop word at `control`, and
+    /// capability `id` at `offset`, whose body size is unknown, starts below
+    /// its end, so its body may cover it.
+    UnsizedBeforeControl { control: u16, offset: u16, id: u8 },
     /// Power management moved to `found` since preparation.
     PowerManagementMoved { found: Option<u16> },
 }
@@ -278,7 +433,11 @@ pub fn identify_identity(function: &crate::bus::pci::Identity) -> Result<Identit
 }
 
 fn identity(vendor: u16, device: u16, class: [u8; 3]) -> Result<Identity, AttachError> {
-    if class != CLASS {
+    // A DSP class only for the Intel IDs whose conventional profile is the
+    // clock-gated Skylake one, which Linux's DSP selection runs as legacy.
+    let dsp_admitted =
+        vendor == INTEL && INTEL_CLOCK_GATE_IDS.contains(&device) && DSP_CLASSES.contains(&class);
+    if class != CLASS && !dsp_admitted {
         return Err(AttachError::UnsupportedController);
     }
     let (setup, dma_address_bits) = match (vendor, device) {
@@ -345,6 +504,7 @@ fn identity(vendor: u16, device: u16, class: [u8; 3]) -> Result<Identity, Attach
         dma_address_bits,
         position_policy,
         probe_policy,
+        class,
         setup,
     })
 }
@@ -405,9 +565,16 @@ pub struct Prepared {
     address: Address,
     base: u64,
     bytes: u64,
+    readbacks: ControlReadbacks,
 }
 
 impl Identity {
+    /// Whether it was found in a DSP class ([`DSP_CLASSES`]) and runs as
+    /// plain HD Audio, without what only the DSP reaches.
+    pub fn dsp_class(&self) -> bool {
+        self.class != CLASS
+    }
+
     fn requires_mapped_preflight(self) -> bool {
         self.reset_policy == ResetPolicy::IntelClockGate
             || self.stream_tag_policy == StreamTagPolicy::PerDirection
@@ -437,6 +604,11 @@ impl Prepared {
 
     pub fn bar_range(&self) -> core::ops::Range<u64> {
         self.base..self.base + self.bytes
+    }
+
+    /// The identity controls that read back other than written.
+    pub fn control_readbacks(&self) -> ControlReadbacks {
+        self.readbacks
     }
 
     /// # Safety
@@ -495,13 +667,15 @@ fn capabilities<C: ConfigSpace>(
     if status == u16::MAX {
         return refuse(CapabilityRefusal::StatusUnreadable);
     }
+    // Linux azx_init_pci (intel.c) writes the PCH snoop word at 0x78 on every
+    // AZX_SNOOP_TYPE_SCH identity without consulting the capability list.
+    // With no list, nothing can alias it.
     if status & regs::STATUS_CAP_LIST == 0 {
-        return if controls.contains(&PCH_SNOOP) {
-            refuse(CapabilityRefusal::NoList)
-        } else {
-            Ok(found)
-        };
+        return Ok(found);
     }
+    // A capability whose body size is unknown, listed below the end of the
+    // PCH snoop word: refused if no PCIe capability owns that word.
+    let mut unsized_below_snoop = None;
     // Capability bodies and controls are checked separately so the one owned
     // PCIe Device Control field is allowed without allowing body/body aliases.
     for entry in config.capabilities() {
@@ -531,6 +705,12 @@ fn capabilities<C: ConfigSpace>(
         };
         let start = usize::from(offset16);
         let end = start + usize::from(entry.bytes);
+        if entry.layout != Layout::Sized
+            && offset16 < SCH_HDA_DEVC + 2
+            && unsized_below_snoop.is_none()
+        {
+            unsized_below_snoop = Some((offset16, id));
+        }
         if reset_policy == ResetPolicy::IntelClockGate
             && ((start < usize::from(CGCTL + 4) && usize::from(CGCTL) < end)
                 // An unknown body's end cannot prove vendor-control ownership.
@@ -565,10 +745,20 @@ fn capabilities<C: ConfigSpace>(
             *slot = Some(offset16);
         }
     }
-    // PCH78 is Device Control, so require its known endpoint owner.
-    // Missing/unknown capabilities do not authorize writing an ambiguous body.
-    if controls.contains(&PCH_SNOOP) && found.pcie != Some(SCH_HDA_DEVC - 8) {
-        return refuse(CapabilityRefusal::PcieOwnerMissing { found: found.pcie });
+    // Linux writes PCH 0x78 whether or not a PCIe capability owns it: Intel's
+    // 00:1f.3 HD Audio (Skylake PCH onward) lists only PM and MSI. The walk
+    // above already refused every sized body over 0x78..0x7a. Without the
+    // PCIe owner, a body whose size is unknown and that starts below 0x7a
+    // could still cover the word, so that one alone is refused.
+    if controls.contains(&PCH_SNOOP)
+        && found.pcie != Some(SCH_HDA_DEVC - 8)
+        && let Some((offset, id)) = unsized_below_snoop
+    {
+        return refuse(CapabilityRefusal::UnsizedBeforeControl {
+            control: SCH_HDA_DEVC,
+            offset,
+            id,
+        });
     }
     Ok(found)
 }
@@ -712,7 +902,7 @@ unsafe fn prepare_mapped<'a, C: ConfigSpace, R: Registers>(
         }
     }
     if selected.reset_policy == ResetPolicy::IntelClockGate && config.read32(CGCTL)? == u32::MAX {
-        return Err(AttachError::ConfigurationRejected);
+        return Err(Rejection::read(Site::ClockGateUnreadable, CGCTL, u32::MAX));
     }
     let (major, minor) = (registers.read8(VMAJ), registers.read8(VMIN));
     if major != 1 || minor != 0 {
@@ -889,18 +1079,32 @@ unsafe fn prepare_inner<C: ConfigSpace>(
     for (index, bar) in bars.iter_mut().enumerate() {
         *bar = config.read32(regs::BASE_ADDRESS_0 + index as u16 * 4)?;
     }
-    if bars.contains(&u32::MAX) {
-        return Err(AttachError::ConfigurationRejected);
+    if let Some(index) = bars.iter().position(|bar| *bar == u32::MAX) {
+        return Err(Rejection::read(
+            Site::BarUnreadable,
+            regs::BASE_ADDRESS_0 + index as u16 * 4,
+            u32::MAX,
+        ));
     }
     let command = config.read16(regs::COMMAND)?;
     if command == u16::MAX {
-        return Err(AttachError::ConfigurationRejected);
+        return Err(Rejection::read(
+            Site::CommandUnreadable,
+            regs::COMMAND,
+            command,
+        ));
     }
     let command = command & !(regs::COMMAND_MEMORY | regs::COMMAND_MASTER);
     config.write16(regs::COMMAND, command | regs::COMMAND_INTX_DISABLE)?;
     let result = (|| {
-        if config.read16(regs::COMMAND)? & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER) != 0 {
-            return Err(AttachError::ConfigurationRejected);
+        let cleared = config.read16(regs::COMMAND)?;
+        if cleared & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER) != 0 {
+            return Err(Rejection::wrote(
+                Site::DecodeNotCleared,
+                regs::COMMAND,
+                command | regs::COMMAND_INTX_DISABLE,
+                cleared,
+            ));
         }
         if let Some((offset, _, value)) = pmcsr {
             let state = value & PM_STATE;
@@ -929,18 +1133,26 @@ unsafe fn prepare_inner<C: ConfigSpace>(
         }
         // The exact identity selects ICH TCSEL, PCH TCSEL+word snoop, or
         // ATI/AMD byte snoop. These fields and access widths are not interchangeable.
-        for control in controls {
-            control.apply(config)?;
-        }
+        let readbacks = ControlReadbacks::apply(controls, config)?;
         for (offset, enable) in [(caps.msi, 1), (caps.msix, 1 << 15)] {
             if let Some(offset) = offset {
                 let previous = config.read16(offset + 2)?;
                 if previous == u16::MAX {
-                    return Err(AttachError::ConfigurationRejected);
+                    return Err(Rejection::read(
+                        Site::InterruptUnreadable,
+                        offset + 2,
+                        previous,
+                    ));
                 }
                 config.write16(offset + 2, previous & !enable)?;
-                if config.read16(offset + 2)? & enable != 0 {
-                    return Err(AttachError::ConfigurationRejected);
+                let observed = config.read16(offset + 2)?;
+                if observed & enable != 0 {
+                    return Err(Rejection::wrote(
+                        Site::InterruptNotDisabled,
+                        offset + 2,
+                        previous & !enable,
+                        observed,
+                    ));
                 }
             }
         }
@@ -959,13 +1171,19 @@ unsafe fn prepare_inner<C: ConfigSpace>(
                 != enabled
                     & (regs::COMMAND_MEMORY | regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE)
         {
-            return Err(AttachError::ConfigurationRejected);
+            return Err(Rejection::wrote(
+                Site::CommandNotAccepted,
+                regs::COMMAND,
+                enabled,
+                readback,
+            ));
         }
         Ok(Prepared {
             identity: selected,
             address,
             base,
             bytes,
+            readbacks,
         })
     })();
     // Failure may follow a real config or minimum-delay effect. Preserve its

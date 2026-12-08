@@ -39,6 +39,7 @@ impl ParseState<'_> {
             "--lid-sleep" => options.lid_sleep = true,
             "--brightness-keys" => options.brightness_keys = true,
             ACPI_HARDWARE => options.acpi_hardware = true,
+            NO_ACPI_HARDWARE => options.no_acpi_hardware = true,
             HOST_CORE => {
                 let on = match value() {
                     Some("on") => true,
@@ -76,6 +77,15 @@ impl ParseState<'_> {
                     .ok_or(Error::I915Guc)?;
                 if options.i915_guc.replace(setting).is_some() {
                     return Err(Error::DuplicateI915Guc);
+                }
+            }
+            REFILL_CAP => {
+                let pages = value()
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .filter(|pages| *pages <= REFILL_CAP_PAGES)
+                    .ok_or(Error::RefillCap)?;
+                if options.refill_cap.replace(pages).is_some() {
+                    return Err(Error::DuplicateRefillCap);
                 }
             }
             TLBI_VERIFY_CHECK => flag(
@@ -164,6 +174,8 @@ impl ParseState<'_> {
             }
             "--cpu-balanced" => options.cpu_balanced = true,
             "--panel-backlight" => options.panel_backlight = true,
+            "--intel-wifi-wide" => options.intel_wifi_wide = true,
+            NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
@@ -317,6 +329,15 @@ impl ParseState<'_> {
             }
             BLUETOOTH_TRACE => options.bluetooth_trace = true,
             BLUETOOTH_LEND => options.bluetooth_lend = true,
+            WIFI_NATIVE => options.wifi_native = true,
+            WIFI_NATIVE_PORT => options.wifi_native_port = true,
+            NO_WIFI_NATIVE => options.no_wifi_native = true,
+            AUDIO => flag(&mut options.audio, Error::DuplicateAudio)?,
+            NO_AUDIO => flag(&mut options.no_audio, Error::DuplicateNoAudio)?,
+            NO_BLUETOOTH_LEND => flag(
+                &mut options.no_bluetooth_lend,
+                Error::DuplicateNoBluetoothLend,
+            )?,
             "--usb-storage" => {
                 let serial = value().ok_or(Error::MissingUsbStorage)?;
                 if options.usb_storage.iter().any(|other| other == serial) {

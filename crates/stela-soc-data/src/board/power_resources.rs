@@ -594,6 +594,16 @@ fn inventory_with_nodes<'a>(root: &Node<'a>) -> Result<ResourceInventory<'a>> {
             if !path.starts_with("/arm-io/") {
                 return None;
             }
+            // The PCIe root complex, its root ports and the functions their
+            // links reach are one model, at its configuration window.
+            if path == super::pcie_topology::PATH && node.compatible(super::pcie_topology::APCIE) {
+                return physical(&node).map(PowerOwner::Mmio);
+            }
+            if path.starts_with(super::pcie_topology::PATH)
+                && path.as_bytes().get(super::pcie_topology::PATH.len()) == Some(&b'/')
+            {
+                return resources[parent].owner;
+            }
             let modeled = node
                 .property("compatible")
                 .into_iter()

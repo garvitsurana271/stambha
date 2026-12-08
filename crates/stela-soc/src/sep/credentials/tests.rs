@@ -74,6 +74,27 @@ fn ask_version(
     input: &[u8],
 ) -> (u32, Vec<u8>) {
     let bytes = command_bytes(command, 0, version, input);
+    send(credentials, entropy, bytes)
+}
+
+/// [`ask`] with the payload's session UID `session`.
+fn ask_session(
+    credentials: &mut Credentials,
+    entropy: &mut dyn Entropy,
+    session: i32,
+    command: u8,
+    input: &[u8],
+) -> (u32, Vec<u8>) {
+    let mut bytes = command_bytes(command, 0, 2, input);
+    bytes[SESSION].copy_from_slice(&session.to_le_bytes());
+    send(credentials, entropy, bytes)
+}
+
+fn send(
+    credentials: &mut Credentials,
+    entropy: &mut dyn Entropy,
+    bytes: Vec<u8>,
+) -> (u32, Vec<u8>) {
     let sent = frame(PAYLOAD, bytes.len());
     let mut buffers = Buffers {
         input: bytes,
@@ -978,4 +999,565 @@ fn the_service_is_the_kernels_endpoint_with_its_16_kib_buffers() {
     assert!(scrd.accepts(true, 0x4000, 0x4000));
     assert!(scrd.accepts(false, 0x4000, 0x4000));
     assert!(!scrd.accepts(true, 0x8000, 0x4000));
+}
+
+#[test]
+fn the_watch_policy_is_never_satisfied_without_a_watch() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    // The lone watch leaf: type 15, state 1, +8 1, no data; not satisfied.
+    let mut leaf = 0u32.to_le_bytes().to_vec();
+    for word in [15u32, 1, 1, 0] {
+        leaf.extend_from_slice(&word.to_le_bytes());
+    }
+    for preflight in [true, false] {
+        assert_eq!(
+            ask(
+                &mut credentials,
+                &mut entropy,
+                3,
+                &verify_policy(&handle, b"DeviceOwnerAuthenticationWithWatch", preflight)
+            ),
+            (0, leaf.clone())
+        );
+    }
+    // A validated passcode is no watch.
+    credentials.passcode_validated(&handle).unwrap();
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            3,
+            &verify_policy(&handle, b"DeviceOwnerAuthenticationWithWatch", false)
+        ),
+        (0, leaf)
+    );
+    assert!(credentials.diagnostics().next().is_none());
+}
+
+/// ContextSetData (40): the handle, the type, the data's length, the data
+/// and a parameter count of 0.
+fn set_data(handle: &Handle, kind: u32, data: &[u8]) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    input.extend_from_slice(data);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+/// ContextGetData (41): the handle, the type and property, the size-only
+/// byte and a parameter count of 0.
+fn get_data(handle: &Handle, kind: u32, size_only: bool) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.push(size_only.into());
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+#[test]
+fn a_context_keeps_the_data_local_authentication_gets_and_sets() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let (other, _) = create(&mut credentials, &mut entropy);
+    // Pajerito79's password sheet: 41 with 25 bytes, then 40 with 37.
+    assert_eq!(get_data(&handle, 7, false).len(), 25);
+    assert_eq!(set_data(&handle, 7, &[1; 9]).len(), 37);
+    // Never set: empty, and a length of 0.
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 0u32.to_le_bytes().to_vec())
+    );
+    let data = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            40,
+            &set_data(&handle, 7, &data)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, data.to_vec())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 9u32.to_le_bytes().to_vec())
+    );
+    // Its own context's only, and its own type's.
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&other, 7, false)
+        ),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 3, false)
+        ),
+        (0, Vec::new())
+    );
+    // Set again it is replaced; with no data it is cleared.
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &[9; 3]),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (0, alloc::vec![9; 3])
+    );
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &[]),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, true)
+        ),
+        (0, 0u32.to_le_bytes().to_vec())
+    );
+    // A deleted context takes its data with it.
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &set_data(&handle, 7, &data),
+    );
+    ask(&mut credentials, &mut entropy, 2, &handle);
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 7, false)
+        ),
+        (NO_CONTEXT, Vec::new())
+    );
+    assert!(credentials.diagnostics().next().is_none());
+}
+
+#[test]
+fn context_data_requests_answer_the_executors_codes() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    const TOO_LARGE: u32 = -20i32 as u32;
+    let mut ask = |command: u8, input: &[u8]| ask(&mut credentials, &mut entropy, command, input);
+    // Short inputs, a length past the input and a type past the slots: -3.
+    assert_eq!(ask(40, &set_data(&handle, 7, &[])[..23]).0, BAD_PARAMETER);
+    assert_eq!(ask(41, &get_data(&handle, 7, false)[..20]).0, BAD_PARAMETER);
+    let mut past = set_data(&handle, 7, &[1; 4]);
+    past[20] = 40;
+    assert_eq!(ask(40, &past).0, BAD_PARAMETER);
+    assert_eq!(ask(40, &set_data(&handle, 15, &[1])).0, BAD_PARAMETER);
+    assert_eq!(ask(41, &get_data(&handle, 15, false)).0, BAD_PARAMETER);
+    // Data past its slot's size: type 10 holds 16 bytes.
+    assert_eq!(ask(40, &set_data(&handle, 10, &[1; 16])).0, 0);
+    assert_eq!(ask(40, &set_data(&handle, 10, &[1; 17])).0, TOO_LARGE);
+    // A slot whose mask names no AP caller: -1 before its size.
+    for kind in [0, 2, 4, 6, 8, 12, 13, 14] {
+        assert_eq!(ask(40, &set_data(&handle, kind, &[1])).0, NOT_PERMITTED);
+    }
+    assert_eq!(ask(40, &set_data(&handle, 0, &[1; 0x200])).0, NOT_PERMITTED);
+    for kind in [0, 2, 4, 5, 6, 8, 9, 14] {
+        assert_eq!(ask(41, &get_data(&handle, kind, false)).0, NOT_PERMITTED);
+    }
+    // The AP may set the passphrase and type 9 but not get them back.
+    assert_eq!(ask(40, &set_data(&handle, 9, &[1])).0, 0);
+    assert_eq!(ask(40, &set_data(&handle, 5, b"hunter2")).0, 0);
+    assert_eq!(ask(41, &get_data(&handle, 5, true)).0, NOT_PERMITTED);
+    // An unknown context.
+    assert_eq!(ask(40, &set_data(&[9; 16], 7, &[1])).0, NO_CONTEXT);
+    assert_eq!(ask(41, &get_data(&[0; 16], 7, false)).0, BAD_PARAMETER);
+    assert_eq!(ask(41, &get_data(&[9; 16], 13, false)).0, NO_CONTEXT);
+}
+
+#[test]
+fn other_properties_are_refused_and_named_once() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    refused(&mut credentials, 41, &get_data(&handle, 2 << 16 | 7, false));
+    refused(&mut credentials, 41, &get_data(&handle, 2 << 16 | 7, false));
+    let notes: Vec<_> = credentials.diagnostics().collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("property 2"), "{notes:?}");
+}
+
+const NOT_PERMITTED: u32 = -1i32 as u32;
+const NO_PLAIN_TEXT: u32 = -16i32 as u32;
+const CRYPTO_FAILED: u32 = -32i32 as u32;
+
+/// A parameter list: the count, then each type, length and bytes.
+fn parameters(list: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut bytes = (list.len() as u32).to_le_bytes().to_vec();
+    for (kind, value) in list {
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(value);
+    }
+    bytes
+}
+
+/// ContextSetData (40) of `data` with `list` as its parameters.
+fn set_data_with(handle: &Handle, kind: u32, data: &[u8], list: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut input = set_data(handle, kind, data);
+    input.truncate(input.len() - 4);
+    input.extend_from_slice(&parameters(list));
+    input
+}
+
+/// The transport seed of `handle`, as LocalAuthentication gets it.
+pub(crate) fn transport_seed(
+    credentials: &mut Credentials,
+    entropy: &mut dyn Entropy,
+    handle: &Handle,
+) -> [u8; 32] {
+    let (status, seed) = ask(credentials, entropy, 41, &get_data(handle, 13, false));
+    assert_eq!(status, 0);
+    seed.try_into().unwrap()
+}
+
+/// ContextSetData of `passphrase` as the password sheet sends it: type 5,
+/// sealed under transport `version` with the context's `seed`.
+pub(crate) fn set_sealed_passphrase(
+    handle: &Handle,
+    seed: &[u8; 32],
+    version: u8,
+    passphrase: &[u8],
+) -> Vec<u8> {
+    let sealed = super::transport::seal(version, seed, handle, &[0x5a; 16], passphrase);
+    set_data_with(handle, 5, &sealed, &[(14, &[version])])
+}
+
+/// Pajerito79's 0.6.5 test 5: the password sheet's GetData of type 13 was
+/// refused at each try, so it never sent the passphrase.
+#[test]
+fn the_password_sheet_gets_a_transport_seed_and_sets_its_passphrase_under_it() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let (other, _) = create(&mut credentials, &mut entropy);
+    // The sheet's request: 25 bytes, the type, no size-only, no parameters.
+    assert_eq!(get_data(&handle, 13, false).len(), 25);
+    let seed = transport_seed(&mut credentials, &mut entropy, &handle);
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &get_data(&handle, 13, true)
+        ),
+        (0, 32u32.to_le_bytes().to_vec())
+    );
+    // The same seed for the context all boot, another for another context.
+    assert_eq!(
+        transport_seed(&mut credentials, &mut entropy, &handle),
+        seed
+    );
+    let other_seed = transport_seed(&mut credentials, &mut entropy, &other);
+    assert_ne!(other_seed, seed);
+    assert_ne!(seed, [0; 32]);
+
+    // Sealed with the context's seed, either version, the passphrase is
+    // stored opened, for the keystore alone.
+    for version in [2, 1] {
+        let input = set_sealed_passphrase(&handle, &seed, version, b"hunter2");
+        assert_eq!(
+            ask(&mut credentials, &mut entropy, 40, &input),
+            (0, Vec::new())
+        );
+        assert_eq!(&credentials.passphrase(&handle).unwrap()[..], b"hunter2");
+        assert_eq!(
+            ask(
+                &mut credentials,
+                &mut entropy,
+                41,
+                &get_data(&handle, 5, false)
+            )
+            .0,
+            NOT_PERMITTED
+        );
+        let clear = set_data_with(&handle, 5, &[], &[(14, &[version])]);
+        assert_eq!(ask(&mut credentials, &mut entropy, 40, &clear).0, 0);
+        assert!(credentials.passphrase(&handle).is_err());
+    }
+
+    // A changed byte, another context's seed or an unknown version stores
+    // nothing.
+    let mut changed = set_sealed_passphrase(&handle, &seed, 2, b"hunter2");
+    changed[SET_DATA_START + 20] ^= 1;
+    for (input, status) in [
+        (changed, CRYPTO_FAILED),
+        (
+            set_sealed_passphrase(&handle, &other_seed, 2, b"hunter2"),
+            CRYPTO_FAILED,
+        ),
+        (
+            set_data_with(&handle, 5, &[2; 40], &[(14, &[3])]),
+            NO_PLAIN_TEXT,
+        ),
+        (
+            set_data_with(&handle, 5, &[2; 33], &[(14, &[2])]),
+            NO_PLAIN_TEXT,
+        ),
+        (
+            set_data_with(&handle, 5, &[1; 40], &[(14, &[2])]),
+            NO_PLAIN_TEXT,
+        ),
+    ] {
+        assert_eq!(ask(&mut credentials, &mut entropy, 40, &input).0, status);
+        assert!(credentials.passphrase(&handle).is_err());
+    }
+    // Parameter 16 set allows no data; a transport parameter that is not
+    // one byte is plain text.
+    let refused = set_data_with(&handle, 5, b"x", &[(16, &[1])]);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &refused).0,
+        BAD_PARAMETER
+    );
+    let plain = set_data_with(&handle, 5, b"plain", &[(14, &[2, 0])]);
+    assert_eq!(ask(&mut credentials, &mut entropy, 40, &plain).0, 0);
+    assert_eq!(&credentials.passphrase(&handle).unwrap()[..], b"plain");
+    let notes: Vec<_> = credentials.diagnostics().collect();
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(notes[0].contains("type 5 was set under"), "{notes:?}");
+    assert!(notes[1].contains("did not open (-32)"), "{notes:?}");
+    assert!(notes[2].contains("did not open (-16)"), "{notes:?}");
+    assert!(notes[3].contains("other than transport"), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("hunter2")), "{notes:?}");
+    // A PassphraseEntered credential still comes first.
+    let typed = add_passphrase(&handle, b"typed", 1);
+    assert_eq!(ask(&mut credentials, &mut entropy, 5, &typed).0, 0);
+    assert_eq!(&credentials.passphrase(&handle).unwrap()[..], b"typed");
+}
+
+/// SetData's bytes before its data in [`set_data`]'s input.
+const SET_DATA_START: usize = 24;
+
+/// ContextGetData (41) of `word` with parameter 14 set to `version`.
+fn get_sealed(handle: &Handle, word: u32, size_only: bool, version: u8) -> Vec<u8> {
+    let mut input = get_data(handle, word, size_only);
+    input.truncate(input.len() - 4);
+    input.extend_from_slice(&parameters(&[(14, &[version])]));
+    input
+}
+
+/// What LocalAuthentication does with an extractable password: set type 7
+/// sealed, check its age, then get its size and bytes sealed again.
+#[test]
+fn an_extractable_password_is_read_back_sealed_with_its_age() {
+    const AGE: u32 = 1 << 16 | 7;
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let seed = transport_seed(&mut credentials, &mut entropy, &handle);
+    // Nothing set: no data, not a sealed nothing, and the time 0.
+    for size_only in [false, true] {
+        let empty = if size_only {
+            alloc::vec![0; 4]
+        } else {
+            Vec::new()
+        };
+        let input = get_sealed(&handle, 7, size_only, 2);
+        assert_eq!(ask(&mut credentials, &mut entropy, 41, &input), (0, empty));
+    }
+    let age = get_data(&handle, AGE, false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &age),
+        (0, alloc::vec![0; 8])
+    );
+
+    credentials.set_time(5_000);
+    let sealed = super::transport::seal(2, &seed, &handle, &[0x5a; 16], b"hunter2");
+    let input = set_data_with(&handle, 7, &sealed, &[(14, &[2])]);
+    assert_eq!(ask(&mut credentials, &mut entropy, 40, &input).0, 0);
+    credentials.set_time(65_000);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &age),
+        (0, 5_000u64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 25, &variable(71)),
+        (0, 65_000u64.to_le_bytes().to_vec())
+    );
+
+    for (version, length) in [(1, 39u32), (2, 40)] {
+        let size = get_sealed(&handle, 7, true, version);
+        assert_eq!(
+            ask(&mut credentials, &mut entropy, 41, &size),
+            (0, length.to_le_bytes().to_vec())
+        );
+        let input = get_sealed(&handle, 7, false, version);
+        let (status, first) = ask(&mut credentials, &mut entropy, 41, &input);
+        let (_, second) = ask(&mut credentials, &mut entropy, 41, &input);
+        assert_eq!((status, first.len()), (0, length as usize));
+        assert_ne!(first, second, "each answer has its own IV");
+        for answer in [first, second] {
+            let plain = super::transport::open(version, &seed, &handle, &answer).unwrap();
+            assert_eq!(&plain[..], b"hunter2");
+        }
+    }
+    let input = get_sealed(&handle, 7, false, 3);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &input).0,
+        NO_PLAIN_TEXT
+    );
+    // It is not the passphrase the keystore verifies.
+    assert!(credentials.passphrase(&handle).is_err());
+}
+
+/// The kernel keystore's `fv_init_cred_from_secret` reads type 5; a user
+/// session's client does not, sealed or plain.
+#[test]
+fn only_the_kernels_sessions_read_the_passphrase_back() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let input = set_data(&handle, 5, b"hunter2");
+    assert_eq!(ask(&mut credentials, &mut entropy, 40, &input).0, 0);
+    for input in [
+        get_data(&handle, 5, false),
+        get_sealed(&handle, 5, false, 2),
+    ] {
+        assert_eq!(
+            ask_session(&mut credentials, &mut entropy, 501, 41, &input),
+            (NOT_PERMITTED, Vec::new())
+        );
+    }
+    let input = get_data(&handle, 5, false);
+    for session in [-1, -2] {
+        assert_eq!(
+            ask_session(&mut credentials, &mut entropy, session, 41, &input),
+            (0, b"hunter2".to_vec())
+        );
+        // The SEP's own slots stay its own.
+        let key = get_data(&handle, 14, false);
+        assert_eq!(
+            ask_session(&mut credentials, &mut entropy, session, 41, &key).0,
+            NOT_PERMITTED
+        );
+    }
+}
+
+/// VerifyAclConstraint: the handle, the sized constraint and, for command
+/// 32, the sized operation, no preflight, no maximum age and `list`.
+fn acl(
+    handle: &Handle,
+    constraint: &[u8],
+    operation: Option<&[u8]>,
+    list: &[(u32, &[u8])],
+) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    for part in [Some(constraint), operation].into_iter().flatten() {
+        input.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        input.extend_from_slice(part);
+    }
+    input.extend_from_slice(&[0; 5]);
+    input.extend_from_slice(&parameters(list));
+    input
+}
+
+#[test]
+fn a_boolean_acl_constraint_answers_itself_and_any_other_is_refused() {
+    const TRUE: &[u8] = &[1, 1, 0xff];
+    const FALSE: &[u8] = &[1, 1, 0];
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let words = |words: [u32; 5]| {
+        words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let allowed = words([1, 9, 2, 1, 0]);
+    let denied = words([0, 10, 1, 1, 0]);
+    // The 38 bytes every log's refused command 32 had.
+    assert_eq!(acl(&handle, TRUE, Some(b"od"), &[]).len(), 38);
+    for (constraint, answer) in [(TRUE, &allowed), (FALSE, &denied), (&[1, 0], &denied)] {
+        for (command, operation) in [(32, Some(&b"od"[..])), (11, None)] {
+            let input = acl(&handle, constraint, operation, &[]);
+            assert_eq!(
+                ask(&mut credentials, &mut entropy, command, &input),
+                (0, answer.clone())
+            );
+        }
+    }
+    // It grants the context nothing.
+    let policy = verify_policy(&handle, b"DeviceOwnerAuthentication", false);
+    assert_eq!(ask(&mut credentials, &mut entropy, 3, &policy).1[0], 0);
+
+    let good = acl(&handle, TRUE, Some(b"od"), &[]);
+    for (input, status) in [
+        (acl(&[9; 16], TRUE, Some(b"od"), &[]), NO_CONTEXT),
+        (acl(&[0; 16], TRUE, Some(b"od"), &[]), BAD_PARAMETER),
+        (acl(&handle, &[], Some(b"od"), &[]), BAD_PARAMETER),
+        (acl(&handle, TRUE, Some(&[b'o'; 16]), &[]), BAD_PARAMETER),
+        (acl(&handle, TRUE, Some(b"od"), &[(5, &[])]), BAD_PARAMETER),
+        (
+            acl(&handle, TRUE, Some(b"od"), &[(2, &[]), (2, &[])]),
+            BAD_PARAMETER,
+        ),
+        (good[..30].to_vec(), BAD_PARAMETER),
+        (good[..18].to_vec(), BAD_PARAMETER),
+    ] {
+        assert_eq!(
+            ask(&mut credentials, &mut entropy, 32, &input),
+            (status, Vec::new())
+        );
+    }
+    // A set of conditions, such as a policy, is never taken as satisfied.
+    let set = acl(&handle, &[0x31, 0], Some(b"od"), &[]);
+    refused(&mut credentials, 32, &set);
+    let notes: Vec<_> = credentials.diagnostics().collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("tag 0x31"), "{notes:?}");
 }

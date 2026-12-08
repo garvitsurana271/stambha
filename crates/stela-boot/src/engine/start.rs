@@ -3221,7 +3221,7 @@ fn start_platform(
     );
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {
         takeover_part("PCI ports", &PCI_PORTS);
-        super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz);
+        super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz, handoff.gpu_census);
     }
     let amd_cpu = {
         let vendor = core::arch::x86_64::__cpuid(0);

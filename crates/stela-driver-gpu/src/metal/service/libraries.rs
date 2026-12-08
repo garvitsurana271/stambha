@@ -39,9 +39,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         // otherwise here, whole.
         let staged = match self.staged_library.take() {
             Some(staged) if staged.span == request.data => staged,
-            // Let go of since it was read: the call, made again, reads it
-            // from the start before its turn, holding none.
-            _ if self.library_staged => return Err(Fault::new(Status::Pending, "")),
+            // Let go of since it was read, as a span ran short of room: the
+            // call, made again, reads it from the start before its turn,
+            // holding none.
+            _ if self.library_reclaimed => return Err(Fault::new(Status::Pending, "")),
             _ => {
                 let bytes = call.memory.read(request.data)?;
                 let digest = library_digest(&bytes);

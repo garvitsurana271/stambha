@@ -533,18 +533,18 @@ fn source_libraries_arrive_as_air() {
     assert_eq!(memory.read(out).unwrap(), b"lib/source");
 }
 
-/// A library the shared service read before the turn but let go of since
-/// is not read whole on the turn: the call is answered `Pending`, to read
-/// it again a piece at a time before its next turn.
+/// A library the shared service read before the turn but a span short of
+/// room let go of since is not read whole on the turn: the call is answered
+/// `Pending`, to read it again a piece at a time before its next turn.
 #[test]
-fn a_staged_library_let_go_of_is_not_read_on_the_turn() {
+fn a_staged_library_a_reclaim_let_go_of_is_not_read_on_the_turn() {
     let mut service = service();
     let connection = connect(&mut service);
     let memory = &mut Memory::default();
     let bytes = crate::metal::library::tests::padded(4096, 0x33);
     let data = memory.put(&bytes);
     memory.longest = 0;
-    service.library_staged = true;
+    service.library_reclaimed = true;
     let result = call::<_, Handle>(
         &mut service,
         connection,
@@ -559,8 +559,9 @@ fn a_staged_library_let_go_of_is_not_read_on_the_turn() {
         memory.longest
     );
     assert_eq!(service.library_wanted, None);
-    // A call no shared service staged reads it whole, here.
-    service.library_staged = false;
+    // A call no shared service staged, or whose staging was dropped for
+    // newer calls' libraries, reads it whole, here.
+    service.library_reclaimed = false;
     let library = call::<_, Handle>(
         &mut service,
         connection,

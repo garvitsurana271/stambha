@@ -280,14 +280,14 @@ impl<D: WriteAt> Txn<D> {
                 if tree == TreeId::NxOmap {
                     return refused("shrinking the container object map");
                 }
-                spaceman::free_blocks(self, id, 1)?;
+                spaceman::free_node(self, id)?;
                 self.vsb_add(vsb::ALLOC_COUNT, -1);
                 self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1);
                 Ok(())
             }
             Storage::Virtual => {
                 let paddr = self.node_paddr(tree, id)?;
-                spaceman::free_blocks(self, paddr, 1)?;
+                spaceman::free_node(self, paddr)?;
                 self.omap_remove(TreeId::VolOmap, id)?;
                 self.vsb_add(vsb::ALLOC_COUNT, -1);
                 self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1);
@@ -311,7 +311,8 @@ impl<D: WriteAt> Txn<D> {
         let mut level = None;
         for depth in 0..MAX_DEPTH {
             let node = self.read_node(tree, id)?;
-            if node.is_root() != (depth == 0) || level.is_some_and(|level| node.level + 1 != level)
+            if node.is_root() != (depth == 0)
+                || level.is_some_and(|level| node.level.checked_add(1) != Some(level))
             {
                 return malformed("B-tree node levels are inconsistent");
             }

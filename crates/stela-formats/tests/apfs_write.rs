@@ -1160,6 +1160,24 @@ fn an_unclean_container_with_a_corrupt_checkpoint_map_is_refused() {
 }
 
 #[test]
+fn a_checkpoint_without_descriptor_blocks_is_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let (paddr, _) = newest_checkpoint(&mut image);
+    let nx = &mut image.0[paddr as usize * 4096..][..4096];
+    // nx_xp_desc_next, nx_xp_desc_index and nx_xp_desc_len.
+    nx[0x80..0x84].fill(0);
+    nx[0x88..0x90].fill(0);
+    let sum = fletcher64(nx);
+    nx[..8].copy_from_slice(&sum.to_le_bytes());
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(_)))),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn writes_after_an_unclean_unmount_on_mkapfs_images() {
     let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {
         return;

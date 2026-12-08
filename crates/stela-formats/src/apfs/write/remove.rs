@@ -62,7 +62,7 @@ struct Doomed {
 }
 
 /// Every record whose object identifier is `id`, in key order.
-fn records_of<D: WriteAt>(txn: &mut Txn<D>, id: u64) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(super) fn records_of<D: WriteAt>(txn: &mut Txn<D>, id: u64) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut found = Vec::new();
     let target = |key: &[u8]| -> Result<Ordering> { Ok(j_id_type(key)?.0.cmp(&id)) };
     txn.tree_scan(TreeId::Fs, &target, &mut |key, value| {
@@ -213,6 +213,8 @@ fn plan<D: WriteAt>(
 struct PhysExtent {
     start: u64,
     count: u64,
+    /// `start + count`, checked.
+    end: u64,
     kind: u64,
     value: Vec<u8>,
     refcnt: u32,
@@ -223,9 +225,15 @@ fn phys_extent(key: &[u8], value: &[u8]) -> Result<PhysExtent> {
         return malformed("a physical extent record");
     }
     let length_and_kind = le64(value, 0)?;
+    let start = j_id_type(key)?.0;
+    let count = length_and_kind & PEXT_LEN_MASK;
+    let Some(end) = start.checked_add(count) else {
+        return malformed("a physical extent past the end of the address space");
+    };
     Ok(PhysExtent {
-        start: j_id_type(key)?.0,
-        count: length_and_kind & PEXT_LEN_MASK,
+        start,
+        count,
+        end,
         kind: length_and_kind >> PEXT_KIND_SHIFT,
         value: value.to_vec(),
         refcnt: le32(value, 16)?,
@@ -243,7 +251,7 @@ fn split_phys_extent<D: WriteAt>(txn: &mut Txn<D>, extent: &PhysExtent, at: u64)
     let mut first = extent.value.clone();
     put64(&mut first, 0, kind | (at - extent.start));
     let mut second = extent.value.clone();
-    put64(&mut second, 0, kind | (extent.start + extent.count - at));
+    put64(&mut second, 0, kind | (extent.end - at));
     let key = phys_key(extent.start);
     txn.tree_replace(TreeId::ExtentRef, &key, (key.clone(), Some(first)))?;
     txn.tree_insert(TreeId::ExtentRef, phys_key(at), Some(second))
@@ -254,14 +262,22 @@ fn split_phys_extent<D: WriteAt>(txn: &mut Txn<D>, extent: &PhysExtent, at: u64)
 /// over the range is split to fit it, loses a reference, and is removed
 /// with its blocks freed when none remains.
 fn put_range<D: WriteAt>(txn: &mut Txn<D>, start: u64, count: u64) -> Result<()> {
-    let mut end = start + count;
+    let Some(mut end) = start
+        .checked_add(count)
+        .filter(|&end| end <= txn.block_count)
+    else {
+        return malformed("a file extent outside the container");
+    };
     while end > start {
         let Some((key, Some(value))) = txn.tree_floor(TreeId::ExtentRef, &phys_key(end - 1))?
         else {
             return refused("data blocks without a physical extent record (snapshots?)");
         };
         let extent = phys_extent(&key, &value)?;
-        let extent_end = extent.start + extent.count;
+        let extent_end = extent.end;
+        if extent_end > txn.block_count {
+            return malformed("a physical extent outside the container");
+        }
         if extent_end < end {
             return refused("data blocks without a physical extent record (snapshots?)");
         }

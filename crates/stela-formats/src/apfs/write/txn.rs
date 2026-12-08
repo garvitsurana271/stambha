@@ -130,7 +130,7 @@ pub(super) struct Txn<D> {
     device: D,
     base: u64,
     pub(super) block_size: usize,
-    block_count: u64,
+    pub(super) block_count: u64,
     /// The new transaction identifier.
     pub(super) xid: u64,
     /// The container superblock of the newest checkpoint, being updated.
@@ -219,7 +219,10 @@ impl<D: WriteAt> Txn<D> {
             if desc_blocks == 0 || desc_blocks & XP_NONCONTIGUOUS != 0 || desc_len == 0 {
                 return refused("this checkpoint descriptor area");
             }
-            let nx_paddr = desc_base + u64::from((desc_index + desc_len - 1) % desc_blocks);
+            let last = (u64::from(desc_index) + u64::from(desc_len) - 1) % u64::from(desc_blocks);
+            let Some(nx_paddr) = desc_base.checked_add(last) else {
+                return malformed("block zero's checkpoint descriptor area");
+            };
             let slot = txn.read_raw(nx_paddr)?;
             if !object::checksum_valid(&slot) || le64(&slot, 16)? != zero_xid {
                 return refused(
@@ -239,7 +242,12 @@ impl<D: WriteAt> Txn<D> {
         }
         txn.check_container(nx_paddr)?;
         txn.read_ephemeral()?;
-        txn.xid = (superblock.xid + 1).max(le64(&txn.nx, nx::NEXT_XID)?);
+        // The commit records `xid + 1` as the next one.
+        let xid = superblock.xid.saturating_add(1);
+        txn.xid = xid.max(le64(&txn.nx, nx::NEXT_XID)?);
+        if txn.xid == u64::MAX {
+            return malformed("the container's transaction identifiers are exhausted");
+        }
         spaceman::open(&mut txn)?;
         spaceman::flush_queues(&mut txn)?;
         txn.open_volume(volume)?;
@@ -292,9 +300,27 @@ impl<D: WriteAt> Txn<D> {
                 return malformed("checkpoint ring indices are inconsistent");
             }
         }
+        // Both rings lie inside the container, so a block of either is
+        // `base + index` without overflow.
+        for (base, blocks) in [
+            (le64(nx, nx::DESC_BASE)?, desc_blocks),
+            (le64(nx, nx::DATA_BASE)?, data_blocks),
+        ] {
+            if base == 0
+                || base
+                    .checked_add(u64::from(blocks))
+                    .is_none_or(|end| end > self.block_count)
+            {
+                return malformed("a checkpoint area lies outside the container");
+            }
+        }
         let desc_base = le64(nx, nx::DESC_BASE)?;
-        let last = (le32(nx, nx::DESC_INDEX)? + le32(nx, nx::DESC_LEN)? - 1) % desc_blocks;
-        if le32(nx, nx::DESC_LEN)? == 0 || desc_base + u64::from(last) != nx_paddr {
+        let desc_len = le32(nx, nx::DESC_LEN)?;
+        if desc_len == 0 {
+            return malformed("a checkpoint without descriptor blocks");
+        }
+        let last = (le32(nx, nx::DESC_INDEX)? + desc_len - 1) % desc_blocks;
+        if desc_base + u64::from(last) != nx_paddr {
             return malformed(
                 "the newest checkpoint superblock is not the last block of its checkpoint",
             );
@@ -666,7 +692,10 @@ impl<D: WriteAt> Txn<D> {
     /// A new object identifier from the container (`nx_next_oid`).
     pub(super) fn next_oid(&mut self) -> Result<u64> {
         let oid = le64(&self.nx, nx::NEXT_OID)?;
-        put64(&mut self.nx, nx::NEXT_OID, oid + 1);
+        let Some(next) = oid.checked_add(1) else {
+            return malformed("the container's object identifiers are exhausted");
+        };
+        put64(&mut self.nx, nx::NEXT_OID, next);
         Ok(oid)
     }
 

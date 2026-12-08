@@ -475,4 +475,84 @@ mod tests {
         }
         assert!(nodes >= 7, "{nodes} nodes");
     }
+
+    fn is_malformed<T: fmt::Debug>(result: &Result<T>) -> bool {
+        matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_))))
+    }
+
+    #[test]
+    fn freed_ranges_outside_the_container_are_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let end = txn.block_count;
+        for (paddr, count) in [
+            (u64::MAX - 1, 4),
+            (1, u64::MAX),
+            (end - 1, 2),
+            (end, 1),
+            (0, 1),
+            (5, 0),
+        ] {
+            let result = spaceman::free_blocks(&mut txn, paddr, count);
+            assert!(is_malformed(&result), "{paddr:#x}+{count:#x}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_freed_range_over_blocks_the_transaction_writes_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let vsb = txn.vsb_paddr;
+        let result = spaceman::free_blocks(&mut txn, vsb, 1);
+        assert!(is_malformed(&result), "{result:?}");
+        // The volume superblock copy is still there to write.
+        assert!(txn.is_new(vsb));
+        assert_eq!(&txn.vsb()[32..36], b"APSB");
+    }
+
+    /// The first file extent record of the file `name` in the root.
+    fn file_extent(txn: &mut txn::Txn<&mut Memory>, name: &str) -> (Vec<u8>, Vec<u8>) {
+        let root = fs::resolve_dir(txn, "/").unwrap();
+        let entry = fs::find(txn, root, name).unwrap().unwrap();
+        let inode = fs::read_inode(txn, entry.file_id().unwrap()).unwrap();
+        let stream = le64(&inode, 8).unwrap();
+        remove::records_of(txn, stream)
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| j_id_type(key).unwrap().1 == node::APFS_TYPE_FILE_EXTENT)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_file_extent_outside_the_container_is_malformed() {
+        for physical in [u64::MAX - 1, 1 << 59] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            let (key, mut value) = file_extent(&mut txn, "pattern.bin");
+            put64(&mut value, 8, physical);
+            txn.tree_replace(TreeId::Fs, &key, (key.clone(), Some(value)))
+                .unwrap();
+            let result = remove::remove_tree(&mut txn, "/", "pattern.bin", 1);
+            assert!(is_malformed(&result), "{physical:#x}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_physical_extent_past_the_container_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let (_, value) = file_extent(&mut txn, "pattern.bin");
+        let physical = le64(&value, 8).unwrap();
+        let key = node::j_header(physical, node::APFS_TYPE_EXTENT).to_le_bytes();
+        let Some((key, Some(mut value))) = txn.tree_floor(TreeId::ExtentRef, &key).unwrap() else {
+            panic!("no physical extent record");
+        };
+        // The largest count the record holds, its kind kept.
+        let length_and_kind = le64(&value, 0).unwrap();
+        put64(&mut value, 0, length_and_kind | 0x0fff_ffff_ffff_ffff);
+        txn.tree_replace(TreeId::ExtentRef, &key, (key.clone(), Some(value)))
+            .unwrap();
+        let result = remove::remove_tree(&mut txn, "/", "pattern.bin", 1);
+        assert!(is_malformed(&result), "{result:?}");
+    }
 }

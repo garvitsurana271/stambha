@@ -18,6 +18,7 @@ use super::{
     txn::{Block, Txn, nx},
 };
 use crate::apfs::ApfsError;
+use crate::apfs::object::{OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_MASK};
 use crate::payload::WriteAt;
 use alloc::{format, vec, vec::Vec};
 
@@ -188,6 +189,17 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         return malformed("internal pool free list");
     }
     let bm_base = le64(&raw, SM_IP_BM_BASE)?;
+    // The internal pool and its bitmap ring lie inside the container, so a
+    // block of either is `base + offset` without overflow.
+    for (base, blocks) in [(ip_base, ip_blocks), (bm_base, ring as u64)] {
+        if base == 0
+            || base
+                .checked_add(blocks)
+                .is_none_or(|end| end > txn.block_count)
+        {
+            return malformed("the internal pool lies outside the container");
+        }
+    }
     let mut ip_bitmaps = Vec::with_capacity(bitmap_count);
     for i in 0..bitmap_count {
         let offset = le16(&raw, le32(&raw, SM_IP_BITMAP_OFFSET)? as usize + 2 * i)?;
@@ -463,10 +475,8 @@ pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
                 None => 1,
                 Some(value) => le64(&value, 0)?,
             };
-            if count == 0
-                || in_ip(txn, paddr) != (queue == SFQ_IP)
-                || in_ip(txn, paddr + count - 1) != (queue == SFQ_IP)
-            {
+            checked_range(txn, paddr, count)?;
+            if in_ip(txn, paddr) != (queue == SFQ_IP) {
                 return malformed("a free queue record");
             }
             if queue == SFQ_IP {
@@ -486,18 +496,63 @@ pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     Ok(())
 }
 
+/// Check a range of `count` blocks from `paddr` that an on-disk record or
+/// this transaction names: not empty, past block zero, inside the
+/// container and on one side of the internal pool's boundary. Returns its
+/// end. A range that is not is malformed, never an overflow or a loop over
+/// a crafted count.
+fn checked_range<D>(txn: &Txn<D>, paddr: u64, count: u64) -> Result<u64> {
+    let Some(end) = paddr
+        .checked_add(count)
+        .filter(|&end| count != 0 && paddr != 0 && end <= txn.block_count)
+    else {
+        return malformed("a block range outside the container");
+    };
+    if in_ip(txn, paddr) != in_ip(txn, end - 1) {
+        return malformed("a block range crosses the internal pool's boundary");
+    }
+    Ok(end)
+}
+
 /// Free `count` blocks from `paddr` (`apfs_free_queue_insert`): they join
 /// the free queue of their device under this transaction, and stay
 /// allocated in the bitmaps until a later transaction flushes the queue.
+///
+/// The range must not cover a block this transaction writes. Its callers
+/// free blocks of the checkpoint the transaction follows: an object's old
+/// copy, or the blocks of a physical extent record. A transaction's own
+/// block in such a range means an on-disk record names a block the space
+/// manager handed out as free, and dropping it would lose the volume
+/// superblock copy, a copied node or a bitmap the commit must write; the
+/// range is refused as malformed instead. B-tree nodes this transaction
+/// copied and then deletes go through [`free_node`].
 pub(super) fn free_blocks<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
-    if count == 0 || in_ip(txn, paddr) != in_ip(txn, paddr + count - 1) {
-        return malformed("a freed range");
-    }
-    // A block this transaction allocated and now frees is never written.
-    for block in paddr..paddr + count {
-        txn.dirty.remove(&block);
+    let end = checked_range(txn, paddr, count)?;
+    if txn.dirty.range(paddr..end).next().is_some() {
+        return malformed("a freed range covers blocks this transaction writes");
     }
     txn.sm.freed.push((paddr, count));
+    Ok(())
+}
+
+/// Free the block of a B-tree node being deleted (`apfs_delete_node`).
+/// The change that empties a node copies it first, so its block is
+/// normally this transaction's copy: that copy is dropped unwritten, and
+/// the block still joins the free queue, as linux-apfs-rw queues it, since
+/// its allocation is in the bitmaps. Any other block of the transaction at
+/// that address is refused.
+pub(super) fn free_node<D: WriteAt>(txn: &mut Txn<D>, paddr: u64) -> Result<()> {
+    checked_range(txn, paddr, 1)?;
+    if let Some(block) = txn.dirty.get(&paddr) {
+        let node = block.object
+            && paddr != txn.vsb_paddr
+            && le32(&block.data, 24)? & OBJECT_TYPE_MASK == OBJECT_TYPE_BTREE_NODE;
+        if !node {
+            return malformed("a deleted B-tree node is another block of the transaction");
+        }
+        txn.dirty.remove(&paddr);
+    }
+    txn.sm.freed.push((paddr, 1));
     Ok(())
 }
 

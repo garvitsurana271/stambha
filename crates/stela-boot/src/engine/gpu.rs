@@ -1817,6 +1817,7 @@ fn claim(
     let offers = function.reset_method().ok().flatten();
     // Dump the extended capability list before the cold check, to diagnose
     // which capability at offset 0x300 is causing the claim refusal.
+    // First collect the capability offsets and IDs, then read the control/status words.
     output::arguments(format_args!(
         "GPU {address} cold check: takeover={takeover:?} translated={translated} \
          bus_reset={bus_reset}\n"
@@ -1831,6 +1832,7 @@ fn claim(
             "  offset={:04x} id={:04x} version={}\n",
             offset, id, version
         ));
+        // For ATS (0x0f), PRI (0x13), PASID (0x1b), dump the control and status words.
         if (*id == 0x0f || *id == 0x13 || *id == 0x1b)
             && let Ok(ctrl) = function.config().read16(*offset + 4)
         {

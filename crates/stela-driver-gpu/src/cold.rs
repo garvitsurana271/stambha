@@ -272,7 +272,9 @@ fn preflight<C: ConfigSpace>(
             .config()
             .read32(0)
             .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 0 }))?;
-        if identity == u32::MAX || identity != u32::from(function.vendor) | u32::from(function.device) << 16 {
+        if identity == u32::MAX
+            || identity != u32::from(function.vendor) | u32::from(function.device) << 16
+        {
             return Err(Error::Claim(requester::ClaimError::IdentityChanged));
         }
         let actual_class = function
@@ -280,8 +282,11 @@ fn preflight<C: ConfigSpace>(
             .read32(8)
             .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 8 }))?;
         if actual_class == u32::MAX
-            || [(actual_class >> 24) as u8, (actual_class >> 16) as u8, (actual_class >> 8) as u8]
-                != function.class
+            || [
+                (actual_class >> 24) as u8,
+                (actual_class >> 16) as u8,
+                (actual_class >> 8) as u8,
+            ] != function.class
         {
             return Err(Error::Claim(requester::ClaimError::IdentityChanged));
         }
@@ -290,7 +295,9 @@ fn preflight<C: ConfigSpace>(
             .read8(0x0e)
             .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 0x0e }))?;
         if header == u8::MAX || header & 0x7f != 0 {
-            return Err(Error::Claim(requester::ClaimError::UnsupportedHeader(header & 0x7f)));
+            return Err(Error::Claim(requester::ClaimError::UnsupportedHeader(
+                header & 0x7f,
+            )));
         }
         let command = function
             .config()

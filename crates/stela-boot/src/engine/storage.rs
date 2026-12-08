@@ -1903,6 +1903,62 @@ pub unsafe fn open(
     let early_log = observer.resumed;
     let log = log.filter(|_| !early_log);
     firmware.report();
+    // What the probe's own PCI enumeration made of the display controllers,
+    // so a boot whose GPU step sees no GPU can be told apart from one whose
+    // probe never found it.
+    for adapter in &devices.gpus {
+        output::arguments(format_args!(
+            "PROBE GPU {} {:04x}:{:04x} class={:02x}{:02x}{:02x} rev={:02x} vendor={:?}\n",
+            adapter.address,
+            adapter.vendor.pci_id(),
+            adapter.device,
+            adapter.class[0],
+            adapter.class[1],
+            adapter.class[2],
+            adapter.revision,
+            adapter.vendor,
+        ));
+    }
+    output::arguments(format_args!(
+        "PROBE GPU count={} classes={}\n",
+        devices.gpus.len(),
+        devices
+            .classes
+            .iter()
+            .filter(|(_, class)| class[0] == 0x03)
+            .map(|(address, class)| alloc::format!(
+                "{address} {:02x}{:02x}{:02x}",
+                class[0],
+                class[1],
+                class[2]
+            ))
+            .collect::<alloc::vec::Vec<_>>()
+            .join(", ")
+    ));
+    // Functions the enumeration left out, with the raw vendor word each read
+    // back. A display controller the probe drops silently (an all-zero
+    // identity, a device power-gated after firmware) shows up here.
+    for skip in &devices.skipped {
+        output::arguments(format_args!(
+            "PROBE PCI skip {address} vendor={vendor:04x} reason={reason:?}\n",
+            address = skip.address,
+            vendor = skip.vendor,
+            reason = skip.reason,
+        ));
+    }
+    output::arguments(format_args!(
+        "PROBE PCI skipped {} total\n",
+        devices.skipped.len(),
+    ));
+    for window in &devices.unmapped {
+        output::arguments(format_args!(
+            "PROBE PCI window {:04x}:{:02x}-{:02x} at {:#x} unmapped, not scanned\n",
+            window.segment, window.start_bus, window.end_bus, window.base
+        ));
+    }
+    for (address, error) in &devices.failures {
+        output::arguments(format_args!("PROBE PCI failure {address} {error:?}\n"));
+    }
     // The owners native attachments keep, and those of failed ones, stay
     // for the boot: their mappings and DMA domains outlive the devices.
     Vec::leak(core::mem::take(&mut devices.owners));
@@ -2216,6 +2272,12 @@ pub unsafe fn open(
     }
     for (location, why) in &devices.usb_unused {
         output::arguments(format_args!("USB UNUSED {location}: {why}\n"));
+    }
+    for device in &devices.usb_devices {
+        output::arguments(format_args!("USB FOUND {}\n", device.summary()));
+    }
+    for (address, probe) in &devices.usb_port_probes {
+        output::arguments(format_args!("USB PORT {address} probe: {probe}\n"));
     }
     let network_account = devices.network_account();
     for line in &network_account {

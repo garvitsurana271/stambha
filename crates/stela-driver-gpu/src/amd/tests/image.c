@@ -57,7 +57,7 @@ refused(const struct radeon_info *info, struct ac_addrlib *addrlib,
 
 int main(void)
 {
-   const char *names[] = {"pitcairn", "bonaire", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
+   const char *names[] = {"pitcairn", "bonaire", "polaris11", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
    const uint32_t dimensions[][2] = {{1, 1}, {63, 17}, {64, 16}, {65, 19}, {16384, 1}, {1, 16384}, {16384, 16384}};
    unsigned cases = 0;
    for (unsigned target = 0; target < ARRAY_SIZE(names); target++) {

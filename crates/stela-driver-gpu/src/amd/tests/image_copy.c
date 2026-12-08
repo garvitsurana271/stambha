@@ -138,7 +138,7 @@ copy_case(const struct radeon_info *info, struct ac_addrlib *addrlib,
 
 int main(void)
 {
-   const char *names[] = {"pitcairn", "bonaire", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
+   const char *names[] = {"pitcairn", "bonaire", "polaris11", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
    const unsigned geometries[][3] = {{63,35,6}, {1,1,1}, {65,33,1}, {256,256,1}};
    unsigned copied = 0, refused = 0;
    for (unsigned target = 0; target < ARRAY_SIZE(names); target++) {

@@ -36,6 +36,9 @@ pub struct Frame {
     pub time_us: u64,
     /// The pad's buttons held, button 1 in bit 0.
     pub buttons: u8,
+    /// No later frame may stand for this one, however slow its consumer:
+    /// one of a touch given after it happened.
+    pub kept: bool,
     count: u8,
     fingers: [Finger; MAX_FINGERS],
 }
@@ -49,9 +52,15 @@ impl Frame {
         Self {
             time_us,
             buttons,
+            kept: false,
             count: count as u8,
             fingers: held,
         }
+    }
+
+    /// This frame, [`Self::kept`].
+    pub fn keep(self) -> Self {
+        Self { kept: true, ..self }
     }
 
     /// Nothing on the pad and no button held: what a device that stopped

@@ -177,7 +177,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
             }
             let read = slot.read();
             if read.pointer.is_null() {
-                fatal();
+                fatal("a task row was due for the dispatcher with no request");
             }
             // SAFETY: the read guard pins the registry Arc while acquiring another reference.
             unsafe { Arc::increment_strong_count(read.pointer) };
@@ -289,8 +289,11 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
                     .service_stage
                     .store(NEED_DISPATCH, Ordering::Release);
                 request.slot.dispatch_pending.store(true, Ordering::Release);
-                if request.broker.wake.raise().is_err() {
-                    fatal();
+                if let Err(error) = request.broker.wake.raise() {
+                    fatal_with(
+                        "the dispatcher's wake could not be raised for a joined child",
+                        Detail::Work("error", error),
+                    );
                 }
             }
             return Ok(Progress::Keep);

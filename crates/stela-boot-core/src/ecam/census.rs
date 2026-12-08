@@ -1,7 +1,7 @@
 //! Classify the configuration words the census reads, as Linux's scan does:
 //! what counts as no function, which header layouts the fabric can drive,
 //! and which bridge bus fields it can trust.
-use alloc::{collections::TryReserveError, vec::Vec};
+use alloc::{collections::TryReserveError, format, string::String, vec::Vec};
 use core::ops::RangeInclusive;
 use stela_drivers::bus::pci::Address;
 
@@ -219,6 +219,41 @@ pub fn alias(first: &[u32; 9], candidate: &[u32; 9]) -> bool {
     !multifunction(first[2]) && first == candidate
 }
 
+/// Whether a function with this command and status dword (offset 4) answers
+/// memory requests: Memory Space Enable. With it clear, a function decodes
+/// none of its memory BARs, its expansion ROM or a bridge's memory windows,
+/// whatever its header layout, which shares this register.
+pub fn decodes_memory(command_status: u32) -> bool {
+    command_status & 1 << 1 != 0
+}
+
+/// What is known of the memory a function the census left out decodes, for
+/// placing a BAR around it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeftMemory {
+    /// None of its own: Memory Space Enable is clear and nothing drives the
+    /// function, or it is function 0 again ([`alias`]), whose BARs the
+    /// census has or which was left out itself.
+    Nothing,
+    /// It may decode memory its registers do not say: this is its command
+    /// and status dword.
+    Unknown(u32),
+    /// It asked for a retry, so its registers were not read.
+    Unread,
+}
+
+impl LeftMemory {
+    /// What a function whose command and status dword is `command_status`
+    /// decodes, its header being one the census does not read.
+    pub fn of(command_status: u32) -> Self {
+        if decodes_memory(command_status) {
+            Self::Unknown(command_status)
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
 /// What the census leaves out of the fabric although something answers
 /// there: each function it reads as no function (no vendor, not ready, a
 /// repeat of function 0) or leaves idle (a CardBus or unknown header), and
@@ -228,16 +263,20 @@ pub fn alias(first: &[u32; 9], candidate: &[u32; 9]) -> bool {
 /// fabric does not hold: one that appeared after the census.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LeftOut {
-    functions: Vec<Address>,
+    functions: Vec<(Address, LeftMemory)>,
     buses: Vec<(u16, u8)>,
 }
 
 impl LeftOut {
     /// The census read the function at `address` as no function, or left
-    /// it idle.
-    pub fn function(&mut self, address: Address) -> Result<(), TryReserveError> {
+    /// it idle; `memory` is what it decodes.
+    pub fn function(
+        &mut self,
+        address: Address,
+        memory: LeftMemory,
+    ) -> Result<(), TryReserveError> {
         self.functions.try_reserve(1)?;
-        self.functions.push(address);
+        self.functions.push((address, memory));
         Ok(())
     }
 
@@ -248,15 +287,36 @@ impl LeftOut {
         Ok(())
     }
 
-    /// Whether the census left nothing out.
-    pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.buses.is_empty()
+    /// Why a BAR may not be placed around what was left out, in a sentence:
+    /// a bus was not read, or a function may decode memory nobody knows.
+    /// None when everything left out decodes no memory of its own.
+    pub fn unknown_memory(&self) -> Option<String> {
+        if let Some((segment, bus)) = self.buses.first() {
+            return Some(format!(
+                "the PCI census did not read bus {segment:04x}:{bus:02x}, and what its functions \
+                 decode is unknown"
+            ));
+        }
+        self.functions
+            .iter()
+            .find_map(|&(address, memory)| match memory {
+                LeftMemory::Nothing => None,
+                LeftMemory::Unknown(command_status) => Some(format!(
+                    "the PCI census left out {address}, which decodes memory (command and status \
+                     {command_status:#010x}), and where is unknown"
+                )),
+                LeftMemory::Unread => Some(format!(
+                    "the PCI census left out {address}, which was not ready, and what it decodes \
+                     is unknown"
+                )),
+            })
     }
 
     /// Whether the census left out the function at `address`, alone or
     /// with its bus.
     pub fn holds(&self, address: Address) -> bool {
-        self.functions.contains(&address) || self.buses.contains(&(address.segment, address.bus))
+        self.functions.iter().any(|&(left, _)| left == address)
+            || self.buses.contains(&(address.segment, address.bus))
     }
 }
 
@@ -309,7 +369,7 @@ mod tests {
             function,
         };
         let mut left_out = LeftOut::default();
-        left_out.function(at(0, 3, 2)).unwrap();
+        left_out.function(at(0, 3, 2), LeftMemory::Nothing).unwrap();
         left_out.bus(0, 5).unwrap();
         assert!(left_out.holds(at(0, 3, 2)));
         assert!(!left_out.holds(at(0, 3, 0)));
@@ -321,6 +381,51 @@ mod tests {
             segment: 1,
             ..at(5, 0, 0)
         }));
+    }
+
+    /// An Inspiron 5400's host bridge device: function 3 reads all zeros
+    /// and function 5 has an unknown header, and neither decodes memory, so
+    /// the touchpad controller's BAR may be placed. One that decodes memory,
+    /// one that was not ready and an unread bus each still refuse it.
+    #[test]
+    fn only_what_decodes_no_memory_leaves_the_free_space_known() {
+        let at = |function| Address {
+            segment: 0,
+            bus: 0,
+            device: 0,
+            function,
+        };
+        let quiet = || {
+            let mut left_out = LeftOut::default();
+            left_out.function(at(3), LeftMemory::of(0)).unwrap();
+            // I/O decoding, INTx disabled and status bits decode no memory.
+            left_out
+                .function(at(5), LeftMemory::of(0xffff_0401))
+                .unwrap();
+            left_out
+        };
+        assert_eq!(LeftOut::default().unknown_memory(), None);
+        assert_eq!(quiet().unknown_memory(), None);
+
+        let mut decoding = quiet();
+        decoding
+            .function(at(6), LeftMemory::of(0x0010_0002))
+            .unwrap();
+        let why = decoding.unknown_memory().unwrap();
+        assert!(
+            why.contains("0000:00:00.6") && why.contains("0x00100002"),
+            "{why}"
+        );
+
+        let mut unready = quiet();
+        unready.function(at(7), LeftMemory::Unread).unwrap();
+        let why = unready.unknown_memory().unwrap();
+        assert!(why.contains("was not ready"), "{why}");
+
+        let mut unread = quiet();
+        unread.bus(0, 5).unwrap();
+        let why = unread.unknown_memory().unwrap();
+        assert!(why.contains("did not read bus 0000:05"), "{why}");
     }
 
     #[test]

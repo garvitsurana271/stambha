@@ -61,7 +61,8 @@ use {
     stela_formats::preboot::PrebootError, stela_runtime::pc::disk_plan::Plan,
     stela_runtime::pc::disk_writes::Pending, stela_runtime::pc::disk_writes::Piece,
     stela_runtime::pc::disk_writes::Purpose, stela_runtime::pc::disk_writes::Update,
-    stela_runtime::pc::machine_state, stela_runtime::pc::storage::Target,
+    stela_runtime::pc::machine_state, stela_runtime::pc::storage,
+    stela_runtime::pc::storage::DiskKey, stela_runtime::pc::storage::Target,
     stela_soc_data::nor::CAPACITY, stela_soc_data::nor::Image, stela_soc_data::nor::SECTOR_SIZE,
     stela_soc_data::nor::nvram::Variables, stela_soc_data::nor::nvram::empty_bank,
 };
@@ -207,6 +208,30 @@ fn block_io(handle: Handle) -> Option<ScopedProtocol<BlockIO>> {
 /// A whole disk's serial, when it reports one, and its block I/O.
 type WholeDisk = (Option<String>, ScopedProtocol<BlockIO>);
 
+/// The disk GUID of the GPT on the whole disk behind `io`, primary or
+/// backup, as Stela's drivers read it after the firmware has exited
+/// (`storage::DiskKey::DiskGuid`); `None` without one.
+fn disk_guid(io: &mut ScopedProtocol<BlockIO>) -> Option<gpt::Guid> {
+    let media = io.media();
+    let disk = Disk {
+        block_bytes: u64::from(media.block_size()),
+        blocks: media.last_block().checked_add(1)?,
+    };
+    let media = media.media_id();
+    let found = gpt::read(disk, |lba, blocks| {
+        let bytes = usize::try_from(blocks * disk.block_bytes)
+            .map_err(|_| PayloadError::Disk("GPT read too large"))?;
+        let mut buffer = Aligned::new(bytes);
+        io.read_blocks(media, lba, buffer.bytes())
+            .map_err(|error| PayloadError::Io(error.to_string()))?;
+        Ok(buffer.bytes().to_vec())
+    });
+    match found {
+        Ok(gpt::Found::Table { table, .. }) => Some(table.disk_guid),
+        _ => None,
+    }
+}
+
 /// Every whole disk with media.
 fn whole_disks() -> Result<Vec<WholeDisk>> {
     let handles = boot::find_handles::<BlockIO>().map_err(|_| refuse!("no block devices"))?;
@@ -225,25 +250,30 @@ fn whole_disks() -> Result<Vec<WholeDisk>> {
     Ok(disks)
 }
 
-/// The PCI controllers of the whole disks whose serials are among
-/// `serials`, as the firmware's device paths give them: the functions a boot
-/// on those disks cannot continue without.
-pub(crate) fn disk_controllers(serials: &[&str]) -> Vec<stela_drivers::bus::pci::Address> {
+/// The PCI controllers of the whole disks `keys` name (a serial, or a GPT's
+/// disk GUID: `storage::DiskKey`), as the firmware's device paths give
+/// them: the functions a boot on those disks cannot continue without.
+pub(crate) fn disk_controllers(keys: &[&str]) -> Vec<stela_drivers::bus::pci::Address> {
     let Ok(handles) = boot::find_handles::<BlockIO>() else {
         return Vec::new();
     };
+    let keys: Vec<DiskKey<'_>> = keys.iter().copied().map(DiskKey::of).collect();
+    let by_guid = keys.iter().any(|key| matches!(key, DiskKey::DiskGuid(_)));
     let mut found = Vec::new();
     for handle in handles {
-        let Some(io) = block_io(handle) else {
+        let Some(mut io) = block_io(handle) else {
             continue;
         };
         let media = io.media();
         if media.is_logical_partition() || !media.is_media_present() {
             continue;
         }
+        // The disk's GPT is read only for a key that names a disk by it.
+        let guid = if by_guid { disk_guid(&mut io) } else { None };
         drop(io);
         let path = device_path(handle).unwrap_or_default();
-        if disk_serial(handle, &path).is_some_and(|serial| serials.contains(&serial.as_str()))
+        let serial = disk_serial(handle, &path);
+        if keys.iter().any(|key| key.names(serial.as_deref(), || guid))
             && let Some(controller) = crate::pci_io::disk_controller(handle)
         {
             found.push(controller.address);
@@ -328,13 +358,19 @@ fn search<'a>(
         });
         partition
     };
-    let mut disks: Vec<_> = whole_disks()?
-        .into_iter()
-        .filter(|(serial, _)| serial.as_deref() == Some(target.serial.as_str()))
-        .collect();
+    // The disk the target names: by its serial, or by its GPT's disk GUID
+    // for one the firmware reported no serial for, whatever serial the
+    // firmware reports for it now.
+    let key = DiskKey::of(&target.serial);
+    let mut disks = Vec::new();
+    for (serial, mut io) in whole_disks()? {
+        if key.names(serial.as_deref(), || disk_guid(&mut io)) {
+            disks.push(io);
+        }
+    }
     let io = match disks.len() {
         0 => return Ok(Err(Search::NoDisk)),
-        1 => disks.remove(0).1,
+        1 => disks.remove(0),
         _ => return Ok(Err(Search::SeveralDisks)),
     };
     if let Some(plan) = pending.plan.as_ref().filter(|plan| plan.is_for(target)) {
@@ -398,9 +434,9 @@ fn external(volume: &BootVolume) -> Result<Option<Target>> {
         {
             continue;
         }
-        let serial = serial.ok_or(refuse!(
-            "the boot volume's disk reports no serial number to find it by after boot"
-        ))?;
+        // A disk the firmware reports no serial for is found after boot by
+        // its GPT's disk GUID (`storage::DiskKey`).
+        let serial = serial.unwrap_or_else(|| storage::disk_guid_key(table.disk_guid));
         if found.is_some() {
             return Err(refuse!("several disks hold the boot volume's partition"));
         }
@@ -481,7 +517,7 @@ fn select(
                 .collect(),
         });
         output::arguments(format_args!(
-            "NVRAM consumed {} for bank {written}, which Stela's drivers save after the \
+            "NVRAM consumed {} for bank {written}, which Stambha's drivers save after the \
              firmware has exited\n",
             selection
                 .consumed

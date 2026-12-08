@@ -31,6 +31,36 @@ fn cold_native_requires_original_irq_work_completion_even_when_intctl_is_masked(
 }
 
 #[test]
+fn the_cold_grants_original_users_bind_after_the_stop_and_close_as_the_diagnostic_ones() {
+    let mut f = fixture(false);
+    let mut inputs = f.inputs.take().unwrap();
+    // SAFETY: the fixture's requester stands for the one the mount's
+    // `prepare_requester` hands an attach; its symbolic root has no users.
+    inputs.original_users =
+        Some(unsafe { OriginalUsers::from_cold_grant(&mut inputs.requester) }.unwrap());
+    let mut native = match Native::new(inputs) {
+        Ok(n) => n,
+        Err(e) => panic!("{:?}", e.error),
+    };
+    let events = lock(&f.state).events.clone();
+    // The inherited engines stopped (INTCTL cleared) before the drain,
+    // and the drain before the bind and the first new ring.
+    let stop = events
+        .iter()
+        .position(|e| *e == Event::Write(0x20, 4, 0))
+        .unwrap();
+    let drain = events
+        .iter()
+        .position(|e| *e == Event::OriginalDrain)
+        .unwrap();
+    let bind = events.iter().position(|e| *e == Event::Bind).unwrap();
+    let allocate = events.iter().position(|e| *e == Event::Allocate).unwrap();
+    assert!(stop < drain && drain < bind && bind < allocate);
+    native.close().unwrap();
+    assert!(lock(&f.state).live.is_empty());
+}
+
+#[test]
 fn original_root_engine_drain_bind_new_ring_order_and_real_config_pin_retirement() {
     let mut f = fixture(true);
     let mut native = match Native::new(f.inputs.take().unwrap()) {

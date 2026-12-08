@@ -220,6 +220,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     fn station(&self) -> &Association {
         self.link.station()
     }
+    fn transmit_detail(&self) -> String {
+        self.link.transmit_detail()
+    }
 
     fn channels(&self, band: Band) -> Vec<(Channel, u32)> {
         self.link.channels(band)

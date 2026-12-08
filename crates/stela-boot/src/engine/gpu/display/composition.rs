@@ -9,7 +9,13 @@
 //! the service shows it complete. A newer frame before then is composed
 //! over it, the GPU running both in order, so the older one is replaced,
 //! never torn. A frame the CPU draws first waits for the composition, for
-//! [`SETTLE_MS`] at most.
+//! [`SETTLE_MS`] at most. One still running then is drawn over: its rows,
+//! an older frame's, land after the CPU's, in a buffer that may be on
+//! screen by then. Once it ends, every buffer is drawn whole again when it
+//! is next the hidden one ([`Display::invalidate`]), so its rows show for a
+//! frame or two at most, where they stayed until the guest drew those rows
+//! again (dev64's Iris Xe, 2026-12-04: after a display wake, under the lock
+//! screen's GPU load, its screen glitched in parts).
 //!
 //! A lost device takes the shared buffers with it: the CPU composes until
 //! the service serves a reopened device, a new generation
@@ -72,6 +78,9 @@ pub(super) struct Composition {
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
     pending: Option<(u64, u64)>,
+    /// The serial of the last composition the CPU drew over while it ran
+    /// ([`Self::settle`]), until it ends and the buffers are drawn whole.
+    overdrawn: Option<u64>,
     /// Why the GPU composes none of the display's frames.
     refused: Option<&'static str>,
     /// The generation of the service's device that was lost holding the
@@ -129,6 +138,7 @@ impl Composition {
                 return GpuPresent::Declined(LOST);
             }
         };
+        self.redraw_overdrawn(display);
         let Some(shared) = &self.shared else {
             return GpuPresent::Declined("the display's buffers are not shared");
         };
@@ -191,13 +201,16 @@ impl Composition {
             Some(false) => {}
             None => self.forget_lost(),
         }
+        self.redraw_overdrawn(display);
     }
 
     /// Before the CPU draws into the hidden buffer: waits for the
     /// composition there, for [`SETTLE_MS`] at most, and forgets it, as
-    /// the CPU's frame replaces it.
-    pub(super) fn settle(&mut self, name: &str, tsc_hz: u64) {
-        let Some((_, committed)) = self.pending else {
+    /// the CPU's frame replaces it. One still running is drawn over: once
+    /// it ends, every buffer is drawn whole again ([`Self::redraw_overdrawn`]).
+    pub(super) fn settle(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
+        self.redraw_overdrawn(display);
+        let Some((serial, committed)) = self.pending else {
             return;
         };
         let deadline = committed.saturating_add(tsc_hz / 1000 * SETTLE_MS);
@@ -206,15 +219,36 @@ impl Composition {
                 if !core::mem::replace(&mut self.outlasted, true) {
                     output::arguments(format_args!(
                         "GPU {name}: a display composition outlasted {SETTLE_MS} ms; the CPU \
-                         draws over it\n"
+                         draws over it, and every scanout buffer is drawn whole again once it \
+                         ends (each counted as gpu_overdrawn in DCP PACING)\n"
                     ));
                 }
+                self.overdrawn = Some(serial);
+                self.stats.overdrawn = self.stats.overdrawn.saturating_add(1);
                 break;
             }
             core::hint::spin_loop();
         }
         self.pending = None;
         self.note(committed, tsc_hz, true);
+    }
+
+    /// Once the last composition the CPU drew over has ended, or its
+    /// device was lost, the rows it wrote late are no frame's: every
+    /// buffer is drawn whole the next time it is the hidden one. The
+    /// display's queue runs compositions in order, so a later one into
+    /// that buffer can only follow it.
+    fn redraw_overdrawn(&mut self, display: &mut Display<Node>) {
+        let Some(serial) = self.overdrawn else {
+            return;
+        };
+        let ended = self.shared.as_ref().is_none_or(|shared| {
+            shared.service.display_composed(&shared.target, serial) != Some(false)
+        });
+        if ended {
+            self.overdrawn = None;
+            display.invalidate();
+        }
     }
 
     pub(super) fn take_stats(&mut self) -> GpuStats {

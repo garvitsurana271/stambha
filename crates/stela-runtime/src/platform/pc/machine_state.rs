@@ -7,8 +7,11 @@
 //! last [`MACHINE_STATE_BYTES`] or more, starting at a [`ALIGNMENT`]
 //! boundary from the partition's start, hold that state in the machine-state
 //! partition's own layout: the NOR image at 0, the SEP's area after it, the
-//! boot log at [`boot_log::OFFSET`](super::boot_log::OFFSET) and the board
-//! devices' flash at [`board_flash::OFFSET`](super::board_flash::OFFSET). The
+//! boot log at [`boot_log::OFFSET`](super::boot_log::OFFSET), the board
+//! devices' flash at [`board_flash::OFFSET`](super::board_flash::OFFSET), the
+//! RTC anchor at [`rtc_anchor::OFFSET`](super::rtc_anchor::OFFSET) and the
+//! last lent Bluetooth controller's address at
+//! [`bluetooth_address::OFFSET`](super::bluetooth_address::OFFSET). The
 //! guest's ANS2 namespace is everything before it. Both are windows of one
 //! shared device ([`Shared::window`]), so no write of one reaches the other.
 use alloc::boxed::Box;
@@ -17,9 +20,9 @@ use stela_drivers::block::{BlockDevice, BlockError, Shared, Window};
 
 /// The machine state kept at the end of the partition, before alignment.
 pub const MACHINE_STATE_BYTES: u64 = 16 << 20;
-// The tail always holds the whole layout, the boot log, board flash and RTC
-// anchor included.
-const _: () = assert!(MACHINE_STATE_BYTES >= super::rtc_anchor::PARTITION_BYTES);
+// The tail always holds the whole layout, the boot log, board flash, RTC
+// anchor and Bluetooth address included.
+const _: () = assert!(MACHINE_STATE_BYTES >= super::bluetooth_address::PARTITION_BYTES);
 /// Where the machine state starts: a multiple of this from the partition's
 /// start, which also aligns it to every block size that divides it.
 pub const ALIGNMENT: u64 = 1 << 20;

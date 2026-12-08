@@ -91,6 +91,23 @@ impl<L: Link> Link for Located<L> {
     fn take_join(&mut self) -> Option<crate::net::Join> {
         self.link.take_join()
     }
+    /// A Wi-Fi keeper's scan list and joins, for the guest's own Wi-Fi
+    /// menu (`stela_soc::bcm4387`).
+    fn scan_generation(&self) -> u64 {
+        self.link.scan_generation()
+    }
+    fn scan_results(&self) -> Vec<crate::net::Scanned> {
+        self.link.scan_results()
+    }
+    fn request_scan(&mut self) -> bool {
+        self.link.request_scan()
+    }
+    fn join_network(&mut self, ssid: &[u8], secret: crate::net::wifi::network::Secret) -> bool {
+        self.link.join_network(ssid, secret)
+    }
+    fn association(&self) -> Option<crate::net::Scanned> {
+        self.link.association()
+    }
 }
 
 /// The drivers here that attach through [`NativeServices`].

@@ -578,4 +578,17 @@ fn every_install_names_the_signing_server_and_only_a_network_install_the_downloa
     assert!(stop.contains("No network cable or Wi-Fi."));
     assert!(stop.ends_with("The install did not start."));
     assert_eq!(stop.matches("signing server").count(), 1, "{stop}");
+    assert!(!stop.contains("Offline installer"), "{stop}");
+    // An Online installer's stop names the Offline installer and its size.
+    let stop = no_network(true, "No supported network adapter.");
+    assert!(stop.starts_with(remote), "{stop}");
+    assert!(
+        stop.contains("The install did not start. Without a network"),
+        "{stop}"
+    );
+    assert!(
+        stop.contains("Offline installer") && stop.contains("32 GB"),
+        "{stop}"
+    );
+    assert!(!stop.contains("  "), "{stop}");
 }

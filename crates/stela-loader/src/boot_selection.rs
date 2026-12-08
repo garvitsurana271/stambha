@@ -481,7 +481,7 @@ pub fn select(variables: &Variables) -> Result<Selection> {
         {
             selection.consumed.push(IBOOT_PRECOMMITTED);
             selection.notes.push(
-                "iboot1-precommitted: Stela does not run the NOR's iBoot, so the staged iBoot \
+                "iboot1-precommitted: Stambha does not run the NOR's iBoot, so the staged iBoot \
                  is not committed"
                     .into(),
             );
@@ -522,7 +522,7 @@ pub fn select(variables: &Variables) -> Result<Selection> {
             Some(Command::RecoverSystem | Command::RecoverFallback) => Target::SystemRecovery,
             Some(Command::DeviceRecovery) => Target::RecoveryMode,
             Some(Command::FieldDiagsPaired) => return Err(refuse!(
-                "boot-command field-diags-paired boots the paired diagnostics, which Stela does \
+                "boot-command field-diags-paired boots the paired diagnostics, which Stambha does \
              not read"
             )
             .into()),

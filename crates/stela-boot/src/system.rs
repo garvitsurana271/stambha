@@ -941,7 +941,7 @@ fn load(
 
     let remapping = crate::native_dma::firmware_units()?;
     let amd_tables = crate::native_dma::reserve_amd_tables(&remapping);
-    let low_dma = crate::native_memory::reserve_low_dma();
+    let low_dma = crate::native_memory::reserve_low_dma(crate::storage::mt792x_present());
 
     let mut native_mmio = crate::native_mmio::Prepared::capture().map_err(|error| {
         output::arguments(format_args!("NATIVE MMIO unavailable capture={error}\n"));
@@ -1194,7 +1194,7 @@ fn load(
         crate::stop_record::refuse_after_exit();
         output::arguments(format_args!(
             "FIRMWARE VARIABLE SERVICE not called after the exit in this boot: the firmware's \
-             map at its exit lists runtime regions Stela's tables do not map, named above\n"
+             map at its exit lists runtime regions Stambha's tables do not map, named above\n"
         ));
     }
     // The lines since the firmware's log closed, which no log stored, for
@@ -1283,6 +1283,7 @@ fn load(
             runtime_regions: runtime.regions,
             serial_present: crate::serial::present(),
             intel_guc_earlier: crate::log_file::earlier_guc(),
+            wifi_native_earlier: crate::log_file::earlier_wifi_native(),
         });
     }
     // SAFETY: boot services ended; the completed root maps this code and

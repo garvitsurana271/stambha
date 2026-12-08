@@ -200,7 +200,8 @@ impl Platform for Host {
     }
     fn unsupported(&self, operation: &CStr) {
         #[cfg(feature = "hosted-test-support")]
-        if original_fixtures::count_refusal() {
+        if original_fixtures::count_refusal() || original_fixtures::expected_node_failure(operation)
+        {
             return;
         }
         panic!("Linux reported {operation:?}");
@@ -634,6 +635,8 @@ mod original_fixtures {
     /// Set only by a fixture that observes Linux's degraded refusals itself.
     static COUNT_REFUSALS: AtomicBool = AtomicBool::new(false);
     static REFUSALS: AtomicU32 = AtomicU32::new(0);
+    /// Set only by the tree fixture, which refuses its node cache's pages.
+    static EXHAUST_NODES: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" {
         fn stela_linux_timer_test_sleeper();
@@ -670,6 +673,22 @@ mod original_fixtures {
             REFUSALS.fetch_add(1, Ordering::Relaxed);
         }
         counting
+    }
+
+    /// Whether `operation` reports a failed node allocation its fixture
+    /// expects: the tree fixture refuses its node cache's pages, and the
+    /// workqueue fixture's mapped IRQ lines store in a maple tree, which
+    /// tries a nonblocking node before it blocks for one (`mas_nomem`). Any
+    /// other report still stops the test.
+    pub(super) fn expected_node_failure(operation: &CStr) -> bool {
+        EXHAUST_NODES.load(Ordering::Relaxed)
+            && [
+                c"growth without backing from cache radix_tree_node",
+                c"nonblocking allocation with no ready slot from cache radix_tree_node",
+            ]
+            .contains(&operation)
+            || software_peer_active()
+                && operation == c"nonblocking allocation with no ready slot from cache maple_node"
     }
 
     /// The refusals counted so far, read by the cache fixture.
@@ -1050,6 +1069,7 @@ mod original_fixtures {
     unsafe extern "C" fn mount_trees(owner: *const RawOwner, context: *mut c_void) -> ! {
         // The IDA cases observe original nonblocking allocations in the span.
         assert!(stela_linux::test_heap::register());
+        EXHAUST_NODES.store(true, Ordering::Relaxed);
         // SAFETY: exact retained Initial scope and live fixture callback.
         unsafe { mount(owner, context, trees_job, c"trees-fixture", None) }
     }

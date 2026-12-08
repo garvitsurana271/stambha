@@ -131,6 +131,8 @@ pub struct DataRing<Q: QueueIo, C: 'static> {
     /// TX-free notifications or releases skipped as mt7925_mac_tx_free skips
     /// them: a malformed notification, or an unknown or already freed token.
     ignored_frees: u64,
+    /// TX-free notifications handed to this ring.
+    seen_frees: u64,
     poisoned: bool,
     released: bool,
 }
@@ -138,6 +140,10 @@ impl<Q: QueueIo, C: 'static> DataRing<Q, C> {
     /// How many TX-free notifications or releases were skipped.
     pub fn ignored_frees(&self) -> u64 {
         self.ignored_frees
+    }
+    /// How many TX-free notifications reached this ring.
+    pub fn seen_frees(&self) -> u64 {
+        self.seen_frees
     }
     /// # Safety
     /// All `super::TxRing::install` requester/coherent-WB/NoSnoop/ATS/idle
@@ -186,6 +192,7 @@ impl<Q: QueueIo, C: 'static> DataRing<Q, C> {
             queued: 0,
             outstanding: 0,
             ignored_frees: 0,
+            seen_frees: 0,
             poisoned: true,
             released: false,
         };
@@ -436,6 +443,7 @@ impl<Q: QueueIo, C: 'static> DataRing<Q, C> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
+        self.seen_frees = self.seen_frees.saturating_add(1);
         // mt7925_mac_tx_free returns on a notification it cannot read and
         // skips a token mt76_token_release does not hold; neither stops the
         // queue. The token is the authority, whatever station it names.

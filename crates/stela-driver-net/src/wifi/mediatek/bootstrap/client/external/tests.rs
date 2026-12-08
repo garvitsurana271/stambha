@@ -218,13 +218,13 @@ fn sae_frames_go_again_by_tx_status_until_ieee80211_auth_max_tries() {
             &mut Policy(true),
         )
         .unwrap();
-    // The frame's TXS, as mt7925_mac_add_txs reads it.
+    // The frame's TXS, as mt7925_rx_check hands it to mt7925_mac_add_txs.
     let txs = |pid: u8, acked: bool| {
-        let mut txs = vec![0; 40];
-        txs[..4].copy_from_slice(&40_u32.to_le_bytes());
-        txs[8..12].copy_from_slice(&(u32::from(!acked) << 16).to_le_bytes());
-        txs[16..20].copy_from_slice(&(u32::from(profile().wcid) << 16).to_le_bytes());
-        txs[20..24].copy_from_slice(&(u32::from(pid) << 24).to_le_bytes());
+        let mut txs = vec![0; 64];
+        txs[..4].copy_from_slice(&64_u32.to_le_bytes());
+        txs[16..20].copy_from_slice(&(u32::from(!acked) << 16).to_le_bytes());
+        txs[24..28].copy_from_slice(&(u32::from(profile().wcid) << 16).to_le_bytes());
+        txs[28..32].copy_from_slice(&(u32::from(pid) << 24).to_le_bytes());
         device_receive(&model.queues[&0xd4520], &txs, true, 0);
     };
     let pid = next_txwi(&model)[20];

@@ -40,6 +40,9 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# ACM's transport encryption: AES-256-GCM with a 16-byte IV, the same
+# pinned release stela-tls takes.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 
 [dev-dependencies]
 stela-soc-data = { path = "../stela-soc-data", features = ["test-support"] }

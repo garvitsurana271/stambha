@@ -142,7 +142,7 @@ impl core::fmt::Display for Summary<'_> {
             )?,
             (true, None) => write!(
                 f,
-                "; integrated with no share of RAM: its memory is system memory from Stela's \
+                "; integrated with no share of RAM: its memory is system memory from Stambha's \
                  heap of {}M ({}M in use)",
                 mib(self.heap_total as u64),
                 mib(self.heap_live as u64)
@@ -332,7 +332,7 @@ mod tests {
             format!("{summary}"),
             "GPU SUMMARY 0000:01:00.0 1002:13c0 rev 0xcb AMD Radeon Graphics: driver amdgpu \
              3.64.0 family GC_10_3_6; integrated with no share of RAM: its memory is system \
-             memory from Stela's heap of 2816M (512M in use); Metal works in 1512M; Vulkan \
+             memory from Stambha's heap of 2816M (512M in use); Metal works in 1512M; Vulkan \
              heaps 938M/host 1877M/local"
         );
         let summary = Summary {

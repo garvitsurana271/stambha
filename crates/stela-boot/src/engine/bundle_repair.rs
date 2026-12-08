@@ -136,7 +136,7 @@ pub(super) fn unanswered() -> bool {
     }
     let Some(change) = bundle_repair::retry(this_record()) else {
         output::arguments(format_args!(
-            "BUNDLE REPAIR nothing ran in the second attempt either; stela repair lets it run again\n"
+            "BUNDLE REPAIR nothing ran in the second attempt either; stambha repair lets it run again\n"
         ));
         return false;
     };

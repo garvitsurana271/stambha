@@ -589,12 +589,12 @@ fn regulator_and_clock_failures_do_not_create_carrier_or_firmware_success() {
         config
     };
     assert!(matches!(
-        station.poll(500_003, &mut Policy(true)),
+        station.poll(CONFIGURATION_TIMEOUT_US + 3, &mut Policy(true)),
         Err(Error::Timeout)
     ));
     assert_eq!(station.phase(), Phase::Quarantined);
     assert_eq!(
-        station.complete_configuration(config, Completion::Accepted, 500_003),
+        station.complete_configuration(config, Completion::Accepted, CONFIGURATION_TIMEOUT_US + 3),
         Err(Error::Stale)
     );
 }
@@ -709,7 +709,7 @@ fn late_success_cannot_bypass_response_or_configuration_deadline() {
     let mut fresh = Station::new(LOCAL).unwrap();
     let config = configure(&mut fresh, PortPolicy::Open);
     assert_eq!(
-        fresh.complete_configuration(config, Completion::Accepted, 500_003),
+        fresh.complete_configuration(config, Completion::Accepted, CONFIGURATION_TIMEOUT_US + 3),
         Err(Error::Timeout)
     );
     assert_eq!(fresh.phase(), Phase::Quarantined);

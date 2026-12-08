@@ -399,3 +399,28 @@ fn a_signalling_adapter_is_moved_or_kept_as_its_driver_answers() {
          XID 541's driver set it: the driver cannot move it to processor apic=0xc vector=0x63\n"
     );
 }
+
+/// With no network set, the choice waits for a slow wired link only where
+/// one that comes later would be lost.
+#[test]
+fn a_wired_link_is_waited_for_only_where_it_could_not_take_over_later() {
+    // An I219 with no link yet, then Wi-Fi.
+    assert!(wired_wait(&[false, false], &[false, true], &[false, false]));
+    // An RTL8168 takes over by itself.
+    assert!(!wired_wait(&[false, false], &[false, true], &[true, false]));
+    // A link is up; no Wi-Fi; Wi-Fi alone.
+    assert!(!wired_wait(&[true, false], &[false, true], &[false, false]));
+    assert!(!wired_wait(&[false], &[false], &[false]));
+    assert!(!wired_wait(&[false], &[true], &[false]));
+}
+
+/// A cable pulled gives macOS's network back to the Wi-Fi chip, which has
+/// no link until macOS joins; Wi-Fi without a link stays where it is.
+#[test]
+fn a_pulled_cable_gives_the_network_back_to_wifi() {
+    assert_eq!(wifi_home(3000, Some(1000), false, &[false, true]), Some(1));
+    assert_eq!(wifi_home(2999, Some(1000), false, &[true]), None);
+    assert_eq!(wifi_home(3000, None, false, &[true]), None, "link up");
+    assert_eq!(wifi_home(9000, Some(0), true, &[false]), None);
+    assert_eq!(wifi_home(9000, Some(0), false, &[false]), None);
+}

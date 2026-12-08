@@ -259,7 +259,8 @@ fn make(
     {
         return Err(LocalError::UnsupportedWidth);
     }
-    let wide = chip != Chip::Mt7921;
+    // 160 MHz: `is_mt7922` in mt7921_init_he_caps and MT7925; MT7902 has none.
+    let wide = matches!(chip, Chip::Mt7922 | Chip::Mt7925);
     let eht = eht && chip == Chip::Mt7925;
     let mut elements = Vec::new();
     if band == Band::Ghz2 {

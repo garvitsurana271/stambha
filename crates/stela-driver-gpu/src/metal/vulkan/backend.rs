@@ -318,6 +318,17 @@ pub trait Backend {
     fn deferred(&self) -> bool {
         false
     }
+    /// Whether a pipeline creation of the call served now may defer.
+    fn may_defer(&self) -> bool {
+        false
+    }
+    /// While set, a creation whose job failed fails rather than create in
+    /// the call: the call goes on without it, and no compile of seconds
+    /// runs in its turn ([`crate::metal::deferred::COMPILING`]).
+    fn set_background(&mut self, _background: bool) {}
+    /// The call's jobs were taken to run in the background: a deferral no
+    /// longer drops what the call writes, as it goes on.
+    fn clear_deferred(&mut self) {}
     /// The next of the jobs the call left, oldest first.
     fn take_job(&mut self) -> Option<crate::metal::deferred::Job> {
         None

@@ -1425,6 +1425,9 @@ pub(super) fn report_drained<H: Host>(
     for (port, line) in drained.usb_transfers {
         output::arguments(format_args!("USB transfer port={port} {line}\n"));
     }
+    for line in drained.pcie {
+        output::arguments(format_args!("{line}"));
+    }
     for (port, line) in drained.usb_host {
         output::arguments(format_args!("XHCI port={port} {line}\n"));
     }
@@ -2186,9 +2189,11 @@ impl Heartbeat {
                 String::from("PES TIME idle%/spin%/sync%/waits/compiled/shared/halt%/short");
             // Per PE: the interval's share compiling, reading and hashing
             // fetch pages, finding shared blocks, installing blocks, walking
-            // fetch translations and refilling dropped or remade pages.
-            let mut fetches =
-                String::from("PES FETCH compile%/page%/shared%/install%/walk%/refill%");
+            // fetch translations and refilling dropped or remade pages, then
+            // the pages each refill walked again on average.
+            let mut fetches = String::from(
+                "PES FETCH compile%/page%/shared%/install%/walk%/refill%/pages_per_refill",
+            );
             // Per PE: the blocks it holds, its block table's slots, the
             // pages its index finds blocks in, and the code arena parts it
             // released for heap pressure since the last beat; on a shared
@@ -2260,6 +2265,7 @@ impl Heartbeat {
                 "PES ITLBSRC fills_lower/fills_upper/cold_seen/drop_asid/drop_every",
                 "/all_local/all_received/all_forgot/all_kept/made/mail_merged/refilled",
                 "/drop_upper/drop_no_asid/drop_global/leaf_fills/shared_fills",
+                "/refill_hit/refill_unhit/refill_batches/refill_kept",
             ));
             // Per PE: its installs at EL0 and then above EL0 by where the
             // block came from: compiled in a page the store keys (offered
@@ -2420,14 +2426,22 @@ impl Heartbeat {
                     percent(now.halt_ticks.saturating_sub(before.halt_ticks)),
                     now.short_waits.saturating_sub(before.short_waits),
                 ));
+                let source = |counts: &parallel::Counts, at: usize| counts.itlb_sources[at];
+                let refilled = source(now, stela_engine::machine::engine::ITLB_REFILLED)
+                    .saturating_sub(source(before, stela_engine::machine::engine::ITLB_REFILLED));
+                let batches =
+                    source(now, stela_engine::machine::engine::ITLB_REFILL_BATCHES).saturating_sub(
+                        source(before, stela_engine::machine::engine::ITLB_REFILL_BATCHES),
+                    );
                 fetches.push_str(&format!(
-                    " {pe}:{}/{}/{}/{}/{}/{}",
+                    " {pe}:{}/{}/{}/{}/{}/{}/{}",
                     percent(now.compile_ticks.saturating_sub(before.compile_ticks)),
                     percent(now.page_ticks.saturating_sub(before.page_ticks)),
                     percent(now.shared_ticks.saturating_sub(before.shared_ticks)),
                     percent(now.install_ticks.saturating_sub(before.install_ticks)),
                     percent(now.walk_ticks.saturating_sub(before.walk_ticks)),
                     percent(now.refill_ticks.saturating_sub(before.refill_ticks)),
+                    refilled / batches.max(1),
                 ));
                 code.push_str(&format!(
                     " {pe}:{}/{}/{}/{}",
@@ -2805,20 +2819,50 @@ impl Heartbeat {
                 line.push_str(&format!(" {pc:#x}={count}"));
             }
             output::arguments(format_args!("{line}\n"));
-            // What came before them: an address-space switch since the PE's
-            // previous one or none, and under --profile a sample of where
-            // they were called from.
-            let mut line = String::from("PES WHOLE TLBI TRIGGER same_ttbr0/new_ttbr0");
+            // What came before and after them, by the root and ASID of the
+            // regime EL0 translates in (TTBR0_EL2 under VHE): whether the
+            // root and the ASID were the PE's previous one's, and whether
+            // the first context made at EL0 after it ran through the same
+            // root, another, or none came before the next; under --profile
+            // a sample with the roots, ASIDs and the shared region each root
+            // maps at a global code address the PE ran (the physical address
+            // of its walk's last descriptor), of the previous TLBI, this one
+            // and the next EL0 context.
+            let mut line = String::from(concat!(
+                "PES WHOLE TLBI TRIGGER same_root/new_root/same_asid/new_asid",
+                "/next_same/next_other/next_none",
+            ));
             let mut sampled = String::new();
             for (pe, counts) in per_pe.iter().enumerate() {
                 let trigger = &counts.whole_tlbi_trigger;
                 let [same, new] = trigger.switched;
-                line.push_str(&format!(" {pe}:{same}/{new}"));
-                for [pc, x16, x30, from, to] in trigger.samples {
+                let [same_asid, new_asid] = trigger.asids;
+                let [next_same, next_other, next_none] = trigger.next;
+                line.push_str(&format!(
+                    " {pe}:{same}/{new}/{same_asid}/{new_asid}/{next_same}/{next_other}/{next_none}"
+                ));
+                for [
+                    pc,
+                    x16,
+                    x30,
+                    from,
+                    root,
+                    next,
+                    asids,
+                    region,
+                    next_region,
+                    at,
+                ] in trigger.samples
+                {
                     if pc != 0 {
+                        let asid = |shift: u32| (asids >> shift) & 0xffff;
                         sampled.push_str(&format!(
                             "PES WHOLE TLBI SAMPLE pe={pe} pc={pc:#x} x16={x16:#x} x30={x30:#x} \
-                             ttbr0={from:#x}->{to:#x}\n"
+                             root={from:#x}->{root:#x}->{next:#x} asid={}->{}->{} \
+                             region={region:#x}->{next_region:#x} at={at:#x}\n",
+                            asid(32),
+                            asid(16),
+                            asid(0),
                         ));
                     }
                 }

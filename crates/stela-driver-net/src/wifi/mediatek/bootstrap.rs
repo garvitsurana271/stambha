@@ -366,8 +366,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             s.control
                 .enable_sleep_protection()
                 .map_err(Error::Control)?;
-            // SAFETY: mt7925_pci_probe: driver-own, WFSYS reset, then DMA init.
-            // No ring is allocated/published or engine enabled before its ACK.
+        }
+        if matches!(s.identity.chip, Chip::Mt7925 | Chip::Mt7902) {
+            // SAFETY: mt7925_pci_probe and mt7921_pci_probe: driver-own, WFSYS
+            // reset, then DMA init. No ring is allocated/published or engine
+            // enabled before its ACK.
             unsafe { s.control.initial_wfsys_reset() }
                 .await
                 .map_err(Error::Control)?;
@@ -378,7 +381,6 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
         s.control
             .disable_global_translation()
             .map_err(Error::Control)?;
-        let c3 = s.identity.chip == Chip::Mt7925;
         // Source order and complete layout; each returned mapping/queue
         // is held before any subsequent fallible allocation/publication.
         s.data_tx = Some(
@@ -402,7 +404,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
             // requester's `source` and `domain` (`install_with`'s contract).
             unsafe {
                 TxRing::install(
-                    queue(tx_ring(if c3 { 15 } else { 17 }))?,
+                    queue(tx_ring(s.identity.chip.mcu_wm_queue()))?,
                     source,
                     domain.clone(),
                     256,
@@ -422,12 +424,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                     queue(rx_ring(0))?,
                     source,
                     domain.clone(),
-                    if c3 { 512 } else { 8 },
+                    s.identity.chip.mcu_event_entries(),
                 )
             }
             .map_err(Error::Ring)?,
         );
-        if !c3 {
+        if s.identity.chip.has_mcu_wa() {
             s.runtime = Some(
                 // SAFETY: as above: the same stopped engine, requester and domain.
                 unsafe { RxRing::install(queue(rx_ring(4))?, source, domain.clone(), 512) }
@@ -436,8 +438,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
         }
         s.data_rx = Some(
             // SAFETY: as above: the same stopped engine, requester and domain.
-            unsafe { RxRing::install(queue(rx_ring(2))?, source, domain, 1536) }
-                .map_err(Error::Ring)?,
+            unsafe {
+                RxRing::install(
+                    queue(rx_ring(2))?,
+                    source,
+                    domain,
+                    s.identity.chip.data_rx_entries(),
+                )
+            }
+            .map_err(Error::Ring)?,
         );
         // SAFETY: every ring above holds its pins and mappings for this
         // requester, the fresh phase drained prior work, and this owner
@@ -658,6 +667,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                 .as_mut()
                 .unwrap()
                 .initial(&Request::rts(s.identity.chip));
+            yield_now().await;
+            s.facts.push(fact.map_err(Error::Transport)?);
+        }
+        if let Some(request) = Request::keep_full_power(s.identity.chip) {
+            let fact = s.mailbox.as_mut().unwrap().initial(&request);
             yield_now().await;
             s.facts.push(fact.map_err(Error::Transport)?);
         }

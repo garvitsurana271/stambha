@@ -118,12 +118,30 @@ impl UsbInput {
 
     /// Linux `hidinput_led_worker`: the output report
     /// [`Translator::led_report`] builds for `leds` goes out through
-    /// `output_report`. A device without one has no LEDs to set.
+    /// `output_report`. A device without one has no LEDs to set. A boot
+    /// protocol keyboard, which has no descriptor to check the report
+    /// against, takes Linux `usb_kbd_event`'s SET_REPORT of its one LED
+    /// byte (Output, report 0) directly.
     pub fn set_leds(&mut self, leds: u16) -> Result<(), BlockError> {
-        match self.translator.led_report(leds) {
-            Some((id, report)) => self.output_report(id, &report).map(|_| ()),
-            None => Ok(()),
+        let Some((id, report)) = self.translator.led_report(leds) else {
+            return Ok(());
+        };
+        if self.translator.descriptor().is_some() {
+            return self.output_report(id, &report).map(|_| ());
         }
+        self.control_ready()?;
+        let request = setup(
+            TYPE_CLASS | RECIPIENT_INTERFACE,
+            SET_REPORT,
+            (ReportType::Output as u16) << 8,
+            u16::from(self.interface),
+            report.len() as u16,
+        );
+        self.controller
+            .borrow_mut()
+            .device(self.id)?
+            .control(request, &report)?;
+        Ok(())
     }
 
     /// HID duration units are 4 ms; report zero addresses all input reports.

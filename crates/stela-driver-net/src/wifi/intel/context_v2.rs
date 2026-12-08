@@ -89,7 +89,7 @@ impl Ax210Context {
         if profile.family() < Family::Ax210 {
             return Err(Error::WrongFamily);
         }
-        firmware.require_family(profile.family())?;
+        firmware.require_api(profile.firmware_api())?;
         let plan = firmware.self_load_plan()?;
         let iml = firmware.iml().ok_or(firmware::Error::Missing("IML"))?;
         let entries = usize::from(queues.receive_entries);

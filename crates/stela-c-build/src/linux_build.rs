@@ -97,9 +97,9 @@ pub fn upstream_warnings(build: &mut cc::Build) {
 /// Clang reports nothing from system headers, not even a call to a service no
 /// header declares, so check each adapter for those before it links.
 pub fn check_declarations(build: &cc::Build, sources: &[PathBuf]) {
-    for source in sources {
-        run(build
-            .get_compiler()
+    let compiler = build.get_compiler();
+    in_parallel(sources, |source| {
+        run(compiler
             .to_command()
             .args(["-Wsystem-headers", "-Wno-everything"])
             .args([
@@ -108,7 +108,44 @@ pub fn check_declarations(build: &cc::Build, sources: &[PathBuf]) {
             ])
             .arg("-fsyntax-only")
             .arg(source));
-    }
+    });
+}
+
+/// `work` on each of `items`, on as many threads as Cargo runs jobs; the
+/// results keep the items' order. A panic of one is the caller's.
+pub fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let jobs = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse().ok())
+        .unwrap_or(1_usize)
+        .clamp(1, items.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done = std::thread::scope(|scope| {
+        let workers = (0..jobs)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return done;
+                        };
+                        done.push((index, work(item)));
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Vec<_>>()
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// The C files directly in `directory`, in a stable order.

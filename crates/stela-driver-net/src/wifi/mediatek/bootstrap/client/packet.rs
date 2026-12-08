@@ -349,7 +349,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         grouped: bool,
         policy: &mut impl scan::Policy,
     ) -> Result<Mpdu, Error> {
-        let d = rx::decode(s.controller.state().identity.chip, raw).map_err(Error::Rx)?;
+        let mut d = rx::decode(s.controller.state().identity.chip, raw).map_err(Error::Rx)?;
         let band = match d.channel.band {
             rx::Band::Ghz2 => wifi::Band::Ghz2,
             rx::Band::Ghz5 => wifi::Band::Ghz5,
@@ -365,6 +365,22 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             return Err(Error::WrongProfile);
         }
         let header = Header::parse(d.payload).map_err(Error::Frame)?;
+        // The MT7925 reports a group-addressed frame it decrypted with the GTK
+        // under the BSS's broadcast WCID, the GTK's slot, not the AP's (a
+        // WPA2 AP's broadcast DHCP offers came as WCID 19). mt792x_rx_get_wcid
+        // finds no station there and mac80211 takes the frame from its
+        // transmitter; take it as that link's AP, whose broadcast slot
+        // receive_slot gives back for the key check.
+        if !d.unicast_to_me
+            && let Some(p) = s
+                .links
+                .iter()
+                .map(|link| link.profile)
+                .chain(s.profile)
+                .find(|p| p.interface.broadcast_wcid == d.wcid)
+        {
+            d.wcid = p.wcid;
+        }
         if (d.fragment && !d.rejoinable_fragment()) || (!grouped && (d.ampdu || d.amsdu.is_some()))
         {
             return Err(Error::Unsupported);
@@ -374,7 +390,8 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             let (p, ..) = Self::link_of(s, d.wcid)?;
             // mt792x_rx_get_wcid first resolves raw peer WCID, then
             // maps a non-U2M frame through that peer's VIF to its BCMC slot.
-            // A copied raw BCMC number is not a validated peer lookup.
+            // Past the broadcast WCID taken above, a copied raw BCMC number
+            // is not a validated peer lookup.
             if d.wcid != p.wcid
                 || d.unicast_to_me == header.receiver.is_multicast()
                 || s.format_generation != Some(s.peer_generation)

@@ -563,7 +563,7 @@ impl Selection {
         self.unknown.iter().map(|why| {
             format!(
                 "HOST FIRMWARE BUNDLE NO RECIPE for the display device at {why}: its firmware \
-                 is not in Stela's catalog\n"
+                 is not in Stambha's catalog\n"
             )
         })
     }
@@ -643,7 +643,7 @@ impl Selection {
 
 /// The files a PC with these PCI functions needs. USB Bluetooth controllers
 /// and Ethernet adapters are not on PCI before the boot's own USB stack
-/// runs, so their files, about 2 MB in all, are always selected.
+/// runs, so their files, about 6.4 MB in all, are always selected.
 pub fn select(functions: &[Pci]) -> Selection {
     select_for(functions, Ports::BUILT)
 }
@@ -759,7 +759,7 @@ pub fn select_for(functions: &[Pci], ports: Ports) -> Selection {
             ports,
             &driven,
             &format!(
-                "a GPU that may answer only after Stela powers one of {empty} PCI ports with \
+                "a GPU that may answer only after Stambha powers one of {empty} PCI ports with \
                  nothing below them"
             ),
         );

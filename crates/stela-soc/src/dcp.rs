@@ -131,6 +131,11 @@ pub enum Log {
     },
     /// Cumulative presentation progress in the bounded log.
     PresentSummary { total: u64, last_swap: u32 },
+    /// The display's sleep (`on` false) or wake turned the scanout's
+    /// monitor off or on, `surfaces` the layers then on screen, bottom to
+    /// top; the next [`iomfb::POWER_TRACED_SWAPS`] presents are logged
+    /// ([`Self::Presented`]).
+    Power { on: bool, surfaces: Vec<Surface> },
     /// How swaps reached the scanout over a window of the counter.
     Pacing(Box<iomfb::Pacing>),
     /// A named refusal, with the call's interface row.
@@ -282,6 +287,14 @@ impl core::fmt::Display for Log {
             Log::PresentSummary { total, last_swap } => {
                 write!(f, "DCP present summary total={total} last_swap={last_swap}")
             }
+            Log::Power { on, surfaces } => write!(
+                f,
+                "DCP DISPLAY {}: the monitor turns {}; on screen surfaces={surfaces:x?}; the \
+                 next {} presents are logged",
+                if *on { "wake" } else { "sleep" },
+                if *on { "on" } else { "off" },
+                iomfb::POWER_TRACED_SWAPS,
+            ),
             Log::Pacing(pacing) => write!(f, "{pacing}"),
             Log::Refused(text) => write!(f, "DCP refused {text}"),
             Log::Published {
@@ -626,6 +639,20 @@ impl Coprocessor {
     /// ([`iomfb::Methods::finish_compose`]).
     pub fn finish_compose(&mut self) -> Result<bool> {
         self.link.borrow_mut().service_mut().finish_compose(0)
+    }
+
+    /// Whether the guest placed its pointer since [`Self::look_at_cursor`].
+    pub fn cursor_seen(&self) -> bool {
+        self.link.borrow().service().cursor_seen()
+    }
+
+    /// Read what the guest drew in its pointer's new placements through
+    /// `port` ([`host_cursor`]).
+    pub fn look_at_cursor(&mut self, port: &mut Port<'_, '_>) {
+        self.link
+            .borrow_mut()
+            .service_mut()
+            .look_at_cursor(&mut |iova, bytes| port.read(iova, bytes).is_ok());
     }
 
     pub fn present(&mut self, now: u64, port: &mut Port<'_, '_>) -> Result<()> {

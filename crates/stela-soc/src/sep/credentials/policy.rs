@@ -35,6 +35,14 @@
 //! 0, and the call succeeds; `_verifyPolicy` answers satisfied only for state
 //! 2 (+0x5ac).
 //!
+//! DeviceOwnerAuthenticationWithWatch calls
+//! `verifyPolicyDeviceOwnerAuthenticationWithWatch` 0xfffffe000929c7e8: a
+//! lone type 15 requirement (`Util_CreateRequirement(15)`), state 2 only
+//! when `findValidCredential` finds a valid type 9 credential, and the call
+//! succeeds either way. LocalAuthentication asks it before it offers the
+//! password sheet (System Settings' Screen Recording permission did on
+//! Pajerito79's 0.6.5 test 3), and refused, the sheet never took a password.
+//!
 //! **Model.** No biometry and no watch credential exist on this machine
 //! (environment variable 6 is 0, as `InitCredentialEngine` sets it), so
 //! those children stay 1 and only PasscodeValidated satisfies the root. The
@@ -49,6 +57,10 @@ const K_OF_N: u32 = 7;
 const PASSCODE: u32 = 1;
 const BIOMETRY: u32 = 3;
 const WATCH: u32 = 15;
+const ALWAYS: u32 = 9;
+const NEVER: u32 = 10;
+const DER_BOOLEAN: u8 = 1;
+const MAX_OPERATION: usize = 15;
 const REQUIRED: u32 = 1;
 const SATISFIED: u32 = 2;
 /// The u32 at +8 of every new requirement.
@@ -88,38 +100,54 @@ impl<'a> Request<'a> {
             return Err(BAD_PARAMETER);
         }
         let preflight = rest[length + 1] != 0;
-        let mut parameters = &rest[fixed..];
-        let mut count = 0;
-        if !parameters.is_empty() {
-            let word = |bytes: &[u8]| -> Result<u32, i32> {
-                Ok(u32::from_le_bytes(
-                    bytes
-                        .get(..4)
-                        .ok_or(BAD_PARAMETER)?
-                        .try_into()
-                        .expect("4 bytes"),
-                ))
-            };
-            count = word(parameters)?;
-            if count > MAX_PARAMETERS {
-                return Err(BAD_PARAMETER);
-            }
-            parameters = &parameters[4..];
-            for _ in 0..count {
-                if parameters.len() < 8 {
-                    return Err(BAD_PARAMETER);
-                }
-                let length = word(&parameters[4..])? as usize;
-                parameters = parameters.get(8 + length..).ok_or(BAD_PARAMETER)?;
-            }
-        }
         Ok(Self {
             handle,
             policy,
             preflight,
-            parameters: count,
+            parameters: parameters(&rest[fixed..])?,
         })
     }
+}
+
+/// How many parameters `bytes` holds (`deserializeParameters`
+/// 0xfffffe00092d6824): nothing, or a u32 count below 11 and per parameter
+/// a u32 type, a u32 length and its bytes; what follows them is not read.
+pub(super) fn parameters(bytes: &[u8]) -> Result<u32, i32> {
+    Ok(parameter_list(bytes)?.len() as u32)
+}
+
+/// The parameters `bytes` holds, each its type and its bytes, as
+/// [`parameters`] reads them.
+pub(super) fn parameter_list(mut bytes: &[u8]) -> Result<Vec<(u32, &[u8])>, i32> {
+    let mut list = Vec::new();
+    if bytes.is_empty() {
+        return Ok(list);
+    }
+    let word = |bytes: &[u8]| -> Result<u32, i32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(..4)
+                .ok_or(BAD_PARAMETER)?
+                .try_into()
+                .expect("4 bytes"),
+        ))
+    };
+    let count = word(bytes)?;
+    if count > MAX_PARAMETERS {
+        return Err(BAD_PARAMETER);
+    }
+    bytes = &bytes[4..];
+    for _ in 0..count {
+        if bytes.len() < 8 {
+            return Err(BAD_PARAMETER);
+        }
+        let kind = word(bytes)?;
+        let length = word(&bytes[4..])? as usize;
+        let value = bytes.get(8..8 + length).ok_or(BAD_PARAMETER)?;
+        list.push((kind, value));
+        bytes = &bytes[8 + length..];
+    }
+    Ok(list)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +156,8 @@ pub(super) enum Policy {
     DeviceAdmin,
     /// `verifyPolicyBiometrics`'s policies.
     Biometrics,
+    /// `verifyPolicyDeviceOwnerAuthenticationWithWatch`'s.
+    Watch,
 }
 
 impl Policy {
@@ -141,6 +171,7 @@ impl Policy {
             b"HumanPresence"
             | b"UserIdentificationWithBiometrics"
             | b"DeviceOwnerAuthenticationWithBiometrics" => Some(Self::Biometrics),
+            b"DeviceOwnerAuthenticationWithWatch" => Some(Self::Watch),
             _ => None,
         }
     }
@@ -166,6 +197,14 @@ pub(super) fn biometrics(version: u8) -> (bool, Vec<u8>) {
     (false, bytes)
 }
 
+/// The watch policy on a machine with no watch credential: never
+/// satisfied, and its requirement is the lone watch leaf, which has no data.
+pub(super) fn watch() -> (bool, Vec<u8>) {
+    let mut bytes = Vec::new();
+    node(&mut bytes, WATCH, REQUIRED, 0);
+    (false, bytes)
+}
+
 /// Whether `policy` is satisfied with or without a PasscodeValidated
 /// credential (`passcode`), and its requirement serialized for `version`.
 /// The admin flag would also accept PasscodeValidated2, which nothing here
@@ -188,6 +227,72 @@ pub(super) fn device_owner(_policy: Policy, version: u8, passcode: bool) -> (boo
     bytes.resize(bytes.len() + biometry_data as usize, 0);
     node(&mut bytes, WATCH, REQUIRED, 0);
     (root_state == SATISFIED, bytes)
+}
+
+/// A VerifyAclConstraint request (`DeserializeVerifyAclConstraint`
+/// 0xfffffe00092e9990, 27.2 VAs): the handle, the u32 length and bytes of the
+/// constraint, for command 32 those of the operation, a preflight byte, a u32
+/// maximum global credential age and parameters.
+pub(super) struct AclRequest<'a> {
+    pub handle: Handle,
+    pub constraint: &'a [u8],
+    pub operation: &'a [u8],
+}
+
+impl<'a> AclRequest<'a> {
+    pub fn parse(input: &'a [u8], for_operation: bool) -> Result<Self, i32> {
+        fn sized(bytes: &[u8]) -> Result<(&[u8], &[u8]), i32> {
+            let (length, rest) = bytes.split_first_chunk().ok_or(BAD_PARAMETER)?;
+            rest.split_at_checked(u32::from_le_bytes(*length) as usize)
+                .ok_or(BAD_PARAMETER)
+        }
+        let (handle, rest) = input.split_first_chunk().ok_or(BAD_PARAMETER)?;
+        let (constraint, rest) = sized(rest)?;
+        let (operation, rest) = if for_operation {
+            sized(rest)?
+        } else {
+            (&[][..], rest)
+        };
+        // The preflight byte and the maximum age decide nothing a boolean
+        // constraint's answer depends on.
+        let parameters = parameter_list(rest.get(5..).ok_or(BAD_PARAMETER)?)?;
+        // `VerifyAclConstraint` 0xfffffe000929fc64: types 2, 3, 4 and 9, each
+        // once. The operation's name fits its counter's 15 bytes.
+        let mut seen = 0u32;
+        for (kind, _) in parameters {
+            if !matches!(kind, 2 | 3 | 4 | 9) || seen & 1 << kind != 0 {
+                return Err(BAD_PARAMETER);
+            }
+            seen |= 1 << kind;
+        }
+        if constraint.is_empty() || operation.len() > MAX_OPERATION {
+            return Err(BAD_PARAMETER);
+        }
+        Ok(Self {
+            handle: *handle,
+            constraint,
+            operation,
+        })
+    }
+
+    /// The value of a DER boolean constraint, None for any other. A boolean
+    /// that is not one byte is false (`acm_der_get_bool`).
+    pub fn boolean(&self) -> Option<bool> {
+        (self.constraint[0] == DER_BOOLEAN)
+            .then_some(matches!(self.constraint, &[_, 1, value, ..] if value != 0))
+    }
+}
+
+/// A boolean constraint's answer: a lone requirement, type 9 and satisfied
+/// when it is true, type 10 as allocated when it is false; neither has data.
+pub(super) fn constant(allowed: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if allowed {
+        node(&mut bytes, ALWAYS, SATISFIED, 0);
+    } else {
+        node(&mut bytes, NEVER, REQUIRED, 0);
+    }
+    bytes
 }
 
 fn node(bytes: &mut Vec<u8>, kind: u32, state: u32, data: u32) {

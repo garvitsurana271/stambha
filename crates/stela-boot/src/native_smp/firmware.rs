@@ -651,8 +651,8 @@ fn left_out(processor: Processor, reason: Error) {
         "HOST PROCESSOR {} left out: {}\n",
         processor.processor_number,
         match reason {
-            Error::SnapshotTimeout => "it did not run Stela's check within 500 ms",
-            Error::SnapshotCallback => "Stela's check on it did not finish",
+            Error::SnapshotTimeout => "it did not run Stambha's check within 500 ms",
+            Error::SnapshotCallback => "Stambha's check on it did not finish",
             _ => "its APIC ID differs from the one the firmware lists",
         }
     ));

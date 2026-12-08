@@ -214,3 +214,52 @@ fn frames_off_is_unchanged() {
         assert_eq!(toggled.feed(bytes, *now), expected);
     }
 }
+
+#[test]
+fn consecutive_idle_frames_emit_only_the_release_frame() {
+    let mut pad = Pad::new();
+    pad.ptp.set_frames(true);
+
+    let idle0 = report([EMPTY, EMPTY], 0, 0, false);
+    assert!(
+        touches(&pad.feed(&idle0, 1_000)).is_empty(),
+        "initial idle report must not emit a phantom touch frame"
+    );
+
+    let touch1 = report([(true, true, 1, 200, 150), EMPTY], 1, 1, false);
+    let active = touches(&pad.feed(&touch1, 9_000));
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].fingers().len(), 1);
+
+    let idle1 = report([EMPTY, EMPTY], 2, 0, false);
+    let release = touches(&pad.feed(&idle1, 17_000));
+    assert_eq!(release.len(), 1, "expected release frame on liftoff");
+    assert!(release[0].fingers().is_empty());
+    assert_eq!(release[0].buttons, 0);
+
+    let idle2 = report([EMPTY, EMPTY], 3, 0, false);
+    assert!(
+        touches(&pad.feed(&idle2, 25_000)).is_empty(),
+        "consecutive idle report after liftoff must not re-emit"
+    );
+
+    // Some pads report lifted slots with tip = false rather than contact_count = 0.
+    let touch2 = report([(true, true, 1, 250, 180), EMPTY], 4, 1, false);
+    assert_eq!(touches(&pad.feed(&touch2, 33_000)).len(), 1);
+
+    let tip_up1 = report([(true, false, 1, 250, 180), EMPTY], 5, 1, false);
+    let lifted = touches(&pad.feed(&tip_up1, 41_000));
+    assert_eq!(lifted.len(), 1, "expected release frame on tip-up liftoff");
+    assert!(!lifted[0].fingers()[0].tip);
+
+    let tip_up2 = report([(true, false, 1, 250, 180), EMPTY], 6, 1, false);
+    assert!(
+        touches(&pad.feed(&tip_up2, 49_000)).is_empty(),
+        "consecutive tip-false idle report must not re-emit"
+    );
+
+    let touch3 = report([(true, true, 1, 300, 200), EMPTY], 7, 1, false);
+    let resumed = touches(&pad.feed(&touch3, 57_000));
+    assert_eq!(resumed.len(), 1, "touch after idle suppression must emit");
+    assert!(resumed[0].fingers()[0].tip);
+}

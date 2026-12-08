@@ -8,10 +8,11 @@
 //! 0 is a boot keyboard (subclass 1, protocol 1) whose report is the boot
 //! format in both protocols: modifiers, a reserved byte and a six-key
 //! array, with an output report of five LEDs. Interface 1 is a
-//! report-protocol pointer with three buttons, X and Y absolute over
-//! 0..=0x7fff and a relative wheel: host tablets, whose positions macOS
-//! takes as they are. Interface 2 is a boot mouse (subclass 1, protocol 2)
-//! with three buttons and relative X, Y and wheel over -127..=127: host
+//! report-protocol pointer with five buttons (left, right, middle, back and
+//! forward), X and Y absolute over 0..=0x7fff and a relative wheel: host
+//! tablets, whose positions macOS takes as they are. Interface 2 is a boot
+//! mouse (subclass 1, protocol 2) with the same five buttons and relative
+//! X, Y and wheel over -127..=127: host
 //! mice, whose counts macOS accelerates as it does a Mac's own mouse. Its
 //! report protocol report is the boot report followed by the wheel byte;
 //! in the boot protocol it sends the three boot bytes. Motion beyond one
@@ -72,6 +73,11 @@ const SYSTEM: usize = 3;
 /// System Sleep's bit in the System Control report, whose usages start at
 /// System Power Down (81h).
 const SYSTEM_SLEEP: u8 = 1 << 1;
+/// The buttons each pointer reports: 1 to 5 (left, right, middle, back,
+/// forward). A host's buttons 6 to 8 are left out, never refused: a refused
+/// report would also drop the change of the buttons it carries beside them,
+/// and a release among those would leave a button held.
+const POINTER_BUTTONS: u8 = 0x1f;
 /// One relative report's range per axis.
 const MOTION_MAX: i16 = 127;
 const QUEUE: usize = 64;
@@ -144,9 +150,9 @@ const KEYBOARD_REPORT_DESCRIPTOR: [u8; 64] = [
 const POINTER_REPORT_DESCRIPTOR: [u8; 89] = [
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, // Generic Desktop, Mouse, Application
     0x09, 0x01, 0xa1, 0x00, // Pointer, Physical
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // buttons 1..3
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, //
-    0x95, 0x01, 0x75, 0x05, 0x81, 0x01, // padding
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, // buttons 1..5
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, //
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x01, // padding
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, // X, Y
     0x15, 0x00, 0x26, 0xff, 0x7f, 0x35, 0x00, 0x46, 0xff, 0x7f, //
     0x75, 0x10, 0x95, 0x02, 0x81, 0x02, // absolute
@@ -159,12 +165,15 @@ const POINTER_REPORT_DESCRIPTOR: [u8; 89] = [
 ];
 
 /// The boot mouse report (HID 1.11 B.2) with wheel and AC Pan bytes after it.
+/// Its first byte holds buttons 1 to 5: the boot report's three, then back
+/// and forward in bits 3 and 4, which B.2 leaves to the device and Linux's
+/// boot mouse driver also reads as its side and extra buttons.
 const MOUSE_REPORT_DESCRIPTOR: [u8; 61] = [
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, // Generic Desktop, Mouse, Application
     0x09, 0x01, 0xa1, 0x00, // Pointer, Physical
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // buttons 1..3
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, //
-    0x95, 0x01, 0x75, 0x05, 0x81, 0x01, // padding
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, // buttons 1..5
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, //
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x01, // padding
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, // X, Y, wheel
     0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, // relative
     0x05, 0x0c, 0x0a, 0x38, 0x02, // AC Pan
@@ -313,6 +322,9 @@ pub struct Peripheral {
     buttons: u8,
     x: u16,
     y: u16,
+    /// The pointer's newest report is a move, which a later move may stand
+    /// for while it is queued.
+    pointer_moving: bool,
     mouse_buttons: u8,
 }
 
@@ -341,6 +353,7 @@ impl Peripheral {
             buttons: 0,
             x: 0,
             y: 0,
+            pointer_moving: false,
             mouse_buttons: 0,
         }
     }
@@ -415,21 +428,18 @@ impl Peripheral {
                     return Err(refuse!("pointer position outside its logical range"));
                 }
                 (self.x, self.y) = (x, y);
-                // Motion coalesces into a queued report of the same buttons.
+                // Motion coalesces into a queued move, never into a press or
+                // a release, which would land where the pointer went after.
                 let report = self.pointer_report(0, 0);
-                let queue = &mut self.interfaces[POINTER].queue;
-                match queue.back_mut() {
-                    Some(last) if last[0] == report[0] && last[5] == 0 && last[6] == 0 => {
-                        last.copy_from_slice(&report)
-                    }
+                let moving = core::mem::replace(&mut self.pointer_moving, true);
+                match self.interfaces[POINTER].queue.back_mut() {
+                    Some(last) if moving => last.copy_from_slice(&report),
                     _ => self.queue(POINTER, report.to_vec()),
                 }
             }
             Input::Buttons(buttons) => {
-                if buttons & !7 != 0 {
-                    return Err(refuse!("the pointer has three buttons"));
-                }
-                self.buttons = buttons;
+                self.buttons = buttons & POINTER_BUTTONS;
+                self.pointer_moving = false;
                 let report = self.pointer_report(0, 0).to_vec();
                 self.queue(POINTER, report);
             }
@@ -437,6 +447,7 @@ impl Peripheral {
                 if detents == i8::MIN {
                     return Err(refuse!("wheel motion outside its logical range"));
                 }
+                self.pointer_moving = false;
                 let report = self.pointer_report(detents, 0).to_vec();
                 self.queue(POINTER, report);
             }
@@ -444,15 +455,13 @@ impl Peripheral {
                 if detents == i8::MIN {
                     return Err(refuse!("wheel motion outside its logical range"));
                 }
+                self.pointer_moving = false;
                 let report = self.pointer_report(0, detents).to_vec();
                 self.queue(POINTER, report);
             }
             Input::Motion { dx, dy } => self.motion(dx, dy),
             Input::MouseButtons(buttons) => {
-                if buttons & !7 != 0 {
-                    return Err(refuse!("the mouse has three buttons"));
-                }
-                self.mouse_buttons = buttons;
+                self.mouse_buttons = buttons & POINTER_BUTTONS;
                 let report = self.mouse_report(0, 0, 0, 0).to_vec();
                 self.queue(MOUSE, report);
             }

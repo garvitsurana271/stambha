@@ -119,6 +119,9 @@ pub struct Parameters {
 }
 pub struct Configuration {
     family: Family,
+    /// An AX200-family reply's `TX_QUEUE_CFG_ENABLE_QUEUE` is taken as
+    /// success, as every other family's is ([`Self::accepting_enabled`]).
+    enabled_accepted: bool,
     bytes: [u8; 36],
 }
 impl Configuration {
@@ -145,7 +148,19 @@ impl Configuration {
         bytes[16..20].copy_from_slice(&(slots.ilog2() - 3).to_le_bytes());
         bytes[20..28].copy_from_slice(&p.byte_counts.address.to_le_bytes());
         bytes[28..36].copy_from_slice(&p.descriptors.address.to_le_bytes());
-        Ok(Self { family, bytes })
+        Ok(Self {
+            family,
+            enabled_accepted: false,
+            bytes,
+        })
+    }
+    /// This configuration with an AX200-family reply's
+    /// `TX_QUEUE_CFG_ENABLE_QUEUE` taken as success when `accept`: PR #48's
+    /// bring-up on a Qu/QuZ CNVi under `--intel-wifi-wide`, as Linux's
+    /// `iwl_pcie_txq_alloc_response` reads no flag of any family's reply.
+    pub fn accepting_enabled(mut self, accept: bool) -> Self {
+        self.enabled_accepted = accept;
+        self
     }
     /// Source call site uses WIDE_ID(group5,0x17), without CMD version bits.
     /// The negotiated command3 chooses this body; the wire header stays zero.
@@ -168,10 +183,11 @@ impl Configuration {
         // Intel firmware sets TX_QUEUE_CFG_ENABLE_QUEUE (BIT(0) = 1) in
         // iwl_tx_queue_cfg_rsp::flags on successful allocation (matching Linux
         // iwl_pcie_txq_alloc_response(), which never treats bit 0 as failure).
-        // AX200's replies keep the strict check; another family reaches a
-        // queue only through PR #48's CNVi bring-up.
+        // AX200's replies keep the strict check unless PR #48's bring-up
+        // reaches a Qu/QuZ CNVi (`--intel-wifi-wide`); another family
+        // reaches a queue only through that bring-up.
         let refused = match self.family {
-            Family::Ax200 => flags,
+            Family::Ax200 if !self.enabled_accepted => flags,
             _ => flags & !1,
         };
         if refused != 0 {
@@ -646,5 +662,29 @@ mod tests {
         let reply = config.parse_reply(&raw).unwrap();
         assert_eq!(reply.queue, 5);
         assert_eq!(reply.write_pointer, 42);
+    }
+
+    /// An AX200-family reply's enabled bit stays a refusal unless PR #48's
+    /// bring-up reaches a Qu/QuZ CNVi (`--intel-wifi-wide`); no other bit
+    /// is accepted either way.
+    #[test]
+    fn an_ax200_family_reply_takes_the_enabled_bit_only_on_the_wide_bring_up() {
+        if crate::test_process::isolate_model() {
+            return;
+        }
+        let bytes = firmware(&[[0x17, 5, 3, 2]]);
+        let fw = Firmware::parse(&bytes).unwrap();
+        let config =
+            || Configuration::prepare(&fw, Family::Ax200, parameters(Family::Ax200, 128)).unwrap();
+        let reply = |flags: u16| [5u16, flags, 42, 0].map(u16::to_le_bytes).concat();
+        assert_eq!(config().parse_reply(&reply(1)), Err(Error::Rejected(1)));
+        assert_eq!(
+            config().accepting_enabled(false).parse_reply(&reply(1)),
+            Err(Error::Rejected(1))
+        );
+        let wide = config().accepting_enabled(true);
+        let accepted = wide.parse_reply(&reply(1)).unwrap();
+        assert_eq!((accepted.queue, accepted.write_pointer), (5, 42));
+        assert_eq!(wide.parse_reply(&reply(3)), Err(Error::Rejected(3)));
     }
 }

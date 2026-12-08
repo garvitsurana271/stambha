@@ -55,11 +55,13 @@ pub mod intel;
 pub mod mediatek;
 pub mod qca;
 pub mod realtek;
+mod shutdown;
 
 pub use binding::{Binding, CLASS};
 pub use firmware::FirmwareReceipt;
 pub use host::Host;
 pub use initialization::{InitializationError, InitializationReport, Setup};
+pub use shutdown::{Plan as ShutdownPlan, Shutdown};
 
 use crate::block::BlockError;
 use alloc::{boxed::Box, vec::Vec};

@@ -245,6 +245,8 @@ pub struct Aic2 {
     software: Vec<u32>,
     hardware: Vec<u32>,
     mask: Vec<u32>,
+    /// The inputs PCIe messages drive ([`Aic2::message_inputs`]).
+    messages: Vec<u32>,
     irq_level: u64,
     /// The CPUs whose SIQ_CFG_EL1 refuses IRQs ([`Aic2::steer`]).
     refusing: u64,
@@ -352,6 +354,7 @@ impl Aic2 {
             software: vec![0; words],
             hardware: vec![0; words],
             mask: vec![u32::MAX; words],
+            messages: vec![0; words],
             irq_level: 0,
             refusing: 0,
             counts: AicCounts::default(),
@@ -381,6 +384,24 @@ impl Aic2 {
     pub fn span(&self) -> u64 {
         self.span
     }
+    /// `count` inputs from `first` on are PCIe messages (MSI): each rise of
+    /// one is one interrupt, latched until an event read claims it, and its
+    /// fall does nothing. DriverKit leaves an MSI enabled while the driver's
+    /// process handles it (`IOInterruptDispatchSourceInterrupt`, 26B123
+    /// 0xfffffe000c4afc94, disables the interrupt only for its type's level
+    /// bit), so a message held as a level would interrupt without end until
+    /// that process ran. An input the controller does not have is skipped.
+    pub fn message_inputs(&mut self, first: u32, count: u32) {
+        for vector in first..first.saturating_add(count) {
+            if let Some(input) = AicInput::from_vector(vector, self.config.max_irq)
+                && usize::from(input.die) < self.layout.dies.len()
+                && input.irq < self.config.nr_irq
+            {
+                let (word, bit) = position(self.input_index(input));
+                self.messages[word] |= bit;
+            }
+        }
+    }
     /// Sets the level of one hardware input, as wired by the engine from the
     /// device models' `Wire::Aic` outputs.
     pub fn set_input(
@@ -407,7 +428,7 @@ impl Aic2 {
         }
         if asserted {
             self.hardware[word] |= bit;
-        } else {
+        } else if self.messages[word] & bit == 0 {
             self.hardware[word] &= !bit;
         }
         self.update(access);
@@ -655,6 +676,7 @@ impl Aic2 {
                         }
                         let (word, bit) = position(irq);
                         self.mask[word] |= bit;
+                        self.hardware[word] &= !(self.messages[word] & bit);
                         let die = irq / usize::from(self.config.max_irq);
                         let local = irq % usize::from(self.config.max_irq);
                         EVENT_TYPE_IRQ | (die as u32) << INFO_DIE_SHIFT | local as u32

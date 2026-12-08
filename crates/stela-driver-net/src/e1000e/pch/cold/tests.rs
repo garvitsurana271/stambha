@@ -88,7 +88,7 @@ impl Model {
                 (PHY_CTRL, PHY_D0_LPLU),
                 (0x1000, (6 << 16) | 26),
             ]),
-            config: BTreeMap::from([(0xa8, 0x1003), (0xaa, 0x1003), (0xe4, 0)]),
+            config: BTreeMap::from([(0x0c, 0x0010), (0xa8, 0x1003), (0xaa, 0x1003), (0xe4, 0)]),
             spt: false,
             power_busy: 0,
             power_pending: false,

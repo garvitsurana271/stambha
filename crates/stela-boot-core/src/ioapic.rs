@@ -37,17 +37,12 @@ const DEFINED_HIGH: u32 = 0xffff_0000;
 /// pin is withheld.
 const CLEAR_TRIES: usize = 8;
 
-/// Verify `line` against the firmware plan of the cohort unit whose
-/// version-reported pins hold it, and return that unit's index. `spans`
-/// and `routes` are the same complete original cohort in the same order;
-/// a platform may have several IOAPICs (AMD places a second one behind the
-/// southbridge's), so ownership comes from the GSI spans, never from unit 0.
-pub fn verify_owned_line<R: Registers, P: Platform>(
+fn owned_plan<'a, R: Registers, P: Platform>(
     routing: &crate::madt::Routing,
     spans: &[(crate::madt::Unit, u16)],
-    routes: &[FirmwareRoutes<R, P>],
+    routes: &'a [FirmwareRoutes<R, P>],
     line: LineRoute,
-) -> Result<usize, IrqError> {
+) -> Result<(usize, &'a FirmwareRoutes<R, P>), IrqError> {
     if spans.len() != routes.len() {
         return Err(IrqError::Route);
     }
@@ -60,7 +55,37 @@ pub fn verify_owned_line<R: Registers, P: Platform>(
     if plan.unit.gsi_base != owner.gsi_base || plan.unit.id != owner.id {
         return Err(IrqError::Route);
     }
+    Ok((index, plan))
+}
+
+/// Verify `line` against the firmware plan of the cohort unit whose
+/// version-reported pins hold it, and return that unit's index. `spans`
+/// and `routes` are the same complete original cohort in the same order;
+/// a platform may have several IOAPICs (AMD places a second one behind the
+/// southbridge's), so ownership comes from the GSI spans, never from unit 0.
+pub fn verify_owned_line<R: Registers, P: Platform>(
+    routing: &crate::madt::Routing,
+    spans: &[(crate::madt::Unit, u16)],
+    routes: &[FirmwareRoutes<R, P>],
+    line: LineRoute,
+) -> Result<usize, IrqError> {
+    let (index, plan) = owned_plan(routing, spans, routes, line)?;
     plan.verify_line(line.gsi)?;
+    Ok(index)
+}
+
+/// Verify `line` stays masked on the owning IOAPIC (including a firmware SMI
+/// pin whose redirection entry stays unchanged and masked), returning that
+/// unit's index. Used for legacy IRQ mask checks when the guest does not claim
+/// interrupt delivery for the line.
+pub fn verify_owned_masked_line<R: Registers, P: Platform>(
+    routing: &crate::madt::Routing,
+    spans: &[(crate::madt::Unit, u16)],
+    routes: &[FirmwareRoutes<R, P>],
+    line: LineRoute,
+) -> Result<usize, IrqError> {
+    let (index, plan) = owned_plan(routing, spans, routes, line)?;
+    plan.verify_masked_line(line.gsi)?;
     Ok(index)
 }
 const MAX_PINS: usize = 120;
@@ -236,6 +261,24 @@ impl<R: Registers, P: Platform> FirmwareRoutes<R, P> {
     /// contributor. A withheld pin refuses with its reason. Other lines may
     /// already have independent owners.
     pub fn verify_line(&self, gsi: u32) -> Result<(), IrqError> {
+        self.verify_pin(gsi, false)
+    }
+
+    /// Verify that `gsi` stays masked without requiring ownership to claim it
+    /// as a device IRQ: a masked firmware SMI pin whose entry stayed unchanged
+    /// is accepted, while an unmasked SMI pin or any other withheld/re-routed
+    /// pin still refuses.
+    pub fn verify_masked_line(&self, gsi: u32) -> Result<(), IrqError> {
+        self.verify_pin(gsi, true)
+    }
+
+    /// Whether `gsi`'s saved firmware entry had the interrupt mask bit set.
+    pub fn pin_masked(&self, gsi: u32) -> Option<bool> {
+        let pin = gsi.checked_sub(self.unit.gsi_base)? as usize;
+        self.entries.get(pin).map(|&(low, _)| low & MASK != 0)
+    }
+
+    fn verify_pin(&self, gsi: u32, allow_masked_smi: bool) -> Result<(), IrqError> {
         if self.phase.get() != FirmwarePhase::Contained {
             return Err(IrqError::Unavailable);
         }
@@ -248,6 +291,16 @@ impl<R: Registers, P: Platform> FirmwareRoutes<R, P> {
             .ok_or(IrqError::Route)? as u8;
         let _guard = unit.lock();
         if let Some(error) = unit.withheld(pin) {
+            let saved_low = self.entries[usize::from(pin)].0;
+            if allow_masked_smi
+                && error == IrqError::Unsupported
+                && saved_low & DELIVERY_MODE == SMI
+            {
+                let (now, _) = unit.firmware_entry(pin)?;
+                if now & CONFIG == saved_low & CONFIG && now & MASK != 0 {
+                    return Ok(());
+                }
+            }
             return Err(error);
         }
         if unit.firmware_entry(pin)? != (MASK, 0) {

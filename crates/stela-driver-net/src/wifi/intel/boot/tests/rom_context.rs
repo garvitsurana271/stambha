@@ -236,6 +236,13 @@ fn an_integrated_ax201_reaches_ltr_through_its_peripheral_registers() {
     };
     assert!(after(0x0348c, 0xf));
     assert!(after(0x03480, 0x88fa88fa));
+    // Without a vector, UREG_CHICK takes MSI mode before the ROM starts.
+    let written = |address: u32| {
+        ops.iter()
+            .position(|op| *op == Op::Write(0x444, address | 3 << 24))
+    };
+    assert!(after(0x05c00, 1 << 24));
+    assert!(written(0x05c00) < written(0x05c44));
 }
 
 #[test]
@@ -325,4 +332,88 @@ fn a_be200_starts_its_rom_through_gp_control() {
     );
     assert!(!ops.contains(&Op::Write(0x444, 0x03d05c44)));
     assert!(ops.contains(&Op::Write(0xd4, 0x88fa88fa)));
+}
+
+/// digmiken's BE201 (8086:a840) gave up at `Timeout("ALIVE")` with
+/// `restarts=5` within 100 ms: its receive doorbell named the command queue,
+/// and each restart's stop waited on CSR_RESET, which a Bz MAC leaves
+/// unanswered.
+#[test]
+fn a_bz_mac_takes_its_receive_doorbell_and_its_stop_in_its_own_registers() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let mut bytes = ax210_bytes();
+    bytes[72..76].copy_from_slice(&(106u32 << 8).to_le_bytes());
+    let mut observed = ax210_profile().observed();
+    (
+        observed.device,
+        observed.hardware_revision,
+        observed.radio_id,
+    ) = (0x272b, 0x472, 0x112200);
+    let gl = Profile::select(observed).unwrap();
+    let catalog = catalog_for(&gl, gl.firmware_request().name, &bytes);
+    let (observation, step_catalog) = step_fixture();
+    let step = crate::wifi::intel::platform::load_step(observation, &step_catalog).unwrap();
+    let source = Source::default();
+    let domain = Arc::new(Domain::default());
+    let state = ax210_state();
+    state
+        .lock()
+        .unwrap()
+        .registers
+        .extend([(0x28, 0x472), (0x9c, 0x112200), (0x24, 0x08100001)]);
+    let drops = Arc::new(AtomicUsize::new(0));
+    // SAFETY: this test solely owns its fresh RAM, domain and model.
+    let mut boot = unsafe {
+        RomBoot::start_ax210(
+            awake_profile(state.clone(), drops.clone(), gl.clone()),
+            crate::wifi::intel::identity::stage(&gl, &catalog).unwrap(),
+            step,
+            &source,
+            Some(domain.clone()),
+            32,
+            ProductResetPolicy::NoIwlmei,
+        )
+        .unwrap()
+    };
+    event(&state, 1);
+    assert!(boot.poll().unwrap().is_none());
+    assert_eq!(boot.state, State::Restocked);
+    let bell = state.lock().unwrap().registers[&0x460];
+    assert_eq!(bell, 512 << 16 | 24, "receive queue 0, not command queue 0");
+
+    let prepare = |acknowledges: bool| {
+        let mut state = state.lock().unwrap();
+        state.stop_ack = acknowledges;
+        state.registers.insert(0x24, 0x0810_0040);
+        state.ops.clear();
+    };
+    let control = || -> Vec<u32> {
+        let state = state.lock().unwrap();
+        assert!(!state.ops.iter().any(|op| matches!(op, Op::Write(0x20, _))));
+        let writes = state.ops.iter().filter_map(|op| match op {
+            Op::Write(0x24, value) => Some(*value),
+            _ => None,
+        });
+        writes.collect()
+    };
+    // Without the acknowledgement nothing is reset or freed.
+    let live = domain.records.lock().unwrap().live.len();
+    prepare(false);
+    assert!(matches!(
+        boot.stop(),
+        Err(Error::Timeout { register: 0x24 })
+    ));
+    assert_eq!(control(), [0x2810_0040]);
+    assert_eq!(domain.records.lock().unwrap().live.len(), live);
+    // The bus master's stop, the reset, then MAC_INIT cleared.
+    prepare(true);
+    boot.stop().unwrap();
+    assert_eq!(control(), [0x2810_0040, 0xb810_0040, 0xb810_0000]);
+    let waits = |op: &&Op| **op == Op::Delay(10000);
+    assert_eq!(state.lock().unwrap().ops.iter().filter(waits).count(), 2);
+    assert!(domain.records.lock().unwrap().live.is_empty());
+    drop(boot);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }

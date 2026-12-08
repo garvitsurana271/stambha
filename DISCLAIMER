@@ -1,0 +1,22 @@
+Stambha is experimental software under active development. It may contain
+defects, fail to operate as intended, or be incompatible with your hardware.
+
+Installing an operating system involves writing to storage devices and
+modifying disk structures. Selecting the wrong disk or partition, proceeding
+with an unexpected install plan, or encountering a software or hardware
+failure may damage existing operating systems or result in data loss.
+
+Stambha is designed to install into unallocated space, but this does not
+guarantee that data loss or damage will not occur.
+
+Before continuing, back up all data you need to keep. Carefully verify the
+selected disk, partition layout, and proposed install plan. Do not continue
+if you are uncertain or if anything appears unexpected.
+
+By proceeding, you acknowledge that you use Stambha at your own risk. To the
+extent permitted by applicable law, the authors and contributors disclaim
+responsibility for data loss, damage to software or hardware, or other harm
+resulting from its use.
+
+Stambha contains no Apple software. You are responsible for complying with
+Apple’s software license agreement and applicable terms of use.

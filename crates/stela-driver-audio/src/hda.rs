@@ -38,6 +38,8 @@ mod extended;
 pub use extended::LinkClock;
 pub mod hdmi;
 mod lifecycle;
+mod live;
+pub use live::LiveStatus;
 mod unsolicited;
 pub use unsolicited::{JackNotificationId, UnsolicitedEvent, UnsolicitedResponse};
 pub mod pci;
@@ -46,9 +48,9 @@ mod registers;
 pub use pins::{AnalogEndpoint, PinConfiguration, PinConnection, PinDevice, PinSense};
 mod realtek;
 pub use realtek::{
-    Alc269CommonReport, Alc269Variant, AmplifierLevel, CoefficientChange, RealtekAlc256Report,
-    RealtekCaptureGain, RealtekCommonReport, RealtekDualHeadphoneReport, RealtekFamily,
-    RealtekHeadphoneReport, RealtekHeadphoneRoute, RealtekOem, RealtekReport,
+    Alc269CommonReport, Alc269Variant, AmplifierLevel, CoefficientChange, OutputPins,
+    RealtekAlc256Report, RealtekCaptureGain, RealtekCommonReport, RealtekDualHeadphoneReport,
+    RealtekFamily, RealtekHeadphoneReport, RealtekHeadphoneRoute, RealtekOem, RealtekReport,
 };
 mod routing;
 mod setup;

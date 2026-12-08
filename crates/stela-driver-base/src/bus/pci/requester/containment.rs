@@ -60,7 +60,7 @@ pub fn requester_aliases(own: u16, forwarded: impl IntoIterator<Item = u16>) -> 
 /// hypervisor that does not pass the write on leaves it.
 pub fn stuck_control(name: &str, observed: u32) -> Option<&'static str> {
     (name == "ATS Control" && observed & 1 << 15 != 0).then_some(
-        "its Enable bit stays set after Stela cleared it: something between Stela and the \
+        "its Enable bit stays set after Stambha cleared it: something between Stambha and the \
          function, such as a hypervisor that does not pass the write on, keeps Address \
          Translation Services on",
     )

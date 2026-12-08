@@ -1,9 +1,12 @@
 use super::*;
 
-/// The bundle without the ports: 95 files, 180.5 MiB (upstream's 88 files
+/// The bundle without the ports: 107 files, 187.8 MiB (upstream's 88 files
 /// and 177.0 MiB, the fork's Realtek Bluetooth files, rtw88's RTL8821C
-/// firmware, and Intel TLV AX211 ibt-0040-0041 firmware/DDC).
-const BASE: (usize, usize) = (95, 189_316_058);
+/// firmware, Intel TLV AX211 ibt-0040-0041 firmware/DDC, and the Intel
+/// Bluetooth firmware of the Wireless-AC 9560 and the AX201, of Meteor
+/// Lake's AX211 and of Arrow Lake's Wi-Fi 7 radio, whose DDCs are the
+/// AX211's but the 9560's and Arrow Lake's, and MT7902's two images).
+const BASE: (usize, usize) = (107, 196_899_040);
 /// What each port adds to the bundle, as files and bytes, and how many of
 /// its recipes hold another's bytes. amdgpu: 349 files, 60.6 MiB; `mec2`
 /// and `mec` of most families and a revision's files that did not change
@@ -34,8 +37,10 @@ fn the_complete_bundle_holds_every_recipe_once_by_content() {
     let (count, bytes) = size();
     assert_eq!(count, objects.len());
     // The RTL8168H and RTL8168M share a file, as the RTL9151A and RTL9151AS
-    // do; each port adds its own files.
-    let mut expected = (BASE.0, BASE.1, 2);
+    // do; the AX201's, the AX211's and Meteor Lake's Intel Bluetooth DDCs
+    // are one file, and ibt-1040-0041 is ibt-0040-0041 (both files); each
+    // port adds its own files.
+    let mut expected = (BASE.0, BASE.1, 6);
     for (built, port) in [
         (Ports::BUILT.amd, AMD),
         (Ports::BUILT.intel, INTEL),
@@ -110,10 +115,18 @@ fn members(selection: &Selection) -> Vec<&'static str> {
     members
 }
 
-/// The USB Bluetooth and Ethernet files every boot reads, sorted.
-const USB: [&str; 17] = [
-    "intel/ibt-0040-0041.ddc",
+/// The USB Bluetooth and Ethernet files every boot reads, sorted; a file of
+/// the same bytes as another's is read once, under its first name (the
+/// AX211's and Meteor Lake's Intel DDC under the AX201's).
+const USB: [&str; 23] = [
     "intel/ibt-0040-0041.sfi",
+    "intel/ibt-0093-0291.ddc",
+    "intel/ibt-0093-0291.sfi",
+    "intel/ibt-0180-0041.sfi",
+    "intel/ibt-17-16-1.ddc",
+    "intel/ibt-17-16-1.sfi",
+    "intel/ibt-19-0-4.ddc",
+    "intel/ibt-19-0-4.sfi",
     "intel/ibt-20-1-3.ddc",
     "intel/ibt-20-1-3.sfi",
     "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin",
@@ -188,8 +201,9 @@ fn a_boot_selects_exactly_the_files_its_pci_functions_need() {
             .1,
         "pci 10de:2c02"
     );
-    // About the GSP image and the small files, not the whole bundle.
-    assert!(pc.bytes() < 70_000_000, "{}", pc.bytes());
+    // About the GSP image and the small files, the USB files' 6.4 MB among
+    // them, not the whole bundle.
+    assert!(pc.bytes() < 75_000_000, "{}", pc.bytes());
     // An AX210: its image and PNVM and the database.
     let ax210 = select(&[pci(0x8086, 0x2725, 0x02)]);
     let mut expected: Vec<&str> = USB.to_vec();
@@ -954,13 +968,12 @@ fn a_gpu_lacking_files_is_told_why_in_the_order_a_user_can_act_on() {
 }
 
 /// A stick set up by an image with the AMD and Intel ports holds their files
-/// too: its manifest lists 468 files in 194 KiB (198,909 bytes from that
-/// build's `stela`), past the 128 KiB and 256 files an NVIDIA image once
-/// read. This build's own files, the GSP-RM images among them, are found by
+/// too: 481 files (`BUILT_BUNDLE` in `stela-cli`), in a manifest past the 128
+/// KiB and 256 files an NVIDIA image once read. This build's own files, the GSP-RM images among them, are found by
 /// their digests beside the others.
 #[test]
 fn a_stick_with_another_ports_files_still_gives_this_build_its_own() {
-    const FILES: usize = 468;
+    const FILES: usize = 483;
     let own = complete();
     let object =
         |sha256: &str, length: usize, source: &str, revision: &str, member: &str, license: &str| {

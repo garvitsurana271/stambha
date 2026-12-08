@@ -159,6 +159,72 @@ pub const fn cnvi_bring_up(device: u16) -> bool {
     matches!(device, 0x51f1)
 }
 
+/// `--intel-wifi-wide`: PR #48's bring-up on every CNVi function
+/// ([`wide_bring_up`]), not on the 51f1 alone. The boot sets it once from
+/// its options, before any device starts: on unless `--no-intel-wifi-wide`.
+pub static WIDE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether `--intel-wifi-wide` was given ([`WIDE`]).
+pub fn wide() -> bool {
+    WIDE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `--intel-wifi-wide` puts `id` on PR #48's bring-up: an admitted
+/// integrated (CNVi) function, as AX201 (Qu/QuZ), AX211 (So/Ma) and BE201
+/// (Bz). Each of that PR's steps is what the pinned Linux does for every
+/// gen2 family: `iwl_pcie_gen2_apm_init` and `iwl_pcie_prepare_card_hw` set
+/// their bits with `iwl_set_bit`, never read back; both iwlmvm's and
+/// iwlmld's `link_changed` send the beacon interval, leave the HE
+/// parameters out until association and the EHT parameters out of a link
+/// (`mvm/link.c`, `mld/link.c`); both take `MCC_RESP_ILLEGAL` as an answer
+/// (`mvm/mac80211.c`, `mld/mcc.c`); and `iwl_pcie_txq_alloc_response`
+/// never reads the queue reply's flags. Qu and So firmware advertise the
+/// MLD API (capability 110) that the station path takes, as Bz's does.
+/// The discrete AX200, AX210 and BE200 keep their path.
+pub const fn wide_bring_up(id: u16) -> bool {
+    match device(id) {
+        Some((_, platform)) => platform.integrated,
+        None => false,
+    }
+}
+
+/// Whether `id` takes PR #48's bring-up: the 51f1 always
+/// ([`cnvi_bring_up`]), and every CNVi function with `wide`
+/// ([`wide_bring_up`]).
+pub const fn bring_up(id: u16, wide: bool) -> bool {
+    cnvi_bring_up(id) || (wide && wide_bring_up(id))
+}
+
+/// What `--intel-wifi-wide` does to the Intel function `id`, for the boot
+/// log, or `None` when the option is off or `id` is no admitted Wi-Fi
+/// function.
+pub const fn wide_note(id: u16, wide: bool) -> Option<&'static str> {
+    if !wide {
+        return None;
+    }
+    Some(match device(id) {
+        None => return None,
+        Some(_) if cnvi_bring_up(id) => "already on PR #48's bring-up without the option",
+        Some((_, platform)) if !platform.integrated => {
+            "not taken: a discrete card keeps the path it had"
+        }
+        Some((Family::Ax200, _)) => {
+            "Qu/QuZ (AX201 class, iwlmvm firmware with the MLD API): APM bits set unread, \
+             BIOS tables read at probe, attach waits for the address, firmware country \
+             answers taken, country updates held during scan, queue reply flag accepted, \
+             beacon interval and HE/EHT link masks"
+        }
+        Some((Family::Ax210, _)) => {
+            "So/Ma (AX211 class, iwlmvm firmware with the MLD API): the whole PR #48 path, \
+             as the 51f1 takes it"
+        }
+        Some(_) => {
+            "Bz/Sc (BE201 class, iwlmld firmware): the whole PR #48 path, setup past \
+             AX200's included; untested on this family"
+        }
+    })
+}
+
 /// `bisr_workaround`, set for the standalone AX200 alone.
 pub const fn bisr_workaround(device: u16) -> bool {
     device == AX200
@@ -210,6 +276,8 @@ fn images(
     const SO: &str = "iwlwifi-so-a0-gf-a0.pnvm";
     const MA: &str = "iwlwifi-ma-b0-gf-a0.pnvm";
     const BZ: &str = "iwlwifi-bz-b0-fm-c0.pnvm";
+    const BZ_GF: &str = "iwlwifi-bz-b0-gf-a0.pnvm";
+    const BZ_HR: &str = "iwlwifi-bz-b0-hr-b0.pnvm";
     const GL: &str = "iwlwifi-gl-c0-fm-c0.pnvm";
     if radio == RF_FM {
         return Some(match (mac, step, radio_step) {
@@ -229,6 +297,8 @@ fn images(
         (MAC_TY, _, RF_GF) => ("iwlwifi-ty-a0-gf-a0-89.ucode", Some(TY)),
         (MAC_SO | MAC_SOF, _, RF_GF) => ("iwlwifi-so-a0-gf-a0-89.ucode", Some(SO)),
         (MAC_MA, STEP_B, RF_GF) => ("iwlwifi-ma-b0-gf-a0-89.ucode", Some(MA)),
+        (MAC_BZ | MAC_BZ_W, STEP_B, RF_GF) => ("iwlwifi-bz-b0-gf-a0-100.ucode", Some(BZ_GF)),
+        (MAC_BZ | MAC_BZ_W, STEP_B, RF_HR2) => ("iwlwifi-bz-b0-hr-b0-100.ucode", Some(BZ_HR)),
         _ => return None,
     })
 }
@@ -328,7 +398,9 @@ impl Profile {
         }
         let fitted = match radio {
             RF_HR2 => mac != MAC_TY,
-            RF_GF => family == Family::Ax210,
+            // A Bz MAC also comes with AX211's radio. Sc's firmware for it
+            // has its PNVM inside the image alone, which nothing here reads.
+            RF_GF => family == Family::Ax210 || matches!(mac, MAC_BZ | MAC_BZ_W),
             RF_FM => family >= Family::Bz,
             _ => false,
         };
@@ -384,6 +456,13 @@ impl Profile {
     pub fn cnvi_bring_up(&self) -> bool {
         self.cnvi_bring_up
     }
+    /// This profile with `--intel-wifi-wide` as `wide` ([`bring_up`]): a
+    /// CNVi function then takes PR #48's bring-up, and every other keeps
+    /// what [`Self::select`] gave it.
+    pub fn with_wide_bring_up(mut self, wide: bool) -> Self {
+        self.cnvi_bring_up = bring_up(self.observed.device, wide);
+        self
+    }
     /// This profile as a CNVi bring-up's, for a model of another device.
     #[cfg(test)]
     pub(crate) fn assume_cnvi_bring_up(mut self) -> Self {
@@ -410,6 +489,16 @@ impl Profile {
     }
     pub fn family(&self) -> Family {
         self.family
+    }
+    /// The API this function's firmware has: `iwl_rf_gf` and `iwl_rf_hr` ask
+    /// for 100 on a Bz MAC, which iwlmvm drives with them
+    /// (`iwl_drv_is_wifi7_supported`), and the FM radio for the family's.
+    pub fn firmware_api(&self) -> u32 {
+        if self.family >= Family::Bz && self.radio != Rf::Fm {
+            100
+        } else {
+            self.family.firmware_api()
+        }
     }
     pub fn platform(&self) -> Platform {
         self.platform
@@ -530,6 +619,14 @@ pub const fn device_images(id: u16) -> &'static [&'static str] {
         "iwlwifi-ma-b0-gf-a0-89.ucode",
         "iwlwifi-ma-b0-gf-a0.pnvm",
     ];
+    const BZ: &[&str] = &[
+        "iwlwifi-bz-b0-fm-c0-c106.ucode",
+        "iwlwifi-bz-b0-fm-c0.pnvm",
+        "iwlwifi-bz-b0-gf-a0-100.ucode",
+        "iwlwifi-bz-b0-gf-a0.pnvm",
+        "iwlwifi-bz-b0-hr-b0-100.ucode",
+        "iwlwifi-bz-b0-hr-b0.pnvm",
+    ];
     match id {
         AX200 => &["iwlwifi-cc-a0-77.ucode"],
         AX210 => &["iwlwifi-ty-a0-gf-a0-89.ucode", "iwlwifi-ty-a0-gf-a0.pnvm"],
@@ -537,9 +634,7 @@ pub const fn device_images(id: u16) -> &'static [&'static str] {
         _ => match device(id) {
             Some((Family::Ax200, _)) => QU,
             Some((Family::Ax210, _)) => SO,
-            Some((Family::Bz, _)) => {
-                &["iwlwifi-bz-b0-fm-c0-c106.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"]
-            }
+            Some((Family::Bz, _)) => BZ,
             Some((Family::Sc, _)) => &["iwlwifi-sc-a0-fm-c0-c106.ucode"],
             None => &[],
         },
@@ -624,7 +719,7 @@ pub fn stage<'a>(
         })?;
     let firmware = Firmware::parse(source.bytes())
         .and_then(|fw| {
-            fw.require_family(profile.family)?;
+            fw.require_api(profile.firmware_api())?;
             Ok(fw)
         })
         .map_err(|error| StageError::Firmware { request, error })?;
@@ -923,6 +1018,50 @@ mod tests {
         assert_eq!(gf.channel_inventory(), Inventory::UltraHighBand);
     }
 
+    /// mrethan4387's Core Ultra 5 226V (8086:a840, subsystem 8086:0094)
+    /// stopped at `UnsupportedRadio(537972736)`: CSR_HW_RF_ID 0x2010d000, an
+    /// AX211's GF radio with its jacket bit, on a Bz MAC.
+    #[test]
+    fn a_bz_mac_takes_an_ax211s_or_ax201s_radio_with_its_own_api_100_image() {
+        let bz = |radio_id: u32, subsystem_device: u16, step: u32| {
+            Profile::select(Observed {
+                radio_id,
+                silicon: Silicon {
+                    cnv: step << 24 | 0x900,
+                    ..Silicon::default()
+                },
+                ..integrated(BZ_LISTED, 0x460, RF_GF, subsystem_device)
+            })
+        };
+        let gf = bz(537_972_736, 0x0094, STEP_B).unwrap();
+        assert_eq!((gf.family(), gf.radio()), (Family::Bz, Rf::Gf));
+        assert_eq!(gf.firmware_request().name, "iwlwifi-bz-b0-gf-a0-100.ucode");
+        assert_eq!(gf.pnvm_request().unwrap().name, "iwlwifi-bz-b0-gf-a0.pnvm");
+        assert_eq!(gf.firmware_api(), 100);
+        assert_eq!(gf.channel_inventory(), Inventory::UltraHighBand);
+        assert_eq!(gf.eht_limits([0; 3], false), None, "Wi-Fi 6E has no EHT");
+        let hr = bz(RF_HR2 << 12, 0x0094, STEP_B).unwrap();
+        assert_eq!(hr.radio(), Rf::Hr);
+        assert_eq!(hr.firmware_request().name, "iwlwifi-bz-b0-hr-b0-100.ucode");
+        assert_eq!(hr.firmware_api(), 100);
+        assert_eq!(hr.channel_inventory(), Inventory::Extended);
+        let fm = bz(RF_FM << 12 | STEP_C << 8, 0x0094, STEP_B).unwrap();
+        assert_eq!(fm.firmware_api(), 106);
+        // AX411's CDB, a step with no firmware, and an Sc MAC stay refused.
+        assert!(matches!(
+            bz(537_972_736 | CDB, 0x0094, STEP_B),
+            Err(IdentityError::UnsupportedRadio(_))
+        ));
+        assert_eq!(
+            bz(537_972_736, 0x0094, STEP_C),
+            Err(IdentityError::UnsupportedStep(0x460))
+        );
+        assert!(matches!(
+            Profile::select(integrated(0xe440, 0x480, RF_GF, 0x0094)),
+            Err(IdentityError::UnsupportedRadio(_))
+        ));
+    }
+
     #[test]
     fn products_without_a_profile_are_refused_by_name_of_what_differs() {
         let unsupported = |o: Observed| Profile::select(o).unwrap_err();
@@ -1173,5 +1312,82 @@ mod tests {
         ] {
             assert!(!cnvi_bring_up(device), "{device:#x}");
         }
+    }
+
+    /// `--intel-wifi-wide` puts every CNVi function on PR #48's bring-up,
+    /// AX201 and BE201 among them, and leaves the discrete AX200, AX210 and
+    /// BE200 as they were; without it only the 51f1 takes that bring-up.
+    #[test]
+    fn intel_wifi_wide_takes_the_cnvi_functions_alone() {
+        let fm = RF_FM << 12 | STEP_C << 8;
+        let be201 = Observed {
+            radio_id: fm,
+            silicon: Silicon {
+                crf: 0,
+                cnv: 0x0100_0900,
+                wfpm: 0,
+            },
+            ..integrated(BZ_LISTED, 0x460, RF_FM, 0x00e4)
+        };
+        let be200 = Observed {
+            radio_id: fm,
+            ..integrated(BE200, 0x472, RF_FM, 0x0020)
+        };
+        // (function, without the option, with it)
+        for (observed, default, wide) in [
+            (integrated(0x51f1, 0x370, RF_GF, 0x0090), true, true),
+            (integrated(0x43f0, 0x332, RF_HR2, 0x0074), false, true),
+            (integrated(0x06f0, 0x331, RF_HR2, 0x0070), false, true),
+            (integrated(0x51f0, 0x370, RF_GF, 0x0090), false, true),
+            (integrated(0x7a70, 0x370, RF_GF, 0x0090), false, true),
+            (be201, false, true),
+            (observed(AX200), false, false),
+            (observed(AX210), false, false),
+            (be200, false, false),
+        ] {
+            let profile = Profile::select(observed).unwrap();
+            assert_eq!(profile.cnvi_bring_up(), default, "{observed:?}");
+            let off = profile.clone().with_wide_bring_up(false);
+            assert_eq!(off.cnvi_bring_up(), default, "{observed:?}");
+            assert_eq!(off, profile, "{observed:?}");
+            let on = profile.with_wide_bring_up(true);
+            assert_eq!(on.cnvi_bring_up(), wide, "{observed:?}");
+            assert_eq!(bring_up(observed.device, false), default);
+            assert_eq!(bring_up(observed.device, true), wide);
+        }
+        for device in [
+            0x02f0, 0x06f0, 0x34f0, 0x3df0, 0x4df0, 0x43f0, 0xa0f0, 0x7af0, 0x7f70, 0x51f0, 0x54f0,
+            0x7a70, 0x2729, 0x7e40, BZ_LISTED, 0x7740, 0x4d40, 0xe440, 0xe340, 0xd340, 0x6e70,
+            0xd240,
+        ] {
+            assert!(wide_bring_up(device), "{device:#x}");
+            assert!(!bring_up(device, false), "{device:#x}");
+            assert!(bring_up(device, true), "{device:#x}");
+        }
+        for device in [AX200, AX210, BE200, 0x24fd, 0x2720] {
+            assert!(!wide_bring_up(device), "{device:#x}");
+            assert!(!bring_up(device, true), "{device:#x}");
+        }
+    }
+
+    /// The boot log's line for each Intel function under
+    /// `--intel-wifi-wide`, and none without it.
+    #[test]
+    fn intel_wifi_wide_names_what_it_does_to_each_function() {
+        for device in [0x43f0, BZ_LISTED, 0x51f1, AX210] {
+            assert_eq!(wide_note(device, false), None, "{device:#x}");
+        }
+        let note = |device| wide_note(device, true).unwrap();
+        assert!(note(0x43f0).starts_with("Qu/QuZ (AX201 class"));
+        assert!(note(0x51f0).starts_with("So/Ma (AX211 class"));
+        assert!(note(BZ_LISTED).starts_with("Bz/Sc (BE201 class"));
+        assert_eq!(
+            note(0x51f1),
+            "already on PR #48's bring-up without the option"
+        );
+        for device in [AX200, AX210, BE200] {
+            assert!(note(device).starts_with("not taken"), "{device:#x}");
+        }
+        assert_eq!(wide_note(0x24fd, true), None);
     }
 }

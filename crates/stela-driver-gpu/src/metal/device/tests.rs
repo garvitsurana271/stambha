@@ -1021,6 +1021,67 @@ fn heaps_refuse_what_a_macs_refuse() {
     }
 }
 
+/// The emptiest heaps 0.6.2 testers' logs name as refused (`GPU HEAP NIL`,
+/// on UHD 630, Iris Xe, Radeon 860M and RTX 3080 and 5070 hosts, most in
+/// iconservicesagent): `heap=524288 resources=1 used=0 largest=524288
+/// asked=526336@0x80 texture Rgba16Float 242x242x1 ... usage=0x5`, and 64
+/// KiB heaps asked for 65,792 bytes. `asked` is the answer
+/// `heapTextureSizeAndAlignWithDescriptor:` gives the guest for that
+/// descriptor, and what the heap counts the texture as, so the guest and
+/// the heap do not disagree: a drawn 242x242 half-float texture pads to
+/// whole 64x32 tiles, 256x256 (512 KiB), and its compression metadata adds
+/// 2 KiB, as the M1 Pro measured ([`crate::metal::heap::apple_texture`]),
+/// whose rule `heaps_refuse_what_a_macs_refuse` pins for these heaps. A
+/// Mac's heap of the uncompressed size refuses it the same way; a heap of
+/// the answered size holds it.
+#[test]
+fn the_logged_empty_heap_refusals_are_a_macs() {
+    let drawn = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    // Heap size, width, height and the answer the log printed as `asked`.
+    let cases: [(u64, u64, u64, u64); 4] = [
+        (524_288, 242, 242, 526_336),
+        (524_288, 240, 240, 526_336),
+        (65_536, 112, 56, 65_792),
+        (65_536, 66, 36, 65_792),
+    ];
+    let mut device = device();
+    let heap = |device: &mut TestDevice, size| {
+        device
+            .new_heap(&HeapDescriptor {
+                size,
+                options: options(StorageMode::Private),
+                heap_type: HeapType::Automatic,
+                sparse_page_size: SparsePageSize::Size64,
+            })
+            .unwrap()
+    };
+    for (size, width, height, asked) in cases {
+        let mut descriptor = texture(PixelFormat::Rgba16Float, drawn);
+        (descriptor.width, descriptor.height) = (width, height);
+        let label = alloc::format!("{width}x{height} in {size}");
+        assert_eq!(
+            device.heap_texture_size_and_align(&descriptor).unwrap(),
+            SizeAndAlign {
+                size: asked,
+                align: 128
+            },
+            "{label}"
+        );
+        let exact = heap(&mut device, size);
+        assert_eq!(device.heap_usage(exact, 128).unwrap(), (0, size), "{label}");
+        assert_eq!(
+            device.new_heap_texture(exact, &descriptor, None),
+            Err(Error::HeapFull),
+            "{label}"
+        );
+        let answered = heap(&mut device, asked);
+        assert!(
+            device.new_heap_texture(answered, &descriptor, None).is_ok(),
+            "{label}"
+        );
+    }
+}
+
 /// A full automatic heap answers nil as Metal does, which is no shortage
 /// of device memory.
 #[test]
@@ -1313,6 +1374,121 @@ fn fixed_class_indirect_pipelines_draw_triangles_and_report_once() {
     let reported = device.take_unsupported().unwrap();
     assert!(reported.starts_with("GPU-resident point and line draws"));
     assert_eq!(device.take_unsupported(), None);
+}
+
+/// A device whose graphics creations defer to a job, in a call that goes on
+/// without what it makes.
+fn background_device() -> (
+    Device<MockBackend, MockCompiler>,
+    crate::metal::deferred::JobLock,
+) {
+    let mut device = device();
+    let lock = crate::metal::deferred::JobLock {
+        lock: alloc::sync::Arc::new(crate::metal::compiler::CompileLock::new()),
+        relax: core::hint::spin_loop,
+    };
+    let open = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(true));
+    device.backend.graphics_gate = Some(open);
+    device.backend.defer_pipelines(Some(&lock));
+    device.set_background(true);
+    (device, lock)
+}
+
+/// Garvit's first boot of 0.6.5 test 6: two pipelines stayed pending for
+/// nine minutes, with no job left and their draws left out. One answered
+/// while its job ran and drawn with only as a variant is looked for by that
+/// draw, which then draws.
+#[test]
+fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    assert!(device.render_pipeline_pending(id));
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let draw = |device: &mut Device<_, _>| {
+        device.render_variant(state, [0, 1], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    for job in device.take_background_jobs() {
+        let done = job.run(&lock.lock.hold(lock.relax));
+        device.backend.adopt_job(done);
+        device.note_adopted(1);
+    }
+    let variant = draw(&mut device).unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    assert_ne!(
+        Some(variant),
+        device.render_pipeline_state(id).unwrap().pipeline
+    );
+}
+
+/// A compile that failed in the background, as when memory ran short, is
+/// tried again, and the pipeline draws; a call about to create in its turn
+/// looks for it first.
+#[test]
+fn a_pipeline_that_failed_in_the_background_is_tried_again() {
+    use crate::metal::deferred::COMPILING;
+    let (mut device, lock) = background_device();
+    device.backend.failing_graphics = 1;
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let id = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    let state = device.render_pipeline_state(id).unwrap().id;
+    let run = |device: &mut Device<MockBackend, MockCompiler>| {
+        let jobs = device.take_background_jobs();
+        let count = jobs.len();
+        for job in jobs {
+            let done = job.run(&lock.lock.hold(lock.relax));
+            device.backend.adopt_job(done);
+            device.note_adopted(1);
+        }
+        count
+    };
+    let draw = |device: &mut Device<MockBackend, MockCompiler>| {
+        device.render_variant(state, [0; 2], PrimitiveTopologyClass::Unspecified)
+    };
+    assert_eq!(run(&mut device), 1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    // Not at once: after two more jobs, of any call.
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 0);
+    device.note_adopted(1);
+    assert_eq!(draw(&mut device), Err(COMPILING));
+    assert_eq!(run(&mut device), 1);
+    device.note_adopted(1);
+    device.stop_deferring().unwrap();
+    assert!(!device.render_pipeline_pending(id));
+    draw(&mut device).unwrap();
+}
+
+/// A pipeline macOS asks of its archives alone is not answered before they
+/// were looked in: it was, and drew nothing ever after when they lacked it.
+#[test]
+fn a_pipeline_required_of_its_archives_never_goes_on_in_the_background() {
+    let (mut device, _lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let archive = device.new_archive(&[]).unwrap();
+    let mut request = bicubic_request(vertex, fragment);
+    request.archives = PipelineArchives {
+        searched: [archive].into(),
+        required: true,
+        added_to: None,
+    };
+    assert_eq!(
+        device.new_render_pipeline(&request).err(),
+        Some(crate::metal::compiler::DEFERRED)
+    );
+    assert!(device.take_background_jobs().is_empty());
 }
 
 #[test]

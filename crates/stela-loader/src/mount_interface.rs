@@ -48,14 +48,16 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// emulated Magic Trackpad 2, is a hand-written opt-in setup never writes:
 /// no line setup writes changes meaning, so it keeps revision 13. So does
 /// the fork's `--laptop auto|off`, as hand-written: a laptop's boot takes
-/// `--trackpad mt2`, and with `--acpi-hardware` also `--battery`, `--lid
-/// method` and `--brightness-keys`, unasked from what it reads of the PC,
-/// which the line does not hold.
+/// `--trackpad mt2`, and with ACPI hardware mode, which a laptop runs by
+/// its FADT's profile, also `--battery`, `--lid method` and
+/// `--brightness-keys`, unasked from what it reads of the PC, which the
+/// line does not hold.
 /// So does the fork's `--hybrid-scanout on|off`, a hand-written opt-in that
 /// composes an integrated GPU's panel on the discrete GPU: no line setup
 /// writes holds it.
-/// So does the fork's `--acpi-hardware`, a hand-written opt-in that turns
-/// on the host's ACPI hardware mode: no line setup writes holds it.
+/// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
+/// hand-written options that turn the host's ACPI hardware mode on or off
+/// where a laptop runs it by default: no line setup writes holds them.
 /// So does the fork's `--asus-mode performance|turbo|silent|off`, as
 /// hand-written: an ASUS laptop's firmware thermal policy is set to
 /// performance unasked, and no line setup writes holds the option. So
@@ -79,6 +81,11 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--i915-guc auto|off`, a hand-written override that
 /// starts i915 without its GuC: no line setup writes holds it.
+/// So does the fork's `--audio`, a hand-written opt-in that gives the guest
+/// a USB speaker on its native hub: no line setup writes holds it.
+/// So does the fork's `--refill-cap N`, a hand-written A/B setting of the
+/// pages the engine walks again after a guest's TLBI of everything: no
+/// line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.
@@ -245,7 +252,7 @@ pub fn find(image: &[u8]) -> Option<Interface> {
 pub fn mismatch(expected: Interface, found: Option<Interface>) -> Option<String> {
     let Some(found) = found else {
         return Some(
-            "it carries no Stela mount interface marker, so it predates this stela or is not \
+            "it carries no Stambha mount interface marker, so it predates this stambha or is not \
              stela.efi"
                 .into(),
         );
@@ -495,7 +502,11 @@ mod tests {
         assert!(reason.contains("boot-bundle schema"), "{reason}");
         image.extend_from_slice(&marker(other));
         assert_eq!(find(&image), None);
-        assert!(mismatch(CURRENT, find(b"MZ")).unwrap().contains("no Stela"));
+        assert!(
+            mismatch(CURRENT, find(b"MZ"))
+                .unwrap()
+                .contains("no Stambha")
+        );
         // A truncated marker is no marker.
         assert_eq!(find(&marker(CURRENT)[..MARKER_BYTES - 1]), None);
     }

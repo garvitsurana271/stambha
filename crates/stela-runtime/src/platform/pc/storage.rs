@@ -1,10 +1,11 @@
 //! Selecting, among the disks the drivers found (`stela_drivers::probe`),
 //! the one partition Stela may use.
 //!
-//! Nothing is guessed: `stela.cfg` names the disk by its serial number and
-//! the partition by its unique GPT GUID. Exactly one disk must report that
-//! serial and exactly one of its partitions must carry that GUID, and the
-//! EFI system partition is refused.
+//! Nothing is guessed: `stela.cfg` names the disk by its serial number, or
+//! by its GPT's disk GUID when its firmware reports no serial
+//! ([`DiskKey`]), and the partition by its unique GPT GUID. Exactly one
+//! disk must be the one named and exactly one of its partitions must carry
+//! that GUID, and the EFI system partition is refused.
 //!
 //! Each disk's table is read as boot selection reads it ([`gpt::read`]):
 //! the primary GPT, or the backup when an interrupted write left the
@@ -18,8 +19,63 @@ use stela_drivers::block::{BlockDevice, BlockError, Identity, Shared, Window};
 /// The disk and partition `stela.cfg` names, as `SERIAL:GUID`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
+    /// The disk's key ([`DiskKey`]): its serial number, or `GPT-` and its
+    /// GPT's disk GUID.
     pub serial: String,
     pub partition: Guid,
+}
+
+/// The start of a key that names a disk by its GPT's disk GUID
+/// ([`DiskKey::DiskGuid`]).
+const DISK_GUID_KEY: &str = "GPT-";
+
+/// What names a disk where `SERIAL:GUID` holds a serial ([`Target`], a
+/// disk plan, the USB's record of the chosen disk): the serial number its
+/// controller reports, as the firmware read it before boot and Stela's
+/// driver reads it after, or, for a disk whose firmware reported none,
+/// `GPT-` and the disk GUID its GPT headers hold ([`disk_guid_key`]),
+/// which Stela's drivers read from the disk itself. The picker names a
+/// disk by its disk GUID only when no other disk's GPT holds that GUID; a
+/// cloned disk's copy does, and two disks named alike are refused here as
+/// two disks reporting one serial are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKey<'a> {
+    Serial(&'a str),
+    DiskGuid(Guid),
+}
+
+impl<'a> DiskKey<'a> {
+    /// The key `key` holds: a disk GUID key, or else a serial.
+    pub fn of(key: &'a str) -> Self {
+        key.strip_prefix(DISK_GUID_KEY)
+            .and_then(Guid::parse)
+            .map_or(Self::Serial(key), Self::DiskGuid)
+    }
+
+    /// Whether this names the disk reporting `serial` whose GPT's disk
+    /// GUID `disk_guid` reads; the GPT is read only for a disk GUID key.
+    pub fn names(self, serial: Option<&str>, disk_guid: impl FnOnce() -> Option<Guid>) -> bool {
+        match self {
+            Self::Serial(key) => serial == Some(key),
+            Self::DiskGuid(guid) => disk_guid() == Some(guid),
+        }
+    }
+}
+
+impl fmt::Display for DiskKey<'_> {
+    /// For the log and the screen, with the last four characters only
+    /// ([`Tail`]): `serial ..1A2B` or `GPT disk GUID ..0588`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serial(serial) => write!(f, "serial {}", Tail(serial)),
+            Self::DiskGuid(guid) => write!(f, "GPT disk GUID {}", Tail(&alloc::format!("{guid}"))),
+        }
+    }
+}
+
+/// The key that names a disk by its GPT's disk GUID ([`DiskKey`]).
+pub fn disk_guid_key(guid: Guid) -> String {
+    alloc::format!("{DISK_GUID_KEY}{guid}")
 }
 
 impl core::str::FromStr for Target {
@@ -62,7 +118,7 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoDisk { serial, found } => {
-                write!(f, "no disk has serial {}", Tail(serial))?;
+                write!(f, "no disk has {}", DiskKey::of(serial))?;
                 if found.is_empty() {
                     return f.write_str("; no disk was found");
                 }
@@ -74,7 +130,7 @@ impl fmt::Display for StorageError {
                 Ok(())
             }
             Self::AmbiguousDisk(serial, count) => {
-                write!(f, "{count} disks have serial {}", Tail(serial))
+                write!(f, "{count} disks have {}", DiskKey::of(serial))
             }
             Self::Table(error) => error.fmt(f),
             Self::NoPartition(guid) => write!(f, "no partition {guid}"),
@@ -94,13 +150,18 @@ impl From<BlockError> for StorageError {
     }
 }
 
-/// The index of the one disk in `devices` whose serial is `serial`.
-fn find(devices: &[Box<dyn BlockDevice>], serial: &str) -> Result<usize, StorageError> {
-    let matching: Vec<usize> = devices
-        .iter()
-        .enumerate()
-        .filter(|(_, device)| device.identity().serial == serial)
-        .map(|(index, _)| index)
+/// The index of the one disk in `devices` that `serial`, a disk key
+/// ([`DiskKey`]), names: the disk reporting that serial, or the disk whose
+/// GPT holds that disk GUID.
+fn find(devices: &mut [Box<dyn BlockDevice>], serial: &str) -> Result<usize, StorageError> {
+    let key = DiskKey::of(serial);
+    let matching: Vec<usize> = (0..devices.len())
+        .filter(|&index| match key {
+            DiskKey::Serial(serial) => devices[index].identity().serial == serial,
+            DiskKey::DiskGuid(guid) => {
+                gpt::read(&mut *devices[index]).is_ok_and(|table| table.disk_guid == guid)
+            }
+        })
         .collect();
     match matching[..] {
         [index] => Ok(index),
@@ -292,6 +353,29 @@ pub fn serial_fallbacks(
     found
 }
 
+/// Each of `named`'s disk targets named by its GPT's disk GUID
+/// ([`DiskKey::DiskGuid`]), as the picker names a disk its firmware
+/// reported no serial for, that [`find`] finds: the key and the serial the
+/// disk reports to Stela's own driver, for the log.
+pub fn disk_guid_names(
+    devices: &mut [Box<dyn BlockDevice>],
+    named: &[Named],
+) -> Vec<(String, String)> {
+    named
+        .iter()
+        .filter_map(|named| match named {
+            Named::Disk(target) if matches!(DiskKey::of(&target.serial), DiskKey::DiskGuid(_)) => {
+                let index = find(devices, &target.serial).ok()?;
+                Some((
+                    target.serial.clone(),
+                    devices[index].identity().serial.clone(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The index of the one disk in `devices` whose GPT holds partition `guid`,
 /// and that partition, as [`open_unique`] requires them.
 fn find_unique(
@@ -478,18 +562,25 @@ pub fn describe(identity: &Identity) -> String {
 /// One line per disk of `devices` for the account of a failed search, so a
 /// photo of the screen tells what Stela's drivers saw: the disk
 /// ([`describe`]) and the partitions its GPT holds, each by its GUID's last
-/// four characters, size and type, or why it has none. A disk whose serial
-/// is `chosen`'s is marked.
+/// four characters, size and type, or why it has none. The disk `chosen`
+/// names ([`DiskKey`]) is marked.
 pub fn disk_account(devices: &mut [Box<dyn BlockDevice>], chosen: Option<&Target>) -> Vec<String> {
     devices
         .iter_mut()
         .map(|device| {
             let identity = device.identity().clone();
             let mut line = describe(&identity);
-            if chosen.is_some_and(|target| target.serial.trim() == identity.serial.trim()) {
+            let table = gpt::read(&mut **device);
+            let named = chosen.is_some_and(|target| match DiskKey::of(&target.serial) {
+                DiskKey::Serial(serial) => serial.trim() == identity.serial.trim(),
+                DiskKey::DiskGuid(guid) => {
+                    table.as_ref().is_ok_and(|table| table.disk_guid == guid)
+                }
+            });
+            if named {
                 line.push_str(" (the chosen disk)");
             }
-            match gpt::read(&mut **device) {
+            match table {
                 Ok(table) => {
                     let count = table.partitions.len();
                     line.push_str(&alloc::format!(
@@ -857,6 +948,104 @@ mod tests {
             open_shared(&mut devices, &named).err(),
             Some((0, StorageError::SystemPartition(esp.parse().unwrap())))
         );
+    }
+
+    #[test]
+    fn a_key_is_a_serial_or_a_gpt_disk_guid() {
+        let guid: Guid = "0EA945E5-819A-47F5-8737-C44453170588".parse().unwrap();
+        let key = disk_guid_key(guid);
+        assert_eq!(key, "GPT-0EA945E5-819A-47F5-8737-C44453170588");
+        assert_eq!(DiskKey::of(&key), DiskKey::DiskGuid(guid));
+        assert_eq!(
+            DiskKey::of("GPT-0ea945e5-819a-47f5-8737-c44453170588"),
+            DiskKey::DiskGuid(guid)
+        );
+        for serial in ["24514D270F1A", "WD-WCC4E1234567", "GPT-1", "GPT-"] {
+            assert_eq!(DiskKey::of(serial), DiskKey::Serial(serial));
+        }
+        // The record holds it as it holds a serial.
+        let chosen = target(&alloc::format!("{key}:{TARGET}"));
+        assert_eq!(
+            (chosen.serial.as_str(), chosen.partition),
+            (key.as_str(), TARGET.parse().unwrap())
+        );
+        // A serial is matched alone; a disk GUID by the disk's GPT, whatever
+        // serial the disk reports.
+        let unread = || -> Option<Guid> { panic!("a serial key reads no GPT") };
+        assert!(DiskKey::of("S1").names(Some("S1"), unread));
+        assert!(!DiskKey::of("S1").names(None, unread));
+        assert!(DiskKey::of(&key).names(None, || Some(guid)));
+        assert!(DiskKey::of(&key).names(Some("ST4000NE001-BH49"), || Some(guid)));
+        assert!(!DiskKey::of(&key).names(Some(key.as_str()), || None));
+        assert_eq!(
+            alloc::format!("{}", DiskKey::of(&key)),
+            "GPT disk GUID ..0588"
+        );
+        assert_eq!(
+            alloc::format!("{}", DiskKey::of("24514D270F1A")),
+            "serial ..0F1A"
+        );
+    }
+
+    /// Schwarzbardt's 4 TB SATA disk behind Intel RST: the firmware
+    /// reported no serial, so the picker named it by its GPT's disk GUID,
+    /// and Stela's AHCI driver reads its serial. The disk GUID finds it,
+    /// where the partition GUID alone finds two disks once a copy of the
+    /// partition's entry is on another disk.
+    #[test]
+    fn a_disk_the_firmware_reported_no_serial_for_is_found_by_its_gpt_disk_guid() {
+        const DISK: &str = "EEEEEEEE-0000-0000-0000-000000000007";
+        const FRESH: &str = "DDDDDDDD-0000-0000-0000-000000000005";
+        let data: Guid = table::DATA.parse().unwrap();
+        let fresh = [table::partition(data, FRESH, 40, 139)];
+        let key = disk_guid_key(DISK.parse().unwrap());
+        let chosen = target(&alloc::format!("{key}:{FRESH}"));
+        let named = [Named::Disk(chosen.clone())];
+        let mut devices = disks();
+        devices.push(Box::new(table::formatted_on(
+            DISK,
+            "ST4000NE001-BH49",
+            &fresh,
+        )));
+        devices.push(Box::new(table::formatted("CLONE", &fresh)));
+        assert!(serial_fallbacks(&mut devices, &named).is_empty());
+        assert_eq!(
+            disk_guid_names(&mut devices, &named),
+            [(key.clone(), String::from("ST4000NE001-BH49"))]
+        );
+        let lines = disk_account(&mut devices, Some(&chosen));
+        let marked: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("(the chosen disk)"))
+            .collect();
+        assert_eq!(marked.len(), 1, "{lines:?}");
+        assert!(marked[0].contains("serial ..BH49"), "{lines:?}");
+        let device = open(&mut devices, &chosen).unwrap();
+        assert_eq!(device.disk().serial, "ST4000NE001-BH49");
+        assert_eq!(device.identity().blocks, 100);
+        // Two disks with that disk GUID, as a cloned disk has: refused.
+        let mut devices = disks();
+        for serial in ["one", "two"] {
+            devices.push(Box::new(table::formatted_on(DISK, serial, &fresh)));
+        }
+        assert_eq!(
+            open(&mut devices, &chosen).err(),
+            Some(StorageError::AmbiguousDisk(key.clone(), 2))
+        );
+        assert_eq!(
+            StorageError::AmbiguousDisk(key.clone(), 2).to_string(),
+            "2 disks have GPT disk GUID ..0007"
+        );
+        // No disk with it: the partition GUID still finds the disk its
+        // copy alone is on, as for a serial no disk reports.
+        let mut devices = disks();
+        let error = open(&mut devices, &chosen).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "no disk has GPT disk GUID ..0007; found ..sk-a, ..sk-b, ..lank"
+        );
+        devices.push(Box::new(table::formatted("MOVED", &fresh)));
+        assert_eq!(open(&mut devices, &chosen).unwrap().disk().serial, "MOVED");
     }
 
     #[test]

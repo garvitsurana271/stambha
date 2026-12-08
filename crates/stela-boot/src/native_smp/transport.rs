@@ -129,7 +129,7 @@ impl<'a> FixedWorkers<'a> {
 }
 fn fail(reason: &'static str) -> ! {
     crate::output::arguments(format_args!(
-        "STELA FATAL native scheduler: {reason}; retaining all live ownership\n"
+        "STAMBHA FATAL native scheduler: {reason}; retaining all live ownership\n"
     ));
     loop {
         // SAFETY: fail stopped; no potentially live native loan is unwound or

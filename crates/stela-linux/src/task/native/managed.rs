@@ -136,7 +136,7 @@ impl Drop for Reader<'_> {
         };
         let before = slot.readers.fetch_sub(1, Ordering::SeqCst);
         if before == 0 {
-            fatal();
+            fatal("a managed job row's reader count went below zero");
         }
         // Even a reader that found a null pointer can delay the join.
         if before == 1 && slot.closing.load(Ordering::SeqCst) {
@@ -158,7 +158,7 @@ impl ManagedSlot {
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |v| v.checked_add(1))
             .is_err()
         {
-            fatal();
+            fatal("a managed job row's reader count overflowed");
         }
         Reader {
             slot: Some(self),
@@ -256,10 +256,17 @@ impl Queue {
         let context = unsafe { stela_linux_managed_lease_context(lease, self.owner) };
         // SAFETY: The C lease exposes the exact retained node context for this owner.
         let node = unsafe { node(context, lease, self.owner) };
-        if !ptr::eq(node.queue, self)
-            || node.flags.fetch_or(ASSOCIATED, Ordering::AcqRel) & ASSOCIATED != 0
-        {
-            fatal();
+        if !ptr::eq(node.queue, self) {
+            fatal("a new child's managed job belongs to another queue");
+        }
+        if node.flags.fetch_or(ASSOCIATED, Ordering::AcqRel) & ASSOCIATED != 0 {
+            fatal_with(
+                "a managed job's child was born twice",
+                Detail::Value(
+                    "first generation",
+                    node.native_generation.load(Ordering::Acquire),
+                ),
+            );
         }
         node.native_generation.store(generation, Ordering::Release);
     }
@@ -311,7 +318,10 @@ impl Queue {
                 // SAFETY: The synchronous C create call has returned and PID1 owns the lease slot.
                 if unsafe { *value.lease.get() }.is_null() {
                     if result >= 0 || value.flags.load(Ordering::Acquire) & ASSOCIATED != 0 {
-                        fatal();
+                        fatal_with(
+                            "a managed job's create kept no lease but made a child",
+                            Detail::Signed("result", i64::from(result)),
+                        );
                     }
                     // Exact producer's no-C-allocation branch, never generic
                     // errno=>NoChild. No create_info was ever accepted.
@@ -360,7 +370,7 @@ impl Queue {
         slot.closing.store(true, Ordering::SeqCst);
         let pointer = slot.pointer.swap(ptr::null_mut(), Ordering::SeqCst);
         if !ptr::eq(pointer, Rc::as_ptr(value)) {
-            fatal();
+            fatal("a retired managed job row held another job");
         }
         // SAFETY: The swap removed and transferred this slot's exact strong reference.
         let actual = unsafe { Rc::from_raw(pointer) };
@@ -449,19 +459,24 @@ impl Pending {
         };
         // SAFETY: Unique Rc ownership and joined producers give exclusive access to the job.
         let job_slot = unsafe { &mut **actual.job.get() };
-        let job = job_slot.take().unwrap_or_else(|| fatal());
+        let job = job_slot
+            .take()
+            .unwrap_or_else(|| fatal("a joined managed job had no job"));
         Ok(JoinedJob { outcome, job })
     }
 }
 unsafe fn node<'a>(context: *mut c_void, lease: *mut Lease, owner: *const RawOwner) -> &'a Node {
     if context.is_null() || lease.is_null() {
-        fatal();
+        fatal("a managed job's lease came with no job or no lease");
     }
     // SAFETY: The C callback retains the exact node context for the duration of this call.
     let actual = unsafe { &*context.cast::<Node>() };
+    if actual.queue.owner != owner {
+        fatal("a managed job's lease named another kernel");
+    }
     // SAFETY: The C lease keeps its output slot live throughout this callback.
-    if actual.queue.owner != owner || unsafe { *actual.lease.get() } != lease {
-        fatal();
+    if unsafe { *actual.lease.get() } != lease {
+        fatal("a managed job's lease is not the one its create kept");
     }
     actual
 }
@@ -482,10 +497,13 @@ unsafe extern "C" fn stela_linux_managed_source_event(
         5 => CALLER_RETURNED,
         6 => NATIVE_RETIRED,
         7 => PRODUCERS_JOINED,
-        _ => fatal(),
+        _ => fatal_with(
+            "a managed job's source event is unknown",
+            Detail::Value("event", u64::from(event)),
+        ),
     };
     if event == 6 && actual.flags.load(Ordering::Acquire) & ASSOCIATED == 0 {
-        fatal();
+        fatal("a managed job's child retired before it was associated");
     }
     if event == 2
         || event == 3
@@ -500,18 +518,20 @@ unsafe extern "C" fn stela_linux_managed_source_event(
 }
 unsafe extern "C" fn run(context: *mut c_void) -> i32 {
     if context.is_null() {
-        fatal();
+        fatal("a managed job's callback ran with no job");
     }
     // SAFETY: The C callback retains the exact node context for the duration of this call.
     let actual = unsafe { &*context.cast::<Node>() };
     if actual.flags.fetch_or(CALLBACK_ENTERED, Ordering::AcqRel) & CALLBACK_ENTERED != 0 {
-        fatal();
+        fatal("a managed job's callback entered twice");
     }
     // Exclusive pinned owned job; status/cancel never borrow it and final
     // extraction is impossible until actual complete source/native closure.
     // SAFETY: the unique callback entry owns the pinned job until it returns.
     let job_slot = unsafe { &mut **actual.job.get() };
-    let job = job_slot.as_mut().unwrap_or_else(|| fatal());
+    let job = job_slot
+        .as_mut()
+        .unwrap_or_else(|| fatal("a managed job's callback found its job gone"));
     job.as_mut().run();
     actual.flags.fetch_or(CALLBACK_RETURNED, Ordering::Release);
     actual.events.store(true, Ordering::Release);

@@ -267,3 +267,31 @@ fn other_vendors_realtek_boards_take_the_family_of_their_realtek_id() {
     assert!(admit_revision(0x8167, None, revision(4)).is_ok());
     assert!(admit_revision(0x8168, Some(0x50), revision(4)).is_err());
 }
+
+/// Device Control's Relaxed Ordering (bit 4) and No Snoop (bit 11) stay as
+/// the firmware set them, on or off; Max_Read_Request_Size alone changes,
+/// as Linux r8169's `pcie_set_readrq` alone does. Test 4 of 0.6.5 turned
+/// both off, and an RTL8168H (XID 541) that received on test 3 took 17
+/// frames and then none: every receive slot the chip's, its receive FIFO
+/// overflowing (`fifo_overflow=208872`), a second boot's transmits never
+/// completing, and RxConfig's bit 17, which every other RTL8168 log shows
+/// set, clear.
+#[test]
+fn device_control_keeps_the_firmwares_relaxed_ordering_and_no_snoop() {
+    for firmware in [0x2810u16, 0x2800, 0x2010, 0x2000, 0x5810, 0x5000] {
+        let mut function = alias_function(0x2502, true);
+        function.config().words[0x48 / 4] = u32::from(firmware);
+        prepare_pcie_link(&mut function, |_| Ok(())).unwrap();
+        let wanted = (firmware & !(7 << 12)) | (5 << 12);
+        assert_eq!(
+            function.config().read16(0x48).unwrap(),
+            wanted,
+            "{firmware:#06x}"
+        );
+        assert_eq!(
+            function.config().writes.iter().any(|&(at, _)| at == 0x48),
+            wanted != firmware,
+            "{firmware:#06x}"
+        );
+    }
+}

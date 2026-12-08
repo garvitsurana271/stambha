@@ -169,6 +169,10 @@ pub struct Handoff {
     /// engine read its own copy of that static, never set, and started the
     /// GuC again after a boot whose GuC failed.
     pub(crate) intel_guc_earlier: Option<stela_boot_core::intel_guc::Record>,
+    /// The earlier boots' native Wi-Fi panic record, as the loader read it
+    /// from the USB's log (`log_file::earlier_wifi_native`), for the same
+    /// reason.
+    pub(crate) wifi_native_earlier: Option<stela_boot_core::wifi_native::Record>,
 }
 
 /// A read of the firmware's real-time clock: its time as UTC and its

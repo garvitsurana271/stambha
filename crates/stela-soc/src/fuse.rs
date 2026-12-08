@@ -26,6 +26,12 @@
 //!
 //! `T8112CLPC::isRunningOnSilicon` (0xfffffe0009f78cf0) reads `0x80c` and
 //! takes bits 31:28 of 0 for a real die, so 0 there is the silicon answer.
+//!
+//! `AppleT8112PCIe::_initializePhy` (26B123 0xfffffe0009fab6d4) reads twelve
+//! PCIe PHY calibration fields from `0x490` and `0x494` (its field table at
+//! 0xfffffe000779d618) and writes them into PHY IP lane registers. The
+//! emulated link has no analog trim, so these read 0 as well; only a boot
+//! that presents the PCIe controller (`crate::apcie`) reads them.
 use {
     stela_contracts::bus::Access, stela_contracts::bus::Direction,
     stela_contracts::bus::MmioDevice, stela_contracts::bus::MmioError, stela_contracts::bus::Width,
@@ -35,7 +41,9 @@ use {
 const NAME: &str = "aon-fuse";
 
 /// The calibration registers a model describes.
-const DESCRIBED: [u64; 7] = [0x4b0, 0x4c4, 0x4cc, 0x4d8, 0x4dc, 0x4e0, 0x80c];
+const DESCRIBED: [u64; 9] = [
+    0x490, 0x494, 0x4b0, 0x4c4, 0x4cc, 0x4d8, 0x4dc, 0x4e0, 0x80c,
+];
 
 /// The block's span.
 pub const FUSE_BYTES: u64 = 0x4000;

@@ -55,22 +55,111 @@ fn names_what_entering_acpi_mode_takes() {
         none.entry(Some(0)),
         "SCI_EN is clear and the FADT has no SMI_CMD or ACPI_ENABLE"
     );
-    let line = starting_line(&registers, "GSI 9 low level", Some(1));
+    let line = starting_line(Decision::Given, &registers, "GSI 9 low level", Some(1));
     assert_eq!(
         line,
         "ACPI hardware mode starting (--acpi-hardware): SCI_INT 9 on GSI 9 low level; the \
          firmware left SCI_EN set, so no SMI_CMD write enters ACPI mode\n"
     );
+    assert!(
+        starting_line(Decision::Laptop, &registers, "GSI 9 low level", Some(1))
+            .starts_with("ACPI hardware mode starting (a laptop, by default): SCI_INT 9")
+    );
 }
 
 #[test]
 fn the_off_lines_name_the_option_and_what_stays_off() {
-    let off = off_line();
-    assert!(off.starts_with("UNSUPPORTED ACPI hardware mode: off unless --acpi-hardware"));
-    assert!(off.contains(WITHOUT) && off.ends_with('\n'));
-    let refused = refused_line("the SCI's route was not captured");
-    assert!(refused.contains("--acpi-hardware is given, but the SCI's route was not captured"));
-    assert!(refused.contains(WITHOUT));
+    let off = off_line(Decision::Off(NOT_A_LAPTOP));
+    assert_eq!(
+        off,
+        alloc::format!(
+            "UNSUPPORTED ACPI hardware mode: off (not a laptop by its FADT's profile; \
+             --acpi-hardware turns it on): no ACPI interrupt, ACPI events or deferred firmware \
+             work; off because of it: {WITHOUT}\n"
+        )
+    );
+    let fell_back = fallback_line("the SCI's route was not captured");
+    assert_eq!(
+        fell_back,
+        alloc::format!(
+            "UNSUPPORTED ACPI hardware mode fell back: the SCI's route was not captured, so the \
+             boot goes on without it; off because of it: {WITHOUT}\n"
+        )
+    );
+}
+
+/// The FA608PP's FADT says mobile: a laptop runs hardware mode unless
+/// `--no-acpi-hardware` or `--laptop off`; a desktop runs it only when
+/// `--acpi-hardware` asks, which `--no-acpi-hardware` still overrules.
+#[test]
+fn a_laptop_by_its_fadt_runs_hardware_mode_by_default() {
+    use crate::options::System;
+    let parse = |line: &str| {
+        let mut options = System::parse(line).unwrap();
+        options.apply_feature_defaults();
+        options
+    };
+    let plain = parse("--system --input");
+    for profile in [2, 6, 8] {
+        assert_eq!(decide(&plain, Some(profile)), Decision::Laptop);
+    }
+    for profile in [None, Some(0), Some(1), Some(3), Some(4), Some(7)] {
+        assert_eq!(decide(&plain, profile), Decision::Off(NOT_A_LAPTOP));
+    }
+    assert_eq!(
+        decide(&parse("--system --input --no-acpi-hardware"), Some(2)),
+        Decision::Off(TURNED_OFF)
+    );
+    assert_eq!(
+        decide(&parse("--system --input --laptop off"), Some(2)),
+        Decision::Off(LAPTOP_OFF)
+    );
+    let given = parse("--system --input --acpi-hardware");
+    assert_eq!(decide(&given, Some(1)), Decision::Given);
+    assert_eq!(decide(&given, None), Decision::Given);
+    // A hand-written option outranks `--laptop off`.
+    assert_eq!(
+        decide(&parse("--system --acpi-hardware --laptop off"), Some(2)),
+        Decision::Given
+    );
+    assert_eq!(
+        decide(
+            &parse("--system --acpi-hardware --no-acpi-hardware"),
+            Some(2)
+        ),
+        Decision::Off(TURNED_OFF)
+    );
+    assert!(Decision::Laptop.on() && Decision::Given.on());
+    assert!(!Decision::Off(TURNED_OFF).on());
+    assert_eq!(
+        Decision::Laptop.line(),
+        "FEATURES ACPI hardware mode on: a laptop by its FADT's profile (battery, lid, \
+         brightness keys); --no-acpi-hardware turns it off\n"
+    );
+    assert_eq!(
+        Decision::Given.line(),
+        "FEATURES ACPI hardware mode on: --acpi-hardware\n"
+    );
+    assert_eq!(
+        Decision::Off(TURNED_OFF).line(),
+        "FEATURES ACPI hardware mode off: --no-acpi-hardware\n"
+    );
+}
+
+/// The firmware's deferred work that overruns its bound twice stops
+/// hardware mode for the rest of the boot, once.
+#[test]
+fn deferred_work_that_overruns_twice_stops_hardware_mode() {
+    let mut overruns = Overruns::default();
+    assert!(!overruns.overran());
+    assert!(overruns.overran(), "the second overrun stops it");
+    assert!(!overruns.overran(), "and says so once");
+    assert_eq!(
+        stopped_line(10),
+        "UNSUPPORTED ACPI hardware mode stopped: the firmware's deferred work did not finish \
+         within 10 s twice, so ACPI events and the battery's polls stop for the rest of the \
+         boot, as without hardware mode\n"
+    );
 }
 
 /// A turn every 4 ms (250 a second) for `ms`, each interrupted when

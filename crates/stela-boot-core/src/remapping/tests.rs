@@ -153,7 +153,7 @@ fn disjoint_ecam_windows_share_one_complete_segment_inventory() {
 /// hold and the GPU with it.
 #[test]
 fn the_inventory_after_containment_passes_over_what_the_census_left_out() {
-    use crate::ecam::census::LeftOut;
+    use crate::ecam::census::{LeftMemory, LeftOut};
     use stela_drivers::bus::pci::Address;
     let windows = [EcamWindow {
         base: 0xe000_0000,
@@ -189,7 +189,7 @@ fn the_inventory_after_containment_passes_over_what_the_census_left_out() {
     };
     let mut left_out = LeftOut::default();
     for rid in [0x0003, 0x0005, 0x001a, 0x001b, 0x001c, 0x0021] {
-        left_out.function(at(rid)).unwrap();
+        left_out.function(at(rid), LeftMemory::Nothing).unwrap();
     }
     left_out.bus(0, 5).unwrap();
     // What the boot's inventory read does with the census's record: a

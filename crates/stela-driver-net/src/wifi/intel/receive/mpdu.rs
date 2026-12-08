@@ -195,7 +195,8 @@ impl<'a> Observation<'a> {
         let accepted = match family {
             Family::Ax200 => 4..=4,
             Family::Ax210 => 5..=5,
-            Family::Bz | Family::Sc => 6..=8,
+            // Version 5 is iwlmvm's, for a radio before Wi-Fi 7.
+            Family::Bz | Family::Sc => 5..=8,
         };
         if !version.is_some_and(|version| accepted.contains(&version)) {
             return Err(Error::Version(version));

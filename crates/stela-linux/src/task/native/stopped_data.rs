@@ -17,7 +17,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
         let Ok(_mutation) = self.mutation() else {
             // Actual owner remains retained even on impossible reentrant
             // mutation; do not drop a stop token or invent successful cleanup.
-            fatal()
+            fatal("a child's stopped task data was kept while its request was being changed")
         };
         // SAFETY: fresh short metadata guard, no original C or wait in scope.
         unsafe {
@@ -98,7 +98,9 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
         // SAFETY: fresh bounded native metadata scope; no source body/wait.
         let result = unsafe {
             request.broker.kernel.platform().with_process(|entered| {
-                let owner = kept.take().unwrap_or_else(|| fatal());
+                let owner = kept.take().unwrap_or_else(|| {
+                    fatal("a child's stopped task data was gone before it finished")
+                });
                 // SAFETY: exact affine owner after actual C source release/tail.
                 match owner.finish(entered) {
                     Ok(()) => Ok(()),
@@ -112,7 +114,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
         match result {
             Ok(Ok(())) => {
                 if kept.is_some() {
-                    fatal();
+                    fatal("a child's stopped task data finished but was still held");
                 }
                 request.keep_data_stop(StoppedDataState::Finished);
                 Ok(())
@@ -120,7 +122,9 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
             Ok(Err(error)) | Err(error) => {
                 // An ordinary outer Err AFTER a consumed body would violate
                 // with_process's no-body-on-Err contract; never fabricate owner.
-                let owner = kept.take().unwrap_or_else(|| fatal());
+                let owner = kept.take().unwrap_or_else(|| {
+                    fatal("a child's stopped task data that did not finish was gone")
+                });
                 request.keep_data_stop(StoppedDataState::SourceReleased(owner));
                 Err(Error::Work(error))
             }

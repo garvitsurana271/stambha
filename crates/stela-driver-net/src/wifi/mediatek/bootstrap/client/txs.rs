@@ -121,8 +121,9 @@ impl State {
         });
     }
 
-    /// `mt7925_mac_add_txs` over one TXS packet: eight-word records after a
-    /// two-word header. A record names one of `wcids`, the AP's WCID on each
+    /// `mt7925_mac_add_txs` over one TXS packet as the PCIe RX ring delivers
+    /// it: `mt7925_rx_check` reads twelve-word records after a four-word
+    /// header, connac2's eight-word records after a two-word one. A record names one of `wcids`, the AP's WCID on each
     /// link of the association, the setup link's first, whose rate on `band`
     /// it tracks; records for other stations or unrequested IDs are ignored.
     pub(super) fn receive(
@@ -132,7 +133,8 @@ impl State {
         band: wifi::Band,
     ) -> Vec<TxStatus> {
         let mut out = Vec::new();
-        for record in bytes.get(8..).unwrap_or_default().as_chunks::<32>().0 {
+        let (header, size) = if self.connac2 { (8, 32) } else { (16, 48) };
+        for record in bytes.get(header..).unwrap_or_default().chunks_exact(size) {
             let word = |i: usize| u32::from_le_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
             let (w0, w3) = (word(0), word(3));
             let pid = (w3 >> 24) as u8;
@@ -245,8 +247,8 @@ fn rate(w0: u32, w3: u32, band: wifi::Band, last: Option<RxRate>) -> Option<RxRa
 mod tests {
     use super::*;
 
-    fn record(acked: bool, txrate: u32, bw: u32, pid: u8, wcid: u16) -> [u8; 32] {
-        let mut out = [0; 32];
+    fn record(acked: bool, txrate: u32, bw: u32, pid: u8, wcid: u16) -> [u8; 48] {
+        let mut out = [0; 48];
         let w0 = bw << 29 | u32::from(!acked) << 16 | txrate;
         out[..4].copy_from_slice(&w0.to_le_bytes());
         out[8..12].copy_from_slice(&(u32::from(wcid) << 16).to_le_bytes());
@@ -261,7 +263,7 @@ mod tests {
         let mut bytes = vec![0; 8];
         let mut stray = record(true, 2 << 6 | 1 << 10 | 3, 1, 3, 5);
         stray[11] |= 1 << 2;
-        bytes.extend_from_slice(&stray);
+        bytes.extend_from_slice(&stray[..32]);
         state.receive(&bytes, &[5], wifi::Band::Ghz5);
         let ht = state.rate.unwrap();
         assert_eq!(
@@ -273,7 +275,7 @@ mod tests {
         let mut bytes = vec![0; 8];
         let mut record = record(true, 8 << 6 | 1 << 13 | 3 << 10 | 9, 3, 4, 5);
         record[3] |= 0x80;
-        bytes.extend_from_slice(&record);
+        bytes.extend_from_slice(&record[..32]);
         state.receive(&bytes, &[5], wifi::Band::Ghz5);
         let he = state.rate.unwrap();
         assert_eq!(
@@ -282,6 +284,21 @@ mod tests {
         );
         // connac2 has no EHT modes.
         assert_eq!(connac2_rate(13 << 6, wifi::Band::Ghz5, None), None);
+    }
+
+    /// A 64-byte TXS packet as the MT7925 hands it over PCIe: one
+    /// twelve-word record after the four-word header `mt7925_rx_check` skips.
+    #[test]
+    fn an_mt7925_status_is_read_after_the_four_word_header_pcie_gives_it() {
+        if crate::test_process::isolate_model() {
+            return;
+        }
+        let mut state = State::default();
+        let mut bytes = 64_u32.to_le_bytes().to_vec();
+        bytes.resize(16, 0);
+        bytes.extend_from_slice(&record(true, 0, 0, 3, 1));
+        assert!(state.receive(&bytes, &[1], wifi::Band::Ghz5).is_empty());
+        assert_eq!(state.early, [(3, true)]);
     }
 
     #[test]
@@ -308,7 +325,7 @@ mod tests {
             return;
         }
         let mut state = State::default();
-        let mut bytes = vec![0; 8];
+        let mut bytes = vec![0; 16];
         bytes.extend_from_slice(&record(true, 4 << 6 | 1 << 10 | 7, 2, 3, 6));
         assert!(state.receive(&bytes, &[5], wifi::Band::Ghz5).is_empty());
         assert!(state.early.is_empty());
@@ -324,7 +341,7 @@ mod tests {
         let mut state = State::default();
         let receipt = Receipt::for_tests;
         // A TXS before its TX-free, one after, and one that never arrives.
-        let mut bytes = vec![0; 8];
+        let mut bytes = vec![0; 16];
         bytes.extend_from_slice(&record(true, 4 << 6 | 1 << 10 | 7, 2, 3, 5));
         bytes.extend_from_slice(&record(true, 0, 0, 9, 6));
         assert!(state.receive(&bytes, &[5], wifi::Band::Ghz5).is_empty());
@@ -355,7 +372,7 @@ mod tests {
                 acked: true,
             }]
         );
-        let mut bytes = vec![0; 8];
+        let mut bytes = vec![0; 16];
         bytes.extend_from_slice(&record(false, 1 << 6 | 12, 0, 4, 5));
         let late = state.receive(&bytes, &[5], wifi::Band::Ghz5);
         assert_eq!((late[0].receipt, late[0].acked), (receipt(4), false));

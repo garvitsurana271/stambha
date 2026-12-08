@@ -48,6 +48,8 @@ use core::fmt;
 pub enum Chip {
     /// An Intel radio `iwl_pci_probe` identifies (`intel::identity::device`).
     Intel,
+    /// A MediaTek MT7902 (`mediatek::identity::Chip::Mt7902`).
+    Mt7902,
     /// A MediaTek MT7921 (`mediatek::identity::Chip::Mt7921`).
     Mt7921,
     /// A MediaTek MT7922 (`mediatek::identity::Chip::Mt7922`).
@@ -65,6 +67,7 @@ impl Chip {
     pub fn mediatek(chip: crate::net::wifi::mediatek::identity::Chip) -> Self {
         use crate::net::wifi::mediatek::identity::Chip as Mediatek;
         match chip {
+            Mediatek::Mt7902 => Self::Mt7902,
             Mediatek::Mt7921 => Self::Mt7921,
             Mediatek::Mt7922 => Self::Mt7922,
             Mediatek::Mt7925 => Self::Mt7925,
@@ -75,6 +78,7 @@ impl Chip {
     pub fn name(self) -> &'static str {
         match self {
             Self::Intel => "Intel Wi-Fi",
+            Self::Mt7902 => "MT7902",
             Self::Mt7921 => "MT7921",
             Self::Mt7922 => "MT7922",
             Self::Mt7925 => "MT7925",

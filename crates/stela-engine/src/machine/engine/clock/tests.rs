@@ -926,3 +926,38 @@ fn a_spin_at_el0_starts_no_lease() {
     assert_eq!(clocks[0].spin_started(), None);
     assert_eq!(shared.state.ceiling.load(Ordering::Relaxed), UNBOUNDED);
 }
+
+/// Interrupts taken within one hold get timestamps that rise strictly, as
+/// macOS's Wi-Fi driver requires, whichever PE takes each, and the hold
+/// stays in force; a count no hold stops is left alone.
+#[test]
+fn each_device_read_moves_a_held_count_on_by_one() {
+    let (shared, mut first, mut second) = pair();
+    first.mark(|| 4000, 1, None);
+    let sequence = shared.state.sequence.load(Ordering::Relaxed);
+    second.step_held(|| 4000);
+    assert_eq!(shared.state.sequence.load(Ordering::Relaxed), sequence);
+    assert!(first.leave(|| 4000, 0, false));
+    // A ceiling the count has not reached holds nothing yet.
+    second.step_held(|| 4500);
+    assert_eq!(second.read(|| 4500), 4500);
+    assert_eq!(second.read(|| 6000), 5200);
+    assert_eq!(second.read(|| 6100), 5200, "held");
+    let mut last = 5200;
+    for host in 6200..6300 {
+        second.step_held(|| host);
+        second.look(|| host);
+        let stamp = if host % 2 == 0 {
+            second.read(|| host)
+        } else {
+            shared.count(|| host)
+        };
+        assert_eq!(stamp, last + 1);
+        last = stamp;
+    }
+    first.resume(|| 10_000, 0);
+    first.mark(|| 10_000, 2, None);
+    assert_eq!(second.read(|| 10_000), 5300);
+    assert_eq!(second.read(|| 10_050), 5350);
+    assert_eq!(shared.take_stalled(), 4700);
+}

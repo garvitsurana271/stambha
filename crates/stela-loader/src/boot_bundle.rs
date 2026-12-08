@@ -981,5 +981,31 @@ fn check_board(manifest: &im4m::Manifest, target: &Target) -> Result<()> {
     Ok(())
 }
 
+/// An SFR ticket must be this machine's own. Apple personalizes each
+/// APTicket for one SoC and board, and for one machine's ECID, all three
+/// in its `MANP`, so a ticket that leaves out CHIP or BORD is not shown to
+/// be this board's ([`check_board`] lets a global manifest leave either
+/// out). ECID is compared when both the ticket and the boot's identity
+/// (`ecid`) name one.
+fn check_sfr_ticket(manifest: &im4m::Manifest, target: &Target, ecid: Option<u64>) -> Result<()> {
+    for name in ["CHIP", "BORD"] {
+        require!(
+            matches!(manifest.property(name), Some(Value::Integer(_))),
+            "manifest names no {name}",
+            name
+        );
+    }
+    check_board(manifest, target)?;
+    if let (Some(Value::Integer(found)), Some(expected)) = (manifest.property("ECID"), ecid) {
+        require!(
+            *found == expected,
+            "manifest ECID {found:#x} differs from the boot's {expected:#x}",
+            found = *found,
+            expected
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

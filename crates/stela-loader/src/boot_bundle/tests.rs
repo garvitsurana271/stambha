@@ -1405,35 +1405,42 @@ fn lays_out_sptm_regions_and_patch_slots() -> Result<()> {
 
 mod metadata;
 
-/// An SFR manifest for board `bord`, distinct from [`boot_manifest`].
-fn sfr_manifest(bord: u8) -> Vec<u8> {
+/// An SFR manifest (an APTicket) for SoC 0x8112, naming board `bord` and
+/// machine `ecid` when given; distinct from [`boot_manifest`].
+fn sfr_manifest(bord: Option<u8>, ecid: Option<u64>) -> Vec<u8> {
     use crate::im4m::tests::{der, entry, manifest};
-    manifest(
-        &[
-            entry("BORD", &der(&[0x02], &[bord])),
-            entry("CPRO", &der(&[0x01], &[0xff])),
-            entry("CSEC", &der(&[0x01], &[0xff])),
-            entry("SDOM", &der(&[0x02], &[1])),
-        ],
-        &[entry("ibss", &der(&[0x31], &[]))],
-    )
+    let mut manp = vec![entry("CHIP", &der(&[0x02], &[0x00, 0x81, 0x12]))];
+    manp.extend(bord.map(|bord| entry("BORD", &der(&[0x02], &[bord]))));
+    if let Some(ecid) = ecid {
+        // A DER INTEGER: big-endian, minimal and positive.
+        let bytes = ecid.to_be_bytes();
+        let skip = bytes.iter().take_while(|&&b| b == 0).count().min(7);
+        let mut value = bytes[skip..].to_vec();
+        if value[0] & 0x80 != 0 {
+            value.insert(0, 0);
+        }
+        manp.push(entry("ECID", &der(&[0x02], &value)));
+    }
+    manp.extend([
+        entry("CPRO", &der(&[0x01], &[0xff])),
+        entry("CSEC", &der(&[0x01], &[0xff])),
+        entry("SDOM", &der(&[0x02], &[1])),
+    ]);
+    manifest(&manp, &[entry("ibss", &der(&[0x31], &[]))])
 }
 
-#[test]
-fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() -> Result<()> {
+/// A J473's boot inputs (SoC 0x8112, board 0x2e), with the boot manifest
+/// and SFR manifest given.
+fn j473_inputs(
+    boot_manifest: Option<&'static [u8]>,
+    sfr: Option<&'static [u8]>,
+) -> Inputs<'static> {
     let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
     let input = |bytes: &'static [u8], name: &str| Input {
         bytes,
         source: source(name),
     };
-    let (kernel, sptm, txm, tree, tc) = (
-        leak(kernel()),
-        leak(sptm()),
-        leak(txm()),
-        leak(device_tree()),
-        leak(trust_cache()),
-    );
-    let inputs = |sfr: Option<&'static [u8]>| Inputs {
+    Inputs {
         target: Target {
             product_type: "Mac14,3".into(),
             device_class: "j473ap".into(),
@@ -1443,14 +1450,14 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
             chip_id: Some(0x8112),
             board_id: Some(0x2e),
         },
-        kernel_collection: input(kernel, "KernelCache").into(),
+        kernel_collection: input(leak(kernel()), "KernelCache").into(),
         auxiliary_collection: None,
-        sptm: input(sptm, "Ap,SecurePageTableMonitor"),
-        txm: input(txm, "Ap,TrustedExecutionMonitor"),
-        device_tree: input(tree, "DeviceTree"),
-        static_trust_cache: input(tc, "StaticTrustCache"),
+        sptm: input(leak(sptm()), "Ap,SecurePageTableMonitor"),
+        txm: input(leak(txm()), "Ap,TrustedExecutionMonitor"),
+        device_tree: input(leak(device_tree()), "DeviceTree"),
+        static_trust_cache: input(leak(trust_cache()), "StaticTrustCache"),
         sep_firmware: None,
-        boot_manifest: None,
+        boot_manifest: boot_manifest.map(|bytes| input(bytes, "BootManifest")),
         cryptex1_manifest: None,
         sfr_manifest: sfr.map(|bytes| input(bytes, "SfrManifest")),
         extra_trust_caches: vec![],
@@ -1459,42 +1466,58 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
         root_hash: None,
         pivot_root_hash: None,
         firmware_version: None,
-    };
-    let options = Options {
+    }
+}
+
+fn j473_options() -> Options {
+    Options {
         dram_base: 0x8_0000_0000,
         dram_size: 0x2_0000_0000,
         phys_base: 0x8_0000_0000,
         boot_cpu: Some("cpu0".into()),
         timebase_frequency: 24_000_000,
         ..Options::default()
-    };
-    let tree_of = |bundle: &Bundle| -> Result<DeviceTree> {
-        Ok(DeviceTree::parse(
-            &bundle
-                .files
-                .iter()
-                .find(|(n, _)| n == DEVICE_TREE_FILE)
-                .unwrap()
-                .1,
-        )?)
+    }
+}
+
+/// The DeviceTree `bundle` hands over.
+fn prepared_tree(bundle: &Bundle) -> Result<DeviceTree> {
+    Ok(DeviceTree::parse(
+        &bundle
+            .files
+            .iter()
+            .find(|(n, _)| n == DEVICE_TREE_FILE)
+            .unwrap()
+            .1,
+    )?)
+}
+
+/// The `/chosen/secure-boot-hashes` row `name` of `bundle`'s DeviceTree.
+fn secure_boot_hash(bundle: &Bundle, name: &str) -> Result<Option<Vec<u8>>> {
+    Ok(prepared_tree(bundle)?
+        .property("/chosen/secure-boot-hashes", name)
+        .map(|p| p.value.clone()))
+}
+
+#[test]
+fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() -> Result<()> {
+    let leak = |v: Vec<u8>| -> &'static [u8] { Box::leak(v.into_boxed_slice()) };
+    let options = j473_options();
+    let sfr_hash = |bundle: &Bundle| secure_boot_hash(bundle, "sfr-manifest-hash");
+    let gap = |bundle: &Bundle, why: &str| {
+        bundle
+            .manifest
+            .unresolved
+            .iter()
+            .any(|u| u.contains("is not this board's SFR manifest") && u.contains(why))
     };
     // Without one, nothing is published.
-    let none = prepare(&inputs(None), &options)?;
-    assert!(
-        tree_of(&none)?
-            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
-            .is_none()
-    );
+    let none = prepare(&j473_inputs(None, None), &options)?;
+    assert_eq!(sfr_hash(&none)?, None);
     // This board's SFR manifest: its SHA-384, as iBoot publishes it.
-    let sfr = leak(sfr_manifest(0x2e));
-    let published = prepare(&inputs(Some(sfr)), &options)?;
-    assert_eq!(
-        tree_of(&published)?
-            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
-            .unwrap()
-            .value,
-        im4m::sha384(sfr),
-    );
+    let sfr = leak(sfr_manifest(Some(0x2e), None));
+    let published = prepare(&j473_inputs(None, Some(sfr)), &options)?;
+    assert_eq!(sfr_hash(&published)?, Some(im4m::sha384(sfr).to_vec()));
     assert!(
         published
             .manifest
@@ -1502,20 +1525,41 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
             .iter()
             .any(|d| d.property == "sfr-manifest-hash")
     );
+    assert!(!gap(&published, ""));
     // Another board's: not published, a gap, and the boot still prepares.
-    let other = prepare(&inputs(Some(leak(sfr_manifest(0x22)))), &options)?;
-    assert!(
-        tree_of(&other)?
-            .property("/chosen/secure-boot-hashes", "sfr-manifest-hash")
-            .is_none()
-    );
-    assert!(
-        other
-            .manifest
-            .unresolved
-            .iter()
-            .any(|u| u.contains("is not this board's SFR manifest"))
-    );
+    let other = prepare(
+        &j473_inputs(None, Some(leak(sfr_manifest(Some(0x22), None)))),
+        &options,
+    )?;
+    assert_eq!(sfr_hash(&other)?, None);
+    assert!(gap(&other, "BORD 0x22"));
+    // A ticket that names no board is not shown to be this board's.
+    let unnamed = prepare(
+        &j473_inputs(None, Some(leak(sfr_manifest(None, None)))),
+        &options,
+    )?;
+    assert_eq!(sfr_hash(&unnamed)?, None);
+    assert!(gap(&unnamed, "names no BORD"));
+    // With the boot's ECID, a ticket personalized for another machine is a
+    // gap, and the machine's own is published.
+    const ECID: u64 = 0x000e_9c9c_9e09_5a32;
+    let personalized = Options {
+        ecid: Some(ECID),
+        ..options.clone()
+    };
+    let foreign = prepare(
+        &j473_inputs(None, Some(leak(sfr_manifest(Some(0x2e), Some(ECID + 1))))),
+        &personalized,
+    )?;
+    assert_eq!(sfr_hash(&foreign)?, None);
+    assert!(gap(&foreign, "ECID 0xe9c9c9e095a33"));
+    let own = leak(sfr_manifest(Some(0x2e), Some(ECID)));
+    let mine = prepare(&j473_inputs(None, Some(own)), &personalized)?;
+    assert_eq!(sfr_hash(&mine)?, Some(im4m::sha384(own).to_vec()));
+    assert!(!gap(&mine, ""));
+    // A personalized ticket on a boot given no ECID is still this board's.
+    let unknown = prepare(&j473_inputs(None, Some(own)), &options)?;
+    assert_eq!(sfr_hash(&unknown)?, Some(im4m::sha384(own).to_vec()));
     let named = |bundle: &Bundle| {
         bundle
             .manifest
@@ -1526,14 +1570,69 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
     assert!(named(&published) && named(&other));
     // An empty one: a gap and no input source, which a bundle reader refuses
     // for having no bytes.
-    let empty = prepare(&inputs(Some(&[][..])), &options)?;
-    assert!(
-        empty
-            .manifest
-            .unresolved
-            .iter()
-            .any(|u| u.contains("is not this board's SFR manifest"))
-    );
+    let empty = prepare(&j473_inputs(None, Some(&[][..])), &options)?;
+    assert!(gap(&empty, ""));
     assert!(!named(&empty));
+    Ok(())
+}
+
+#[test]
+fn an_upgrade_boot_publishes_its_one_ticket_as_its_sfr_manifest_hash() -> Result<()> {
+    let ticket: &'static [u8] = Box::leak(boot_manifest().into_boxed_slice());
+    let digest = im4m::sha384(ticket).to_vec();
+    let boot = |command: Option<handoff::BootCommand>| {
+        let options = Options {
+            boot_command: command,
+            ..j473_options()
+        };
+        prepare(&j473_inputs(Some(ticket), None), &options)
+    };
+    // A software update's ramdisk boots under the one ticket that admits
+    // its iBoot, iBEC and ramdisk alike: it is the boot manifest and also
+    // sfr-manifest-hash, which the ramdisk's patchd compares.
+    let upgrade = boot(Some(handoff::BootCommand::Upgrade))?;
+    let tree = prepared_tree(&upgrade)?;
+    assert_eq!(
+        tree.property("/chosen", "boot-manifest-hash")
+            .unwrap()
+            .value,
+        digest
+    );
+    assert_eq!(
+        secure_boot_hash(&upgrade, "sfr-manifest-hash")?,
+        Some(digest.clone())
+    );
+    assert_eq!(secure_boot_hash(&upgrade, "test")?, Some(digest.clone()));
+    let rows: Vec<_> = upgrade
+        .manifest
+        .security
+        .iter()
+        .filter(|d| d.path == "/chosen/secure-boot-hashes")
+        .map(|d| (d.property.as_str(), d.source.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "test",
+                "retained boot manifest for loaded test: SHA-384 of the unchanged IM4M"
+            ),
+            (
+                "sfr-manifest-hash",
+                "retained boot manifest for loaded test: SHA-384 of the unchanged IM4M, \
+                 which also admitted the system firmware"
+            ),
+        ]
+    );
+    // A tethered restore's ticket does the same; an installed boot's boot
+    // manifest admitted no system firmware.
+    let restore = boot(Some(handoff::BootCommand::TetheredRestore))?;
+    assert_eq!(
+        secure_boot_hash(&restore, "sfr-manifest-hash")?,
+        Some(digest.clone())
+    );
+    let installed = boot(None)?;
+    assert_eq!(secure_boot_hash(&installed, "test")?, Some(digest));
+    assert_eq!(secure_boot_hash(&installed, "sfr-manifest-hash")?, None);
     Ok(())
 }

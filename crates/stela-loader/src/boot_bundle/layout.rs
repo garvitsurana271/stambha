@@ -205,7 +205,7 @@ impl Shaped {
             .unresolved
             .extend(platform_gaps(&shaped.tree, inputs));
         shaped.boot_manifest_object = shaped.boot_manifest_object(inputs, options, carveouts)?;
-        shaped.publish_sfr_manifest(inputs)?;
+        shaped.publish_sfr_manifest(inputs, options)?;
         Ok(shaped)
     }
 
@@ -214,20 +214,21 @@ impl Shaped {
     /// that admitted the system firmware the machine runs. A software
     /// update's `_write_ibfw` (MacUpdateBrain 26B131) fails without it
     /// ("Failed to fetch sfr-manifest-hash entry from IODeviceTree"), and
-    /// `_stage_fdr_ean` chooses its EAN bank by it. A tethered restore's
-    /// one ticket publishes it as the boot manifest instead
-    /// ([`boot_manifests::Object::admits_firmware`]).
-    fn publish_sfr_manifest(&mut self, inputs: &Inputs) -> Result<()> {
+    /// `_stage_fdr_ean` chooses its EAN bank by it. Only this machine's
+    /// ticket is published ([`check_sfr_ticket`]). A tethered restore's or
+    /// an upgrade boot's one ticket publishes it as the boot manifest
+    /// instead ([`boot_manifests::Object::admits_firmware`]).
+    fn publish_sfr_manifest(&mut self, inputs: &Inputs, options: &Options) -> Result<()> {
         const HASHES: &str = "/chosen/secure-boot-hashes";
         const SFR_MANIFEST_HASH: &str = "sfr-manifest-hash";
         let Some(input) = &inputs.sfr_manifest else {
             return Ok(());
         };
         // Only a software update reads it: a manifest that does not parse or
-        // names another board leaves a gap, never a boot that fails.
-        let manifest = match im4m::parse(input.bytes)
-            .and_then(|manifest| check_board(&manifest, &inputs.target).map(|()| manifest))
-        {
+        // is not this machine's ticket leaves a gap, never a boot that fails.
+        let manifest = match im4m::parse(input.bytes).and_then(|manifest| {
+            check_sfr_ticket(&manifest, &inputs.target, options.ecid).map(|()| manifest)
+        }) {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.unresolved.push(format!(

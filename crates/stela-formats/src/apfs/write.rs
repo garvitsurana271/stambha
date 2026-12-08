@@ -19,9 +19,16 @@
 //! [`Writer::commit`] writes anything. It writes the new blocks, the
 //! ephemeral objects and checkpoint map into the free part of the checkpoint
 //! rings, flushes, writes the new checkpoint's container superblock, flushes,
-//! and finally copies it to block zero, as linux-apfs-rw does on unmount. No
-//! block the previous checkpoint uses is written in place, so an interrupted
-//! commit leaves that checkpoint intact.
+//! and finally copies it to block zero, as linux-apfs-rw does on unmount.
+//! Block zero is the one block the previous checkpoint uses that is written
+//! in place, and only once the new checkpoint is durable: a mount takes the
+//! newest valid checkpoint of the descriptor ring, so the commit has taken
+//! effect by then whatever happens to block zero. A commit interrupted
+//! before the new checkpoint's superblock is written leaves the previous
+//! checkpoint intact; one interrupted while that superblock is in flight
+//! leaves either checkpoint, both complete ([`WriteError::Uncertain`]); one
+//! whose block zero fails has still committed
+//! ([`Committed::block_zero_error`]).
 //!
 //! A container that was not cleanly unmounted (block zero older than the
 //! newest valid checkpoint) is opened from that checkpoint, as Apple's
@@ -53,9 +60,15 @@ pub enum WriteError {
     /// The container could not be read or is malformed.
     Apfs(ApfsError),
     /// The device failed a write or a flush, or a block read back different
-    /// from what was written. The checkpoint that was current before the
-    /// commit is intact.
+    /// from what was written, before the new checkpoint's superblock was
+    /// written: the commit did not take effect, and the checkpoint that was
+    /// current before it is intact.
     Io(String),
+    /// The new checkpoint's superblock was sent to the device, but its
+    /// write, its read-back or the flush after it failed: the container
+    /// holds either the previous checkpoint or the new one, each complete.
+    /// Open it again to see which before retrying anything.
+    Uncertain(String),
     /// The container, volume or request is outside what this writer
     /// implements, or its state makes writing unsafe. Nothing was written.
     Refused(String),
@@ -68,6 +81,7 @@ impl fmt::Display for WriteError {
         match self {
             Self::Apfs(error) => write!(f, "{error}"),
             Self::Io(what) => write!(f, "write failed: {what}"),
+            Self::Uncertain(what) => write!(f, "write may or may not have taken effect: {what}"),
             Self::Refused(why) => write!(f, "APFS write refused: {why}"),
             Self::NotFound(what) => write!(f, "{what} not found"),
         }
@@ -83,6 +97,29 @@ impl From<ApfsError> for WriteError {
 }
 
 pub type Result<T> = core::result::Result<T, WriteError>;
+
+/// A commit that took effect: its checkpoint's superblock is durable in the
+/// descriptor ring, which is where a mount looks for the newest checkpoint.
+pub struct Committed<D> {
+    /// The device, for the next transaction.
+    pub device: D,
+    /// Why block zero could not be brought up to date, after retries: a
+    /// write, read-back or flush error. Block zero then still names the
+    /// previous checkpoint, or fails its checksum; the container opens from
+    /// the new checkpoint all the same, as after an unclean unmount, and the
+    /// next commit writes block zero again. `None` when block zero is
+    /// current.
+    pub block_zero_error: Option<String>,
+}
+
+/// The device is left out: devices need not be `Debug`.
+impl<D> fmt::Debug for Committed<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Committed")
+            .field("block_zero_error", &self.block_zero_error)
+            .finish_non_exhaustive()
+    }
+}
 
 fn refused<T>(why: impl Into<String>) -> Result<T> {
     Err(WriteError::Refused(why.into()))
@@ -236,8 +273,10 @@ impl<D: WriteAt> Writer<D> {
 
     /// Commit the transaction: record this writer in the volume's
     /// modification history at `now_ns`, then write the new checkpoint.
-    /// Returns the device.
-    pub fn commit(self, now_ns: u64) -> Result<D> {
+    /// [`WriteError::Io`] means it did not take effect and
+    /// [`WriteError::Uncertain`] that it may have; `Ok` means it did, even
+    /// when block zero lags ([`Committed::block_zero_error`]).
+    pub fn commit(self, now_ns: u64) -> Result<Committed<D>> {
         self.check()?;
         self.txn.commit(now_ns)
     }
@@ -252,11 +291,10 @@ pub fn swap_entries<D: WriteAt>(
     name_a: &str,
     name_b: &str,
     now_ns: u64,
-) -> Result<()> {
+) -> Result<Committed<D>> {
     let mut writer = Writer::open(device, offset, volume)?;
     writer.swap_entries(dir_path, name_a, name_b, now_ns)?;
-    writer.commit(now_ns)?;
-    Ok(())
+    writer.commit(now_ns)
 }
 
 /// [`Writer::remove_tree`] in a transaction of its own, committed at once.
@@ -267,11 +305,10 @@ pub fn remove_tree<D: WriteAt>(
     dir_path: &str,
     name: &str,
     now_ns: u64,
-) -> Result<()> {
+) -> Result<Committed<D>> {
     let mut writer = Writer::open(device, offset, volume)?;
     writer.remove_tree(dir_path, name, now_ns)?;
-    writer.commit(now_ns)?;
-    Ok(())
+    writer.commit(now_ns)
 }
 
 /// The volume with role `role` of the container at `offset`, read fresh

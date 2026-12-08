@@ -693,7 +693,7 @@ impl<D: WriteAt> Txn<D> {
     /// Write the transaction as a new checkpoint (`apfs_transaction_commit_nx`
     /// and `apfs_checkpoint_end`), then copy its superblock to block zero
     /// (`apfs_make_super_copy`).
-    pub(super) fn commit(mut self, now_ns: u64) -> Result<D> {
+    pub(super) fn commit(mut self, now_ns: u64) -> Result<super::Committed<D>> {
         self.finish_volume(now_ns)?;
         spaceman::queue_freed(&mut self)?;
         spaceman::write_ip_bitmaps(&mut self)?;
@@ -814,12 +814,43 @@ impl<D: WriteAt> Txn<D> {
             self.write_block(*paddr, data)?;
         }
         self.device.flush().map_err(io)?;
+        // From here the new checkpoint may be on the device: a mount takes
+        // the newest valid superblock of the descriptor ring.
         let nx = core::mem::take(&mut self.nx);
-        self.write_block(nx_paddr, &nx)?;
-        self.device.flush().map_err(io)?;
-        self.write_block(0, &nx)?;
-        self.device.flush().map_err(io)?;
-        Ok(self.device)
+        let uncertain = |error: WriteError| match error {
+            WriteError::Io(what) => WriteError::Uncertain(format!(
+                "the new checkpoint superblock at block {nx_paddr:#x}: {what}"
+            )),
+            other => other,
+        };
+        self.write_block(nx_paddr, &nx).map_err(uncertain)?;
+        self.device.flush().map_err(io).map_err(uncertain)?;
+        // The commit has taken effect; block zero only catches up with it.
+        let block_zero_error = self.write_block_zero(&nx).err().map(|error| match error {
+            WriteError::Io(what) => what,
+            other => format!("{other}"),
+        });
+        Ok(super::Committed {
+            device: self.device,
+            block_zero_error,
+        })
+    }
+
+    /// Copy the new checkpoint's superblock to block zero
+    /// (`apfs_make_super_copy`), trying again when the write fails or reads
+    /// back different: a torn or garbled block zero is repaired at once
+    /// where the device allows it.
+    fn write_block_zero(&mut self, nx: &[u8]) -> Result<()> {
+        const ATTEMPTS: usize = 3;
+        let mut result = Ok(());
+        for _ in 0..ATTEMPTS {
+            result = self.write_block(0, nx);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result?;
+        self.device.flush().map_err(io)
     }
 
     /// Write one block and read it back before the next write, as every

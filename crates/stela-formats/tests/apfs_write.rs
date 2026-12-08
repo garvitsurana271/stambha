@@ -4,6 +4,7 @@
 //! names apfsprogs' `mkapfs`, larger images made at test time. When
 //! `STELA_APFSCK` names apfsprogs' `apfsck`, every image a test writes is
 //! checked with it as well.
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use stela_formats::apfs::{
@@ -295,7 +296,7 @@ fn refusals_leave_the_device_unchanged() {
     let original = image.clone();
     let volume = preboot(&mut image);
     let swap = |image: &mut Memory, dir: &str, a: &str, b: &str| {
-        write::swap_entries(&mut *image, 0, &volume, dir, a, b, NOW)
+        write::swap_entries(&mut *image, 0, &volume, dir, a, b, NOW).map(|_| ())
     };
 
     assert!(matches!(
@@ -379,7 +380,13 @@ fn refusals_leave_the_device_unchanged() {
             NOW,
         );
         if bit == Some(0x80) {
-            assert_eq!(result, Ok(()));
+            assert!(matches!(
+                result,
+                Ok(write::Committed {
+                    block_zero_error: None,
+                    ..
+                })
+            ));
             continue;
         }
         assert!(
@@ -453,11 +460,23 @@ fn an_interrupted_commit_keeps_the_previous_checkpoint() {
             "current",
             "proposed",
             NOW,
-        );
-        assert!(
-            matches!(result, Err(WriteError::Io(_))),
-            "{budget}: {result:?}"
-        );
+        )
+        .map(|committed| committed.block_zero_error);
+        // The last two writes are the new checkpoint's superblock in the
+        // ring, then block zero. A failure before the superblock did not
+        // commit; one of the superblock itself may have; one of block zero
+        // comes after the commit took effect.
+        match (budget + 2).cmp(&writes) {
+            Ordering::Less => assert!(
+                matches!(result, Err(WriteError::Io(_))),
+                "{budget}: {result:?}"
+            ),
+            Ordering::Equal => assert!(
+                matches!(result, Err(WriteError::Uncertain(_))),
+                "{budget}: {result:?}"
+            ),
+            Ordering::Greater => assert!(matches!(result, Ok(Some(_))), "{budget}: {result:?}"),
+        }
         let mut after = failing.inner;
         // Before the new checkpoint's superblock lands, the container is
         // as it was; after it, the swap is complete.
@@ -491,8 +510,9 @@ fn an_interrupted_commit_keeps_the_previous_checkpoint() {
 }
 
 /// Every block a commit writes is read back before the next write: a write
-/// the device garbles fails the commit at that block, and until block zero
-/// the checkpoint from before the commit is still the current one.
+/// the device garbles fails the commit at that block, and until the new
+/// checkpoint's superblock the checkpoint from before the commit is still
+/// the current one. A garbled block zero is written again.
 #[test]
 fn a_write_that_reads_back_different_fails_the_commit_there() {
     let mut image = fixture();
@@ -528,16 +548,31 @@ fn a_write_that_reads_back_different_fails_the_commit_there() {
             "current",
             "proposed",
             NOW,
-        );
-        assert!(
-            matches!(&result, Err(WriteError::Io(what)) if what.contains("reads back different")),
-            "{at}: {result:?}"
-        );
-        assert_eq!(garbling.writes, at + 1, "no write after the garbled one");
-        if at + 1 < writes {
-            let mut after = garbling.inner;
-            assert_cryptex(&mut after, GROUP, "current", "proposed");
+        )
+        .map(|committed| committed.block_zero_error);
+        let mut after = garbling.inner;
+        if at + 1 == writes {
+            // Block zero: written again, and the commit is whole.
+            assert_eq!(result, Ok(None), "{at}");
+            assert_eq!(garbling.writes, at + 2, "block zero is written twice");
+            assert!(block_zero_is_current(&mut after));
+            assert_cryptex(&mut after, GROUP, "proposed", "current");
+            apfsck(&after, "garbled-block-zero.img", "-cw");
+            continue;
         }
+        if at + 2 == writes {
+            assert!(
+                matches!(&result, Err(WriteError::Uncertain(what)) if what.contains("reads back different")),
+                "{at}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(WriteError::Io(what)) if what.contains("reads back different")),
+                "{at}: {result:?}"
+            );
+        }
+        assert_eq!(garbling.writes, at + 1, "no write after the garbled one");
+        assert_cryptex(&mut after, GROUP, "current", "proposed");
     }
 }
 

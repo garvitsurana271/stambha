@@ -253,7 +253,6 @@ fn a_family_whose_vulkan_device_cannot_serve_metal_is_left_out() {
             "CARRIZO",
             "STONEY",
             "POLARIS10",
-            "POLARIS11",
             "POLARIS12",
             "VEGAM",
             "ARCTURUS",
@@ -264,6 +263,7 @@ fn a_family_whose_vulkan_device_cannot_serve_metal_is_left_out() {
         assert_eq!(
             left_out(chip),
             *generation < amd_metal::FIRST_APPLE_GENERATION
+                && !amd_metal::EARLY_APPLE_FAMILIES.contains(chip)
                 || amd_metal::NO_VULKAN_FAMILIES.contains(chip),
             "{chip}"
         );

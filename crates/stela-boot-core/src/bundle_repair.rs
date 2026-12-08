@@ -51,6 +51,15 @@
 //! before that boot starts. If that repair fails, the next normal boot finds
 //! the plugin missing with no record and asks for the repair as above.
 //!
+//! A plugin file the kext can neither read nor rewrite (`EIO` reading,
+//! opening, writing or reading it back: a boot stopped while the guest
+//! wrote it, run of 2026-11-12) takes the same repair, which removes the
+//! plugin's files ([`remove_files`]): the next boot's kext creates them
+//! again, where a stop would leave the boot failing until someone removed
+//! them by hand in a single-user boot ([`repairable`]). Any other failure
+//! stops: a full or read-only volume, a refused permission or a kext short
+//! of memory fails the same way with the files removed.
+//!
 //! The manual remedy's `xattr -w com.apple.rootless ...` is not a step: it
 //! failed with EPERM in every manual installation (runs 20261106-070021,
 //! 20261106-083218, 20261107-060417, and in this repair's first run), even
@@ -63,6 +72,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use stela_contracts::gate::{BundleFailure, BundleStep};
 use stela_loader::boot_selection::{
     BUNDLE_REPAIR, BUNDLE_REPAIR_ATTEMPTED, BUNDLE_REPAIR_INSTALLED, BUNDLE_REPAIR_PENDING,
     BUNDLE_REPAIR_RESULT, BUNDLE_REPAIR_RETRIED, BUNDLE_REPAIR_RETRY, BUNDLE_REPAIR_VERSION,
@@ -88,7 +98,28 @@ pub enum Report {
     Current,
     Updated,
     Missing,
-    Failed,
+    /// The kext failed to install it, at this step with this errno.
+    Failed(BundleFailure),
+}
+
+/// The errno a file the disk cannot read or write answers (Darwin's `EIO`).
+const EIO: u16 = 5;
+
+/// Whether the repair can help a kext that failed with `failure`: only a
+/// plugin file the disk can neither read nor rewrite (`EIO` reading,
+/// opening, writing or reading it back), which the repair removes so the
+/// kext creates it afresh. A full or read-only volume (`ENOSPC`, `EROFS`),
+/// a refused permission (`EPERM`) or a kext short of memory (`ENOMEM`
+/// allocating) fails the same way once the files are gone. Neither is a
+/// file that reads back unlike what the kext just wrote
+/// ([`BundleStep::Differs`]): every write and read succeeded, so nothing
+/// says the file, rather than what wrote or read it, is at fault.
+pub fn repairable(failure: BundleFailure) -> bool {
+    failure.errno == EIO
+        && matches!(
+            failure.step,
+            BundleStep::Read | BundleStep::Open | BundleStep::Write | BundleStep::Verify
+        )
 }
 
 /// Which boot reports.
@@ -317,7 +348,9 @@ pub enum Decision {
     /// Stop ([`stop_reason`]); `attempted` when the automatic repair
     /// already ran and did not help, otherwise it cannot run.
     StopMissing { attempted: bool },
-    /// The kext failed to write the plugin; its lines say why.
+    /// The kext failed to write the plugin, and the automatic repair
+    /// cannot help ([`repairable`]), already ran or cannot run; its lines
+    /// say why.
     StopFailed,
 }
 
@@ -328,8 +361,18 @@ pub fn decide(report: Report, boot: Boot, record: Record, persistent: bool) -> D
         (Report::Current | Report::Updated, _) => {
             Decision::Continue((record != Record::None).then_some(Change::Forget))
         }
-        (Report::Missing | Report::Failed, Boot::SingleUser | Boot::Repair) => Decision::Log,
-        (Report::Failed, Boot::Normal) => Decision::StopFailed,
+        (Report::Missing | Report::Failed(_), Boot::SingleUser | Boot::Repair) => Decision::Log,
+        // A plugin file the kext can neither read nor rewrite is removed by
+        // the repair ([`remove_files`]), which the kext then writes whole;
+        // any other failure would fail again after it.
+        (Report::Failed(failure), Boot::Normal) => match record {
+            Record::None | Record::Other | Record::Outdated
+                if persistent && repairable(failure) =>
+            {
+                Decision::Repair
+            }
+            _ => Decision::StopFailed,
+        },
         (Report::Missing, Boot::Normal) => match record {
             Record::None | Record::Other | Record::Outdated if persistent => Decision::Repair,
             // A request this boot did not take means NVRAM was not read
@@ -352,6 +395,56 @@ const AGAIN: &str = "start another system on this PC (Linux, Windows or a live U
                      the stick and run stambha repair, which lets the repair run again at the next \
                      start; stambha log saves the boot logs for a report";
 
+/// What the last repair boot reported (`result`, [`result`]), for a stop
+/// after it.
+fn repair_reported(result: Option<&str>) -> String {
+    match result {
+        Some(result) => format!("its boot reported: {result}"),
+        None => "its boot left no result, so it ended before its stop (its BUNDLE REPAIR lines \
+                 in the log say how far it got)"
+            .into(),
+    }
+}
+
+/// The stop's reason for a normal boot whose kext could not install the
+/// plugin ([`Decision::StopFailed`]): the failure, then what is left to do.
+/// A failure the repair cannot help ([`repairable`]) says so; otherwise
+/// NVRAM's `record` decides, with what the last repair boot reported
+/// (`result`) once it ran. `stambha repair` ([`again`]) lets only an
+/// attempt run again; a request still waiting is the next start's, and a
+/// boot that recorded nothing asks by itself once NVRAM is read.
+pub fn failed_reason(failure: BundleFailure, record: Record, result: Option<&str>) -> String {
+    let next = match record {
+        _ if !repairable(failure) => "The automatic single-user repair removes only a plugin \
+                                      file the disk can neither read nor write (EIO), so it \
+                                      cannot help here; stambha log saves the boot logs for a \
+                                      report"
+            .into(),
+        Record::Attempted | Record::Retried => format!(
+            "The automatic single-user repair already ran ({}); {}. To try again, {AGAIN}",
+            record.name(),
+            repair_reported(result)
+        ),
+        Record::Pending | Record::Installed | Record::Retry => format!(
+            "NVRAM already holds a repair request ({}) this start did not take, as when NVRAM is \
+             not read before the boot (its NVRAM lines in the log say why); a start that reads \
+             it runs the repair, so stambha repair has nothing to add. stambha log saves the \
+             boot logs for a report",
+            record.name()
+        ),
+        Record::None | Record::Outdated | Record::Other => {
+            "The machine state's NVRAM was not read at this start, so no automatic repair can \
+             be recorded (its NVRAM lines in the log say why); a start that reads it asks for \
+             the repair by itself. stambha log saves the boot logs for a report"
+                .into()
+        }
+    };
+    format!(
+        "the StelaGPU kext could not install StelaGPU.bundle: {failure}; its StelaGPU lines \
+         above name the file. {next}"
+    )
+}
+
 /// The stop's reason for a normal boot that finds the plugin missing
 /// ([`Decision::StopMissing`]): what the last repair boot reported
 /// (`result`, [`result`]), or why no repair can run, given NVRAM's `record`
@@ -365,15 +458,10 @@ pub fn stop_reason(
     const MISSING: &str = "StelaGPU.bundle is not installed in /Library/GPUBundles and a kext \
                            cannot create its directories";
     if attempted {
-        let reported = match result {
-            Some(result) => format!("its boot reported: {result}"),
-            None => "its boot left no result, so it ended before its stop (its BUNDLE REPAIR \
-                     lines in the log say how far it got)"
-                .into(),
-        };
         return format!(
             "StelaGPU.bundle is still not installed in /Library/GPUBundles after the automatic \
-             single-user repair; {reported}. To try again, {AGAIN}"
+             single-user repair; {}. To try again, {AGAIN}",
+            repair_reported(result)
         );
     }
     if !persistent {
@@ -389,6 +477,16 @@ pub fn stop_reason(
          boot logs for a report",
         record.name()
     )
+}
+
+/// The step that removes the plugin's files, so the kext writes them again:
+/// one it can neither read nor rewrite stops every boot. It runs once the
+/// directories are made, so the bundle is there; directories stay, with
+/// their owner and flags. Optional: a file that cannot be removed leaves
+/// the kext's report to say so.
+pub fn remove_files() -> String {
+    let bundle = format!("{PLUGINS}/{}", DIRECTORIES[0]);
+    format!("/usr/bin/find {bundle} -type f -delete")
 }
 
 /// One console command and the seconds it may take.
@@ -429,6 +527,7 @@ pub fn steps() -> Vec<Step> {
         // and `-p` leaves an existing one as it is. A file in a directory's
         // place fails here (`File exists`): nothing is removed.
         step(format!("/bin/mkdir -p -m 0755 {PLUGINS} {directories}"), 30),
+        optional(remove_files(), 60),
         step(format!("/usr/sbin/chown root:wheel {directories}"), 30),
         optional(format!("/usr/bin/chflags restricted {directories}"), 30),
         step("/bin/sync".into(), 120),

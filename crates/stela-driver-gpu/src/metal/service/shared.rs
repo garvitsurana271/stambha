@@ -167,7 +167,7 @@ pub struct SharedService<B: Backend, C: Compiler> {
     memory_retry: AtomicU64,
     memory_stuck: AtomicU64,
     /// `NewLibrary` calls' bytes read so far, before their turns.
-    staging: Spin<Vec<Staging>>,
+    staging: Spin<Stages>,
     /// How long a `NewLibrary` call reads its library at one run, before
     /// its turn, in ticks; 0 reads one piece.
     library_budget: AtomicU64,
@@ -508,6 +508,54 @@ struct Staging {
     piece: Vec<u8>,
     /// The bytes, once the turn asked for them.
     kept: Option<Vec<u8>>,
+}
+
+impl Staging {
+    /// The heap bytes it holds: its piece buffer and the bytes it kept.
+    fn held(&self) -> usize {
+        self.piece.capacity() + self.kept.as_ref().map_or(0, Vec::capacity)
+    }
+}
+
+/// How many calls whose library a span short of room let go of are
+/// remembered until their turn: twice what staging holds, as one span lets
+/// go of at most that many.
+const RECLAIMED: usize = 2 * STAGED;
+
+/// `NewLibrary` calls' libraries read so far ([`Staging`]), and the calls
+/// whose library a span short of room let go of since
+/// ([`CallerMemory::reclaim`]), by connection and record, under one lock.
+#[derive(Default)]
+struct Stages {
+    list: Vec<Staging>,
+    /// A ring of fixed size, so reclaiming allocates nothing; connection 0
+    /// marks a free slot. A call pushed out by later ones before its turn
+    /// reads its library whole on the turn, as one dropped past
+    /// [`STAGED`] does.
+    reclaimed: [(u64, u64); RECLAIMED],
+    next: usize,
+}
+
+impl Stages {
+    /// Remembers that the call at `record` lost its library to a reclaim.
+    fn mark_reclaimed(&mut self, connection: u64, record: u64) {
+        self.reclaimed[self.next] = (connection, record);
+        self.next = (self.next + 1) % RECLAIMED;
+    }
+
+    /// Whether the call at `record` lost its library to a reclaim since it
+    /// was read, forgetting it.
+    fn take_reclaimed(&mut self, connection: u64, record: u64) -> bool {
+        let Some(at) = self
+            .reclaimed
+            .iter_mut()
+            .find(|at| **at == (connection, record))
+        else {
+            return false;
+        };
+        *at = (0, 0);
+        true
+    }
 }
 
 /// What reading the next piece of a call's library found.
@@ -953,7 +1001,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 relax: host.relax,
             },
             jobs: Spin::new(Jobs::default()),
-            staging: Spin::new(Vec::new()),
+            staging: Spin::new(Stages::default()),
             library_budget: AtomicU64::new(0),
             library_piece: AtomicUsize::new(LIBRARY_PIECE_BYTES),
             imported: Spin::new(RecentImports::default()),
@@ -1769,9 +1817,14 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         let at = (connection.get(), record, span);
         let kept = self.staging.with(|staging| {
             let found = staging
+                .list
                 .iter()
-                .position(|staged| (staged.connection, staged.record, staged.span) == at)?;
-            Some(staging.remove(found))
+                .position(|staged| (staged.connection, staged.record, staged.span) == at);
+            if found.is_none() {
+                // Read from the start: a reclaim before is past.
+                staging.take_reclaimed(connection.get(), record);
+            }
+            Some(staging.list.remove(found?))
         });
         let piece = self.library_piece.load(Ordering::Acquire);
         let mut staged = match kept {
@@ -1835,28 +1888,34 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             }
         };
         self.staging.with(|staging| {
-            if staging.len() == STAGED {
-                staging.remove(0);
+            if staging.list.len() == STAGED {
+                staging.list.remove(0);
             }
-            staging.push(staged);
+            staging.list.push(staged);
         });
         found
     }
 
-    /// The library the call at `record` read whole before this turn.
-    fn staged_library(&self, connection: NonZeroU64, record: u64) -> Option<StagedLibrary> {
-        let staged = self.staging.with(|staging| {
-            let found = staging.iter().position(|staged| {
+    /// The library the call at `record` read whole before this turn, or,
+    /// when it is gone, whether a span short of room let go of it since
+    /// ([`Deferrable::reclaim`]): that call reads it again a piece at a
+    /// time. One dropped past [`STAGED`] is read whole on the turn.
+    fn staged_library(&self, connection: NonZeroU64, record: u64) -> (Option<StagedLibrary>, bool) {
+        let (staged, reclaimed) = self.staging.with(|staging| {
+            let reclaimed = staging.take_reclaimed(connection.get(), record);
+            let found = staging.list.iter().position(|staged| {
                 (staged.connection, staged.record) == (connection.get(), record)
                     && staged.read as u64 == staged.span.length
-            })?;
-            Some(staging.remove(found))
-        })?;
-        Some(StagedLibrary {
+            });
+            (found.map(|found| staging.list.remove(found)), reclaimed)
+        });
+        let library = staged.map(|staged| StagedLibrary {
             span: staged.span,
             bytes: staged.kept,
             digest: staged.digest.finalize().into(),
-        })
+        });
+        let reclaimed = reclaimed && library.is_none();
+        (library, reclaimed)
     }
 
     /// Reads the library of the call at `record` again, keeping its bytes,
@@ -1872,10 +1931,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             kept: Some(Vec::new()),
         };
         self.staging.with(|staging| {
-            if staging.len() == STAGED {
-                staging.remove(0);
+            if staging.list.len() == STAGED {
+                staging.list.remove(0);
             }
-            staging.push(staged);
+            staging.list.push(staged);
         });
     }
 
@@ -2308,8 +2367,16 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 .calls
                 .retain(|short| short.connection != connection.get());
         });
-        self.staging
-            .with(|staging| staging.retain(|staged| staged.connection != connection.get()));
+        self.staging.with(|staging| {
+            staging
+                .list
+                .retain(|staged| staged.connection != connection.get());
+            for at in &mut staging.reclaimed {
+                if at.0 == connection.get() {
+                    *at = (0, 0);
+                }
+            }
+        });
         self.forget_read_backs(connection);
         // The gate closes only connections it opened and holds.
         let (closed, refused) = self.call(|service| {
@@ -2464,9 +2531,11 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             let mut deferrable = Deferrable {
                 caller: &mut *caller,
                 lock: job_lock.map(|jobs| &*jobs.lock),
+                staging: Some(&self.staging),
             };
             if staged {
-                turn.staged_library = self.staged_library(connection, record);
+                (turn.staged_library, turn.library_reclaimed) =
+                    self.staged_library(connection, record);
             }
             turn.read_back_from = read_back_from;
             let served = turn.serve(connection, record, &mut deferrable);
@@ -2477,6 +2546,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 .take()
                 .map(|started| (started, self.read_backs.generation.current()));
             turn.staged_library = None;
+            turn.library_reclaimed = false;
             if let Some(span) = turn.library_wanted.take() {
                 self.keep_library(connection, record, span);
             }
@@ -2833,6 +2903,9 @@ fn answer(
 struct Deferrable<'a> {
     caller: &'a mut dyn CallerMemory,
     lock: Option<&'a CompileLock>,
+    /// Other calls' libraries read so far, which a span short of room lets
+    /// go of ([`CallerMemory::reclaim`]).
+    staging: Option<&'a Spin<Stages>>,
 }
 
 impl CallerMemory for Deferrable<'_> {
@@ -2845,6 +2918,51 @@ impl CallerMemory for Deferrable<'_> {
             return Ok(());
         }
         self.caller.write(address, data)
+    }
+
+    /// Other calls' libraries read so far, the largest block first, until
+    /// `bytes` are let go of; then the platform's. Its call, made again,
+    /// reads the library from the start ([`Stages::mark_reclaimed`]), so only
+    /// what holds memory goes: a library kept whole, one block of its size,
+    /// before one only being digested, which holds a piece; a call marked
+    /// to keep its library holds nothing yet and stays.
+    fn reclaim(&mut self, bytes: usize) -> usize {
+        // Taken out under the staging lock into a fixed array, as the heap
+        // may have no room for even a small list now, and freed once the
+        // lock is released. Staging never holds more than `STAGED`.
+        let mut released: [Option<Staging>; STAGED] = Default::default();
+        if let Some(staging) = self.staging {
+            staging.with(|staging| {
+                let mut held = 0;
+                for slot in &mut released {
+                    if held >= bytes {
+                        break;
+                    }
+                    // The oldest of equals: `max_by_key` takes the last.
+                    let largest = staging
+                        .list
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(_, staged)| staged.held() != 0)
+                        .max_by_key(|(_, staged)| staged.held());
+                    let Some((at, _)) = largest else {
+                        break;
+                    };
+                    let staged = staging.list.remove(at);
+                    staging.mark_reclaimed(staged.connection, staged.record);
+                    held += staged.held();
+                    *slot = Some(staged);
+                }
+            });
+        }
+        let freed: usize = released.iter().flatten().map(Staging::held).sum();
+        // Freed outside the staging lock.
+        drop(released);
+        if freed >= bytes {
+            return freed;
+        }
+        freed + self.caller.reclaim(bytes - freed)
     }
 }
 
@@ -3049,6 +3167,172 @@ mod tests {
         assert_eq!(shared.longest_parked_wait(1_000), 0);
     }
 
+    /// A platform that lets go of 5 bytes whenever asked, counting what it
+    /// was asked for.
+    struct Platform(usize);
+
+    impl CallerMemory for Platform {
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), CallerFault> {
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), CallerFault> {
+            Ok(())
+        }
+        fn reclaim(&mut self, bytes: usize) -> usize {
+            self.0 += bytes;
+            5
+        }
+    }
+
+    /// The library of the call at `record`, `length` bytes read whole and
+    /// kept.
+    fn kept(record: u64, length: usize) -> Staging {
+        Staging {
+            connection: 1,
+            record,
+            span: Span {
+                address: 0,
+                length: length as u64,
+            },
+            read: length,
+            digest: Sha256::new(),
+            piece: Vec::new(),
+            kept: Some(Vec::with_capacity(length)),
+        }
+    }
+
+    fn stages(list: Vec<Staging>) -> Spin<Stages> {
+        Spin::new(Stages {
+            list,
+            ..Stages::default()
+        })
+    }
+
+    fn records(staging: &Spin<Stages>) -> Vec<u64> {
+        staging.with(|staging| staging.list.iter().map(|s| s.record).collect())
+    }
+
+    #[test]
+    fn a_span_short_of_room_lets_go_of_other_calls_libraries_oldest_first() {
+        let staging = stages(alloc::vec![kept(1, 8), kept(2, 8), kept(3, 8)]);
+        let mut platform = Platform(0);
+        let mut deferrable = Deferrable {
+            caller: &mut platform,
+            lock: None,
+            staging: Some(&staging),
+        };
+        // Two blocks cover ten bytes; the newest stays.
+        assert!(deferrable.reclaim(10) >= 16);
+        assert_eq!(records(&staging), [3]);
+        // Past what it holds, the platform lets go of the rest.
+        let freed = deferrable.reclaim(100);
+        assert!(freed >= 8 + 5);
+        assert!(records(&staging).is_empty());
+        assert!(platform.0 > 0);
+
+        // A full staging list goes whole, oldest first, without a list of
+        // its own: every block, then the platform.
+        let staging = stages((1..=STAGED as u64).map(|record| kept(record, 8)).collect());
+        let mut platform = Platform(0);
+        let mut deferrable = Deferrable {
+            caller: &mut platform,
+            lock: None,
+            staging: Some(&staging),
+        };
+        assert!(deferrable.reclaim(8 * STAGED + 1) >= 8 * STAGED + 5);
+        assert!(records(&staging).is_empty());
+        assert_eq!(platform.0, 1);
+    }
+
+    /// A kept library is one block of its size, and goes first; a library
+    /// only being digested holds a piece, and its call loses what it
+    /// digested; a call marked to keep its library holds nothing yet.
+    #[test]
+    fn a_span_short_of_room_lets_go_of_kept_libraries_first_and_never_of_a_keep_mark() {
+        let digesting = Staging {
+            read: 4,
+            piece: Vec::with_capacity(4),
+            kept: None,
+            ..kept(1, 1 << 10)
+        };
+        let marked = Staging {
+            read: 0,
+            kept: Some(Vec::new()),
+            ..kept(2, 1 << 10)
+        };
+        let staging = stages(alloc::vec![digesting, marked, kept(3, 64), kept(4, 32)]);
+        let mut platform = Platform(0);
+        let mut deferrable = Deferrable {
+            caller: &mut platform,
+            lock: None,
+            staging: Some(&staging),
+        };
+        assert!(deferrable.reclaim(10) >= 64);
+        assert_eq!(records(&staging), [1, 2, 4]);
+        // The other kept library, then the piece, then the platform's.
+        assert!(deferrable.reclaim(50) >= 32 + 4 + 5);
+        assert_eq!(records(&staging), [2]);
+        // Nothing left that holds memory: the mark stays, and only the
+        // platform is asked.
+        assert_eq!(deferrable.reclaim(10), 5);
+        assert_eq!(records(&staging), [2]);
+    }
+
+    /// A library a span short of room let go of is read again a piece at a
+    /// time before the call's next turn (`Service::library_reclaimed`);
+    /// one pushed out past [`STAGED`] by other calls is read whole on the
+    /// turn, as before reclaiming.
+    #[test]
+    fn only_a_library_a_reclaim_let_go_of_is_read_again_before_the_turn() {
+        let shared = shared();
+        let connection = NonZeroU64::MIN;
+        let span = Span {
+            address: 0,
+            length: 8,
+        };
+        shared
+            .staging
+            .with(|staging| staging.list.push(kept(10, 8)));
+        for record in 0..STAGED as u64 {
+            shared.keep_library(connection, 100 + record, span);
+        }
+        assert!(!records(&shared.staging).contains(&10));
+        assert!(matches!(
+            shared.staged_library(connection, 10),
+            (None, false)
+        ));
+
+        shared.staging.with(|staging| {
+            staging.list.clear();
+            staging.list.push(kept(20, 8));
+        });
+        let mut platform = Platform(0);
+        let mut deferrable = Deferrable {
+            caller: &mut platform,
+            lock: None,
+            staging: Some(&shared.staging),
+        };
+        assert!(deferrable.reclaim(1) >= 8);
+        assert!(matches!(
+            shared.staged_library(connection, 20),
+            (None, true)
+        ));
+        // Answered once: the call made again reads it from the start.
+        assert!(matches!(
+            shared.staged_library(connection, 20),
+            (None, false)
+        ));
+
+        // A library still there is the turn's.
+        shared
+            .staging
+            .with(|staging| staging.list.push(kept(30, 8)));
+        assert!(matches!(
+            shared.staged_library(connection, 30),
+            (Some(_), false)
+        ));
+    }
+
     #[test]
     fn a_deferred_run_writes_nothing_to_its_caller() {
         struct Writes(u32);
@@ -3066,6 +3350,7 @@ mod tests {
         let mut deferrable = Deferrable {
             caller: &mut writes,
             lock: Some(&lock),
+            staging: None,
         };
         deferrable.write(0, &[1]).unwrap();
         lock.set_deferred_for_tests(true);

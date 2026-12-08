@@ -583,8 +583,8 @@ static void test_time(void)
 	CHECK(!getenv("HOME"));
 	/* ANV's heap is all of the share i915 reports. */
 	CHECK(!strcmp(getenv("ANV_SYS_MEM_LIMIT"), "100"));
-	/* ANV runs with CCS off unless the boot keeps it. */
-	CHECK(!strcmp(getenv("INTEL_DEBUG"), "noccs"));
+	/* ANV runs with CCS on unless the boot turns it off. */
+	CHECK(!getenv("INTEL_DEBUG"));
 }
 
 static _Thread_local int per_thread = 5;

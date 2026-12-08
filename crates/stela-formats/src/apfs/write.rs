@@ -342,7 +342,7 @@ mod tests {
     use node::{APFS_TYPE_DIR_REC, Node, j_id_type};
 
     /// The reader's in-memory fixture, writable.
-    struct Memory(crate::apfs::tests::Memory);
+    pub(super) struct Memory(pub(super) crate::apfs::tests::Memory);
 
     impl ReadAt for Memory {
         type Error = &'static str;
@@ -374,7 +374,7 @@ mod tests {
         }
     }
 
-    fn fixture_txn(device: &mut Memory) -> txn::Txn<&mut Memory> {
+    pub(super) fn fixture_txn(device: &mut Memory) -> txn::Txn<&mut Memory> {
         let volume = Container::open(&mut *device, 0)
             .unwrap()
             .volume_with_role(APFS_VOL_ROLE_PREBOOT)

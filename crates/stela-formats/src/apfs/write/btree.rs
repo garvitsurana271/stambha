@@ -23,7 +23,7 @@ use crate::apfs::object::{
     OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJECT_TYPE_BTREE_NODE,
 };
 use crate::payload::WriteAt;
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeSet, vec, vec::Vec};
 use core::cmp::Ordering;
 
 /// Deeper trees are refused rather than followed (linux-apfs-rw uses 12).
@@ -79,6 +79,13 @@ pub(super) struct Mapping {
 pub(super) type Target<'a> = dyn Fn(&[u8]) -> Result<Ordering> + 'a;
 /// Receives each record a scan visits; returns whether to go on.
 pub(super) type Visit<'a> = dyn FnMut(&[u8], Option<&[u8]>) -> Result<bool> + 'a;
+
+/// One [`Txn::tree_scan`]: its target, its visitor and the nodes it met.
+struct Scan<'s, 't, 'v> {
+    target: &'s Target<'t>,
+    visit: &'s mut Visit<'v>,
+    seen: BTreeSet<u64>,
+}
 
 /// A change to a parent record, carried up from a child.
 enum ParentOp {
@@ -448,29 +455,44 @@ impl<D: WriteAt> Txn<D> {
         visit: &mut Visit<'_>,
     ) -> Result<()> {
         let root = self.root(tree)?;
-        self.scan_node(tree, root, true, 0, target, visit)
+        let mut scan = Scan {
+            target,
+            visit,
+            seen: BTreeSet::from([root]),
+        };
+        self.scan_node(tree, root, true, None, &mut scan)
             .map(|_| ())
     }
 
+    /// Scan the subtree of node `id`, which is the root when `level` is
+    /// `None` and otherwise sits at that level. The levels are checked as
+    /// [`Txn::descend`] checks them, and a node met a second time is
+    /// refused: in a B-tree each node has one parent, and a damaged index
+    /// that names a node again, itself included, would otherwise be walked
+    /// once per reference, a number of reads exponential in the depth.
     fn scan_node(
         &mut self,
         tree: TreeId,
         id: u64,
         first: bool,
-        depth: usize,
-        target: &Target<'_>,
-        visit: &mut Visit<'_>,
+        level: Option<u16>,
+        scan: &mut Scan<'_, '_, '_>,
     ) -> Result<bool> {
-        if depth >= MAX_DEPTH {
+        let node = self.read_node(tree, id)?;
+        if node.is_root() != level.is_none() || level.is_some_and(|level| node.level != level) {
+            return malformed("B-tree node levels are inconsistent");
+        }
+        // Each child is one level down, so the root's level bounds the
+        // depth of the scan.
+        if usize::from(node.level) >= MAX_DEPTH {
             return malformed("B-tree is too deep");
         }
-        let node = self.read_node(tree, id)?;
         if node.is_leaf() {
             for (key, value) in &node.records {
-                if first && target(key)? == Ordering::Less {
+                if first && (scan.target)(key)? == Ordering::Less {
                     continue;
                 }
-                if !visit(key, value.as_deref())? {
+                if !(scan.visit)(key, value.as_deref())? {
                     return Ok(false);
                 }
             }
@@ -481,23 +503,24 @@ impl<D: WriteAt> Txn<D> {
         let mut start = 0;
         if first {
             for (index, (key, _)) in node.records.iter().enumerate() {
-                if target(key)? == Ordering::Less {
+                if (scan.target)(key)? == Ordering::Less {
                     start = index;
                 } else {
                     break;
                 }
             }
         }
+        // An index node is never at level zero (`Node::parse`).
+        let Some(child_level) = node.level.checked_sub(1) else {
+            return malformed("B-tree node levels are inconsistent");
+        };
         for index in start..node.records.len() {
             let child = node.child(index)?;
-            if !self.scan_node(
-                tree,
-                child,
-                first && index == start,
-                depth + 1,
-                target,
-                visit,
-            )? {
+            if !scan.seen.insert(child) {
+                return malformed("a B-tree node is referenced twice");
+            }
+            let first = first && index == start;
+            if !self.scan_node(tree, child, first, Some(child_level), scan)? {
                 return Ok(false);
             }
         }
@@ -744,4 +767,64 @@ fn split(
     let mut parts = split(records, flags, block_size, kind)?;
     parts.extend(split(right, flags, block_size, kind)?);
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        WriteError,
+        node::{BTNODE_LEAF, BTNODE_ROOT},
+        tests::{Memory, fixture_txn},
+    };
+    use super::*;
+    use crate::apfs::{ApfsError, tests::fixture};
+
+    /// The records a whole scan of the file-system tree visits.
+    fn scan_all(txn: &mut Txn<&mut Memory>) -> Result<usize> {
+        let all = |_: &[u8]| -> Result<Ordering> { Ok(Ordering::Greater) };
+        let mut visited = 0;
+        txn.tree_scan(TreeId::Fs, &all, &mut |_, _| {
+            visited += 1;
+            Ok(true)
+        })?;
+        Ok(visited)
+    }
+
+    #[test]
+    fn scans_refuse_an_index_that_names_a_node_twice_or_skips_a_level() {
+        // The root made an index node at `level` whose records name these
+        // children: a leaf twice, a leaf two levels down, itself twice.
+        for (level, children) in [(1, "leaf leaf"), (2, "leaf"), (1, "root root")] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            let tree = TreeId::Fs;
+            let (key, value) = txn.tree_first(tree).unwrap().unwrap();
+            let leaf = Node {
+                type_flags: 0,
+                flags: BTNODE_LEAF,
+                level: 0,
+                records: vec![(key.clone(), value)],
+                info: None,
+            };
+            let leaf = txn.create_node(tree, leaf).unwrap();
+            let root = txn.root(tree).unwrap();
+            txn.node_writable(tree, root).unwrap();
+            let mut node = txn.read_node(tree, root).unwrap();
+            node.flags = BTNODE_ROOT;
+            node.level = level;
+            node.records = children
+                .split(' ')
+                .map(|child| {
+                    let id = if child == "leaf" { leaf } else { root };
+                    (key.clone(), Some(id.to_le_bytes().to_vec()))
+                })
+                .collect();
+            txn.store_node(tree, root, &node).unwrap();
+            let result = scan_all(&mut txn);
+            assert!(
+                matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
+                "{level} {children}: {result:?}"
+            );
+        }
+    }
 }

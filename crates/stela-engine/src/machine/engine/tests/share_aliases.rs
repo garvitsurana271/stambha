@@ -229,3 +229,154 @@ fn a_fault_in_an_alias_recovers_at_the_aliass_pc() {
     assert_eq!(machine.cpu.read(SystemRegister::ELR_EL1), MOVED);
     assert_eq!(machine.statistics.share_aliases.shared_fetches, 1);
 }
+
+struct NoKick;
+impl super::super::parallel::Kick for NoKick {
+    fn kick(&self, _pe: usize) {}
+}
+
+/// Build a two-mapping shared-aliases machine backed by a real board arena and
+/// 2-PE grace hub with an explicit block-slot `capacity`.
+fn arena_two_mappings(
+    memory: &mut [u8],
+    capacity: u32,
+) -> (
+    Machine<FakeHost, NoDevices>,
+    Arc<super::super::parallel::Hub>,
+) {
+    let mut machine = two_mappings(true);
+    let address = memory.as_mut_ptr() as usize;
+    let window = CodeWindow {
+        exec: address,
+        write: address,
+        bytes: memory.len(),
+    };
+    machine.code = Arc::new(super::super::board::Code::new(
+        capacity,
+        chain::MIN_LOOKUP_ENTRIES,
+        Some(window),
+    ));
+    let hub = super::super::parallel::Hub::new(2, NoKick);
+    machine.code_hub = Some(Arc::clone(&hub));
+    (machine, hub)
+}
+
+#[test]
+fn shared_block_handles_concurrently_retired_owner_via_ephemeral_alias() {
+    let mut machine = two_mappings(true);
+    let owners = fetch_all(&mut machine, BASE);
+    let owner = owners[0];
+    let expected_rows: Vec<u64> = row_pcs(&machine, owner)
+        .iter()
+        .map(|pc| pc + (MOVED - BASE))
+        .collect();
+
+    // Simulate another PE retiring the owner's arena part while this PE is
+    // still inside native execution: installed() is None, while get() and
+    // recovery() stay readable until this PE crosses its grace boundary.
+    machine.code.blocks.retire(owner);
+    assert!(machine.code.blocks.installed(owner).is_none());
+    assert!(machine.code.blocks.get(owner).is_some());
+
+    let alias = machine
+        .shared_block(owner, MOVED)
+        .expect("concurrently retired owner must not fatally stop the PE");
+    assert_ne!(alias, owner);
+    assert_eq!(machine.code.blocks[alias].pc, MOVED);
+    assert_eq!(row_pcs(&machine, alias), expected_rows);
+    assert_eq!(machine.statistics.share_aliases.failed, 0);
+
+    machine.release_ephemeral_alias();
+    assert!(!machine.code.blocks.record(alias).live());
+}
+
+#[test]
+fn shared_block_fails_softly_without_waiting_on_grace_when_slots_are_exhausted() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = arena_two_mappings(&mut memory, 1);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block at BASE");
+    };
+    assert!(machine.code.blocks[owner].marks.independent());
+
+    // PE 0 is inside its grace section holding `owner`, which another PE
+    // concurrently retired and placed in limbo behind `before`.
+    hub.board.grace.enter(0);
+    let before = hub.board.grace.snapshot();
+    machine.code.blocks.retire(owner);
+    machine
+        .code
+        .blocks
+        .release(vec![owner as u32], before.clone());
+
+    // Capacity is 1 and the only slot is `owner` in limbo for PE 0's own grace
+    // section: `shared_block` must fail softly without calling `retire_for_slot`
+    // (which would leave grace) and without skipping PE 0 to recycle `owner`.
+    assert!(machine.shared_block(owner, MOVED).is_err());
+    assert_eq!(machine.statistics.share_aliases.failed, 1);
+    assert!(
+        !hub.board.grace.passed(&before, None),
+        "shared_block must not leave PE 0's grace section"
+    );
+    assert_eq!(
+        machine
+            .code
+            .events
+            .grace_waits
+            .load(core::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        machine
+            .code
+            .events
+            .forced
+            .load(core::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(
+        machine.code.blocks.get(owner).is_some(),
+        "owner slot must stay intact while PE 0 remains in its grace section"
+    );
+    hub.board.grace.leave(0);
+}
+
+#[test]
+fn shared_block_for_live_owner_fails_softly_without_retiring_when_slots_are_exhausted() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = arena_two_mappings(&mut memory, 1);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block at BASE");
+    };
+    assert!(machine.code.blocks[owner].marks.independent());
+
+    hub.board.grace.enter(0);
+    let before = hub.board.grace.snapshot();
+
+    // Capacity is 1 and `owner` occupies the only slot: `make_alias(..., false)`
+    // must not call `retire_for_slot` while PE 0 holds `owner` in its grace section.
+    assert!(machine.shared_block(owner, MOVED).is_err());
+    assert_eq!(machine.statistics.share_aliases.failed, 1);
+    assert!(
+        !hub.board.grace.passed(&before, None),
+        "make_alias from shared_block must not leave PE 0's grace section"
+    );
+    assert_eq!(
+        machine
+            .code
+            .events
+            .grace_waits
+            .load(core::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        machine
+            .code
+            .events
+            .forced
+            .load(core::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(machine.code.blocks.installed(owner).is_some());
+    hub.board.grace.leave(0);
+}

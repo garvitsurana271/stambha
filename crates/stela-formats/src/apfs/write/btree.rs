@@ -350,6 +350,13 @@ impl<D: WriteAt> Txn<D> {
         malformed("B-tree is too deep")
     }
 
+    /// The leaf where `key` is or belongs; tests follow splits with it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn leaf_of(&mut self, tree: TreeId, key: &[u8]) -> Result<u64> {
+        let (path, _) = self.descend(tree, key)?;
+        Ok(path.last().expect("a path reaches a leaf").0)
+    }
+
     /// The record with `key`.
     pub(super) fn tree_get(&mut self, tree: TreeId, key: &[u8]) -> Result<Option<Record>> {
         let (path, exact) = self.descend(tree, key)?;

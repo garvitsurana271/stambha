@@ -265,6 +265,19 @@ impl<D: WriteAt> Writer<D> {
         self.txn.sm.queue_nodes
     }
 
+    /// How many nodes the file-system tree has now. For tests of splits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fs_tree_nodes(&mut self) -> Result<u64> {
+        self.txn.tree_node_count(btree::TreeId::Fs)
+    }
+
+    /// The file-system tree leaf that holds inode `ino`'s record now. For
+    /// tests of splits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fs_leaf_of_inode(&mut self, ino: u64) -> Result<u64> {
+        self.txn.leaf_of(btree::TreeId::Fs, &fs::inode_key(ino))
+    }
+
     /// Whether the container was not cleanly unmounted: block zero was older
     /// than the newest valid checkpoint, or failed its checksum, and this
     /// transaction started from that checkpoint after verifying its map and
@@ -431,15 +444,30 @@ mod tests {
         let counts = spaceman::reserves(&mut txn);
         assert_eq!(le64(counts, 8).unwrap(), alloc);
         drop(txn);
-        if let Some(apfsck) = std::env::var_os("STELA_APFSCK") {
-            let path = std::env::temp_dir().join("stela-apfs-reserve.img");
-            std::fs::write(&path, &device.0.0).unwrap();
-            let status = std::process::Command::new(apfsck)
-                .arg("-cw")
-                .arg(&path)
-                .status()
-                .unwrap();
-            assert!(status.success());
+        match std::env::var_os("STELA_APFSCK") {
+            Some(apfsck) => {
+                // A name of this test and process: parallel runs and other
+                // users of the temporary directory do not collide.
+                let path = std::env::temp_dir().join(alloc::format!(
+                    "stela-allocations_within_a_volume_reserve_are_counted-{}.img",
+                    std::process::id()
+                ));
+                std::fs::write(&path, &device.0.0).unwrap();
+                let status = std::process::Command::new(apfsck)
+                    .arg("-cw")
+                    .arg(&path)
+                    .status();
+                std::fs::remove_file(&path).unwrap();
+                assert!(status.unwrap().success());
+            }
+            None => {
+                // Straight to stderr: the harness captures `eprintln!`.
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "allocations_within_a_volume_reserve_are_counted: apfsck skipped, STELA_APFSCK unset"
+                );
+            }
         }
     }
 

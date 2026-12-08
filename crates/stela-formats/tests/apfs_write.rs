@@ -3,10 +3,18 @@
 //! images: the Preboot fixture `hdiutil` made, and, when `STELA_MKAPFS`
 //! names apfsprogs' `mkapfs`, larger images made at test time. When
 //! `STELA_APFSCK` names apfsprogs' `apfsck`, every image a test writes is
-//! checked with it as well.
+//! checked with it as well. Without them, those parts are skipped and the
+//! run says so on stderr; to run everything:
+//!
+//! ```sh
+//! STELA_APFSCK=.../apfsck/apfsck STELA_MKAPFS=.../mkapfs/mkapfs \
+//!     cargo test -p stela-formats --features apfs-write
+//! ```
 use std::cmp::Ordering;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Once;
 use stela_formats::apfs::{
     ApfsError, Container, FileKind,
     object::fletcher64,
@@ -130,10 +138,21 @@ fn sealed_fixture() -> Memory {
     Memory(gunzip(include_bytes!("fixtures/apfs/sealed.img.gz")))
 }
 
+/// The apfsprogs tool the environment variable `variable` names, if it
+/// exists.
 fn tool(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.exists())
+}
+
+/// Say that `what` was skipped for want of `variable`, straight to stderr:
+/// the test harness captures `eprintln!` of a test that passes.
+fn skipped(what: &str, variable: &str) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "apfs_write: {what} skipped: {variable} is unset or names no file (apfsprogs)"
+    );
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -145,6 +164,8 @@ fn scratch(name: &str) -> PathBuf {
 /// Run apfsck, when there is one, on `image`; `flags` as apfsck takes them.
 fn apfsck(image: &Memory, name: &str, flags: &str) {
     let Some(apfsck) = tool("STELA_APFSCK") else {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| skipped("every apfsck check", "STELA_APFSCK"));
         return;
     };
     let path = scratch(name);
@@ -627,9 +648,13 @@ fn a_garbled_block_zero_opens_from_the_ring_until_the_next_commit_repairs_it() {
     assert_cryptex(&mut image, GROUP, "current", "proposed");
 }
 
-/// A container `mkapfs` makes, with `blocks` blocks of 4 KiB.
+/// A container `mkapfs` makes, with `blocks` blocks of 4 KiB; `None`, said
+/// on stderr, without `mkapfs`.
 fn mkapfs(name: &str, blocks: u64, flags: &[&str]) -> Option<Memory> {
-    let mkapfs = tool("STELA_MKAPFS")?;
+    let Some(mkapfs) = tool("STELA_MKAPFS") else {
+        skipped(&format!("the test on {name}"), "STELA_MKAPFS");
+        return None;
+    };
     let path = scratch(name);
     let file = std::fs::File::create(&path).unwrap();
     file.set_len(blocks * 4096).unwrap();
@@ -799,27 +824,39 @@ fn swaps_that_grow_inodes_split_their_leaves() {
     let volume = preboot(&mut image);
     let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
     writer.create_dir("/", "split", NOW).unwrap();
-    for i in 0..24 {
-        writer
-            .create_file("split", &format!("s{i:02}"), b"short", NOW)
-            .unwrap();
-    }
-    for i in 0..24 {
-        writer
-            .create_file("split", &long_name(i), b"long", NOW)
-            .unwrap();
-    }
+    let short: Vec<u64> = (0..24)
+        .map(|i| {
+            writer
+                .create_file("split", &format!("s{i:02}"), b"short", NOW)
+                .unwrap()
+        })
+        .collect();
+    let long: Vec<u64> = (0..24)
+        .map(|i| {
+            writer
+                .create_file("split", &long_name(i), b"long", NOW)
+                .unwrap()
+        })
+        .collect();
     writer.create_dir("split", "dir", NOW).unwrap();
     writer.commit(NOW).unwrap();
     apfsck(&image, "split-populated.img", "-cw");
 
     let volume = preboot(&mut image);
     let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    let leaf = writer.fs_leaf_of_inode(short[0]).unwrap();
+    for &ino in &long {
+        assert_ne!(writer.fs_leaf_of_inode(ino).unwrap(), leaf, "{ino}");
+    }
+    let nodes = writer.fs_tree_nodes().unwrap();
     for i in 0..24 {
         writer
             .swap_entries("split", &format!("s{i:02}"), &long_name(i), NOW + 1)
             .unwrap();
     }
+    // The short inodes, renamed long, no longer fit in their leaves.
+    let grown = writer.fs_tree_nodes().unwrap();
+    assert!(grown > nodes, "{nodes} nodes, then {grown}");
     // A file and a directory exchange places too.
     writer.swap_entries("split", "s00", "dir", NOW + 1).unwrap();
     writer.commit(NOW + 1).unwrap();

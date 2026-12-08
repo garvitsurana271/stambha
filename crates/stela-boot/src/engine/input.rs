@@ -532,14 +532,15 @@ impl HostInput {
     }
 
     /// `INPUT TIMES name:polls/waited_us/longest_wait_us/polled_us/
-    /// longest_poll_us/skipped/delivered/late=P50+P95+MAX/gap=P50+P95+MAX
-    /// [/read=K+M/dropped=D] …`: each device's polls since the last report,
-    /// the host-drivers lock waits before them, their own time, the turns a
-    /// busy lock skipped it, the inputs they gave the guest, how late its
-    /// polls ran after they were due and the gaps between its deliveries
-    /// within a motion (in microseconds; a percentile is its bucket's upper
-    /// bound, `-` for none), and for an i8042 the bytes read from its
-    /// keyboard and mouse ports and the bytes dropped since the last report.
+    /// longest_poll_us/skipped/delivered/received/rejected/late=P50+P95+MAX/
+    /// gap=P50+P95+MAX [/read=K+M/dropped=D] …`: each device's polls since
+    /// the last report, the host-drivers lock waits before them, their own
+    /// time, the turns a busy lock skipped it, the inputs they gave the
+    /// guest, the reports they decoded and rejected, how late its polls ran
+    /// after they were due and the gaps between its deliveries within a
+    /// motion (in microseconds; a percentile is its bucket's upper bound,
+    /// `-` for none), and for an i8042 the bytes read from its keyboard and
+    /// mouse ports and the bytes dropped since the last report.
     fn report_times(&mut self) {
         let micros = |ticks: u64| ticks / (super::host::COUNTER_HZ / 1_000_000);
         let mut line = alloc::string::String::from("INPUT TIMES");
@@ -662,8 +663,8 @@ impl core::fmt::Display for Millimetres {
 /// Why a device stopped, for its removal's line: the cause the device
 /// holds, else its last polling failure, else that neither is known.
 /// Whether `device` is a laptop's own: its i8042 keyboard or touchpad, an
-/// I2C HID device, an ELAN or Cypress touchpad or an ISH client, where a
-/// USB or virtio device is plugged in.
+/// I2C HID device, an ELAN or Cypress touchpad, an ISH client or an Apple
+/// SPI keyboard/trackpad, where a USB or virtio device is plugged in.
 fn built_in(device: &InputDevice) -> bool {
     matches!(
         device,
@@ -671,6 +672,7 @@ fn built_in(device: &InputDevice) -> bool {
             | InputDevice::I2cHid(_)
             | InputDevice::Touchpad(_)
             | InputDevice::Ish(_)
+            | InputDevice::SpiHid(_)
     )
 }
 

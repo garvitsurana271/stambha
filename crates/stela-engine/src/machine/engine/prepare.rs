@@ -264,7 +264,19 @@ impl Preparation {
         limit: usize,
         whole: bool,
     ) -> Option<Result<Prepared, Refused>> {
-        self.prepare_prefix(source, pc, limit, whole).transpose()
+        self.prepare_prefix(source, pc, limit, whole, false)
+            .transpose()
+    }
+
+    /// Prepare a promotion. A valid plan for a single block can be
+    /// discarded before emission.
+    pub(super) fn prepare_region(
+        &self,
+        source: &[u8],
+        pc: u64,
+        limit: usize,
+    ) -> Result<Option<Prepared>, Refused> {
+        self.prepare_prefix(source, pc, limit, true, true)
     }
 
     fn prepare_prefix(
@@ -273,6 +285,7 @@ impl Preparation {
         pc: u64,
         limit: usize,
         whole: bool,
+        region_only: bool,
     ) -> Result<Option<Prepared>, Refused> {
         let word = |index: usize| {
             u32::from_le_bytes(source[index * 4..index * 4 + 4].try_into().expect("a word"))
@@ -330,6 +343,9 @@ impl Preparation {
         };
         let consumed = analysis.source_bytes;
         if !whole && consumed == source.len() {
+            return Ok(None);
+        }
+        if region_only && plan.as_ref().is_ok_and(|plan| !plan.is_region()) {
             return Ok(None);
         }
         let (compiled, input) = self.compile_prefix(&source[..consumed], pc, plan)?;
@@ -411,6 +427,62 @@ pub(crate) fn test_preparation() -> Preparation {
 mod tests {
     use super::*;
     use stela_contracts::Feature;
+
+    #[test]
+    #[ignore = "manual: opt-in"]
+    fn a_single_block_promotion_cost() {
+        use core::hint::black_box;
+        const PC: u64 = 0x4000;
+        const ROUNDS: usize = 10_000;
+        let mut preparation = test_preparation();
+        preparation.system.regions = true;
+        preparation.system.traces = true;
+        for words in [4, 16, 64, 256] {
+            let mut source = 0x9100_0400u32.to_le_bytes().repeat(words - 1); // add x0,x0,#1
+            source.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            assert!(matches!(
+                preparation.prepare(&source, PC, source.len()),
+                Ok(Prepared::Block { compiled, .. }) if !compiled.region
+            ));
+            assert!(matches!(
+                preparation.prepare_region(&source, PC, source.len()),
+                Ok(None)
+            ));
+            let measure = |region_only| {
+                let start = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    let source = black_box(source.as_slice());
+                    black_box(preparation.prepare_prefix(
+                        source,
+                        PC,
+                        source.len(),
+                        true,
+                        region_only,
+                    ))
+                    .unwrap();
+                }
+                start.elapsed().as_nanos() as f64 / ROUNDS as f64
+            };
+            let mut emit = [0.0; 7];
+            let mut skip = [0.0; 7];
+            for (index, (emit, skip)) in emit.iter_mut().zip(&mut skip).enumerate() {
+                if index % 2 == 0 {
+                    *emit = measure(false);
+                    *skip = measure(true);
+                } else {
+                    *skip = measure(true);
+                    *emit = measure(false);
+                }
+            }
+            emit.sort_by(f64::total_cmp);
+            skip.sort_by(f64::total_cmp);
+            std::println!(
+                "{words} words: emit {:.0} ns, skip {:.0} ns per preparation",
+                emit[3],
+                skip[3]
+            );
+        }
+    }
 
     #[test]
     fn preparation_refusal_preserves_compiler_cause_and_instruction() {

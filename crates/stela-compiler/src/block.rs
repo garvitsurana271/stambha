@@ -530,6 +530,11 @@ impl CompilationPlan {
         }
     }
 
+    /// Whether this plan can emit a region rather than a single block.
+    pub fn is_region(&self) -> bool {
+        matches!(&self.stage, Stage::Block { parsed, .. } if parsed.region)
+    }
+
     /// The memory service a checked block or a context leaf needs; `None` for
     /// direct RAM.
     pub fn memory_requirements(&self) -> Option<crate::context::memory::MemoryRequirements> {

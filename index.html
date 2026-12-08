@@ -19,7 +19,7 @@
 <meta property="og:image" content="https://garvitsurana271.github.io/stambha/social.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://garvitsurana271.github.io/stambha/social.png">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Stambha", "alternateName": "स्तम्भ", "description": "Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source, built on Stela.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Windows, Linux", "softwareVersion": "0.6.2", "license": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "url": "https://garvitsurana271.github.io/stambha/", "downloadUrl": "https://github.com/garvitsurana271/stambha/releases/latest", "codeRepository": "https://github.com/garvitsurana271/stambha", "image": "https://garvitsurana271.github.io/stambha/social.png", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Garvit Surana", "url": "https://garvit-surana.vercel.app/", "sameAs": ["https://github.com/garvitsurana271", "https://x.com/GarvitSura5238"]}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Stambha", "alternateName": "स्तम्भ", "description": "Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source, built on Stela.", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Windows, Linux", "softwareVersion": "0.6.5", "license": "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "url": "https://garvitsurana271.github.io/stambha/", "downloadUrl": "https://github.com/garvitsurana271/stambha/releases/latest", "codeRepository": "https://github.com/garvitsurana271/stambha", "image": "https://garvitsurana271.github.io/stambha/social.png", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "author": {"@type": "Person", "name": "Garvit Surana", "url": "https://garvit-surana.vercel.app/", "sameAs": ["https://github.com/garvitsurana271", "https://x.com/GarvitSura5238"]}}</script>
 <script>try{var t=localStorage.getItem('stambha-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -132,10 +132,11 @@ a{color:inherit}
 
 /* ---------- hall of fame ---------- */
 .hall{padding:12vh var(--gut);background:var(--paper-2)}
-.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:22px}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:22px}
+@media (max-width:1180px){.tiles{grid-template-columns:repeat(2,1fr)}}
 .tile{background:var(--paper);border-radius:6px;padding:28px;min-height:360px;display:flex;flex-direction:column;text-decoration:none;transition:transform .2s ease}
 .tile:hover{transform:translateY(-6px)}
-.tile .v{font-family:var(--serif);font-size:clamp(84px,8vw,140px);line-height:.9;color:var(--mark)}
+.tile .v{font-family:var(--serif);font-size:clamp(76px,5.8vw,112px);line-height:.9;color:var(--mark)}
 .tile.now .v{color:var(--saffron)}
 .tile time{color:var(--muted);font-size:14px;margin:10px 0 auto}
 .tile h3{font-size:26px;letter-spacing:-.02em;line-height:1.1;margin-top:40px}
@@ -253,7 +254,7 @@ html.lenis,html.lenis body{height:auto}
   <nav class="bar-r" aria-label="Main">
     <button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg></button>
     <a class="btn btn-line" href="https://discord.gg/M66z9fPJy5" aria-label="Join the Discord"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.3 4.4A19.7 19.7 0 0 0 15.4 3l-.6 1.3a18.3 18.3 0 0 0-5.6 0L8.6 3a19.6 19.6 0 0 0-4.9 1.4C.6 9 0 13.6.3 18.1a19.8 19.8 0 0 0 6 3l1.3-2a12.8 12.8 0 0 1-2-1l.5-.4a14.1 14.1 0 0 0 12 0l.5.4a12.6 12.6 0 0 1-2 1l1.3 2a19.7 19.7 0 0 0 6-3c.5-5.2-.8-9.7-3.6-13.7ZM8.5 15.4c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Zm7 0c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Z"/></svg>Join Discord</a>
-    <a class="btn btn-hot" href="#get">Download <span data-live="ver">0.6.2</span></a>
+    <a class="btn btn-hot" href="#get">Download <span data-live="ver">0.6.5</span></a>
   </nav>
 </header>
 
@@ -265,10 +266,10 @@ html.lenis,html.lenis body{height:auto}
     <h1 class="b rise d2">On your PC.</h1>
     <canvas id="pillar" aria-hidden="true"></canvas>
     <div class="hero-sub rise d3">
-      <a class="release-card" data-live="rel-link" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2">
-        <small>Latest release · <span data-live="date">Nov 30, 2026</span></small>
-        <b data-live="ver">0.6.2</b>
-        <span>One download for NVIDIA, AMD and Intel graphics</span>
+      <a class="release-card" data-live="rel-link" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.5">
+        <small>Latest release · <span data-live="date">Dec 8, 2026</span></small>
+        <b data-live="ver">0.6.5</b>
+        <span>macOS's own Wi-Fi menu, Bluetooth and sound</span>
       </a>
       <a class="dc-chip" href="https://discord.gg/M66z9fPJy5"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.3 4.4A19.7 19.7 0 0 0 15.4 3l-.6 1.3a18.3 18.3 0 0 0-5.6 0L8.6 3a19.6 19.6 0 0 0-4.9 1.4C.6 9 0 13.6.3 18.1a19.8 19.8 0 0 0 6 3l1.3-2a12.8 12.8 0 0 1-2-1l.5-.4a14.1 14.1 0 0 0 12 0l.5.4a12.6 12.6 0 0 1-2 1l1.3 2a19.7 19.7 0 0 0 6-3c.5-5.2-.8-9.7-3.6-13.7ZM8.5 15.4c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Zm7 0c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Z"/></svg><span><b>Join the Discord</b><small><span data-live="online">99</span> online now</small></span></a>
       <p>The unmodified Apple-silicon macOS, translated as it runs, on the desktop or laptop you already own. Free and open source.</p>
@@ -304,12 +305,12 @@ html.lenis,html.lenis body{height:auto}
   </section>
 
   <section class="numbers" aria-label="In numbers">
-    <h2>Three releases in one week, shaped by <em>the people running it.</em></h2>
+    <h2>Four releases in two weeks, shaped by <em>the people running it.</em></h2>
     <div class="nums">
       <div><b data-count="932" data-live="downloads">932</b><span>downloads so far</span></div>
       <div><b data-count="385" data-live="members">385</b><span>people in the Discord</span></div>
       <div><b data-count="181" data-live="stars">181</b><span>stars on GitHub</span></div>
-      <div><b data-count="7">7</b><span>people outside the project with code in it</span></div>
+      <div><b data-count="11">11</b><span>people outside the project with code in it</span></div>
     </div>
   </section>
 
@@ -319,11 +320,11 @@ html.lenis,html.lenis body{height:auto}
       <li data-peek="img/rtx5080.jpg" data-by="mk"><span class="what">NVIDIA graphics</span><span class="detail">GTX 16 and RTX 20 to 50, with its own Metal driver</span><span class="state w">Works</span></li>
       <li data-peek="img/hp-victus.jpg" data-by="Man32"><span class="what">AMD Radeon</span><span class="detail">RX 6000 and RX 7000 reach the desktop</span><span class="state x">Experimental</span></li>
       <li data-peek="img/dell-inspiron.jpg" data-by="dev64"><span class="what">Intel graphics</span><span class="detail">Iris Xe and UHD built-in graphics, 12 GB of RAM or more</span><span class="state x">Experimental</span></li>
-      <li data-peek="img/yoga.jpg" data-by="klangfan"><span class="what">Wi-Fi</span><span class="detail">Realtek RTL8852CE installs over Wi-Fi and networks inside macOS</span><span class="state w">Works</span></li>
-      <li data-peek="img/about-mac.jpg" data-by="JustVeryla"><span class="what">More Wi-Fi chips</span><span class="detail">Intel AX211 (8086:51f1), MediaTek MT7921, MT7922, MT7925</span><span class="state x">Experimental</span></li>
+      <li data-peek="img/yoga.jpg" data-by="klangfan"><span class="what">Wi-Fi in macOS</span><span class="detail">macOS's own Wi-Fi menu, on a Realtek RTL8852CE</span><span class="state w">Works</span></li>
+      <li data-peek="img/about-mac.jpg" data-by="JustVeryla"><span class="what">More Wi-Fi chips</span><span class="detail">Intel AX200, AX201, AX210, AX211, BE201, MediaTek MT7921, MT7922, MT7925, MT7902 and Realtek RTL8822CE should work</span><span class="state x">Experimental</span><!-- CHECK wifi-cards --></li>
       <li data-peek="img/aeosxii.jpg" data-by="aeosxii"><span class="what">Leaves Windows alone</span><span class="detail">Installs only into empty space and reads back every write</span><span class="state w">Works</span></li>
-      <li data-peek="img/ytbroken.jpg" data-by="YTBrokenPC183"><span class="what">Laptops</span><span class="detail">Touchpad works; battery, brightness keys and lid are in testing</span><span class="state x">Partly</span></li>
-      <li data-peek="img/diamond.jpg" data-by="Diamond Master"><span class="what">Sound and Bluetooth</span><span class="detail">Planned for 0.6.5</span><span class="state c">Coming</span></li>
+      <li data-peek="img/ytbroken.jpg" data-by="YTBrokenPC183"><span class="what">Laptops</span><span class="detail">Touchpad, battery, lid and brightness keys are on by default; real sleep isn't here yet</span><span class="state x">Partly</span></li>
+      <li data-peek="img/diamond.jpg" data-by="Diamond Master"><span class="what">Sound and Bluetooth</span><span class="detail">Your PC's speakers, and Bluetooth mice, keyboards, headphones and phones; no microphones yet</span><span class="state x">New</span></li>
     </ul>
     <figure class="peek" aria-hidden="true"><img alt=""><figcaption></figcaption></figure>
   </section>
@@ -348,14 +349,15 @@ html.lenis,html.lenis body{height:auto}
     <div class="tiles">
       <a class="tile" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.0"><span class="v">0.6.0</span><time datetime="2026-11-24">Nov 24, 2026</time><h3>The first Stambha.</h3><p>About 1.5x faster than Stela 0.5.0, installs over Wi-Fi, Apple's matrix unit running natively.</p></a>
       <a class="tile" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.1"><span class="v">0.6.1</span><time datetime="2026-11-24">Nov 24, 2026</time><h3>Fixes from your logs.</h3><p>Realtek Ethernet, NVIDIA green blocks, a smoother cursor, and the lid no longer crashes.</p></a>
-      <a class="tile now" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2"><span class="v">0.6.2</span><time datetime="2026-11-30">Nov 30, 2026</time><h3>One download for every GPU.</h3><p>AMD and Intel graphics join NVIDIA, Intel AX211 Wi-Fi, and fixes from six contributors.</p></a>
+      <a class="tile" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.2"><span class="v">0.6.2</span><time datetime="2026-11-30">Nov 30, 2026</time><h3>One download for every GPU.</h3><p>AMD and Intel graphics join NVIDIA, Intel AX211 Wi-Fi, and fixes from six contributors.</p></a>
+      <a class="tile now" href="https://github.com/garvitsurana271/stambha/releases/tag/v0.6.5"><span class="v">0.6.5</span><time datetime="2026-12-08">Dec 8, 2026</time><h3>macOS's own Wi-Fi menu.</h3><p>Wi-Fi inside macOS, Bluetooth, sound, laptop battery and brightness keys, and a smoother pointer.</p></a>
     </div>
   </section>
 
   <section class="people" aria-labelledby="people-h">
     <h2 id="people-h">Built in the open</h2>
     <p class="names">
-      <a href="https://github.com/rqffael">rqffael</a><span class="sep"> / </span><a href="https://github.com/Cheering19">Cheering19</a><span class="sep"> / </span><a href="https://github.com/MGKFN">MGKFN</a><span class="sep"> / </span><a href="https://github.com/BluePhi09">BluePhi09</a><span class="sep"> / </span><a href="https://github.com/G-Nug85">G-Nug85</a><span class="sep"> / </span>Android-Artisan<span class="sep"> / </span><a href="https://github.com/justpainful">justpainful</a><span class="sep"> / </span>and everyone who sends a log.
+      <a href="https://github.com/rqffael">rqffael</a><span class="sep"> / </span><a href="https://github.com/Cheering19">Cheering19</a><span class="sep"> / </span><a href="https://github.com/MGKFN">MGKFN</a><span class="sep"> / </span><a href="https://github.com/BluePhi09">BluePhi09</a><span class="sep"> / </span><a href="https://github.com/MiniSkoot32">MiniSkoot32</a><span class="sep"> / </span><a href="https://github.com/gqm321">gqm321</a><span class="sep"> / </span><a href="https://github.com/meuhland">meuhland</a><span class="sep"> / </span><a href="https://github.com/G-Nug85">G-Nug85</a><span class="sep"> / </span>Android-Artisan<span class="sep"> / </span><a href="https://github.com/justpainful">justpainful</a><span class="sep"> / </span><a href="https://github.com/CiccioBro17">CiccioBro17</a><span class="sep"> / </span>and everyone who sends a log.
     </p>
     <p class="thanks">Built on Stela by Tyler Smith, whose translator, Metal driver and Apple hardware model are the ground this pillar stands on.</p>
   </section>
@@ -378,10 +380,10 @@ html.lenis,html.lenis body{height:auto}
 
   <section class="get" id="get" aria-labelledby="get-h">
     <div class="deva2" aria-hidden="true">स्तम्भ</div>
-    <h2 id="get-h">Get Stambha <span data-live="ver">0.6.2</span></h2>
+    <h2 id="get-h">Get Stambha <span data-live="ver">0.6.5</span></h2>
     <div class="row">
-      <a class="btn btn-ink" data-live="win" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.2/stambha-0.6.2-windows-x86_64.zip">Download for Windows</a>
-      <a class="btn btn-ink" data-live="linux" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.2/stambha-0.6.2-linux-x86_64.tar.gz">Download for Linux</a>
+      <a class="btn btn-ink" data-live="win" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.5/stambha-0.6.5-windows-x86_64.zip">Download for Windows</a>
+      <a class="btn btn-ink" data-live="linux" href="https://github.com/garvitsurana271/stambha/releases/download/v0.6.5/stambha-0.6.5-linux-x86_64.tar.gz">Download for Linux</a>
       <a class="btn btn-line" href="https://discord.gg/M66z9fPJy5">Join the Discord</a>
     </div>
     <p class="fine">New here? Run <code>stambha create</code> and it walks you through making the USB stick. Already on Stambha or Stela? Run <code>stambha update</code>: your macOS stays. Stambha is experimental: back up anything you care about first.</p>

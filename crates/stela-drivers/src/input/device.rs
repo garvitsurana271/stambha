@@ -206,6 +206,33 @@ impl InputDevice {
         }
     }
 
+    /// What a USB HID interface negotiated to be read as, said once at its
+    /// start for the log; `None` for any other device.
+    pub fn negotiation(&self) -> Option<&str> {
+        match self {
+            Self::Usb(device) => Some(device.negotiation()),
+            _ => None,
+        }
+    }
+
+    /// Reports decoded since the device started, for diagnostics; `0` for a
+    /// device that sends no HID reports.
+    pub fn received(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.received(),
+            _ => 0,
+        }
+    }
+
+    /// Reports the descriptor rejected since the device started, for
+    /// diagnostics; `0` for a device that sends no HID reports.
+    pub fn rejected(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.rejected(),
+            _ => 0,
+        }
+    }
+
     /// Why the device stopped, when it holds the cause: the failure that
     /// ended its transfers, or that its device left.
     pub fn stop_cause(&self) -> Option<String> {

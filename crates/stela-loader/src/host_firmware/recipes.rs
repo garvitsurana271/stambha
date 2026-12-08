@@ -1341,7 +1341,8 @@ mod amdgpu;
 #[cfg(feature = "amdgpu-port")]
 pub use amdgpu::{
     AMDGPU, AmdGpu, DiscoveredIp, UNPUBLISHED as AMDGPU_UNPUBLISHED, amd_gpu_family,
-    discovered_lacks, discovered_may_load, require_amdgpu, require_amdgpu_discovered,
+    amdgpu_parameters, discovered_lacks, discovered_may_load, require_amdgpu,
+    require_amdgpu_discovered,
 };
 
 /// xe's and i915's files, in an image or a stick with the Intel port.

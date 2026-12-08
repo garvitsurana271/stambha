@@ -198,7 +198,7 @@ static AMDGPU: Before = Before {
             firmware: select_firmware(&inventory, &name, catalog, None)?,
             identity: None,
             chip: recipes::amd_gpu_family(adapter.device),
-            parameters: None,
+            parameters: recipes::amdgpu_parameters(adapter.device).map(String::from),
             searched: Vec::new(),
             stolen: None,
             direct: Vec::new(),

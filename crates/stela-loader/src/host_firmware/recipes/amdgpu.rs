@@ -409,6 +409,16 @@ pub fn amd_gpu_family(device: u16) -> Option<&'static str> {
     AmdGpu::of(device).family()
 }
 
+/// The words of Linux's command line for the AMD GPU with PCI device ID
+/// `device`: Polaris 11's run-time power management and display core are
+/// unstable on the 2016 MacBook Pro 15'' Touch Bar, so the boot turns them
+/// off there by the family name's `POLARIS11`.
+pub fn amdgpu_parameters(device: u16) -> Option<&'static str> {
+    amd_gpu_family(device)
+        .filter(|family| family.contains("POLARIS11"))
+        .map(|_| "amdgpu.runpm=0 amdgpu.dc=1")
+}
+
 /// Requires the files amdgpu may ask for on the AMD GPU with PCI device ID
 /// `device`.
 pub fn require_amdgpu(inventory: &mut Inventory, device: u16) -> Result<(), Error> {

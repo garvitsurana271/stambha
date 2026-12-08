@@ -154,7 +154,6 @@ static void report_metal_requirements(VkInstance instance, VkPhysicalDevice phys
 		{"bufferDeviceAddress", v12.bufferDeviceAddress},
 		{"timelineSemaphore", v12.timelineSemaphore},
 		{"synchronization2", v13.synchronization2},
-		{"shaderFloat16", v12.shaderFloat16},
 		{"dynamicRendering", v13.dynamicRendering},
 		{"descriptorIndexing", v12.descriptorIndexing && v12.runtimeDescriptorArray},
 		{"descriptorBindingPartiallyBound", v12.descriptorBindingPartiallyBound},

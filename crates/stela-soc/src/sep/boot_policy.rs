@@ -40,10 +40,11 @@
 //! Finalize then asks the SEP's known linked manifest tags (command 0x2d,
 //! `bootpolicy_get_linked_manifest_tag_list` 0x1b7ead544): a bare header
 //! answered by exactly 0x124 bytes, a u16 count at 32 and up to 32
-//! eight-byte (manifest tag, link tag) pairs at 34, and fails the update on
-//! any error. For each pair it looks the manifest tag up in the LocalPolicy
-//! (`image4_get`, 0x1b7e93290) and skips a pair the policy lacks. No policy
-//! Stela's SEP signs links a manifest, so it knows none: the list is empty.
+//! eight-byte (manifest tag, link tag) pairs, four-byte aligned at 36, which
+//! end the reply, and fails the update on any error. For each pair it looks
+//! the manifest tag up in the LocalPolicy (`image4_get`, 0x1b7e93290) and
+//! skips a pair the policy lacks. No policy Stela's SEP signs links a
+//! manifest, so it knows none: the list is empty.
 //!
 //! Authenticated/owner-bearing bodies, remote nonce transactions, SIP flags
 //! and tags remain explicit refusals; restored logs the last two as
@@ -77,8 +78,9 @@ pub const CURRENT_OS_TYPE: u32 = 0x3e;
 /// The OS type reply: the header and the type in byte 32, a u32's width.
 const OS_TYPE_REPLY_BYTES: usize = HEADER_BYTES + 4;
 pub const LINKED_MANIFEST_TAGS: u32 = 0x2d;
-/// The linked manifest tag list reply: the header, a u16 count at 32 and
-/// 0x100 bytes of eight-byte (manifest tag, link tag) pairs at 34.
+/// The linked manifest tag list reply: the header, a u16 count at 32, two
+/// bytes that align the pairs, and 0x100 bytes of eight-byte (manifest tag,
+/// link tag) pairs at 36.
 const LINKED_MANIFEST_TAGS_REPLY_BYTES: usize = 0x124;
 /// BootPolicy results.
 const SUCCESS: u32 = 0;

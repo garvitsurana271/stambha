@@ -49,11 +49,12 @@
 //! at a time, only for these empty bodies. A proposal belongs to its nonce's
 //! policy epoch ([`Nonces::policy_epoch`]): a commit or reset of that nonce,
 //! or an erase, withdraws it in the same write and requires a fresh
-//! transaction, so a stale proposal cannot commit. The other nonce's commit leaves it: a software update ends its
-//! recoveryOS nonce update while its local one is still open. xART's own writes, among them the SEP nonce a software update
-//! generates while its local proposal is live, do not stale it. This
-//! conservative conflict refusal is not evidence of Apple's private SEP
-//! arbitration or authorization rules.
+//! transaction, so a stale proposal cannot commit. The other nonce's commit
+//! leaves it: a software update ends its recoveryOS nonce update while its
+//! local one is still open. xART's own writes, among them the SEP nonce a
+//! software update generates while its local proposal is live, do not stale
+//! it. This conservative conflict refusal is not evidence of Apple's private
+//! SEP arbitration or authorization rules.
 use super::{HEADER_BYTES, SUCCESS, delivered, not_supported, reply_header};
 use crate::sep::{
     Entropy,

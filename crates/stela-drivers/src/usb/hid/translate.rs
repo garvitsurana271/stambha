@@ -39,8 +39,17 @@ pub struct Translator {
     pub(super) position: Option<(u16, u16)>,
     /// Keyboard reports holding usages the native keyboard cannot report.
     pub(super) dropped: u64,
+    /// Reports decoded since the interface started, for diagnostics.
+    pub(super) received: u64,
+    /// Reports the descriptor rejected since the interface started, for
+    /// diagnostics.
+    pub(super) rejected: u64,
     /// The last report received, as it arrived.
     pub(super) last_report: Vec<u8>,
+    /// The pointer reports belong to a Digitizers Touch Pad: the touch
+    /// frames assembly and a precision touchpad profile read them, and the
+    /// translator's pointer leaves them alone.
+    touch_pad: bool,
 }
 
 impl Translator {
@@ -55,12 +64,26 @@ impl Translator {
             buttons: 0,
             position: None,
             dropped: 0,
+            received: 0,
+            rejected: 0,
             last_report: Vec::new(),
+            touch_pad: false,
+        }
+    }
+
+    /// A translator whose pointer reports belong to a Digitizers Touch
+    /// Pad: the touch frames assembly and a precision touchpad profile
+    /// read them, and the translator's pointer leaves them alone.
+    pub(super) fn new_touch_pad(descriptor: Option<Descriptor>, reports: Reports) -> Self {
+        Self {
+            touch_pad: true,
+            ..Self::new(descriptor, reports)
         }
     }
 
     /// A translator for a report-protocol device whose report descriptor is
-    /// `bytes`.
+    /// `bytes`. A descriptor that is a precision touchpad leaves its pointer
+    /// reports to its own touchpad profile, as a USB interface's does.
     pub fn describe(bytes: &[u8]) -> Result<Self, ParseError> {
         let descriptor = Descriptor::parse(bytes)?;
         let reports = report::parse(bytes)?;
@@ -72,7 +95,12 @@ impl Translator {
                 pointer.y.map(|field| field.relative),
             ));
         }
-        Ok(Self::new(Some(descriptor), reports))
+        let translator = if crate::input::ptp::Profile::select(&descriptor).is_some() {
+            Self::new_touch_pad(Some(descriptor), reports)
+        } else {
+            Self::new(Some(descriptor), reports)
+        };
+        Ok(translator)
     }
 
     pub fn descriptor(&self) -> Option<&Descriptor> {
@@ -94,6 +122,17 @@ impl Translator {
     /// Keyboard reports holding usages the native keyboard cannot report.
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Reports decoded since the interface started, for diagnostics.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Reports the descriptor rejected since the interface started, for
+    /// diagnostics.
+    pub fn rejected(&self) -> u64 {
+        self.rejected
     }
 
     /// The last report received, as it arrived, for diagnostics.
@@ -119,9 +158,11 @@ impl Translator {
             Err(error) => {
                 // Never partially mutate legacy state for a malformed report.
                 self.last_report = bytes.to_vec();
+                self.rejected += 1;
                 return Translated::Rejected(error);
             }
         };
+        self.received += 1;
         let events_at = events.len();
         events.extend(self.events.update(descriptor, &frame));
         // Native keys merge every report ID; a receiver's second keyboard
@@ -255,7 +296,8 @@ impl Translator {
         {
             self.keys(body, inputs);
         }
-        if let Some(pointer) = &self.reports.pointer
+        if !self.touch_pad
+            && let Some(pointer) = &self.reports.pointer
             && pointer.report == id
         {
             let pointer = pointer.clone();

@@ -225,6 +225,11 @@ impl Node {
             }
         };
         let mut records = Vec::with_capacity(count);
+        // The bytes copied out so far. Valid records lie in disjoint parts
+        // of the node, so they add up to less than its size; records of a
+        // damaged node that name the same bytes again could otherwise copy
+        // about a block per record.
+        let mut copied = 0usize;
         for index in 0..count {
             let at = toc_start + index * entry;
             let record = if let Some((key_size, leaf_value)) = kind.fixed() {
@@ -257,6 +262,10 @@ impl Node {
             };
             if !leaf && record.1.as_ref().map(Vec::len) != Some(8) {
                 return refused("B-tree index records that are not a child identifier");
+            }
+            copied += record.0.len() + record.1.as_ref().map_or(0, Vec::len);
+            if copied > block_size {
+                return malformed("B-tree records overlap in their node");
             }
             records.push(record);
         }
@@ -429,5 +438,42 @@ pub(super) mod info {
 
     pub(in super::super) fn node_count(info: &[u8; INFO_BYTES]) -> u64 {
         le64(info, 32).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::WriteError;
+    use super::*;
+    use crate::apfs::ApfsError;
+
+    #[test]
+    fn records_that_name_the_same_bytes_again_are_malformed() {
+        let kind = Kind::Fs { hashed: false };
+        let node = Node {
+            type_flags: 0,
+            flags: BTNODE_LEAF,
+            level: 0,
+            records: alloc::vec![(alloc::vec![1; 8], Some(alloc::vec![2; 8]))],
+            info: None,
+        };
+        let mut block = node.encode(4096, kind, 7, 1).unwrap();
+        assert_eq!(Node::parse(&block, kind).unwrap().records, node.records);
+        // Eight records, as many as the table of contents holds, each
+        // naming the same 2000 bytes of keys and 2000 bytes of values.
+        put32(&mut block, 36, 8);
+        for index in 0..8 {
+            let at = NODE_HEADER + index * 8;
+            put16(&mut block, at, 0);
+            put16(&mut block, at + 2, 2000);
+            put16(&mut block, at + 4, 2000);
+            put16(&mut block, at + 6, 2000);
+        }
+        let result = Node::parse(&block, kind);
+        assert!(
+            matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
+            "{:?}",
+            result.map(|node| node.records.len())
+        );
     }
 }

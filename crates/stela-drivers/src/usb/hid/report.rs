@@ -37,6 +37,8 @@ const CONSUMER_AC_PAN: u32 = 0x000c_0238;
 const BUTTON_1: u32 = 0x0009_0001;
 const BUTTON_5: u32 = 0x0009_0005;
 const KEYBOARD_PAGE: u32 = 0x07;
+/// Digitizers Touch Pad, the application a built-in trackpad describes.
+const TOUCH_PAD: u32 = 0x000d_0005;
 const ERROR_ROLL_OVER: u32 = 0x01;
 /// Array values that are no key: none, ErrorRollOver, POSTFail, ErrorUndefined.
 const NOT_KEYS: core::ops::RangeInclusive<u32> = 0x00..=0x03;
@@ -675,6 +677,33 @@ pub fn parse(descriptor: &[u8]) -> Result<Reports, ParseError> {
         keys: keys(&items),
         input_bytes,
     })
+}
+
+/// The pointer and keyboard reports of `descriptor`, with the application
+/// the pointer came from, or `None` for none.
+pub(crate) fn parse_with_application(
+    descriptor: &[u8],
+) -> Result<(Reports, Option<u32>), ParseError> {
+    let (items, input_bytes) = items(descriptor)?;
+    let pointer = pointer(&items);
+    let application = pointer.as_ref().and_then(|pointer| {
+        let x = pointer.x?;
+        items.iter().find_map(|item| {
+            (item.application == TOUCH_PAD
+                && item.usage == Usage::Variable(GENERIC_DESKTOP_X)
+                && item.field == x
+                && pointer.report == item.report)
+                .then_some(item.application)
+        })
+    });
+    Ok((
+        Reports {
+            pointer,
+            keys: keys(&items),
+            input_bytes,
+        },
+        application,
+    ))
 }
 
 #[cfg(test)]

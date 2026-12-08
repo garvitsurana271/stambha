@@ -31,9 +31,10 @@
 //! ([`Committed::block_zero_error`]).
 //!
 //! A container that was not cleanly unmounted (block zero older than the
-//! newest valid checkpoint) is opened from that checkpoint, as Apple's
-//! driver mounts it, once its checkpoint map and ephemeral objects are
-//! verified; the commit writes block zero again
+//! newest valid checkpoint), or whose block zero fails its checksum, is
+//! opened from the newest valid checkpoint of the descriptor ring, as
+//! Apple's driver mounts it, once its checkpoint map and ephemeral objects
+//! are verified; the commit writes block zero again
 //! ([`Writer::recovered_from_unclean_unmount`]).
 //!
 //! What is outside this writer's scope is refused before anything is
@@ -264,9 +265,9 @@ impl<D: WriteAt> Writer<D> {
     }
 
     /// Whether the container was not cleanly unmounted: block zero was older
-    /// than the newest valid checkpoint, which this transaction started from
-    /// after verifying its map and ephemeral objects. The commit writes block
-    /// zero again.
+    /// than the newest valid checkpoint, or failed its checksum, and this
+    /// transaction started from that checkpoint after verifying its map and
+    /// ephemeral objects. The commit writes block zero again.
     pub fn recovered_from_unclean_unmount(&self) -> bool {
         self.txn.recovered
     }

@@ -22,6 +22,9 @@ const MAXIMUM_BLOCK_SIZE: u32 = 65536;
 const XP_DESC_NONCONTIGUOUS: u32 = 0x8000_0000;
 /// Read the descriptor ring in bounded, contiguous transfers.
 const XP_DESC_READ_BYTES: usize = 256 * 1024;
+/// The largest ring searched on block zero's word alone: linux-apfs-rw's
+/// `apfs_read_main_super` and apfsck stop at this many descriptor blocks.
+const MAX_UNVERIFIED_DESC_BLOCKS: u32 = 10000;
 const NX_INCOMPAT_VERSION1: u64 = 0x0000_0001;
 const NX_INCOMPAT_VERSION2: u64 = 0x0000_0002;
 const NX_INCOMPAT_FUSION: u64 = 0x0000_0100;
@@ -72,6 +75,69 @@ impl Superblock {
     }
 }
 
+/// Where a block zero that fails its checksum says the descriptor ring is.
+/// It is trusted only as far as a ring superblock that passes its own
+/// checksum repeats it.
+struct Geometry {
+    block_size: u32,
+    block_count: u64,
+    descriptor_base: u64,
+    descriptor_blocks: u32,
+}
+
+impl Geometry {
+    fn read(block: &[u8]) -> Result<Self> {
+        Ok(Self {
+            block_size: u32_at(block, 36)?,
+            block_count: u64_at(block, 40)?,
+            descriptor_base: u64_at(block, 112)?,
+            descriptor_blocks: u32_at(block, 104)?,
+        })
+    }
+
+    /// A contiguous ring of a size linux-apfs-rw and apfsck accept, past
+    /// block zero and inside both the container and the source.
+    fn plausible(&self, source_bytes: u64) -> bool {
+        let blocks = u64::from(self.descriptor_blocks);
+        let container_bytes = self.block_count.checked_mul(u64::from(self.block_size));
+        self.descriptor_blocks != 0
+            && self.descriptor_blocks <= MAX_UNVERIFIED_DESC_BLOCKS
+            && self.descriptor_base != 0
+            && container_bytes.is_some_and(|bytes| bytes <= source_bytes)
+            && self
+                .descriptor_base
+                .checked_add(blocks)
+                .is_some_and(|end| end <= self.block_count)
+    }
+
+    /// Whether `block`, which passed its checksum at `paddr` in the ring,
+    /// repeats this geometry and is where its own `nx_xp_desc_index` and
+    /// `nx_xp_desc_len` put the last block of its checkpoint.
+    fn confirmed_by(&self, block: &[u8], paddr: u64) -> bool {
+        let Ok(Self {
+            block_size,
+            block_count,
+            descriptor_base: base,
+            descriptor_blocks: blocks,
+        }) = Self::read(block)
+        else {
+            return false;
+        };
+        let (Ok(index), Ok(len)) = (u32_at(block, 136), u32_at(block, 140)) else {
+            return false;
+        };
+        let last = (u64::from(index) + u64::from(len) + u64::from(blocks) - 1)
+            .checked_rem(u64::from(blocks));
+        block_size == self.block_size
+            && block_count == self.block_count
+            && base == self.descriptor_base
+            && blocks == self.descriptor_blocks
+            && index < blocks
+            && (1..=blocks).contains(&len)
+            && last.and_then(|last| base.checked_add(last)) == Some(paddr)
+    }
+}
+
 pub struct Container<R> {
     pub device: Device<R>,
     pub superblock: Superblock,
@@ -108,17 +174,30 @@ impl<R: ReadAt> Container<R> {
             device.set_block_size(block_size);
             device.read_block(0)?
         };
-        if !object::checksum_valid(&block) {
-            return Err(ApfsError::Checksum { paddr: 0 });
-        }
-        let mut newest = Superblock::parse(&block, 0)?;
         let descriptor_blocks = u32_at(&block, 104)?;
-        if descriptor_blocks & XP_DESC_NONCONTIGUOUS != 0 {
-            return Err(ApfsError::Unsupported(
-                "checkpoint descriptor areas stored as B-trees",
-            ));
-        }
         let descriptor_base = u64_at(&block, 112)?;
+        // Block zero is only a copy of a checkpoint superblock, made at
+        // unmount; the newest valid checkpoint of the descriptor ring is the
+        // one to mount (Apple File System Reference, "Mounting an Apple File
+        // System Partition"). A copy that fails its checksum is still read
+        // for where the ring is, as linux-apfs-rw's `apfs_read_main_super`
+        // does, but here only a ring superblock that confirms that geometry
+        // is taken, never block zero itself.
+        let (mut newest, unverified) = if object::checksum_valid(&block) {
+            if descriptor_blocks & XP_DESC_NONCONTIGUOUS != 0 {
+                return Err(ApfsError::Unsupported(
+                    "checkpoint descriptor areas stored as B-trees",
+                ));
+            }
+            (Some(Superblock::parse(&block, 0)?), None)
+        } else {
+            let geometry = Geometry::read(&block)?;
+            let source_bytes = device.source.len().saturating_sub(device.base);
+            if !geometry.plausible(source_bytes) {
+                return Err(ApfsError::Checksum { paddr: 0 });
+            }
+            (None, Some(geometry))
+        };
         let max_blocks = XP_DESC_READ_BYTES / block_size as usize;
         let mut batch = vec![0; max_blocks.min(descriptor_blocks as usize) * block_size as usize];
         let mut remaining = u64::from(descriptor_blocks);
@@ -131,19 +210,24 @@ impl<R: ReadAt> Container<R> {
                 .ok_or(ApfsError::Malformed("block address overflows"))?;
             device.read_bytes(offset, bytes)?;
             for (index, block) in bytes.chunks_exact(block_size as usize).enumerate() {
+                let at = paddr + index as u64;
                 if block.get(32..36) != Some(NX_MAGIC)
-                    || u64_at(block, 16)? <= newest.xid
+                    || u64_at(block, 16)? <= newest.as_ref().map_or(0, |newest| newest.xid)
                     || !object::checksum_valid(block)
+                    || unverified
+                        .as_ref()
+                        .is_some_and(|geometry| !geometry.confirmed_by(block, at))
                 {
                     continue;
                 }
-                if let Ok(candidate) = Superblock::parse(block, paddr + index as u64) {
-                    newest = candidate;
+                if let Ok(candidate) = Superblock::parse(block, at) {
+                    newest = Some(candidate);
                 }
             }
             remaining -= count;
             paddr += count;
         }
+        let newest = newest.ok_or(ApfsError::Checksum { paddr: 0 })?;
         let known = NX_INCOMPAT_VERSION1 | NX_INCOMPAT_VERSION2 | NX_INCOMPAT_FUSION;
         if newest.incompatible_features & NX_INCOMPAT_FUSION != 0 {
             return Err(ApfsError::Unsupported("Fusion containers"));
@@ -226,6 +310,59 @@ mod tests {
         assert_eq!(fallback.xid, xid + 1);
         assert_eq!(fallback.paddr, descriptor_base);
         Ok(())
+    }
+
+    /// Flip a byte of block zero's free space, so that only its checksum
+    /// fails.
+    fn garble_block_zero(image: &mut crate::apfs::tests::Memory) {
+        image.0[2000] ^= 0x40;
+        assert!(!object::checksum_valid(&image.0[..4096]));
+    }
+
+    #[test]
+    fn a_block_zero_that_fails_its_checksum_opens_from_the_ring() -> Result<()> {
+        let clean = Container::open(fixture(), 0)?.superblock;
+        let mut image = fixture();
+        garble_block_zero(&mut image);
+        let mut container = Container::open(image, 0)?;
+        let superblock = &container.superblock;
+        assert_eq!(superblock.xid, clean.xid);
+        assert_ne!(superblock.paddr, 0);
+        assert_eq!(
+            (superblock.block_count, &superblock.volumes),
+            (clean.block_count, &clean.volumes)
+        );
+        assert_eq!(container.volumes()?[0].name, "Stela");
+        Ok(())
+    }
+
+    #[test]
+    fn a_block_zero_that_fails_its_checksum_names_its_ring_plausibly_or_is_refused() {
+        // A ring larger than linux-apfs-rw and apfsck search, one past the
+        // container's end, and one without a superblock confirming it.
+        for (at, value) in [(104, 20_000u64), (112, u64::MAX - 1), (136, 1)] {
+            let mut image = fixture();
+            if at == 136 {
+                // Unchanged geometry; the ring's superblock is garbled too.
+                let base = u64_at(&image.0, 112).unwrap() as usize;
+                let blocks = u32_at(&image.0, 104).unwrap() as usize;
+                for slot in base..base + blocks {
+                    image.0[slot * 4096 + 2000] ^= 0x40;
+                }
+            } else if at == 104 {
+                image.0[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+            } else {
+                image.0[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            garble_block_zero(&mut image);
+            assert!(
+                matches!(
+                    Container::open(image, 0).err(),
+                    Some(ApfsError::Checksum { paddr: 0 })
+                ),
+                "{at}"
+            );
+        }
     }
 
     #[test]

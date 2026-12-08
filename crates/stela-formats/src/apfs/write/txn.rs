@@ -147,7 +147,7 @@ pub(super) struct Txn<D> {
     pub(super) fs_kind: Kind,
     pub(super) case_insensitive: bool,
     /// Block zero was older than the newest valid checkpoint, which the
-    /// transaction started from.
+    /// transaction started from, or failed its checksum.
     pub(super) recovered: bool,
 }
 
@@ -185,17 +185,22 @@ impl<D: WriteAt> Txn<D> {
             return refused("the device is smaller than the container");
         }
         let zero = txn.read_raw(0)?;
-        if !object::checksum_valid(&zero) {
-            return refused("block zero fails its checksum");
-        }
-        let zero_xid = le64(&zero, 16)?;
+        // A block zero that fails its checksum (a torn or garbled copy) was
+        // read by the reader only to find the ring, from which it took a
+        // checkpoint that confirms the ring's geometry; the commit writes
+        // block zero again.
+        let zero_xid = if object::checksum_valid(&zero) {
+            Some(le64(&zero, 16)?)
+        } else {
+            None
+        };
         let nx_paddr = if superblock.paddr != 0 {
             // The reader found a valid checkpoint newer than block zero: the
             // container was not cleanly unmounted (a crash or a hard stop),
             // and it is mounted from that checkpoint, as Apple's driver
             // does. Its own descriptor fields locate it; its map and
             // ephemeral objects are verified below.
-            if superblock.xid <= zero_xid {
+            if zero_xid.is_some_and(|zero_xid| superblock.xid <= zero_xid) {
                 return malformed("the reader chose a checkpoint older than block zero");
             }
             txn.recovered = true;
@@ -204,6 +209,9 @@ impl<D: WriteAt> Txn<D> {
         } else {
             // Block zero is the newest valid superblock; it must be a copy of
             // the last block of its checkpoint in the descriptor ring.
+            let Some(zero_xid) = zero_xid else {
+                return malformed("the reader chose a block zero that fails its checksum");
+            };
             let desc_base = le64(&zero, nx::DESC_BASE)?;
             let desc_blocks = le32(&zero, nx::DESC_BLOCKS)?;
             let desc_index = le32(&zero, nx::DESC_INDEX)?;

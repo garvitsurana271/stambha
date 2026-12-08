@@ -77,11 +77,13 @@ impl WriteAt for Failing {
     }
 }
 
-/// A device that flips one bit of its `at`-th write and of no other, as a
-/// device that silently garbles a write would.
+/// A device that flips one bit of its `at`-th write and, with
+/// `block_zero`, of every write to block zero, as a device that silently
+/// garbles a write would.
 struct Garbling {
     inner: Memory,
     at: usize,
+    block_zero: bool,
     writes: usize,
 }
 
@@ -99,7 +101,7 @@ impl WriteAt for Garbling {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
         let index = self.writes;
         self.writes += 1;
-        if index != self.at {
+        if index != self.at && !(self.block_zero && offset == 0) {
             return self.inner.write_at(offset, bytes);
         }
         let mut garbled = bytes.to_vec();
@@ -538,6 +540,7 @@ fn a_write_that_reads_back_different_fails_the_commit_there() {
         let mut garbling = Garbling {
             inner: image.clone(),
             at,
+            block_zero: false,
             writes: 0,
         };
         let result = write::swap_entries(
@@ -574,6 +577,54 @@ fn a_write_that_reads_back_different_fails_the_commit_there() {
         assert_eq!(garbling.writes, at + 1, "no write after the garbled one");
         assert_cryptex(&mut after, GROUP, "current", "proposed");
     }
+}
+
+/// A block zero the device keeps garbling leaves a committed transaction
+/// behind a copy that fails its checksum. The reader and the writer open
+/// the container from the newest checkpoint of the ring all the same, and
+/// the next commit writes block zero again.
+#[test]
+fn a_garbled_block_zero_opens_from_the_ring_until_the_next_commit_repairs_it() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    let mut garbling = Garbling {
+        inner: image,
+        at: usize::MAX,
+        block_zero: true,
+        writes: 0,
+    };
+    let result = write::swap_entries(
+        &mut garbling,
+        0,
+        &volume,
+        &cryptex,
+        "current",
+        "proposed",
+        NOW,
+    )
+    .map(|committed| committed.block_zero_error);
+    assert!(
+        matches!(&result, Ok(Some(what)) if what.contains("reads back different")),
+        "{result:?}"
+    );
+    let mut image = garbling.inner;
+    assert!(!block_zero_is_current(&mut image));
+    assert_ne!(fletcher64(&image.0[..4096]).to_le_bytes(), image.0[..8]);
+    assert_cryptex(&mut image, GROUP, "proposed", "current");
+
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer
+        .swap_entries(&cryptex, "current", "proposed", NOW + 1)
+        .unwrap();
+    let committed = writer.commit(NOW + 1).unwrap();
+    assert_eq!(committed.block_zero_error, None);
+    assert!(block_zero_is_current(&mut image));
+    apfsck(&image, "garbled-zero-repaired.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "current", "proposed");
 }
 
 /// A container `mkapfs` makes, with `blocks` blocks of 4 KiB.

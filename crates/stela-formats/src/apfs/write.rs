@@ -555,4 +555,33 @@ mod tests {
         let result = remove::remove_tree(&mut txn, "/", "pattern.bin", 1);
         assert!(is_malformed(&result), "{result:?}");
     }
+
+    #[test]
+    fn a_physical_extent_of_another_kind_than_new_is_refused() {
+        const KIND_UPDATE: u64 = 2;
+        let mut device = Memory(fixture());
+        let volume = Container::open(&mut device, 0)
+            .unwrap()
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .unwrap();
+        let mut writer = Writer::open(&mut device, 0, &volume).unwrap();
+        let txn = &mut writer.txn;
+        let (_, value) = file_extent(txn, "pattern.bin");
+        let physical = le64(&value, 8).unwrap();
+        let key = node::j_header(physical, node::APFS_TYPE_EXTENT).to_le_bytes();
+        let Some((key, Some(mut value))) = txn.tree_floor(TreeId::ExtentRef, &key).unwrap() else {
+            panic!("no physical extent record");
+        };
+        let length = le64(&value, 0).unwrap() & 0x0fff_ffff_ffff_ffff;
+        put64(&mut value, 0, (KIND_UPDATE << 60) | length);
+        txn.tree_replace(TreeId::ExtentRef, &key, (key.clone(), Some(value)))
+            .unwrap();
+        let result = writer.remove_tree("/", "pattern.bin", 1);
+        assert!(
+            matches!(&result, Err(WriteError::Refused(why)) if why.contains("kind 2")),
+            "{result:?}"
+        );
+        // And the transaction, half done, cannot be committed.
+        assert!(matches!(writer.commit(1), Err(WriteError::Refused(_))));
+    }
 }

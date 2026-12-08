@@ -12,7 +12,9 @@
 //! <ernesto.mnd.fernandez@gmail.com>. The whole tree is checked before any
 //! record changes, and what this writer does not implement is refused:
 //! hard links, clones sharing a data stream, encrypted extents, directory
-//! statistics, document identifiers and records of unexpected types.
+//! statistics, document identifiers and records of unexpected types; a
+//! physical extent record of a kind other than new is refused when the
+//! removal reaches it, before anything is written.
 //! Physical extent records shared with clones lose one reference; the
 //! blocks of those that drop to none go to the free queue.
 use super::fs::{self, Entry};
@@ -278,6 +280,14 @@ fn put_range<D: WriteAt>(txn: &mut Txn<D>, start: u64, count: u64) -> Result<()>
         if extent_end > txn.block_count {
             return malformed("a physical extent outside the container");
         }
+        // linux-apfs-rw removes a record of another kind (an update a
+        // snapshot made) without freeing its blocks, which a snapshot still
+        // owns. Volumes with snapshots are refused here, so such a record
+        // is state this writer does not model, and removing it would leak
+        // its blocks.
+        if extent.kind != KIND_NEW {
+            return refused(format!("physical extents of kind {}", extent.kind));
+        }
         if extent_end < end {
             return refused("data blocks without a physical extent record (snapshots?)");
         }
@@ -294,11 +304,9 @@ fn put_range<D: WriteAt>(txn: &mut Txn<D>, start: u64, count: u64) -> Result<()>
         }
         if extent.refcnt == 1 {
             txn.tree_remove(TreeId::ExtentRef, &key)?;
-            if extent.kind == KIND_NEW {
-                txn.vsb_add(vsb::ALLOC_COUNT, -(extent.count as i64));
-                txn.vsb_add(vsb::TOTAL_BLOCKS_FREED, extent.count as i64);
-                spaceman::free_blocks(txn, extent.start, extent.count)?;
-            }
+            txn.vsb_add(vsb::ALLOC_COUNT, -(extent.count as i64));
+            txn.vsb_add(vsb::TOTAL_BLOCKS_FREED, extent.count as i64);
+            spaceman::free_blocks(txn, extent.start, extent.count)?;
         } else {
             let mut value = extent.value;
             put32(&mut value, 16, extent.refcnt - 1);

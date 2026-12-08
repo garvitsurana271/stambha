@@ -352,6 +352,8 @@ impl<D: WriteAt> Txn<D> {
         let desc_len = le32(&self.nx, nx::DESC_LEN)?;
         let data_base = le64(&self.nx, nx::DATA_BASE)?;
         let data_blocks = le32(&self.nx, nx::DATA_BLOCKS)?;
+        let data_index = le32(&self.nx, nx::DATA_INDEX)?;
+        let data_len = le32(&self.nx, nx::DATA_LEN)?;
         let max_maps = (bs - CPM_HEADER) / CPM_ENTRY;
         // Every block of the checkpoint carries its checksum and its
         // transaction, as Apple's driver and apfsck require of the
@@ -389,6 +391,18 @@ impl<D: WriteAt> Txn<D> {
                 }
                 if mapped < data_base || mapped - data_base >= u64::from(data_blocks) {
                     return malformed("an ephemeral object outside the checkpoint data area");
+                }
+                // The whole object lies in the checkpoint's own part of the
+                // data ring, `nx_xp_data_len` blocks from `nx_xp_data_index`,
+                // counted from there so that a part that wraps round the end
+                // of the ring is one range. The commit writes only outside
+                // that part, so it never overwrites an object of the
+                // checkpoint it follows.
+                let from_index = (mapped - data_base + u64::from(data_blocks)
+                    - u64::from(data_index))
+                    % u64::from(data_blocks);
+                if from_index + (size / bs) as u64 > u64::from(data_len) {
+                    return malformed("an ephemeral object outside its checkpoint's data blocks");
                 }
                 let mut data = vec![0u8; size];
                 let mut index = (mapped - data_base) as u32;

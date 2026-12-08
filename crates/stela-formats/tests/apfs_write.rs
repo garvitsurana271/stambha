@@ -1214,6 +1214,57 @@ fn an_unclean_container_with_a_corrupt_checkpoint_map_is_refused() {
     assert_eq!(image.0, before.0);
 }
 
+/// Set the newest checkpoint superblock's `nx_xp_data_index` and
+/// `nx_xp_data_len`, with `nx_xp_data_next` after them.
+fn set_data_window(image: &mut Memory, index: u32, len: u32) {
+    let (paddr, _) = newest_checkpoint(image);
+    let nx = &mut image.0[paddr as usize * 4096..][..4096];
+    let blocks = u32_at(nx, 0x6c);
+    nx[0x84..0x88].copy_from_slice(&((index + len) % blocks).to_le_bytes());
+    nx[0x90..0x94].copy_from_slice(&index.to_le_bytes());
+    nx[0x94..0x98].copy_from_slice(&len.to_le_bytes());
+    let sum = fletcher64(nx);
+    nx[..8].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// The ephemeral objects of the checkpoint a transaction follows lie in
+/// that checkpoint's part of the data ring, which the commit leaves alone;
+/// that part may wrap round the end of the ring.
+#[test]
+fn ephemeral_objects_outside_their_checkpoints_data_blocks_are_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let (paddr, map) = newest_checkpoint(&mut image);
+    let nx = image.0[paddr as usize * 4096..][..4096].to_vec();
+    let (data_base, blocks) = (u64_at(&nx, 0x78), u32_at(&nx, 0x6c));
+    let (index, len) = (u32_at(&nx, 0x90), u32_at(&nx, 0x94));
+    assert!(len > 1 && len < blocks, "{len} of {blocks}");
+
+    // The part made to start a block later: the first object is outside.
+    let mut shrunk = image.clone();
+    set_data_window(&mut shrunk, (index + 1) % blocks, len - 1);
+    let volume = preboot(&mut shrunk);
+    let result = Writer::open(&mut shrunk, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(_)))),
+        "{result:?}"
+    );
+
+    // The objects laid out again from the ring's last block, round its end.
+    let mut objects = checkpoint_objects(&mut image);
+    let last = blocks - 1;
+    let first = map as usize * 4096 + 40 + 32;
+    image.0[first..first + 8].copy_from_slice(&(data_base + u64::from(last)).to_le_bytes());
+    set_checkpoint_objects(&mut image, &mut objects);
+    set_data_window(&mut image, last, len);
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(writer.recovered_from_unclean_unmount());
+    writer.create_dir("/", "wrapped", NOW + 1).unwrap();
+    writer.commit(NOW + 1).unwrap();
+    apfsck(&image, "ephemeral-wrapped.img", "-cw");
+    assert!(names(&mut image, "/").iter().any(|name| name == "wrapped"));
+}
+
 #[test]
 fn a_checkpoint_without_descriptor_blocks_is_malformed() {
     let mut image = lagging(fixture(), GROUP);

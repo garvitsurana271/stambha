@@ -842,7 +842,14 @@ fn grows_and_swaps_on_mkapfs_images() {
         writer.remove_tree("/", "doomed", NOW + 10).unwrap();
         writer.commit(NOW + 10).unwrap();
         apfsck(&image, &format!("mkapfs-{name}-removed.img"), "-cuw");
-        assert!(read_any(&mut image, "doomed/Item-0000.txt").is_err());
+        let mut container = Container::open(&mut image, 0).unwrap();
+        let volume = container.volumes().unwrap().remove(0);
+        let doomed = volume.lookup(&mut container.device, "doomed", false);
+        assert!(
+            matches!(doomed, Err(ApfsError::NotFound(_))),
+            "{name}: {:?}",
+            doomed.map(|inode| inode.oid)
+        );
         let volume = any_volume(&mut image);
         let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
         writer

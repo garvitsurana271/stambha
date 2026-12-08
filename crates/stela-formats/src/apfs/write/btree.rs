@@ -234,8 +234,8 @@ impl<D: WriteAt> Txn<D> {
                     return refused("growing the container object map");
                 }
                 let paddr = spaceman::allocate(self, true)?;
-                self.vsb_add(vsb::ALLOC_COUNT, 1);
-                self.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, 1);
+                self.vsb_add(vsb::ALLOC_COUNT, 1)?;
+                self.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, 1)?;
                 node.type_flags = OBJ_PHYSICAL;
                 let block = node.encode(self.block_size, kind, paddr, self.xid)?;
                 self.dirty.insert(
@@ -249,8 +249,8 @@ impl<D: WriteAt> Txn<D> {
             }
             Storage::Virtual => {
                 let paddr = spaceman::allocate(self, true)?;
-                self.vsb_add(vsb::ALLOC_COUNT, 1);
-                self.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, 1);
+                self.vsb_add(vsb::ALLOC_COUNT, 1)?;
+                self.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, 1)?;
                 let oid = self.next_oid()?;
                 node.type_flags = 0;
                 let block = node.encode(self.block_size, kind, oid, self.xid)?;
@@ -288,8 +288,8 @@ impl<D: WriteAt> Txn<D> {
                     return refused("shrinking the container object map");
                 }
                 spaceman::free_node(self, id)?;
-                self.vsb_add(vsb::ALLOC_COUNT, -1);
-                self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1);
+                self.vsb_add(vsb::ALLOC_COUNT, -1)?;
+                self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1)?;
                 Ok(())
             }
             Storage::Virtual => {
@@ -298,8 +298,8 @@ impl<D: WriteAt> Txn<D> {
                 // node's copy is still among the blocks it writes.
                 self.omap_remove(TreeId::VolOmap, id)?;
                 spaceman::free_node(self, paddr)?;
-                self.vsb_add(vsb::ALLOC_COUNT, -1);
-                self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1);
+                self.vsb_add(vsb::ALLOC_COUNT, -1)?;
+                self.vsb_add(vsb::TOTAL_BLOCKS_FREED, 1)?;
                 Ok(())
             }
             Storage::Ephemeral => {

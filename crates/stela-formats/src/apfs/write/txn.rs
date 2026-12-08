@@ -684,10 +684,15 @@ impl<D: WriteAt> Txn<D> {
             .data
     }
 
-    /// Add `delta` to a 64-bit counter of the volume superblock.
-    pub(super) fn vsb_add(&mut self, at: usize, delta: i64) {
-        let value = u64::from_le_bytes(self.vsb()[at..at + 8].try_into().unwrap());
-        put64(self.vsb_mut(), at, value.wrapping_add_signed(delta));
+    /// Add `delta` to a 64-bit counter of the volume superblock. A counter
+    /// that would go below zero or wrap is malformed (a file removed from a
+    /// volume that counts none), never published wrapped.
+    pub(super) fn vsb_add(&mut self, at: usize, delta: i64) -> Result<()> {
+        let Some(value) = le64(self.vsb(), at)?.checked_add_signed(delta) else {
+            return malformed("a volume counter out of range");
+        };
+        put64(self.vsb_mut(), at, value);
+        Ok(())
     }
 
     pub(super) fn vsb_set(&mut self, at: usize, value: u64) {

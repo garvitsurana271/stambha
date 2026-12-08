@@ -610,6 +610,16 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_file_from_a_volume_that_counts_no_files_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        txn.vsb_set(txn::vsb::NUM_FILES, 0);
+        let result = remove::remove_tree(&mut txn, "/", "pattern.bin", 1);
+        assert!(is_malformed(&result), "{result:?}");
+        assert_eq!(le64(txn.vsb(), txn::vsb::NUM_FILES), Ok(0));
+    }
+
+    #[test]
     fn a_physical_extent_of_another_kind_than_new_is_refused() {
         const KIND_UPDATE: u64 = 2;
         let mut device = Memory(fixture());

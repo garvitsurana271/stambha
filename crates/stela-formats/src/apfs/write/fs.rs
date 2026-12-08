@@ -342,15 +342,15 @@ pub(super) fn create<D: WriteAt>(
         return refused(format!("{parent_path}/{name} exists"));
     }
     let ino = le64(txn.vsb(), vsb::NEXT_OBJ_ID)?;
-    txn.vsb_add(vsb::NEXT_OBJ_ID, 1);
+    txn.vsb_add(vsb::NEXT_OBJ_ID, 1)?;
     let bs = txn.block_size;
     let (mode, dtype) = match kind {
         NewKind::Directory => {
-            txn.vsb_add(vsb::NUM_DIRECTORIES, 1);
+            txn.vsb_add(vsb::NUM_DIRECTORIES, 1)?;
             (S_IFDIR | 0o755, DT_DIR)
         }
         NewKind::File(_) => {
-            txn.vsb_add(vsb::NUM_FILES, 1);
+            txn.vsb_add(vsb::NUM_FILES, 1)?;
             (S_IFREG | 0o644, DT_REG)
         }
     };
@@ -384,8 +384,8 @@ pub(super) fn create<D: WriteAt>(
                 _ => extents.push(((index * bs) as u64, paddr, 1)),
             }
         }
-        txn.vsb_add(vsb::ALLOC_COUNT, blocks as i64);
-        txn.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, blocks as i64);
+        txn.vsb_add(vsb::ALLOC_COUNT, blocks as i64)?;
+        txn.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, blocks as i64)?;
         for (logical, paddr, count) in extents {
             let mut key = j_header(ino, APFS_TYPE_FILE_EXTENT).to_le_bytes().to_vec();
             key.extend_from_slice(&logical.to_le_bytes());

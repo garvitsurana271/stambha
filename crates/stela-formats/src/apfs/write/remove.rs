@@ -342,8 +342,8 @@ fn put_range<D: WriteAt>(txn: &mut Txn<D>, start: u64, count: u64) -> Result<()>
         }
         if extent.refcnt == 1 {
             txn.tree_remove(TreeId::ExtentRef, &key)?;
-            txn.vsb_add(vsb::ALLOC_COUNT, -(extent.count as i64));
-            txn.vsb_add(vsb::TOTAL_BLOCKS_FREED, extent.count as i64);
+            txn.vsb_add(vsb::ALLOC_COUNT, -(extent.count as i64))?;
+            txn.vsb_add(vsb::TOTAL_BLOCKS_FREED, extent.count as i64)?;
             spaceman::free_blocks(txn, extent.start, extent.count)?;
         } else {
             let mut value = extent.value;
@@ -392,7 +392,7 @@ fn delete<D: WriteAt>(txn: &mut Txn<D>, doomed: &Doomed) -> Result<()> {
         S_IFLNK => NUM_SYMLINKS,
         _ => NUM_OTHER_FSOBJECTS,
     };
-    txn.vsb_add(counter, -1);
+    txn.vsb_add(counter, -1)?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 //! only the options it takes, so the parser refuses every other combination.
 //! Each form becomes one [`Request`] for the action it names. Options for
 //! developers and for recovering a lost stick stay hidden but working.
-use super::{Action, NextBoot, Request, builds, ecid::Ecid, wifi};
+use super::{Action, NextBoot, Request, builds, ecid::Ecid, esp, wifi};
 use clap::{Args, Subcommand, builder::TypedValueParser};
 use std::path::PathBuf;
 use stela_boot_core::options::Uuid;
@@ -73,6 +73,15 @@ pub(crate) enum Command {
         #[command(flatten)]
         stick: Stick,
     },
+    /// Put Stambha on the PC's EFI partition, to boot without the stick
+    #[command(
+        long_about = "Write Stambha's loader and its settings to a PC's own EFI system\n\
+                      partition, and add the firmware boot entry that starts it. The\n\
+                      settings come from a working stick (--from) or --options. The stick\n\
+                      keeps the macOS installer and the boot bundles an install needs."
+    )]
+    #[command(subcommand)]
+    Esp(esp::Command),
 }
 
 impl Command {
@@ -93,6 +102,14 @@ impl Command {
             Self::State(command) => command.request(),
             Self::HostFirmware { directory, stick } => {
                 stick.request(Action::HostFirmwareInstall(directory))
+            }
+            Self::Esp(command) => {
+                let (action, target) = command.request();
+                Request {
+                    action,
+                    usb: target.unwrap_or_default(),
+                    ..Request::default()
+                }
             }
         };
         request.dry_run = global.dry_run;

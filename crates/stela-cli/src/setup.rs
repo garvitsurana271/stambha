@@ -61,6 +61,8 @@ mod create;
 mod doctor;
 mod ecid;
 mod elevation;
+mod esp;
+mod esp_boot;
 mod fdr;
 mod firmware;
 mod format;
@@ -499,6 +501,29 @@ enum Action {
     BootLog,
     Configure,
     HostFirmwareInstall(PathBuf),
+    /// `esp install`: Stambha on this PC's own EFI partition, so it boots
+    /// without the stick.
+    EspInstall {
+        image: Option<PathBuf>,
+        from: Option<PathBuf>,
+        options: Option<String>,
+        description: String,
+        no_boot_entry: bool,
+        /// Accept a FAT32 partition that is not an EFI system partition.
+        any_partition: bool,
+        /// Put the entry first in the firmware's boot order.
+        first: bool,
+    },
+    /// `esp remove`: take back what `esp install` wrote.
+    EspRemove {
+        boot_entry: bool,
+    },
+    /// `esp entries`: the firmware's own boot entries, and pruning the ones
+    /// naming Stambha's loader down to one.
+    EspEntries {
+        prune: bool,
+        description: String,
+    },
 }
 
 /// One `stela` command: its action and the options it was given
@@ -803,7 +828,16 @@ fn writes_disks(action: &Action) -> bool {
 /// not given: every one but `create`, which finds a stick to erase, and
 /// `log`, which reads every disk.
 fn finds_usb(action: &Action) -> bool {
-    !matches!(action, Action::Home | Action::Create | Action::BootLog)
+    !matches!(
+        action,
+        Action::Home
+            | Action::Create
+            | Action::BootLog
+            // These name an EFI partition, not a stick.
+            | Action::EspInstall { .. }
+            | Action::EspRemove { .. }
+            | Action::EspEntries { .. }
+    )
 }
 
 /// The mounted volume of each of this computer's disks that holds a Stela
@@ -1228,10 +1262,15 @@ impl Request {
         let action = std::mem::take(&mut self.action);
         #[cfg(test)]
         tests::DISPATCHED.with_borrow_mut(|done| done.push(tests::command_of(&action)));
-        match action {
+        match &action {
             Action::Create => return self.create(environment),
             Action::Status => return doctor::status(environment, &self.usb, self.full),
             Action::Uninstall => return uninstall(environment, &self.usb, self.dry_run),
+            // These act on an EFI partition, not a stick, so they read no
+            // setup record: `self.usb` is the partition they name.
+            Action::EspInstall { .. } | Action::EspRemove { .. } | Action::EspEntries { .. } => {
+                return esp::run(environment, &self.usb, &action, self.dry_run);
+            }
             _ => {}
         }
         let record = match read_record(environment, &self.usb) {
@@ -1374,7 +1413,13 @@ impl Request {
                 }
                 Ok(report)
             }
-            Action::Home | Action::Create | Action::Status | Action::Uninstall => {
+            Action::Home
+            | Action::Create
+            | Action::Status
+            | Action::Uninstall
+            | Action::EspInstall { .. }
+            | Action::EspRemove { .. }
+            | Action::EspEntries { .. } => {
                 unreachable!("these run without the setup record")
             }
         }

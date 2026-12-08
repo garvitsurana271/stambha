@@ -304,6 +304,12 @@ pub(crate) trait Host {
     fn disks(&self) -> Result<Vec<Disk>>;
     /// A partition by its identifier, such as `disk1s2`.
     fn partition(&self, identifier: &str) -> Result<PartitionInfo>;
+    /// A partition's first sector and its length in sectors, which a
+    /// firmware boot entry names beside its GUID; `None` where the host
+    /// cannot tell, as macOS cannot.
+    fn partition_lba(&self, _identifier: &str) -> Result<Option<(u64, u64)>> {
+        Ok(None)
+    }
     /// A whole disk's serial number, as its NVMe or ATA controller reports
     /// it and `stela.efi` reads it; `None` when the host cannot tell.
     fn serial(&self, disk: &str) -> Result<Option<String>>;

@@ -2,6 +2,7 @@ use super::*;
 use crate::scanout::{PixelFormat, Surface};
 use alloc::boxed::Box;
 use alloc::vec;
+use stela_drivers::input::multitouch::{Finger, Frame};
 
 const SCREEN: (u32, u32) = (2560, 1600);
 const TSC_HZ: u64 = 1_000_000_000;
@@ -159,6 +160,146 @@ fn fast_motion_gains_up_to_four_pixels_a_count() {
     assert_eq!(shared.position(), (1712, 800));
 }
 
+fn finger(id: u8, x_um: u32, y_um: u32) -> Finger {
+    Finger {
+        id,
+        x_um,
+        y_um,
+        tip: true,
+        confident: true,
+    }
+}
+
+fn frame(time_us: u64, buttons: u8, fingers: &[Finger]) -> Input {
+    Input::Touch(Frame::new(time_us, buttons, fingers))
+}
+
+/// Convert one touch frame scanned at `time_us`.
+fn touch(
+    pointer: &mut Pointer,
+    shared: &Shared,
+    time_us: u64,
+    buttons: u8,
+    fingers: &[Finger],
+) -> Vec<Input> {
+    let mut inputs = vec![frame(time_us, buttons, fingers)];
+    pointer.convert(shared, &mut inputs, time_us * 1000 + 1, TSC_HZ);
+    inputs
+}
+
+#[test]
+fn one_finger_moves_the_host_pointer_and_the_guest_trackpad_sees_none() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    // Landing moves nothing.
+    let mut at = |time, x, y| touch(&mut pointer, shared, time, 0, &[finger(3, x, y)]);
+    assert_eq!(at(1_000_000, 50_000, 40_000), []);
+    // 320 um right and 160 um up over 50 ms: ten and five counts, slow, a
+    // pixel a count.
+    assert_eq!(
+        at(1_050_000, 50_320, 39_840),
+        [Input::Move {
+            x: tablet(1290, 2560),
+            y: tablet(795, 1600)
+        }]
+    );
+    // A frame with the finger where it was gives no move.
+    assert_eq!(at(1_060_000, 50_320, 39_840), []);
+    assert_eq!(shared.position(), (1290, 795));
+}
+
+#[test]
+fn a_fast_finger_follows_the_mouse_curve() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 10_000, 50_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_050_000,
+        0,
+        &[finger(1, 10_032, 50_000)],
+    );
+    assert_eq!(shared.position(), (1281, 800));
+    // 1600 um in 10 ms: five counts a millisecond, three pixels a count.
+    touch(
+        &mut pointer,
+        shared,
+        1_060_000,
+        0,
+        &[finger(1, 11_632, 50_000)],
+    );
+    assert_eq!(shared.position(), (1431, 800));
+}
+
+#[test]
+fn a_palm_beside_one_finger_does_not_stop_it_and_moves_nothing_alone() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    let palm = |x_um| Finger {
+        confident: false,
+        ..finger(9, x_um, 90_000)
+    };
+    touch(&mut pointer, shared, 1_000_000, 0, &[palm(10_000)]);
+    touch(&mut pointer, shared, 1_050_000, 0, &[palm(20_000)]);
+    assert_eq!(shared.given(), 0);
+    touch(
+        &mut pointer,
+        shared,
+        1_060_000,
+        0,
+        &[palm(20_000), finger(1, 50_000, 40_000)],
+    );
+    touch(
+        &mut pointer,
+        shared,
+        1_110_000,
+        0,
+        &[palm(20_000), finger(1, 50_320, 40_000)],
+    );
+    assert_eq!(shared.position(), (1290, 800));
+}
+
+#[test]
+fn a_mouse_and_a_touchpad_press_share_the_tablet_buttons() {
+    let shared = shared();
+    let mut pointer = Pointer::default();
+    let mut inputs = vec![Input::MouseButtons(0b010)];
+    pointer.convert(shared, &mut inputs, 1, TSC_HZ);
+    // A press before any move takes the host's position with it.
+    let middle = Input::Move {
+        x: tablet(1280, 2560),
+        y: tablet(800, 1600),
+    };
+    assert_eq!(inputs, [middle, Input::Buttons(0b010)]);
+    touch(
+        &mut pointer,
+        shared,
+        1_000_000,
+        0,
+        &[finger(1, 50_000, 40_000)],
+    );
+    assert_eq!(
+        touch(
+            &mut pointer,
+            shared,
+            1_010_000,
+            1,
+            &[finger(1, 50_000, 40_000)]
+        )[0],
+        Input::Buttons(0b011)
+    );
+    let mut inputs = vec![Input::MouseButtons(0)];
+    pointer.convert(shared, &mut inputs, 2_000_000_000, TSC_HZ);
+    assert_eq!(inputs, [Input::Buttons(0b001)]);
+}
+
 /// Give the guest each position, as the input service does.
 fn give(shared: &Shared, positions: &[(i32, i32)]) {
     for &(x, y) in positions {
@@ -272,7 +413,7 @@ fn a_lagging_guest_keeps_the_hotspot_and_its_distance_is_counted() {
     assert!(tracker.locked());
     let counts = shared.take();
     assert_eq!(
-        (counts.guest_moves, counts.diverged_samples, counts.unlocks),
+        (counts.guest_moves, counts.diverged_samples, counts.misses),
         (1, 1, 0)
     );
     // From (530, 410) to (620, 440).
@@ -280,7 +421,7 @@ fn a_lagging_guest_keeps_the_hotspot_and_its_distance_is_counted() {
 }
 
 #[test]
-fn moving_placements_that_share_one_candidate_set_the_hotspot() {
+fn three_moving_placements_that_share_one_candidate_set_the_hotspot() {
     let shared = shared();
     let mut tracker = Tracker::new(shared);
     let hotspot = (12, 9);
@@ -291,9 +432,11 @@ fn moving_placements_that_share_one_candidate_set_the_hotspot() {
     give(shared, &path[..20]);
     let origin = |at: (i32, i32)| ((at.0 - hotspot.0) as u32, (at.1 - hotspot.1) as u32);
     tracker.observe(&at(origin(path[12])), SCREEN, 1);
-    assert!(!tracker.locked());
     give(shared, &path[20..]);
     tracker.observe(&at(origin(path[41])), SCREEN, 2);
+    // Two placements may share a candidate by chance: a third confirms it.
+    assert!(!tracker.locked());
+    tracker.observe(&at(origin(path[55])), SCREEN, 3);
     assert!(tracker.locked());
     assert_eq!(shared.take().hotspot, hotspot);
 }
@@ -328,7 +471,7 @@ fn a_new_shape_at_rest_takes_its_own_hotspot() {
     assert!(tracker.locked());
     let counts = shared.take();
     assert_eq!(
-        (counts.hotspot, counts.shapes, counts.locks, counts.unlocks),
+        (counts.hotspot, counts.shapes, counts.locks, counts.misses),
         ((64, 64), 1, 2, 1)
     );
 }
@@ -349,7 +492,7 @@ fn a_move_the_guest_made_itself_becomes_the_hosts_position() {
 }
 
 #[test]
-fn a_layer_that_is_no_pointer_shows_as_the_guest_placed_it() {
+fn a_layer_that_is_no_pointer_shows_as_the_guest_placed_it_and_keeps_the_hotspot() {
     let shared = shared();
     let mut tracker = Tracker::new(shared);
     give(shared, &[(500, 400)]);
@@ -369,8 +512,224 @@ fn a_layer_that_is_no_pointer_shows_as_the_guest_placed_it() {
     };
     assert_eq!(tracker.place(&video, SCREEN), None);
     tracker.observe(&video, SCREEN, STILL_TICKS + 2);
-    assert!(!tracker.locked());
+    assert!(tracker.locked());
+    assert_eq!(
+        tracker
+            .place(&at((492, 394)), SCREEN)
+            .map(|shown| shown.destination.x),
+        Some(492)
+    );
     // A sprite cut from the middle of its surface is not a whole pointer.
     let sprite = pointer(128, (32, 32, 32, 32), (600, 600));
     assert_eq!(Shape::of(&sprite, SCREEN), None);
+}
+
+/// A 1920 by 1080 monitor at 1x, as Pajerito79's (0.6.5 test 3).
+const MONITOR: (u32, u32) = (1920, 1080);
+
+fn monitor() -> &'static Shared {
+    let shared = Box::leak(Box::new(Shared::new()));
+    shared.enable();
+    shared.set_screen(MONITOR.0, MONITOR.1);
+    shared
+}
+
+/// Where WindowServer puts its 128 by 128 pointer layer for position `p`
+/// with `hotspot`: at `p - hotspot`, held whole on the screen, its image
+/// drawn that much further across the surface. Near the bottom edge, where
+/// the Dock is, the layer stays at y 952 whatever the position.
+fn kept_on_screen(p: (i32, i32), hotspot: (i32, i32)) -> (u32, u32) {
+    (
+        (p.0 - hotspot.0).clamp(0, MONITOR.0 as i32 - 128) as u32,
+        (p.1 - hotspot.1).clamp(0, MONITOR.1 as i32 - 128) as u32,
+    )
+}
+
+/// Where the display shows the pointer's tip: the surface's origin on the
+/// screen plus where the guest drew the tip in it, `guest - origin` for its
+/// placement at `origin` for position `guest`.
+fn tip(shown: &Layer, origin: (u32, u32), guest: (i32, i32)) -> (i32, i32) {
+    (
+        shown.destination.x as i32 - shown.source.x as i32 + guest.0 - origin.0 as i32,
+        shown.destination.y as i32 - shown.source.y as i32 + guest.1 - origin.1 as i32,
+    )
+}
+
+/// Run the guest along `path`, a position given each step, the guest
+/// placing its pointer every second step for the position `lag` steps back
+/// with the hotspot `hotspot(step)` of the image it shows then. After each
+/// step, every step whose display showed the guest's own pointer, or the
+/// tip anywhere but at the host's position.
+fn follow(
+    shared: &'static Shared,
+    tracker: &mut Tracker,
+    path: &[(i32, i32)],
+    lag: usize,
+    hotspot: impl Fn(usize) -> (i32, i32),
+) -> Vec<(usize, String)> {
+    let mut wrong = Vec::new();
+    let mut now = 10 * STILL_TICKS;
+    let mut last = None;
+    for (step, &position) in path.iter().enumerate() {
+        give(shared, &[position]);
+        now += 1;
+        tracker.tick(now);
+        if step >= lag && step % 2 == 0 {
+            let guest = path[step - lag];
+            let origin = kept_on_screen(guest, hotspot(step - lag));
+            tracker.observe(&at(origin), MONITOR, now);
+            last = Some((origin, guest));
+        }
+        let Some((origin, guest)) = last else {
+            continue;
+        };
+        match tracker.place(&at(origin), MONITOR) {
+            None => wrong.push((
+                step,
+                alloc::format!(
+                    "step {step}: the guest's own pointer shown at {guest:?}, the host's at {position:?}"
+                ),
+            )),
+            Some(shown) => {
+                let tip = tip(&shown, origin, guest);
+                if !near(tip, position) {
+                    wrong.push((
+                        step,
+                        alloc::format!(
+                            "step {step}: the tip shown at {tip:?}, the host's at {position:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// A tracker that learned `hotspot` with the pointer at rest at `at`.
+fn learned(shared: &'static Shared, hotspot: (i32, i32), at: (i32, i32)) -> Tracker {
+    let mut tracker = Tracker::new(shared);
+    give(shared, &[at]);
+    tracker.tick(0);
+    tracker.observe(
+        &self::at(kept_on_screen(at, hotspot)),
+        MONITOR,
+        STILL_TICKS + 1,
+    );
+    assert!(tracker.locked());
+    shared.take();
+    tracker
+}
+
+fn none_wrong(wrong: &[(usize, String)]) {
+    let lines: Vec<&String> = wrong.iter().map(|(_, line)| line).take(8).collect();
+    assert!(wrong.is_empty(), "{} steps wrong: {lines:?}", wrong.len());
+}
+
+#[test]
+fn along_a_dock_at_the_bottom_edge_the_pointer_stays_at_the_hosts_position() {
+    let shared = monitor();
+    let arrow = (5, 5);
+    let mut tracker = learned(shared, arrow, (900, 500));
+    // Down into the Dock, along it one way and back with the hand's small
+    // wobble, then up out of it again: the 0.6.5 tracker showed the
+    // guest's own lagging pointer or the tip off by up to 80 pixels at 712
+    // of these 810 steps, and read hotspots like (5, 93).
+    let mut path: Vec<(i32, i32)> = (0..110).map(|step| (900 + step, 500 + 5 * step)).collect();
+    path.extend((0..300).map(|step| (1010 - 3 * step, 1045 + step % 7)));
+    path.extend((0..300).map(|step| (110 + 3 * step, 1045 - step % 5)));
+    path.extend((0..100).map(|step| (1010 + step, 1040 - 6 * step)));
+    none_wrong(&follow(shared, &mut tracker, &path, 6, |_| arrow));
+    let counts = shared.take();
+    assert_eq!(
+        (counts.locked, counts.hotspot, counts.locks, counts.misses),
+        (true, arrow, 0, 0)
+    );
+    assert!(counts.edges > 250, "{counts:?}");
+}
+
+#[test]
+fn straight_down_and_up_inside_the_dock_the_pointer_stays_at_the_hosts_position() {
+    let shared = monitor();
+    let arrow = (5, 5);
+    let mut tracker = learned(shared, arrow, (700, 900));
+    // Every position in the band below y 957 places the layer at y 952:
+    // the lag the guest showed away from the edge picks the one it drew.
+    let mut path: Vec<(i32, i32)> = (0..40).map(|step| (700 + 2 * step, 900 + step)).collect();
+    path.extend((0..30).map(|step| (780, 940 + 4 * step)));
+    path.extend((0..30).map(|step| (780, 1060 - 4 * step)));
+    path.extend((0..40).map(|step| (780 + 2 * step, 940 - step)));
+    none_wrong(&follow(shared, &mut tracker, &path, 4, |_| arrow));
+    assert_eq!(shared.take().hotspot, arrow);
+}
+
+#[test]
+fn along_the_menu_bar_and_down_the_right_edge_the_pointer_stays_at_the_hosts_position() {
+    let shared = monitor();
+    let arrow = (5, 5);
+    let mut tracker = learned(shared, arrow, (1000, 300));
+    let mut path: Vec<(i32, i32)> = (0..100).map(|step| (1000 + step, 300 - 3 * step)).collect();
+    path.extend((0..200).map(|step| (1100 + 4 * step, 2 + step % 3)));
+    path.extend((0..80).map(|step| (1900 + step % 4, 3 + 5 * step)));
+    path.extend((0..100).map(|step| (1900 - 4 * step, 400 + step)));
+    none_wrong(&follow(shared, &mut tracker, &path, 6, |_| arrow));
+    let counts = shared.take();
+    assert_eq!((counts.hotspot, counts.locks, counts.misses), (arrow, 0, 0));
+}
+
+#[test]
+fn a_new_shape_while_moving_keeps_the_pointer_at_the_hosts_position_until_its_hotspot_is_certain() {
+    let shared = monitor();
+    let arrow = (5, 5);
+    // A pointing hand over a link: its tip is further in.
+    let hand = (13, 2);
+    let mut tracker = learned(shared, arrow, (400, 300));
+    // A hand's path, never straight for long.
+    let mut path = vec![(400, 300)];
+    for step in 0..300 {
+        let (x, y) = path[step];
+        path.push((x + 2 + (step % 3) as i32, y + ((step * 7) % 5) as i32 - 1));
+    }
+    let wrong = follow(shared, &mut tracker, &path, 6, |step| {
+        if (100..200).contains(&step) {
+            hand
+        } else {
+            arrow
+        }
+    });
+    // The display never shows the guest's own pointer, and the tip stands
+    // off by the hotspots' difference at most until three of the new
+    // shape's placements share its hotspot, both ways.
+    assert!(
+        wrong.iter().all(|(_, line)| !line.contains("own pointer")),
+        "{wrong:?}"
+    );
+    let late: Vec<&(usize, String)> = wrong
+        .iter()
+        .filter(|&&(step, _)| !(106..=114).contains(&step) && !(206..=214).contains(&step))
+        .collect();
+    assert!(late.is_empty(), "{late:?}");
+    let counts = shared.take();
+    assert_eq!((counts.hotspot, counts.locks), (arrow, 2));
+}
+
+#[test]
+fn a_stray_placement_moves_nothing() {
+    let shared = monitor();
+    let arrow = (5, 5);
+    let mut tracker = learned(shared, arrow, (400, 300));
+    let path: Vec<(i32, i32)> = (0..40)
+        .map(|step| (400 + 3 * step, 300 + 2 * step))
+        .collect();
+    give(shared, &path);
+    tracker.tick(10 * STILL_TICKS);
+    // One placement no hotspot explains, while the pointer moves.
+    tracker.observe(&at((1300, 700)), MONITOR, 10 * STILL_TICKS + 1);
+    let shown = tracker.place(&at((1300, 700)), MONITOR).unwrap();
+    assert_eq!((shown.destination.x, shown.destination.y), (512, 373));
+    let counts = shared.take();
+    assert_eq!(
+        (counts.locked, counts.hotspot, counts.misses, counts.locks),
+        (true, arrow, 1, 0)
+    );
 }

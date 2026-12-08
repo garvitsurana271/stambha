@@ -5,7 +5,10 @@ use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::Path,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,10 +49,23 @@ pub(crate) struct Phase {
     bar: Option<ProgressBar>,
     label: String,
     finished: bool,
+    /// How many times each byte of the step is handled; the bar shows the
+    /// step's own size, so it counts every pass's bytes divided by this.
+    passes: u64,
+    /// The bytes handled over all passes.
+    handled: AtomicU64,
 }
 
 impl Phase {
     pub(crate) fn bytes(label: impl Into<String>, bytes: u64) -> Self {
+        Self::passes(label, bytes, 1)
+    }
+
+    /// A step whose `bytes` are each handled `passes` times, such as
+    /// written and then read back: the bar shows `bytes`, not their sum, so
+    /// a copy never looks larger than what it copies.
+    pub(crate) fn passes(label: impl Into<String>, bytes: u64, passes: u64) -> Self {
+        let passes = passes.max(1);
         let label = label.into();
         let bar = io::stderr().is_terminal().then(|| {
             let template = format!(
@@ -71,6 +87,8 @@ impl Phase {
             bar,
             label,
             finished: false,
+            passes,
+            handled: AtomicU64::new(0),
         }
     }
 
@@ -89,25 +107,43 @@ impl Phase {
             bar,
             label,
             finished: false,
+            passes: 1,
+            handled: AtomicU64::new(0),
         }
+    }
+
+    /// The bar's position for `handled` bytes over all passes.
+    fn shown(&self, handled: u64) -> u64 {
+        handled / self.passes
     }
 
     pub(crate) fn advance(&self, bytes: u64) {
+        let handled = self
+            .handled
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
         if let Some(bar) = &self.bar {
-            bar.inc(bytes);
+            bar.set_position(self.shown(handled));
         }
     }
 
+    /// Moves to `bytes` handled over all passes.
     pub(crate) fn position(&self, bytes: u64) {
+        self.handled.store(bytes, Ordering::Relaxed);
         if let Some(bar) = &self.bar {
-            bar.set_position(bytes);
+            bar.set_position(self.shown(bytes));
             bar.reset_eta();
         }
     }
 
+    /// Adds `bytes` to handle over all passes.
     pub(crate) fn add_work(&self, bytes: u64) {
         if let Some(bar) = &self.bar {
-            bar.set_length(bar.length().unwrap_or(0).saturating_add(bytes));
+            bar.set_length(
+                bar.length()
+                    .unwrap_or(0)
+                    .saturating_add(bytes / self.passes),
+            );
         }
     }
 
@@ -293,5 +329,34 @@ mod tests {
         // An empty file has nothing to drop.
         let empty = std::fs::File::create(temp.path().join("empty")).unwrap();
         super::drop_cached(&empty).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod passes_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_checked_by_reading_back_shows_the_copy_s_own_size() {
+        // 23.84 GiB written then read back showed as 47.68 GiB, more than
+        // the 32 GB stick it fit on.
+        let image = 25_600_000_000;
+        let phase = Phase::passes("Copying macOS to the stick and checking it", image, 2);
+        phase.advance(image);
+        assert_eq!(
+            phase.shown(phase.handled.load(Ordering::Relaxed)),
+            image / 2
+        );
+        phase.advance(image);
+        assert_eq!(phase.shown(phase.handled.load(Ordering::Relaxed)), image);
+        phase.finish();
+    }
+
+    #[test]
+    fn a_single_pass_step_counts_every_byte() {
+        let phase = Phase::bytes("Writing boot files", 100);
+        phase.advance(40);
+        assert_eq!(phase.shown(phase.handled.load(Ordering::Relaxed)), 40);
+        phase.finish();
     }
 }

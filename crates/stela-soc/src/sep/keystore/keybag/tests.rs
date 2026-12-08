@@ -1347,6 +1347,54 @@ fn an_acm_password_check_validates_the_requests_context_only_with_the_right_pass
     assert!(!notes.iter().any(|n| n.contains("horse")), "{notes:?}");
 }
 
+/// The password sheet behind System Settings' Screen Recording permission
+/// (Pajerito79's 0.6.5 test 5): it gets context P's transport seed, sets
+/// the typed password as P's passphrase data sealed with it, and verifies
+/// with P as the secret. Only the user's password validates the request.
+#[test]
+fn a_password_sent_under_the_transport_seed_validates_only_when_right() {
+    let mut sep = Sep::new(ROOT);
+    let handle = sep.create(2, SECRET);
+    sep.bind(handle).unwrap();
+    let mut entropy = acm::counter();
+    let satisfied = |sep: &mut Sep, request: &Handle| {
+        let input = acm::verify_policy(request, b"DeviceOwnerAuthentication", false);
+        let (status, output) = acm::ask(&mut sep.credentials, &mut acm::counter(), 3, &input);
+        assert_eq!(status, 0);
+        output[0] == 1
+    };
+    let (request, _) = acm::create(&mut sep.credentials, &mut entropy);
+    for (typed, version, right) in [
+        (&b"wrong horse"[..], 2, false),
+        (SECRET, 1, true),
+        (SECRET, 2, true),
+    ] {
+        let (passcode, _) = acm::create(&mut sep.credentials, &mut entropy);
+        let seed = acm::transport_seed(&mut sep.credentials, &mut entropy, &passcode);
+        let input = acm::set_sealed_passphrase(&passcode, &seed, version, typed);
+        assert_eq!(
+            acm::ask(&mut sep.credentials, &mut entropy, 40, &input).0,
+            0
+        );
+        let verified = sep.ask(
+            2,
+            VERIFY,
+            1,
+            &verify_body(SESSION_BAG, &passcode, &request, VERIFY_FLAGS | ACM_SECRET),
+        );
+        if right {
+            assert_eq!(verified, Ok(vec![0; 8]));
+            assert!(satisfied(&mut sep, &request));
+        } else {
+            let refusal = verified.unwrap_err();
+            assert_eq!(refusal.answer.unwrap().frame.parameter, BAD_PASSCODE_STATUS);
+            assert!(!satisfied(&mut sep, &request));
+        }
+    }
+    let notes = sep.notes();
+    assert!(!notes.iter().any(|n| n.contains("horse")), "{notes:?}");
+}
+
 /// A request context deleted while the derivation runs gets no credential,
 /// and the verify answers the generic failure, not success.
 #[test]

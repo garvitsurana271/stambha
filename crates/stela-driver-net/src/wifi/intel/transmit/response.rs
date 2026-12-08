@@ -94,7 +94,8 @@ impl<'a> Response<'a> {
     }
     fn check(fw: &Firmware<'_>, family: Family) -> Result<RateFormat, Error> {
         let version = fw.command_version(1, 0x1c).map(|v| v.notification_version);
-        if !matches!(version, Some(7 | 9)) {
+        // `TX_RSP_API_S_VER_6` to `_VER_9` are one layout.
+        if !matches!(version, Some(7..=9)) {
             return Err(Error::Version);
         }
         super::rate_format(fw, family).map_err(|_| Error::RateFormat)
@@ -300,6 +301,28 @@ mod tests {
                 Err(Error::RateFormat)
             );
         }
+    }
+    /// What iwlwifi-bz-b0-gf-a0-100 and -hr-b0-100 declare.
+    #[test]
+    fn a_bz_mac_with_a_radio_before_wifi_7_has_format_2_and_tx_response_8() {
+        let mut rows = [
+            [0x1c, 1, 10, 8],
+            [0xf7, 5, 99, 3],
+            [0xc1, 0, 99, 5],
+            [0xf5, 5, 99, 3],
+        ];
+        let raw = packet(&body(256, 0x1234), 256, 0x1233);
+        let b = firmware(&rows);
+        let response = Response::parse_raw(&Firmware::parse(&b).unwrap(), Family::Bz, &raw);
+        let response = response.unwrap();
+        assert_eq!((response.queue, response.rate.layout), (256, 2));
+        // Wi-Fi 7's receive descriptors do not go with it.
+        rows[2][3] = 6;
+        let b = firmware(&rows);
+        assert_eq!(
+            Response::parse_raw(&Firmware::parse(&b).unwrap(), Family::Bz, &raw),
+            Err(Error::RateFormat)
+        );
     }
     #[test]
     #[ignore = "oracle: STELA_IWLWIFI_IMAGES"]

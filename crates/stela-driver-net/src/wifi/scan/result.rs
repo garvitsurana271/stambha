@@ -68,6 +68,23 @@ impl Bss {
             .is_none_or(|ssid| ssid.iter().all(|&byte| byte == 0))
     }
 
+    /// What to keep of a BSS known by `self` once `next` is heard of it:
+    /// `next`, but a beacon stands through the probe responses that follow
+    /// it, which only keep it current, as the association needs it.
+    pub fn followed_by(&self, mut next: Self) -> Self {
+        if self.kind == Kind::Beacon
+            && next.kind == Kind::ProbeResponse
+            && self.channel == next.channel
+        {
+            let mut kept = self.clone();
+            kept.keep_name_of(&next);
+            kept.signal_dbm = next.signal_dbm.or(kept.signal_dbm);
+            return kept;
+        }
+        next.keep_name_of(self);
+        next
+    }
+
     /// `cfg80211_update_hidden_bsses` in one record: what a hidden AP's probe
     /// response named stands through the beacons that follow it.
     pub fn keep_name_of(&mut self, earlier: &Self) {

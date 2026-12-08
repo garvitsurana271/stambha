@@ -330,7 +330,7 @@ impl Remappers {
             Ok(inventory) => inventory,
             Err(error) => {
                 output::arguments(format_args!(
-                    "UNSUPPORTED Stela PCI topology inventory: {error:?}\n"
+                    "UNSUPPORTED Stambha PCI topology inventory: {error:?}\n"
                 ));
                 return remappers;
             }
@@ -339,14 +339,14 @@ impl Remappers {
             Ok(roles) => roles,
             Err(error) => {
                 output::arguments(format_args!(
-                    "UNSUPPORTED Stela PCI function-role inventory: {error:?}\n"
+                    "UNSUPPORTED Stambha PCI function-role inventory: {error:?}\n"
                 ));
                 return remappers;
             }
         };
         for issue in roles.issues() {
             output::arguments(format_args!(
-                "UNSUPPORTED Stela PCI function-role inventory: {issue:?}\n"
+                "UNSUPPORTED Stambha PCI function-role inventory: {issue:?}\n"
             ));
         }
         *remappers.roles.get_mut() = roles;
@@ -1002,7 +1002,7 @@ impl Remappers {
         roles.extend(fresh);
         for issue in &roles.issues()[previous..] {
             output::arguments(format_args!(
-                "UNSUPPORTED Stela PCI function-role arrival: {issue:?}\n"
+                "UNSUPPORTED Stambha PCI function-role arrival: {issue:?}\n"
             ));
         }
         Ok(functions

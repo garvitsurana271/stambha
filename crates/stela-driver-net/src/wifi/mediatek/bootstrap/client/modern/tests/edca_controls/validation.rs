@@ -54,6 +54,19 @@ fn peer_channel_and_receiver_preflight() {
     assert_eq!(commands(&model), before);
 }
 
+fn ignored(events: &[Event]) -> Vec<&'static str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Unsupported(operation) => Some(*operation),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A WMM element the update cannot use cancels the pending update and
+/// skips this one, as mac80211's `ieee80211_sta_wmm_params` returns without
+/// an update: the beacon is no error, so the association stays.
 #[test]
 fn malformed_wmm_cancels_pending_update() {
     if crate::test_process::isolate_model() {
@@ -61,25 +74,45 @@ fn malformed_wmm_cancels_pending_update() {
     }
     let (mut driver, model, _, _) = secure_modern();
     let before = commands(&model);
-    for change in [0, 1, 3, 4, 5] {
+    for change in [0, 1, 3, 4] {
         let valid = beacon(&driver, 1, |_| {});
         observe(&mut driver, &model, &valid).unwrap();
         assert!(driver.pending_edca());
-        let mut invalid = beacon(&driver, 2, |w| match change {
+        let invalid = beacon(&driver, 2, |w| match change {
             0 => w[12] = w[8], // Duplicate ACI.
             1 => w[9] = 0x20,  // Source dynamic CWmin0 invalid.
             3 => w[6] ^= 0x80, // U-APSD renegotiation is separate.
-            4 => w[8] = 1,
-            _ => {} // Explicit strict parser AIFSN limit.
+            _ => w[8] = 1,     // Explicit strict parser AIFSN limit.
         });
-        if change == 5 {
-            invalid.extend_from_slice(&[255, 1, 38]);
-        }
-        assert!(observe(&mut driver, &model, &invalid).is_err());
+        let events = observe(&mut driver, &model, &invalid).unwrap();
+        assert_eq!(ignored(&events).len(), 1, "{change}");
         assert!(!driver.pending_edca());
         assert_eq!(commands(&model), before);
         assert_eq!(driver.applied_edca().unwrap().parameter_set_count, 0);
     }
+}
+
+/// paulstelian97's Wi-Fi 6 AP: its beacons' MU EDCA Parameter Set ended the
+/// MT7925's link 94 ms after configure. The firmware keeps its MU EDCA
+/// defaults, the WMM part still updates, and a notice names the element.
+#[test]
+fn an_mu_edca_parameter_set_leaves_the_wmm_update() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut driver, model, _, _) = secure_modern();
+    let before = commands(&model);
+    let mut frame = beacon(&driver, 1, |_| {});
+    frame.extend_from_slice(&[
+        255, 14, 38, 0x01, 0x08, 0xa4, 0x08, 0x28, 0xa4, 0x08, 0x48, 0x43, 0x08, 0x68, 0x32, 0x08,
+    ]);
+    let events = observe(&mut driver, &model, &frame).unwrap();
+    assert_eq!(
+        ignored(&events),
+        [crate::wifi::mediatek::bootstrap::client::edca::MU_EDCA_IGNORED]
+    );
+    assert!(driver.pending_edca());
+    assert_eq!(commands(&model), before);
 }
 
 #[test]

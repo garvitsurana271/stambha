@@ -4,7 +4,10 @@
 //! stopped presenting, or macOS is only slow. The processes come from the
 //! guest's console: those the StelaGPU kext says opened the accelerator,
 //! those the kernel refused a core dump for (each is a crash), and those it
-//! names with a process ID, whose new IDs are restarts.
+//! names with a process ID, whose new IDs are restarts. WindowServer's exits
+//! come from the display: its last client's close, which a WindowServer
+//! killed in a stall makes with no console line (italiano, 2026-12-02:
+//! `crashes=WindowServer:0` after the session it ran had ended).
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
@@ -46,6 +49,8 @@ pub struct Console {
     clients: Vec<String>,
     crashes: Vec<(String, u32)>,
     seen: Vec<Seen>,
+    /// The times WindowServer closed the display as it exited.
+    window_server_exits: u32,
     /// Processes not named for want of room in a list.
     unlisted: u32,
     /// How often any of the above changed.
@@ -86,14 +91,24 @@ impl Console {
             clients: Vec::new(),
             crashes: Vec::new(),
             seen: Vec::new(),
+            window_server_exits: 0,
             unlisted: 0,
             changes: 0,
         }
     }
 
-    /// How often the processes changed: new clients, crashes and starts.
+    /// How often the processes changed: new clients, crashes, starts and
+    /// WindowServer's exits.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// The display's last client closed it: WindowServer exited, whether it
+    /// crashed, was stopped (a watchdog's kill leaves no core dump line) or
+    /// the user logged out.
+    pub fn display_closed(&mut self) {
+        self.window_server_exits = self.window_server_exits.saturating_add(1);
+        self.changes += 1;
     }
 
     /// Reads one console line.
@@ -219,6 +234,7 @@ impl fmt::Display for Minute<'_> {
         if !any {
             f.write_str("none")?;
         }
+        write!(f, " exits=WindowServer:{}", console.window_server_exits)?;
         f.write_str(" restarts=")?;
         any = false;
         for seen in console.seen.iter().filter(|seen| seen.starts > 1) {
@@ -332,8 +348,8 @@ mod tests {
         };
         assert_eq!(
             minute.to_string(),
-            "GUEST SESSION clients=[] open=? presented_120s=0 crashes=none restarts=none \
-             last_input_s=never"
+            "GUEST SESSION clients=[] open=? presented_120s=0 crashes=none exits=WindowServer:0 \
+             restarts=none last_input_s=never"
         );
     }
 
@@ -348,7 +364,8 @@ mod tests {
         assert_eq!(
             line(&console, 1440, Some(7)),
             "GUEST SESSION clients=[WindowServer, Language Chooser] open=3 presented_60s=1440 \
-             crashes=WindowServer:0,Language Chooser:0 restarts=none last_input_s=7"
+             crashes=WindowServer:0,Language Chooser:0 exits=WindowServer:0 restarts=none \
+             last_input_s=7"
         );
     }
 
@@ -368,7 +385,8 @@ mod tests {
         assert_eq!(
             line(&console, 0, Some(300)),
             "GUEST SESSION clients=[WindowServer] open=3 presented_60s=0 \
-             crashes=WindowServer:2,com.apple.dock.e:1 restarts=WindowServer:1 last_input_s=300"
+             crashes=WindowServer:2,com.apple.dock.e:1 exits=WindowServer:0 restarts=WindowServer:1 \
+             last_input_s=300"
         );
     }
 
@@ -389,7 +407,7 @@ mod tests {
         assert_eq!(
             line(&console, 60, None),
             "GUEST SESSION clients=[] open=3 presented_60s=60 crashes=none \
-             restarts=bluetoothd:3,odd (name):1 last_input_s=never"
+             exits=WindowServer:0 restarts=bluetoothd:3,odd (name):1 last_input_s=never"
         );
     }
 
@@ -410,7 +428,7 @@ mod tests {
         let text = line(&console, 0, None);
         assert!(text.contains("client23] open=3"));
         assert!(!text.contains("client24"));
-        assert!(text.contains(",crash23:1 restarts=daemon:1 "));
+        assert!(text.contains(",crash23:1 exits=WindowServer:0 restarts=daemon:1 "));
         // Two clients and two crashed names had no room; every crashed
         // process was seen once, so the daemon took such a place.
         assert!(text.ends_with(" unlisted=4"));
@@ -422,6 +440,27 @@ mod tests {
         console.line(&format!("x requested by: {long} (9)"));
         console.line(&format!("AMFI: Denying core dump for pid 9 ({long})"));
         assert_eq!(line(&console, 0, None), text);
+    }
+
+    /// italiano, 2026-12-02: WindowServer stopped drawing, was gone 31 s
+    /// later with no core dump line, and its session ended; the minute's
+    /// line said `crashes=WindowServer:0`. Its close of the display counts
+    /// an exit, and is a change that gets a line.
+    #[test]
+    fn a_display_close_counts_a_window_server_exit_without_a_crash_line() {
+        let mut console = Console::new();
+        console.line("StelaGPU: WindowServer: opened the accelerator (type 0)");
+        let before = console.changes();
+        console.display_closed();
+        assert_eq!(console.changes(), before + 1);
+        console.line("x requested by: loginwindow (165)");
+        console.line("x requested by: loginwindow (688)");
+        console.display_closed();
+        assert_eq!(
+            line(&console, 1, Some(0)),
+            "GUEST SESSION clients=[WindowServer] open=3 presented_60s=1 \
+             crashes=WindowServer:0 exits=WindowServer:2 restarts=loginwindow:1 last_input_s=0"
+        );
     }
 
     #[test]

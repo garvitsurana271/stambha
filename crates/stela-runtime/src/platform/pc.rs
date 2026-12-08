@@ -15,6 +15,7 @@
 //! [`display`] chooses the graphics mode the screen runs in while boot
 //! services still allow it.
 pub mod acpi;
+pub mod bluetooth_address;
 pub mod board_flash;
 pub mod boot_log;
 pub mod device_starts;

@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     owner::RawOwner,
+    task_stop::{Detail, fatal_with},
     threads::{TaskDataBacking, TaskDataStorage},
 };
 use core::sync::atomic::AtomicU8;
@@ -80,10 +81,6 @@ unsafe impl Send for SourceData {}
 // SAFETY: same contract; immutable field addresses, atomic lifecycle, and
 // exclusive final backing take only after actual native/C writer-tail joins.
 unsafe impl Sync for SourceData {}
-fn fatal() -> ! {
-    // SAFETY: stop before an invalid source identity could write C storage.
-    unsafe { core::arch::asm!("ud2", options(noreturn)) }
-}
 impl SourceData {
     /// # Safety
     /// Exact actual source constructor under checked same-owner native metadata
@@ -211,7 +208,11 @@ impl SourceData {
     /// Infallible noalloc tail, never a late ordinary Err hiding publication.
     pub(super) fn attached(&self, view: &TaskContext) {
         if self.attachable(view).is_err() {
-            fatal();
+            // Stop before an invalid source identity could write C storage.
+            fatal_with(
+                "task data attached in another phase or context than it was configured for",
+                Detail::Value("phase", u64::from(self.phase.load(Ordering::Acquire))),
+            );
         }
         self.phase.store(ACTIVE, Ordering::Release);
     }
@@ -261,8 +262,13 @@ impl SourceData {
 // allocation, owner drop, scheduling or borrowed native epoch is used here.
 unsafe impl ExecutionPublication for SourceData {
     unsafe fn publish(&self, sample: &ExecutionSample) {
-        if self.phase.load(Ordering::Acquire) != ACTIVE || !self.matches(sample.identity()) {
-            fatal();
+        let phase = self.phase.load(Ordering::Acquire);
+        if phase != ACTIVE || !self.matches(sample.identity()) {
+            // Stop before an invalid source identity could write C storage.
+            fatal_with(
+                "task data was published in another phase or by another context",
+                Detail::Value("phase", u64::from(phase)),
+            );
         }
         // SAFETY: genuine attached source ref, exact native identity and the
         // actual mapped process-root contract; only aligned u64 stores.

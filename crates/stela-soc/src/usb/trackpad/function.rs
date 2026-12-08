@@ -174,6 +174,7 @@ impl Trackpad {
             state.dropped += 1;
         }
         state.queue.push_back(frame);
+        state.note_tap();
     }
 
     /// What the function did since the last take: configurations, the mode
@@ -200,9 +201,10 @@ impl Trackpad {
 }
 
 /// Whether two frames list the same contacts, touching and confident
-/// alike, and the same buttons.
+/// alike, and the same buttons, and neither is to be kept.
 fn same_contacts(a: &Frame, b: &Frame) -> bool {
-    a.buttons == b.buttons
+    !(a.kept || b.kept)
+        && a.buttons == b.buttons
         && a.fingers().len() == b.fingers().len()
         && a.fingers()
             .iter()
@@ -232,6 +234,12 @@ impl State {
         Err(Stall)
     }
 
+    /// Say whether frames of a tap wait ([`super::tap_waiting`]).
+    fn note_tap(&self) {
+        let waits = self.queue.iter().any(|frame| frame.kept);
+        super::TAP.store(waits, core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Forget what the guest was sent: a bus reset or a new configuration.
     fn forget(&mut self) {
         self.encoder.reset();
@@ -243,6 +251,7 @@ impl State {
             self.queue.clear();
             self.queue.push_back(newest);
         }
+        self.note_tap();
     }
 
     fn interface(setup: &Setup) -> Option<usize> {
@@ -338,6 +347,7 @@ impl State {
             let mut report = Vec::new();
             if let Some(frame) = self.queue.pop_front() {
                 self.encoder.encode(&frame, &self.map, &mut report);
+                self.note_tap();
             } else if !self.encoder.tail(&mut report) {
                 return Reply::Nak;
             }

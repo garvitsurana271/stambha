@@ -10,18 +10,20 @@
 //! together, which a laptop whose firmware leaves the profile unspecified
 //! or says desktop still has. On a laptop the boot behaves as if
 //! `--trackpad mt2` were given where a precision touchpad and `--input` are
-//! there, and, only with `--acpi-hardware`, `--battery`, `--lid method` and
-//! `--brightness-keys` too ([`plan`]): without hardware mode the battery
-//! would freeze at its first reading and the lid and keys would do nothing.
+//! there, and, where ACPI hardware mode runs, `--battery`, `--lid method`
+//! and `--brightness-keys` too ([`plan`]): without hardware mode the
+//! battery would freeze at its first reading and the lid and keys would do
+//! nothing.
 //!
 //! What the line gives wins: a `--test-battery`, `--lid ignore`,
 //! `--trackpad builtin`. `--laptop off` takes nothing, so each feature stays
 //! the opt-in it was ([`crate::options::Laptop`]). `--lid-sleep` is never
 //! taken: it puts macOS to sleep each time the lid darkens the panel, which
-//! is the user's to ask for. Nor is `--acpi-hardware`
-//! ([`crate::acpi_hardware`]) until a laptop has proven it; it starts before
-//! the power probe this decision reads, so a laptop could take it only from
-//! the FADT's profile. The guards of each option hold as they did: the battery is not
+//! is the user's to ask for. ACPI hardware mode ([`crate::acpi_hardware`])
+//! starts before the power probe this decision reads, so a laptop takes it
+//! by the FADT's profile alone (`acpi_hardware::decide`, off with
+//! `--no-acpi-hardware`), and the decision here reads whether it runs
+//! ([`Facts::hardware`]). The guards of each option hold as they did: the battery is not
 //! taken for a boot that withholds it ([`System::battery_withheld`]), and
 //! the battery's own refusal of an empty reading is the engine's, after
 //! this. None of this is in the option line, whose meaning setup and
@@ -79,6 +81,40 @@ pub struct Facts {
     /// The guest's USB hub keeps a port for a trackpad beside the disks
     /// it took.
     pub trackpad_port: bool,
+    /// Whether ACPI hardware mode runs on this boot ([`hardware`]).
+    pub hardware: Hardware,
+}
+
+/// Whether ACPI hardware mode runs, which the battery, the lid and the
+/// brightness keys follow; or why not, for the laptop line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hardware {
+    Running,
+    Off(&'static str),
+}
+
+impl Default for Hardware {
+    fn default() -> Self {
+        Self::Off(NEEDS_HARDWARE)
+    }
+}
+
+/// Why the features are skipped on a boot whose hardware mode was asked
+/// for, by default or by hand, and did not start: it fell back.
+pub const HARDWARE_FAILED: &str = "ACPI hardware mode did not start";
+
+/// Whether hardware mode runs, `running` as the activation left it, with
+/// `options` as the boot resolved them (`acpi_hardware::decide`).
+pub fn hardware(running: bool, options: &System) -> Hardware {
+    if running {
+        Hardware::Running
+    } else if options.acpi_hardware {
+        Hardware::Off(HARDWARE_FAILED)
+    } else if options.no_acpi_hardware {
+        Hardware::Off(crate::options::NO_ACPI_HARDWARE)
+    } else {
+        Hardware::Off(NEEDS_HARDWARE)
+    }
 }
 
 impl Facts {
@@ -131,7 +167,7 @@ pub struct Plan {
 }
 
 /// Why a laptop's battery, lid and brightness keys are skipped on a boot
-/// without `--acpi-hardware`.
+/// that neither asks for hardware mode nor takes it by the FADT's profile.
 pub const NEEDS_HARDWARE: &str = "needs --acpi-hardware";
 
 /// The laptop features `options` and `facts` give this boot. Off a laptop,
@@ -150,9 +186,12 @@ pub fn plan(options: &System, facts: Facts) -> Plan {
     // The battery, the lid and the brightness keys follow the host only
     // through ACPI hardware mode's events and polls: without it the battery
     // would show its first reading for the whole boot, and the lid and the
-    // keys would do nothing. So a boot without `--acpi-hardware` takes none
-    // of them unasked; the options given still stand.
-    let without_hardware = (!options.acpi_hardware).then_some(Choice::Skipped(NEEDS_HARDWARE));
+    // keys would do nothing. So a boot whose hardware mode does not run
+    // takes none of them unasked; the options given still stand.
+    let without_hardware = match facts.hardware {
+        Hardware::Running => None,
+        Hardware::Off(reason) => Some(Choice::Skipped(reason)),
+    };
     let battery = choose(
         options.battery.map(|battery| match battery {
             Battery::Host => "--battery",

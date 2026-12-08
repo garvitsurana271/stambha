@@ -719,8 +719,9 @@ fn the_window_takes_the_code_budget_first_and_the_guest_keeps_its_dram() {
 ///   heaps in a session of seven app launches, so its own part held 2.4
 ///   GiB, or up to 2.9 GiB where the carve-out held some of the driver's
 ///   buffers;
-/// - 16 and 32 GiB hosts give it a quarter and the guest its room; the
-///   heap grows toward its target with what is left.
+/// - 16 GiB hosts give it a quarter and the guest its room, 32 GiB ones
+///   the ceiling's 6 GiB; the heap grows toward its target with what is
+///   left.
 #[test]
 fn integrated_gpu_hosts_split_as_expected() {
     let hosts = [7354 * MIB, free(8), 10842 * MIB, free(16), free(32)];
@@ -748,7 +749,7 @@ fn integrated_gpu_hosts_split_as_expected() {
             [2592, 528, 382, 3072, 1362],
             [2672, 640, 534, 4286, 2710],
             [4106, 944, 710, 6144, 3968],
-            [4848, 1728, 832, 16400, 7936],
+            [4944, 1856, 850, 17950, 6144],
         ]
     );
     // The same hosts with a GPU of its own give it nothing.
@@ -786,6 +787,9 @@ fn an_integrated_gpus_share_comes_beside_the_parts() {
         }
     }
     assert_eq!(gpu_target(free(128)), GPU_CEILING);
+    // A 24 GB PC's quarter is under the ceiling, a 32 GB PC's over it.
+    assert_eq!(gpu_target(free(24)), 5952 * MIB);
+    assert_eq!(gpu_target(free(32)), 6 * GIB);
 }
 
 /// A host that cannot give an integrated GPU its least share beside the
@@ -1193,7 +1197,7 @@ fn an_integrated_gpus_share_leaves_the_guest() {
             [2672, 2712, 4294],
             [2720, 2976, 4908],
             [4106, 3968, 6144],
-            [4848, 7936, 16400],
+            [4944, 6144, 17950],
         ]
     );
 }
@@ -1637,7 +1641,9 @@ fn sizes_of_window(installed: u64) -> u64 {
 /// 16 GB PCs 2.4 and 2.6 GiB, their guests keep [`GUEST_ROOM`] and their
 /// heaps stay 990 MiB or more past [`HEAP_OWN`]; 12 GB PCs take a little of
 /// their guests, and 8 GB PCs, whose share is what the guest's floor
-/// leaves, are as they were.
+/// leaves, are as they were. 32 GB PCs stop at the ceiling's 6 GiB, which
+/// tells Metal 4.1 GiB, where a quarter (7520 and 7936 MiB) took 1.2 and
+/// 1.5 GiB more from their guests.
 #[test]
 fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
     let rows = [
@@ -1668,8 +1674,8 @@ fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
             [2720, 4908, 2976, 1848],
             [3414, 6144, 3710, 2398],
             [4106, 6144, 3968, 2592],
-            [4768, 15330, 7520, 5256],
-            [4848, 16400, 7936, 5568],
+            [4848, 16532, 6144, 4224],
+            [4944, 17950, 6144, 4224],
         ]
     );
     for [heap, guest, _, _] in &rows[4..] {

@@ -8,6 +8,8 @@ use crate::wifi::mediatek::identity::Chip;
 use stela_driver_base::stepped::until;
 
 const WFSYS: u32 = 0x7c000140;
+/// `mt792x_wfsys_reset`'s address on the MT7921 family, MT7902 among them.
+const WFSYS_MT7921: u32 = 0x18000140;
 const RESET_B: u32 = 1;
 const INIT_DONE: u32 = 1 << 4;
 
@@ -21,7 +23,14 @@ impl<I: BarIo> Control<I> {
         &mut self,
     ) -> Result<Observation, Error> {
         self.guard(true)?;
-        if self.registers.chip() != Chip::Mt7925 || self.initial_reset_attempted {
+        // MT7902 as mt7921e's probe does since "fix possible probe failure
+        // after reboot": a warm restart leaves its WFDMA busy otherwise.
+        let wfsys = match self.registers.chip() {
+            Chip::Mt7925 => WFSYS,
+            Chip::Mt7902 => WFSYS_MT7921,
+            _ => return Err(Error::InitialResetRefused),
+        };
+        if self.initial_reset_attempted {
             return Err(Error::InitialResetRefused);
         }
         // Never reissue even if an access/ACK is uncertain. Controller install
@@ -29,17 +38,17 @@ impl<I: BarIo> Control<I> {
         self.initial_reset_attempted = true;
         self.dma_stopped = false;
         let result = async {
-            self.modify(WFSYS, RESET_B, 0)?;
+            self.modify(wfsys, RESET_B, 0)?;
             until(self.clock.deadline(50_000)).await;
-            self.modify(WFSYS, 0, RESET_B)?;
+            self.modify(wfsys, 0, RESET_B)?;
             // __mt76_poll_msec(..., 500) uses tick=10. The donor's do/while
             // performs 51 reads and sleeps after every failed read, including
             // the final failure. Use the lower bound of usleep_range(10,20)ms.
             for reads in 1..=51 {
-                let value = self.read_control(WFSYS)?;
+                let value = self.read_control(wfsys)?;
                 if value & INIT_DONE == INIT_DONE {
                     return Ok(Observation {
-                        address: WFSYS,
+                        address: wfsys,
                         value,
                         reads,
                     });
@@ -47,7 +56,7 @@ impl<I: BarIo> Control<I> {
                 until(self.clock.deadline(10_000)).await;
                 if reads == 51 {
                     return Err(Error::Timeout {
-                        address: WFSYS,
+                        address: wfsys,
                         mask: INIT_DONE,
                         expected: INIT_DONE,
                         last: value,

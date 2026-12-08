@@ -78,7 +78,7 @@ impl core::fmt::Display for ClaimError {
             }
             Self::UnsupportedHeader(kind) => write!(f, "its header type {kind} is unsupported"),
             Self::UnsupportedRole(FunctionRole::Unverified) => f.write_str(
-                "Stela could not confirm it is a physical PCI function: the PCI census found a \
+                "Stambha could not confirm it is a physical PCI function: the PCI census found a \
                  defect on it, or on a function whose virtual function it could be",
             ),
             Self::UnsupportedRole(FunctionRole::Virtual) => {

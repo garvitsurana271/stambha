@@ -659,9 +659,9 @@ fn checking_says_every_write_and_writes_nothing() {
         "PLAN nothing else is written, and nothing is trimmed",
         "PASS the disk has 268435456 blocks of 512 bytes, as the picker saw",
         "PASS the primary GPT's blocks, LBA 0-33 (34 blocks, 17408 bytes), read through \
-         Stela's driver are byte for byte what the picker read through the firmware",
+         Stambha's driver are byte for byte what the picker read through the firmware",
         "PASS the backup GPT's blocks, LBA 268435423-268435455 (33 blocks, 16896 bytes), read \
-         through Stela's driver are byte for byte what the picker read through the firmware",
+         through Stambha's driver are byte for byte what the picker read through the firmware",
         "PASS both GPT copies are whole and alike: headers at LBA 1 and 268435455, 128 entries \
          of 128 bytes at LBA 2 and 268435423, usable LBA 34-268435422, 5 partitions",
         "PASS the new partition, LBA 83886080-230686719 (146800640 blocks, 75161927680 bytes), \
@@ -1579,6 +1579,45 @@ fn the_disk_is_found_by_its_serial_or_by_what_the_picker_read() {
     devices.truncate(1);
     assert_eq!(made.locate(&mut devices), Err(LocateError::NoDisk));
     assert_eq!(made.locate(&mut []), Err(LocateError::NoDisk));
+}
+
+/// A disk the firmware reported no serial for, as Intel RST's left a SATA
+/// disk: the picker names it by its GPT's disk GUID, and Stela's driver,
+/// which reads its serial, finds it by its size and first blocks alone.
+#[test]
+fn a_disk_named_by_its_gpt_disk_guid_is_found_by_its_size_and_first_blocks() {
+    let table = layout(512);
+    let disk = Sparse::with(512, &table);
+    let ends = disk.ends();
+    let key = super::super::storage::disk_guid_key(guid(DISK));
+    let made = plan(
+        &Decision {
+            serial: &key,
+            ..decision(&disk, &ends, Some(&table), free(512))
+        },
+        &mut || guid(NEW),
+    )
+    .unwrap();
+    assert_eq!(made.target().serial, key);
+    assert_eq!(DiskKey::of(&made.serial), DiskKey::DiskGuid(guid(DISK)));
+    assert_eq!(Plan::decode(&made.encode()).as_ref(), Some(&made));
+    let renamed = |serial: &str, table: &Table| -> Box<dyn BlockDevice> {
+        let mut disk = Sparse::with(512, table);
+        disk.identity.serial = serial.into();
+        Box::new(disk)
+    };
+    let other = Table {
+        disk_guid: guid(NEW),
+        ..table.clone()
+    };
+    // A disk reporting the key as its serial is not taken by it.
+    let mut devices = vec![renamed(&key, &other), renamed("ST4000NE001-BH49", &table)];
+    assert_eq!(made.locate(&mut devices), Ok(1));
+    // A clone, alike to the block: refused.
+    devices.push(renamed("CLONE", &table));
+    assert_eq!(made.locate(&mut devices), Err(LocateError::Ambiguous(2)));
+    devices.truncate(1);
+    assert_eq!(made.locate(&mut devices), Err(LocateError::NoDisk));
 }
 
 #[test]

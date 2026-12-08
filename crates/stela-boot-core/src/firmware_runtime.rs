@@ -116,7 +116,7 @@ impl Region {
                  RAM or mapped",
             ),
             Reach::AtExit => String::from(
-                "listed only in the firmware's map at its exit, after Stela's tables were \
+                "listed only in the firmware's map at its exit, after Stambha's tables were \
                  built: not mapped",
             ),
             Reach::Unset => String::from("not mapped"),
@@ -254,7 +254,7 @@ impl Regions {
     /// runtime regions: for the fault's line.
     pub fn place(&self, address: u64) -> String {
         if self.count == 0 {
-            return String::from("the firmware's map declared no runtime region Stela kept");
+            return String::from("the firmware's map declared no runtime region Stambha kept");
         }
         match self
             .iter()
@@ -270,7 +270,7 @@ impl Regions {
                 self.count,
                 match self.dropped {
                     0 => String::new(),
-                    dropped => format!(" (and {dropped} more Stela did not keep)"),
+                    dropped => format!(" (and {dropped} more Stambha did not keep)"),
                 }
             ),
         }
@@ -411,7 +411,7 @@ mod tests {
         let mut regions = Regions::default();
         assert_eq!(
             regions.place(0xffd0_c04c),
-            "the firmware's map declared no runtime region Stela kept"
+            "the firmware's map declared no runtime region Stambha kept"
         );
         regions.push(plan(0x7700_0000, 0x40, 5, 1 << 63 | 0xf, &RAM, &[]));
         regions.push(plan(0xfed8_0000, 1, 11, 1 << 63 | 1, &RAM, &[]));
@@ -467,7 +467,7 @@ mod tests {
         assert!(
             regions
                 .place(0x10)
-                .contains("(and 3 more Stela did not keep)")
+                .contains("(and 3 more Stambha did not keep)")
         );
     }
 

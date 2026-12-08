@@ -8,15 +8,18 @@
 //! confirmed. Only a store that cannot be read on a partition that is
 //! otherwise the chosen one, with a Mac system on it, still stops the boot.
 
+use alloc::string::String;
 use stela_formats::payload::gpt;
+use stela_runtime::pc::storage;
 
-/// What a search for the chosen partition found: every whole disk
-/// reporting the serial, then its GPT partitions with the GUID.
+/// What a search for the chosen partition found: every whole disk the
+/// record names (`storage::DiskKey`: reporting the serial, or holding a GPT
+/// with the disk GUID), then its GPT partitions with the GUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Search {
-    /// No whole disk reports the serial.
+    /// No whole disk is the one named.
     NoDisk,
-    /// Several whole disks report the serial.
+    /// Several whole disks are named alike.
     SeveralDisks,
     /// The disk has no GPT, or none that can be read: a blank or wiped disk.
     NoTable,
@@ -146,6 +149,9 @@ pub struct Candidate<'a> {
     /// The serial number its controller reports, by which Stela finds it
     /// again once the firmware has exited.
     pub serial: Option<&'a str>,
+    /// Its GPT's disk GUID, by which Stela finds it again when the firmware
+    /// reports no serial ([`storage::DiskKey`]); `None` without a GPT.
+    pub disk_guid: Option<gpt::Guid>,
     pub bytes: u64,
     /// Why its geometry holds no partition table ([`size_refusal`]).
     pub size: Option<&'static str>,
@@ -178,12 +184,66 @@ pub fn size_refusal(geometry: gpt::Disk) -> Option<&'static str> {
 /// serial alone, and two disks with one serial name neither
 /// ([`Search::SeveralDisks`]), so the install would stop.
 pub const SAME_SERIAL: &str = "Same serial as another disk";
+/// The picker's refusal of a disk the firmware reports no serial for whose
+/// GPT's disk GUID another listed disk's GPT also holds, as a cloned disk's
+/// does: that GUID would name both.
+pub const SAME_DISK_GUID: &str = "Same disk GUID as another disk";
+/// The picker's refusal of a disk the firmware reports no serial for and
+/// that holds no GPT: nothing names it after the firmware exits.
+pub const NO_SERIAL: &str = "No serial number";
+
+/// What the plan and the USB's record name a disk by
+/// ([`storage::DiskKey`]): its serial number, or its GPT's disk GUID when
+/// the firmware reports no serial; `None` with neither.
+pub fn disk_key(serial: Option<&str>, disk_guid: Option<gpt::Guid>) -> Option<String> {
+    serial
+        .map(String::from)
+        .or_else(|| disk_guid.map(storage::disk_guid_key))
+}
+
+/// The serial number Stela's SD/MMC driver names a card by
+/// (`stela_drivers::storage::card_serial`), from `cid`, the CID register
+/// the firmware's SD/MMC disk information gives: its 16 bytes from the
+/// least significant, as edk2's SdDxe and EmmcDxe copy it. `sd` tells an
+/// SD card from an eMMC, which is read as SPEC_VERS 4, as every eMMC is.
+/// `None` for any other length, or a register of zeros past the CRC byte
+/// the firmware leaves out.
+pub fn card_serial(sd: bool, cid: &[u8]) -> Option<String> {
+    let register = u128::from_le_bytes(cid.try_into().ok()?);
+    if register >> 8 == 0 {
+        return None;
+    }
+    let words = stela_drivers::storage::register_words(register);
+    Some(stela_drivers::storage::card_serial(
+        words,
+        (!sd).then_some(4),
+    ))
+}
+
+impl Candidate<'_> {
+    /// What names the disk ([`disk_key`]).
+    pub fn key(&self) -> Option<String> {
+        disk_key(self.serial, self.disk_guid)
+    }
+
+    /// What names the disk, for the log: `serial`, `gpt-disk-guid` or
+    /// `none`.
+    pub fn named_by(&self) -> &'static str {
+        match (self.serial, self.disk_guid) {
+            (Some(_), _) => "serial",
+            (None, Some(_)) => "gpt-disk-guid",
+            (None, None) => "none",
+        }
+    }
+}
 
 /// Why the picker refuses disk `index` of `disks`, which it shows by the
 /// disk; `None` when it can be chosen. A disk that reports no size, or too
 /// small a one for a GPT, is refused first, as nothing else about it can be
-/// used; then one Stela's drivers cannot reach or cannot find again by its
-/// serial, before its size is.
+/// used; then one Stela's drivers cannot reach or cannot find again, before
+/// its size is. A disk is found again by its serial, or by its GPT's disk
+/// GUID when the firmware reports no serial ([`disk_key`]): its own, which
+/// no other listed disk may report or, for a disk GUID, hold.
 pub fn picker_refusal(
     disks: &[Candidate<'_>],
     index: usize,
@@ -196,19 +256,29 @@ pub fn picker_refusal(
     if disk.controller.is_some() {
         return disk.controller;
     }
-    let shared = |serial: &str| {
+    let others = || {
         disks
             .iter()
             .enumerate()
-            .any(|(other, listed)| other != index && listed.serial == Some(serial))
+            .filter(move |(other, _)| *other != index)
+            .map(|(_, listed)| listed)
     };
-    match disk.serial {
-        None => Some("No serial number"),
-        Some(serial) if serial.contains(char::is_whitespace) => Some("Serial number has spaces"),
-        Some(serial) if shared(serial) => Some(SAME_SERIAL),
-        Some(_) if disk.bytes < min_bytes => Some("Smaller than 60 GB"),
-        Some(_) => None,
-    }
+    let unnamed = match (disk.serial, disk.disk_guid) {
+        (Some(serial), _) if serial.contains(char::is_whitespace) => {
+            Some("Serial number has spaces")
+        }
+        (Some(serial), _) if others().any(|listed| listed.serial == Some(serial)) => {
+            Some(SAME_SERIAL)
+        }
+        (Some(_), _) => None,
+        // Stela's drivers read every disk's GPT, those with serials too.
+        (None, Some(guid)) if others().any(|listed| listed.disk_guid == Some(guid)) => {
+            Some(SAME_DISK_GUID)
+        }
+        (None, Some(_)) => None,
+        (None, None) => Some(NO_SERIAL),
+    };
+    unnamed.or((disk.bytes < min_bytes).then_some("Smaller than 60 GB"))
 }
 
 /// What a chosen partition whose NVRAM store could not be read is.
@@ -261,11 +331,98 @@ mod tests {
         // of any size and a unique serial can still be chosen.
         let disks = [Candidate {
             serial: Some("WD-1"),
+            disk_guid: None,
             bytes: 1_000_000_000_000,
             size: None,
             controller: None,
         }];
         assert_eq!(picker_refusal(&disks, 0, 60_000_000_000), None);
+    }
+
+    /// Schwarzbardt's PC: Intel RST's firmware driver reported no serial
+    /// for a 4 TB SATA disk, beside two NVMe disks that report theirs.
+    /// The SATA disk is named by its GPT's disk GUID, which Stela's drivers
+    /// read too, unless another disk's GPT holds that GUID as well.
+    #[test]
+    fn a_disk_without_a_serial_is_named_by_its_gpt_disk_guid_held_by_no_other_disk() {
+        const MIN: u64 = 60_000_000_000;
+        let guid = |n: u8| gpt::Guid([n; 16]);
+        let disk = |serial, disk_guid, bytes| Candidate {
+            serial,
+            disk_guid,
+            bytes,
+            size: None,
+            controller: None,
+        };
+        let refusals = |disks: &[Candidate<'_>]| -> alloc::vec::Vec<_> {
+            (0..disks.len())
+                .map(|index| picker_refusal(disks, index, MIN))
+                .collect()
+        };
+        let pc = [
+            disk(None, Some(guid(1)), 4_000_787_030_016),
+            disk(Some("24514D270F1A"), Some(guid(2)), 1_000_204_886_016),
+            disk(Some("S4EWNX0R611J"), Some(guid(3)), 500_107_862_016),
+        ];
+        assert_eq!(refusals(&pc), [None, None, None]);
+        assert_eq!(
+            pc[0].key().as_deref(),
+            Some("GPT-01010101-0101-0101-0101-010101010101")
+        );
+        assert_eq!(pc[1].key().as_deref(), Some("24514D270F1A"));
+        assert_eq!(
+            pc.map(|disk| disk.named_by()),
+            ["gpt-disk-guid", "serial", "serial"]
+        );
+        // A clone holds the disk GUID too, with a serial or without: the
+        // disk named by it is refused, one named by its serial is not.
+        let cloned = [
+            disk(None, Some(guid(1)), 4_000_787_030_016),
+            disk(Some("24514D270F1A"), Some(guid(1)), 1_000_204_886_016),
+        ];
+        assert_eq!(refusals(&cloned), [Some(SAME_DISK_GUID), None]);
+        let both = [
+            disk(None, Some(guid(1)), 500_107_862_016),
+            disk(None, Some(guid(1)), 500_107_862_016),
+        ];
+        assert_eq!(refusals(&both), [Some(SAME_DISK_GUID); 2]);
+        // Without a GPT nothing names it; one with a GPT is judged by its
+        // size as any disk.
+        let others = [
+            disk(None, None, 500_107_862_016),
+            disk(None, Some(guid(4)), 32_000_000_000),
+        ];
+        assert_eq!(
+            refusals(&others),
+            [Some(NO_SERIAL), Some("Smaller than 60 GB")]
+        );
+        assert_eq!((others[0].key(), others[0].named_by()), (None, "none"));
+        // A serial shared by two disks is refused as before, whatever
+        // their disk GUIDs.
+        let shared = [
+            disk(Some("S1"), Some(guid(5)), 500_107_862_016),
+            disk(Some("S1"), Some(guid(6)), 500_107_862_016),
+        ];
+        assert_eq!(refusals(&shared), [Some(SAME_SERIAL); 2]);
+    }
+
+    /// An SD card's CID as edk2's SdDxe gives it, its CRC byte left zero:
+    /// MID 0x42, product STELA, PSN 0x12345678 in bits 24-55 (an eMMC's
+    /// in bits 16-47), named as Stela's SD/MMC driver names the card.
+    #[test]
+    fn a_card_is_named_from_the_cid_the_firmware_gives() {
+        let cid = |psn_at: u32| {
+            let mut register = 0x42u128 << 120 | 0x1234_5678u128 << psn_at;
+            for (index, byte) in b"STELA".iter().enumerate() {
+                register |= u128::from(*byte) << (96 - 8 * index);
+            }
+            register.to_le_bytes()
+        };
+        assert_eq!(card_serial(true, &cid(24)).as_deref(), Some("42-12345678"));
+        assert_eq!(card_serial(false, &cid(16)).as_deref(), Some("42-12345678"));
+        assert_eq!(card_serial(true, &cid(24)[..15]), None);
+        assert_eq!(card_serial(true, &[0; 16]), None);
+        assert_eq!(card_serial(true, &[0xff; 512]), None);
     }
 
     #[test]
@@ -323,6 +480,7 @@ mod tests {
         const MIN: u64 = 60_000_000_000;
         let disk = |serial: Option<&'static str>, bytes: u64| Candidate {
             serial,
+            disk_guid: None,
             bytes,
             size: None,
             controller: None,
@@ -399,6 +557,7 @@ mod tests {
         // refused for having no size, so nothing lays out a GPT on it.
         let ufs = |bytes, geometry| Candidate {
             serial: None,
+            disk_guid: None,
             bytes,
             size: size_refusal(geometry),
             controller: Some("Stambha has no driver for its controller"),
@@ -432,6 +591,7 @@ mod tests {
         // Its size is refused before anything else it lacks.
         let alone = [Candidate {
             serial: Some("S1"),
+            disk_guid: None,
             bytes: 0,
             size: Some(NO_SIZE),
             controller: None,

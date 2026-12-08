@@ -122,11 +122,12 @@ impl core::fmt::Display for ConfigError {
                 write!(f, "the configuration space could not be mapped ({error})")?
             }
             ConfigFailure::UnqualifiedControl => {
-                f.write_str("a control is in a state Stela does not change")?
+                f.write_str("a control is in a state Stambha does not change")?
             }
-            ConfigFailure::Ownership(error) => {
-                write!(f, "the configuration space is not Stela's to use ({error})")?
-            }
+            ConfigFailure::Ownership(error) => write!(
+                f,
+                "the configuration space is not Stambha's to use ({error})"
+            )?,
             ConfigFailure::Window
             | ConfigFailure::Address
             | ConfigFailure::PhysicalSpan
@@ -158,7 +159,7 @@ impl core::fmt::Display for ConfigError {
         match self.effect {
             ConfigEffect::None => Ok(()),
             ConfigEffect::WriteMayHaveApplied { offset, .. } => {
-                write!(f, " after Stela wrote the {}", Register(offset))
+                write!(f, " after Stambha wrote the {}", Register(offset))
             }
         }
     }
@@ -184,7 +185,7 @@ mod tests {
         assert_eq!(
             format!("{error}"),
             "the COMMAND register (0x04) reads 0x0000 where 0x0400 was expected after \
-             Stela wrote the COMMAND register (0x04)"
+             Stambha wrote the COMMAND register (0x04)"
         );
         let error = ConfigError::before_effect(ConfigFailure::Readback {
             offset: 0x52,

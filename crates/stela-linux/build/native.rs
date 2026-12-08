@@ -7,7 +7,7 @@ use std::{
 };
 
 use stela_c_build::linux_build::{
-    Tests, archive, linux_archive, out_dir, sources, upstream_build, upstream_warnings,
+    Tests, archive, in_parallel, linux_archive, out_dir, sources, upstream_build, upstream_warnings,
 };
 use stela_c_build::linux_capture::{self, COMMON, Captured, Projection, Unit};
 use stela_c_build::native::configure;
@@ -381,7 +381,7 @@ impl Linux {
             linux.environment.apply(&mut common_build, None, &[], None);
             let mut captured_build = upstream_build(&common_build, Path::new(COMPAT));
             upstream_warnings(&mut captured_build);
-            for spec in COMMON {
+            let compiled = in_parallel(COMMON, |spec| {
                 let unit = Unit::from(*spec);
                 let compiler = linux_capture::compiler(&captured_build);
                 let placement = linux_capture::Placement::new(
@@ -393,13 +393,14 @@ impl Linux {
                     ],
                 )
                 .expect("common source placement");
-                linux.captured.push(linux_capture::compile(
+                linux_capture::compile(
                     &captured_build,
                     &Path::new(COMPAT).join("stela/registration.h"),
                     *spec,
                     &placement,
-                ));
-            }
+                )
+            });
+            linux.captured.extend(compiled);
             let image = linux_capture::source(
                 &linux.captured,
                 Projection {

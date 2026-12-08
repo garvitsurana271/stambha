@@ -111,7 +111,7 @@ use super::Log;
 use super::abi::{self, Fields, IO_RETURN_SUCCESS, Interface, LINK_UNSUPPORTED, Method, Packed};
 use super::avipc::DisplayState;
 use super::compose::{Compose, Composition, Pages};
-use super::host_cursor::{Shared, Tracker};
+use super::host_cursor::{Image, Shared, Tracker};
 use super::link::SHARED_VARIABLES;
 use super::modes::{self, Advertised};
 use super::rpc::{Callback, Service, Step};
@@ -144,6 +144,14 @@ const LOG_CAPACITY: usize = 4096;
 const LOGGED_INPUT: usize = 64;
 /// How many `swap_submit_dcp` inputs are logged whole.
 const DUMPED_SWAPS: u32 = 2;
+/// Presents logged after each display sleep or wake ([`Log::Power`]): what
+/// the screen shows as it goes dark and lights again, which a glitch after
+/// a wake (dev64's Iris Xe, 2026-12-04) left the log without.
+pub const POWER_TRACED_SWAPS: u32 = 8;
+/// The method the AP calls as its last IOMFB client closes: WindowServer
+/// exiting, by a crash, a kill or a logout. Logged at every call
+/// ([`Log::Call`]).
+pub const CLIENT_CLOSE: &str = "last_client_close_dcp";
 /// How many new layer shapes are logged ([`Log::Placement`]).
 const PLACEMENTS: u32 = 64;
 /// How many distinct swap surface layouts are reported and remembered; one
@@ -587,7 +595,7 @@ impl core::fmt::Display for Pacing {
         write!(
             f,
             " composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
-             gpu_copied_layers={}",
+             gpu_copied_layers={} gpu_overdrawn={}",
             self.gpu_composed,
             self.cpu_composed,
             gpu.flipped,
@@ -595,6 +603,7 @@ impl core::fmt::Display for Pacing {
             gpu.total_ns as f64 / 1e6 / f64::from(gpu.flipped + gpu.replaced).max(1.0),
             gpu.longest_ns as f64 / 1e6,
             gpu.copied,
+            gpu.overdrawn,
         )?;
         let Some(first) = self.swaps.first() else {
             return Ok(());
@@ -830,6 +839,9 @@ pub struct Methods {
     /// `--host-cursor on`: the pointer's layer shown where the host's
     /// pointer is ([`super::host_cursor`]).
     host_cursor: Option<Tracker>,
+    /// The guest's placements of its pointer whose pixels are still to be
+    /// read ([`Self::look_at_cursor`]), with the counter at each.
+    cursor_seen: Vec<(scanout::Layer, u64)>,
     /// The layer slots the guest's swaps put on screen at the last present,
     /// which [`Self::shown`] holds with the pointer where the host showed
     /// it; `None` before the first.
@@ -920,6 +932,9 @@ pub struct Methods {
     /// The scanout refused to turn its monitor off or on, which is
     /// reported once.
     sink_power_refused: bool,
+    /// Presents still to log since the last sleep or wake
+    /// ([`POWER_TRACED_SWAPS`]).
+    power_traced: u32,
     /// Open IOMFB clients (`first_client_open` minus `last_client_close`).
     clients: u32,
     /// The mode set by `set_digital_out_mode`, `(color, timing)`.
@@ -1041,6 +1056,7 @@ impl Methods {
             in_place: false,
             compose_stall_reported: false,
             host_cursor: None,
+            cursor_seen: Vec::new(),
             shown_guest: None,
             shown: None,
             unshown: 0,
@@ -1079,6 +1095,7 @@ impl Methods {
             display,
             sink_powered: true,
             sink_power_refused: false,
+            power_traced: 0,
             clients: 0,
             digital_out: None,
             config_frame: (0, 0),
@@ -1134,6 +1151,23 @@ impl Methods {
         self.host_cursor = Some(Tracker::new(shared));
     }
 
+    /// Whether the guest placed its pointer since [`Self::look_at_cursor`].
+    pub fn cursor_seen(&self) -> bool {
+        !self.cursor_seen.is_empty()
+    }
+
+    /// Tell the host cursor of the guest's new placements of its pointer,
+    /// with each surface's pixels read through `read` (as
+    /// [`Self::present`]'s).
+    pub fn look_at_cursor(&mut self, read: &mut impl FnMut(u64, &mut [u8]) -> bool) {
+        for (layer, at) in core::mem::take(&mut self.cursor_seen) {
+            if let Some(tracker) = &mut self.host_cursor {
+                let image = pointer_image(&layer.surface, read);
+                tracker.observe_image(&layer, (self.mode.width, self.mode.height), at, image);
+            }
+        }
+    }
+
     /// `planes` with the pointer's layer where the host's pointer is, while
     /// the host cursor knows the hotspot ([`Tracker::place`]).
     fn cursor_planes(
@@ -1151,7 +1185,8 @@ impl Methods {
 
     /// Whether the pointer on screen stands elsewhere than the host cursor
     /// would show it now, with no swap: the host's pointer moved, or the
-    /// hotspot was lost and the guest's own placement is shown again.
+    /// hotspot was first learned and the host's position replaces the
+    /// guest's own placement.
     fn cursor_wanted(&self) -> bool {
         let (Some(_), Some(shown), Some(guest)) = (&self.host_cursor, self.shown, self.shown_guest)
         else {
@@ -1442,6 +1477,18 @@ impl Methods {
                 if active { "wake" } else { "sleep" }
             ));
         }
+        let surfaces = self
+            .shown
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|layer| layer.surface)
+            .collect();
+        self.record_log(Log::Power {
+            on: active,
+            surfaces,
+        });
+        self.power_traced = POWER_TRACED_SWAPS;
     }
 
     /// The counter reads `now`: what the calls, notices and answers the link
@@ -1498,7 +1545,12 @@ impl Methods {
     /// queue the completion of every latched swap, oldest first. A swap is
     /// never completed before the pixels it shows are consumed; a failed
     /// present keeps every swap and the latch for a retry.
-    pub fn present(&mut self, now: u64, read: impl FnMut(u64, &mut [u8]) -> bool) -> Result<()> {
+    pub fn present(
+        &mut self,
+        now: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Result<()> {
+        self.look_at_cursor(&mut read);
         let Some(batch) = self.batch(now) else {
             return Ok(());
         };
@@ -1739,6 +1791,27 @@ impl Methods {
             MOVED.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
         self.pacing.overtaking += u32::from(ahead != 0);
+        // The pointer moved to where the host put it, by this present
+        // whatever else it shows: the host cursor's own count of the
+        // pointer's moves on screen, which a guest swap's present makes as
+        // well as one of the host's pointer alone.
+        if let Some(tracker) = &self.host_cursor
+            && tracker.locked()
+            && let (Some(Some(before)), Some(after)) = (
+                self.shown.map(|shown| shown[CURSOR_SLOT]),
+                planes[CURSOR_SLOT],
+            )
+            && before.destination != after.destination
+        {
+            tracker.shared().drawn(cursor);
+        }
+        if let (Some(tracker), Some(layer), Some(shown)) = (
+            &mut self.host_cursor,
+            &guest[CURSOR_SLOT],
+            &planes[CURSOR_SLOT],
+        ) {
+            tracker.drew(layer, shown, (self.mode.width, self.mode.height));
+        }
         self.shown = Some(planes);
         self.shown_guest = Some(guest);
         self.unshown = 0;
@@ -1746,9 +1819,6 @@ impl Methods {
         if cursor {
             // The host's pointer alone: no swap was shown, and the guest's
             // frame rate is paced without it.
-            if let Some(tracker) = &self.host_cursor {
-                tracker.shared().drawn();
-            }
             return;
         }
         let waiting = self.frames.len();
@@ -1799,7 +1869,9 @@ impl Methods {
         self.presented = self.presented.saturating_add(1);
         self.pace(now, due, shown.swap_id, waiting);
         self.pacing.ahead += u32::from(super::gpu::completed() < shown.gpu_work);
-        if self.trace_swap(shown.swap_id) {
+        let after_power = self.power_traced > 0;
+        self.power_traced = self.power_traced.saturating_sub(1);
+        if self.trace_swap(shown.swap_id) || after_power {
             self.record_log(Log::Presented {
                 swap_id: shown.swap_id,
                 surfaces: layers.iter().map(|layer| layer.surface).collect(),
@@ -2099,10 +2171,17 @@ impl Service for Methods {
         });
         self.pacing.calls = self.pacing.calls.saturating_add(1);
         let first = self.called.insert(tag);
+        // The first IOMFB client's open and the last one's close (WindowServer
+        // starting, and exiting however it exits) are logged every time:
+        // the session's line counts the closes, and italiano's WindowServer,
+        // stopped after a 31 s stall, left no other trace.
+        let lifecycle = row.is_some_and(|row| {
+            row.class == AP && matches!(row.name, "first_client_open" | CLIENT_CLOSE)
+        });
         let logged = if swap {
             self.trace_swap(self.started.back().map_or(self.next_swap, |&(id, _)| id))
         } else {
-            self.trace_swaps || first
+            self.trace_swaps || first || lifecycle
         };
         let entry = Log::Call {
             tag,
@@ -2461,7 +2540,7 @@ impl Service for Methods {
                 self.clients += 1;
                 Ok(Step::Return(Vec::new()))
             }
-            (AP, "last_client_close_dcp") => {
+            (AP, CLIENT_CLOSE) => {
                 self.clients = self.clients.saturating_sub(1);
                 let packed = Packed::new().u32(0).finish(output);
                 self.reply(tag, packed)
@@ -2823,7 +2902,11 @@ impl Methods {
             && let Some(tracker) = &mut self.host_cursor
             && let Some(layer) = &shown[CURSOR_SLOT]
         {
-            tracker.observe(layer, (self.mode.width, self.mode.height), self.now);
+            if self.cursor_seen.len() == QUEUED_SWAPS {
+                let (layer, at) = self.cursor_seen.remove(0);
+                tracker.observe_image(&layer, (self.mode.width, self.mode.height), at, None);
+            }
+            self.cursor_seen.push((*layer, self.now));
         }
         let mut fenced = submission.fenced();
         self.early_fences.retain(|&(swap, surface)| {
@@ -2929,6 +3012,36 @@ impl Methods {
             });
         }
     }
+}
+
+/// The pixels of a pointer's `surface`, at most 256 each way; `None` for
+/// another surface, one `read` does not reach or one with nothing drawn.
+fn pointer_image(
+    surface: &scanout::Surface,
+    read: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<Image> {
+    let plain = matches!(
+        surface.format,
+        scanout::PixelFormat::Bgra8888 | scanout::PixelFormat::Rgba8888
+    );
+    if !plain || surface.width > 256 || surface.height > 256 {
+        return None;
+    }
+    let mut row = alloc::vec![0; surface.width as usize * 4];
+    let mut pixels = Vec::with_capacity((surface.width * surface.height) as usize);
+    for y in 0..u64::from(surface.height) {
+        let at = surface.iova.checked_add(y * u64::from(surface.stride))?;
+        if !read(at, &mut row) {
+            return None;
+        }
+        pixels.extend(
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| u32::from_le_bytes(*pixel)),
+        );
+    }
+    Image::new(surface.width as usize, pixels)
 }
 
 /// What each slot shows, bottom to top, over a black background. A layer

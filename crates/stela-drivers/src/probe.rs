@@ -439,6 +439,15 @@ impl Adapter {
         }
     }
 
+    /// Whether the adapter's state line ([`Link::diagnostic`]) is logged
+    /// while its link is up and traffic flows, once a minute and at each
+    /// link loss, not only while it is silent: an Intel PCH MAC (I219),
+    /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
+    /// so its line never printed.
+    pub fn states_while_up(&self) -> bool {
+        matches!(self, Self::Pch(_))
+    }
+
     /// Whether the adapter is a Wi-Fi radio rather than a wired port.
     pub fn wireless(&self) -> bool {
         match self {
@@ -634,6 +643,57 @@ impl Link for Adapter {
             Self::MediatekWifi(device) => device.take_join(),
             Self::RealtekWifi(device) => device.take_join(),
             Self::Rtw89Wifi(device) => device.take_join(),
+            _ => None,
+        }
+    }
+    /// A Wi-Fi radio's scan list, for the guest's own Wi-Fi menu.
+    fn scan_generation(&self) -> u64 {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_generation(),
+            Self::MediatekWifi(device) => device.scan_generation(),
+            Self::RealtekWifi(device) => device.scan_generation(),
+            Self::Rtw89Wifi(device) => device.scan_generation(),
+            _ => 0,
+        }
+    }
+    fn scan_results(&self) -> Vec<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.scan_results(),
+            Self::MediatekWifi(device) => device.scan_results(),
+            Self::RealtekWifi(device) => device.scan_results(),
+            Self::Rtw89Wifi(device) => device.scan_results(),
+            _ => Vec::new(),
+        }
+    }
+    fn request_scan(&mut self) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.request_scan(),
+            Self::MediatekWifi(device) => device.request_scan(),
+            Self::RealtekWifi(device) => device.request_scan(),
+            Self::Rtw89Wifi(device) => device.request_scan(),
+            _ => false,
+        }
+    }
+    fn join_network(&mut self, ssid: &[u8], secret: crate::net::wifi::network::Secret) -> bool {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.join_network(ssid, secret),
+            Self::MediatekWifi(device) => device.join_network(ssid, secret),
+            Self::RealtekWifi(device) => device.join_network(ssid, secret),
+            Self::Rtw89Wifi(device) => device.join_network(ssid, secret),
+            _ => false,
+        }
+    }
+    fn association(&self) -> Option<crate::net::Scanned> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.association(),
+            Self::MediatekWifi(device) => device.association(),
+            Self::RealtekWifi(device) => device.association(),
+            Self::Rtw89Wifi(device) => device.association(),
             _ => None,
         }
     }
@@ -889,6 +949,9 @@ fn unsupported(class: [u8; 3]) -> Option<&'static str> {
         [0x02, ..] => Some("network controller whose ID no driver here takes"),
         // Admitted identities attach through the mount's native services.
         [0x04, 0x03, _] => Some("HD Audio controller outside the supported identities"),
+        // Intel's listed HD Audio controllers in a DSP class run as plain HD
+        // Audio (`hda::pci::DSP_CLASSES`); any other DSP has no driver here.
+        [0x04, 0x01, _] => Some("audio DSP outside the HD Audio identities run without their DSP"),
         // EHCI attaches through the mount's native services.
         [0x0c, 0x03, 0x20] => None,
         [0x0c, 0x03, _] => {
@@ -1143,7 +1206,7 @@ pub const DEVICE_START_US: u64 = 30_000_000;
 /// Said when an xHCI controller died as its devices started and was reset
 /// and attached a second time.
 const XHCI_RESTARTED: &str = "xHCI: the controller stopped answering while its devices started; \
-                              Stela reset it and looked for its devices again";
+                              Stambha reset it and looked for its devices again";
 
 /// Said when the second attachment of an xHCI controller died as well.
 const XHCI_DIED_AGAIN: &str = "xHCI: the controller stopped answering again after its reset; \
@@ -1155,7 +1218,7 @@ const NO_WIFI_NETWORK: &str =
 
 /// Said when an RTL8852CE's MAC was found powered on.
 const RTW89_WAS_ON: &str =
-    "RTL8852CE: its MAC was left powered on; Stela powered it off before taking the device over";
+    "RTL8852CE: its MAC was left powered on; Stambha powered it off before taking the device over";
 
 /// Said, with why, of an RTL8852CE whose Bus Master stayed set after its
 /// attach failed.
@@ -2007,6 +2070,13 @@ pub trait Observer {
     fn starting(&mut self, _function: &crate::bus::pci::Identity) -> Start {
         Start::Run
     }
+    /// Whether the guest's sound plays on the host (`--audio`): only then
+    /// does an HD Audio attach bind its controller and set up its codecs
+    /// (`native::hda::attach`); otherwise it stops what the firmware left
+    /// running and refuses, keeping the controller.
+    fn host_audio(&self) -> bool {
+        false
+    }
 }
 
 /// Whether a function's driver runs, as [`Observer::starting`] decides.
@@ -2070,6 +2140,7 @@ pub unsafe fn probe_observed(
     observer: &mut dyn Observer,
 ) -> Devices {
     let network_handoff = network_handoff(handoff);
+    let host_audio = observer.host_audio();
     let mut devices = Devices {
         bluetooth_platform: captures.bluetooth,
         native_services: services.is_some(),
@@ -2328,6 +2399,7 @@ pub unsafe fn probe_observed(
                                 minimum: &minimum_result,
                                 wifi: wifi_inputs.as_ref(),
                                 bridges: &bridges,
+                                host_audio,
                             },
                             &mut devices,
                         )
@@ -2490,7 +2562,7 @@ pub unsafe fn probe_observed(
                         address,
                         Warning::Message(
                             "e1000e: the PHY did not leave its low-power state when asked; \
-                             Stela went on to its PHY checks, as Linux does",
+                             Stambha went on to its PHY checks, as Linux does",
                         ),
                     ));
                 }
@@ -2948,6 +3020,8 @@ struct NativeInputs<'a> {
     wifi: Option<&'a WifiInputs<'a>>,
     /// Each PCI bridge the scan has found so far, for ACPI companion lookups.
     bridges: &'a [native::Bridge],
+    /// [`Observer::host_audio`].
+    host_audio: bool,
 }
 
 /// Attach `function` through the native driver of `kind`, recording the
@@ -3020,9 +3094,16 @@ unsafe fn attach_native(
                 }
             };
             // SAFETY: as for tg3 below; only conventional
-            // controllers, which no firmware agent drives, match.
+            // controllers, which no firmware agent drives, match, and
+            // `services` prepares the requester under the mount's cold grant.
             match unsafe {
-                native::hda::attach(services, address, inputs.handoff.clock, minimum.clone())
+                native::hda::attach(
+                    services,
+                    address,
+                    inputs.handoff.clock,
+                    minimum.clone(),
+                    inputs.host_audio,
+                )
             } {
                 Ok(host) => devices.hda_hosts.push(host),
                 Err((error, kept)) => {
@@ -4525,6 +4606,39 @@ mod tests {
         assert_eq!(unclaimed(&xhci, &displays), unsupported([0x0c, 0x03, 0x10]));
     }
 
+    /// Intel audio in a DSP class (dev64's 8086:51ca in 04/01/00, Rob's
+    /// 8086:02c8 in 04/03/80) is claimed and goes to the HD Audio driver, as
+    /// plain HD Audio; a DSP no profile here runs says why it is not driven.
+    #[test]
+    fn intel_audio_in_a_dsp_class_is_driven_as_hd_audio() {
+        let audio = |device, class| crate::bus::pci::Identity {
+            address: Address {
+                segment: 0,
+                bus: 0,
+                device: 0x1f,
+                function: 3,
+            },
+            vendor: 0x8086,
+            device,
+            class,
+        };
+        for (device, class) in [(0x51ca, [0x04, 0x01, 0x00]), (0x02c8, [0x04, 0x03, 0x80])] {
+            let function = audio(device, class);
+            assert!(claims_identity(&function), "{device:04x}");
+            assert_eq!(
+                native::Kind::of_identity(&function),
+                Some(native::Kind::Hda)
+            );
+        }
+        // Lunar Lake's audio has no conventional profile here.
+        let lunar = audio(0xa828, [0x04, 0x01, 0x00]);
+        assert!(!claims_identity(&lunar));
+        assert_eq!(
+            unclaimed(&lunar, &[]),
+            Some("audio DSP outside the HD Audio identities run without their DSP")
+        );
+    }
+
     #[test]
     fn wifi_without_regulatory_data_never_claims_the_adapter() {
         let services = services::tests::Refusing::default();
@@ -4875,7 +4989,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
                  powered it off before taking the device over",
                 "HOST WARNING pci=0000:03:00.0: RTL8852CE firmware running: cut 2, firmware \
                  0.27.56.14, MAC 00:e0:4c:..:..:c0, secure boot off, MAC init done, LTR on, \
@@ -4933,7 +5047,7 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stela \
+                "HOST WARNING pci=0000:03:00.0: RTL8852CE: its MAC was left powered on; Stambha \
               powered it off before taking the device over"
             ]
         );

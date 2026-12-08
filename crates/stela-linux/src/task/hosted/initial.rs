@@ -1,6 +1,9 @@
 //! One original init_task on the persistent hosted service stack.
 use super::*;
-use crate::owner::{Owner, Platform, RawOwner};
+use crate::{
+    owner::{Owner, Platform, RawOwner},
+    task_stop::{Detail, fatal, fatal_with},
+};
 use alloc::{boxed::Box, vec::Vec};
 use stela_driver_base::bus::dma::memory::MemoryError;
 use stela_driver_base::platform::work::kernel_domain::{HostedPages, HostedTicket};
@@ -177,12 +180,21 @@ impl<const N: usize> HostedTaskBinding<N> {
 unsafe extern "C" fn run<P: Platform, const N: usize>(context: *mut c_void) {
     // SAFETY: start_initial retained this exact permanently mounted context.
     let mount = unsafe { &*context.cast::<Initial<P, N>>() };
-    let binding = mount.binding.as_ref().unwrap_or_else(|| fatal());
-    binding.bind_current().unwrap_or_else(|_| fatal());
+    let binding = mount
+        .binding
+        .as_ref()
+        .unwrap_or_else(|| fatal("the hosted initial task has no binding"));
+    binding.bind_current().unwrap_or_else(|error| {
+        fatal_with(
+            "the hosted initial task could not bind itself as current",
+            Detail::Work("error", error),
+        )
+    });
     // SAFETY: actual checked service current. The static mount keeps this
     // context and the original C lease across every subsequent suspension.
     let _ = unsafe { binding.run_scoped(enter::<P, N>, context) };
-    fatal();
+    // A failed permanent source mount cannot release its live roots.
+    fatal("the hosted initial task's body returned");
 }
 
 unsafe extern "C" fn enter<P: Platform, const N: usize>(context: *mut c_void) {
@@ -193,7 +205,7 @@ unsafe extern "C" fn enter<P: Platform, const N: usize>(context: *mut c_void) {
     let cpu = mount
         .pages
         .cpu_address(0, bytes)
-        .unwrap_or_else(|_| fatal());
+        .unwrap_or_else(|_| fatal("the hosted page model has no CPU address"));
     {
         // SAFETY: this original Initial is current. Registration retains its
         // mount's real mmap and performs no source callbacks or switches.
@@ -209,14 +221,12 @@ unsafe extern "C" fn enter<P: Platform, const N: usize>(context: *mut c_void) {
             )
         };
         if status != 0 {
-            fatal();
+            fatal_with(
+                "the hosted page model could not be registered",
+                Detail::Signed("status", i64::from(status)),
+            );
         }
     }
     // SAFETY: the caller's permanent source body enters this exact owner.
     unsafe { (mount.body)(owner, mount.context) };
-}
-
-pub(super) fn fatal() -> ! {
-    // SAFETY: a failed permanent source mount cannot release its live roots.
-    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }

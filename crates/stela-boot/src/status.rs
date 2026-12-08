@@ -401,6 +401,14 @@ pub fn progress(detail: &str) {
     });
 }
 
+/// [`progress`], with all of it on the screen before this returns, where a
+/// bounded draw leaves what its time did not take to the next [`tick`]:
+/// for what may never return, whose screen is its only record.
+pub fn progress_shown(detail: &str) {
+    progress(detail);
+    console::present_some(0);
+}
+
 /// Show a percentage for the finite operation named by `detail`, such
 /// as reading one file with a known byte length. This measures only that
 /// operation, never an estimate of total boot progress. An unknown/invalid

@@ -47,7 +47,7 @@ pub unsafe fn reserve_hosted_child_stack<const N: usize>(
     let stack = worker.stack();
     let base = stack
         .cpu_address(0, stack.bytes())
-        .unwrap_or_else(|_| initial::fatal());
+        .unwrap_or_else(|_| crate::task_stop::fatal("a hosted child stack has no CPU address"));
     let mut ticket = ModelStackTicket {
         version: 2,
         bytes: size_of::<ModelStackTicket>() as u32,

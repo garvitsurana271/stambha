@@ -558,7 +558,7 @@ pub fn prepare<R: ReadAt>(
     }
     for staged in &found.other_firmware {
         bundle.manifest.unresolved.push(format!(
-            "{} is coprocessor firmware iBoot loads; Stela's own device model serves it",
+            "{} is coprocessor firmware iBoot loads; Stambha's own device model serves it",
             staged.path
         ));
     }

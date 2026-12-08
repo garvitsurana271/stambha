@@ -90,6 +90,15 @@ pub(in super::super) struct Node {
     pub hid: Option<HidPeer>,
     /// The serial number its string descriptor 3 gives, in English (US).
     pub serial: Option<&'static str>,
+    /// Answers its full device descriptor only when the first request
+    /// since its last Address Device left it at the default address was a
+    /// 64-byte device descriptor read there, as Windows and Linux's new
+    /// scheme ask; otherwise that read ends in a transaction error, as a
+    /// USB stick on a Dell Latitude 5400 did for the old scheme.
+    pub new_scheme_only: bool,
+    /// Its full (18-byte) device descriptor read ends in a transaction
+    /// error this many more times, then answers.
+    pub failed_full_descriptors: u8,
 }
 
 /// A boot keyboard (protocol 1) or mouse (2): its interrupt IN endpoint
@@ -131,6 +140,8 @@ impl Node {
             bot: None,
             hid: None,
             serial: None,
+            new_scheme_only: false,
+            failed_full_descriptors: 0,
         }
     }
     pub fn leaf(speed: u8) -> Self {
@@ -156,6 +167,8 @@ impl Node {
             bot: None,
             hid: None,
             serial: None,
+            new_scheme_only: false,
+            failed_full_descriptors: 0,
         }
     }
     /// A full-speed boot keyboard (`protocol` 1) or mouse (2).
@@ -341,6 +354,19 @@ impl Node {
     }
 }
 
+/// Where a [`Node::new_scheme_only`] device is in its addressing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewScheme {
+    /// At the default address after an Address Device with BSR set.
+    Default,
+    /// Its first request at the default address was the 64-byte read.
+    Read,
+    /// Addressed after that read: it answers.
+    Answers,
+    /// Addressed otherwise: its full device descriptor fails.
+    Fails,
+}
+
 struct Cursor {
     at: u64,
     cycle: u32,
@@ -402,6 +428,11 @@ pub(in super::super) struct Hardware {
     pub root_loss_after: Option<[u8; 8]>,
     pub contexts: Vec<(u8, u32, [u32; 4])>,
     pub commands: Vec<(u32, u8)>,
+    /// Each Address Device: its slot, whether it set BSR, and EP0's
+    /// dequeue pointer in its input context.
+    pub address_commands: Vec<(u8, bool, u64)>,
+    /// A [`Node::new_scheme_only`] device's state by route.
+    new_scheme: BTreeMap<u32, NewScheme>,
     pub fail: Option<(u32, u8)>,
     pub silent: Option<(u32, u8)>,
     /// The device at this route answers this many more requests, then none,
@@ -457,6 +488,8 @@ impl Hardware {
             root_loss_after: None,
             contexts: Vec::new(),
             commands: Vec::new(),
+            address_commands: Vec::new(),
+            new_scheme: BTreeMap::new(),
             fail: None,
             silent: None,
             answers: None,
@@ -636,7 +669,10 @@ impl Hardware {
                     // Hardware owns the USB address field across Configure
                     // Endpoint/Evaluate Context; input context zero is not a
                     // request to clear the address assigned by Address Device.
-                    let address = if kind == ADDRESS_DEVICE {
+                    let block = kind == ADDRESS_DEVICE && control & 1 << 9 != 0;
+                    let address = if block {
+                        0
+                    } else if kind == ADDRESS_DEVICE {
                         u32::from(slot) + 32
                     } else {
                         previous_address
@@ -650,6 +686,19 @@ impl Hardware {
                     ];
                     let route = words[0] & 0xfffff;
                     self.routes.insert(slot, route);
+                    if kind == ADDRESS_DEVICE {
+                        self.address_commands.push((
+                            slot,
+                            block,
+                            read64(parameter + 2 * self.context_bytes as u64 + 8),
+                        ));
+                        let state = self.new_scheme.entry(route).or_insert(NewScheme::Fails);
+                        *state = match (block, *state) {
+                            (true, _) => NewScheme::Default,
+                            (false, NewScheme::Read) => NewScheme::Answers,
+                            (false, _) => NewScheme::Fails,
+                        };
+                    }
                     // Only a port reset readdresses a device: it ends a
                     // wedged BOT peer's hang.
                     if kind == ADDRESS_DEVICE
@@ -713,6 +762,38 @@ impl Hardware {
             }
             .now_us(),
         );
+        if let Some(node) = self.nodes.get_mut(&route)
+            && node.failed_full_descriptors > 0
+            && request
+                == setup(
+                    0x80,
+                    GET_DESCRIPTOR,
+                    u16::from(DEVICE_DESCRIPTOR) << 8,
+                    0,
+                    18,
+                )
+        {
+            node.failed_full_descriptors -= 1;
+            return Err(transfer::USB_TRANSACTION_ERROR);
+        }
+        if self
+            .nodes
+            .get(&route)
+            .is_some_and(|node| node.new_scheme_only)
+        {
+            let state = self.new_scheme.entry(route).or_insert(NewScheme::Fails);
+            let length = u16::from_le_bytes([request[6], request[7]]);
+            let device = request[..2] == [0x80, GET_DESCRIPTOR] && request[3] == DEVICE_DESCRIPTOR;
+            if *state == NewScheme::Default {
+                *state = if device && length == 64 {
+                    NewScheme::Read
+                } else {
+                    NewScheme::Fails
+                };
+            } else if *state == NewScheme::Fails && device && length == 18 {
+                return Err(transfer::USB_TRANSACTION_ERROR);
+            }
+        }
         let node = self
             .nodes
             .get_mut(&route)

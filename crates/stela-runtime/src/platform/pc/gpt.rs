@@ -214,9 +214,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn formatted(serial: &str, partitions: &[Partition]) -> RamDisk {
+        formatted_on("11111111-2222-3333-4444-555555555555", serial, partitions)
+    }
+
+    /// [`formatted`], its GPT's disk GUID `disk_guid`.
+    pub(crate) fn formatted_on(disk_guid: &str, serial: &str, partitions: &[Partition]) -> RamDisk {
         let mut disk = RamDisk::new(serial, 256, 512);
         let table = Table {
-            disk_guid: "11111111-2222-3333-4444-555555555555".parse().unwrap(),
+            disk_guid: disk_guid.parse().unwrap(),
             slots: Default::default(),
             partitions: partitions.to_vec(),
         };

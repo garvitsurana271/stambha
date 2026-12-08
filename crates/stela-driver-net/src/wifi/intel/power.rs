@@ -193,6 +193,18 @@ pub(super) fn is_hardware_error(value: u32) -> bool {
     matches!(value & !0xf, 0xa5a5a5a0 | 0x5a5a5a50)
 }
 
+/// What a log line of a failed start says of the function: CSR_GP_CNTRL (the
+/// MAC clock, NIC access and RF kill bits), CSR_HW_REV and CSR_HW_RF_ID as
+/// they read now.
+pub(super) fn snapshot<C: Csr>(io: &mut C) -> alloc::string::String {
+    let mut read = |register| match io.read32(register) {
+        Ok(value) => alloc::format!("{value:#010x}"),
+        Err(error) => alloc::format!("{error:?}"),
+    };
+    let (gp, revision, radio) = (read(GP), read(HW_REV), read(RF_ID));
+    alloc::format!("gp_cntrl={gp} hw_rev={revision} rf_id={radio}")
+}
+
 /// `iwl_trans_pcie_read_mem`: `N` words of device memory from `address`.
 pub(super) fn read_memory<C: Csr, const N: usize>(
     io: C,
@@ -487,7 +499,14 @@ impl<C: Csr> Power<C> {
         }
         // AX200's pinned MAC cfg has umac_prph_offset=0. AX210 uses
         // +0x300000, but has no persistence-clear step in this donor routine.
-        let hpm = self.nic.read_prph(0xa03440)?;
+        // `iwl_trans_pcie_clear_persistence_bit` reads HPM_DEBUG without NIC
+        // access and leaves the bit alone where the read gives a hardware
+        // error value, as it does on a function whose MAC clock is off: one
+        // `RomBoot::stop` stopped, which every restart finds.
+        let hpm = match self.nic.read_prph(0xa03440) {
+            Err(Error::FailedRead { value, .. }) if is_hardware_error(value) => return Ok(()),
+            hpm => hpm?,
+        };
         if hpm & (1 << 12) != 0 {
             if self.nic.read_prph(0xa04d00)? & (1 << 12) != 0 {
                 return Err(Error::PersistenceProtected);

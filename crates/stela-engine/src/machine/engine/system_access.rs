@@ -1285,6 +1285,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
     }
 
     pub(super) fn take(&mut self, exception: Exception) {
+        self.note_user_fault(&exception);
         // The instruction being completed traps or faults: it does not
         // retire. SVC, HVC and SMC return after themselves and retire.
         if self

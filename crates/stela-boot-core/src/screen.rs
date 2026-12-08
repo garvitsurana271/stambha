@@ -234,17 +234,34 @@ pub fn logo_pixel(x: u32, y: u32, side: u32) -> Option<u32> {
     if dx * dx + dy * dy > radius * radius {
         return None;
     }
-    let colour = if pillar(x, y) {
-        // Gold to saffron, over the pillar's height.
-        mix(0xffd27a, 0xf07a28, y - 1178, 8704 - 1178)
-    } else {
-        mix(0x2b3a8c, 0x141a3d, y, square)
+    let colour = match pillar_colour(x, y) {
+        Some(colour) => colour,
+        None => mix(0x2b3a8c, 0x141a3d, y, square),
     };
-    Some(match polygon(&SHINE, x, y) {
-        // The highlight, #FFF1C9 at 45% over what is under it.
+    Some(shine(colour, x, y))
+}
+
+/// The logo's pillar alone, as [`logo_pixel`] samples it: `None` off the
+/// pillar, so it can be drawn over anything, such as the startup menu's
+/// macOS tile.
+pub fn pillar_pixel(x: u32, y: u32, side: u32) -> Option<u32> {
+    let at = |i: u32| (2 * i64::from(i) + 1) * i64::from(SQUARE / 2) / i64::from(side.max(1));
+    let (x, y) = (at(x), at(y));
+    pillar_colour(x, y).map(|colour| shine(colour, x, y))
+}
+
+/// The pillar's colour at (`x`, `y`), in tenths of the icon's units:
+/// gold to saffron over its height; `None` off it.
+fn pillar_colour(x: i64, y: i64) -> Option<u32> {
+    pillar(x, y).then(|| mix(0xffd27a, 0xf07a28, y - 1178, 8704 - 1178))
+}
+
+/// `colour` under the highlight, #FFF1C9 at 45%, where the highlight is.
+fn shine(colour: u32, x: i64, y: i64) -> u32 {
+    match polygon(&SHINE, x, y) {
         true => mix(colour, 0xfff1c9, 45, 100),
         false => colour,
-    })
+    }
 }
 
 /// The icon's square in tenths of its 1024 units.
@@ -325,7 +342,7 @@ const SHINE: [(i16, i16); 82] = [
 
 /// `from` blended toward `to` by `part` of `whole`, clamped to the two, with
 /// each channel rounded to nearest.
-fn mix(from: u32, to: u32, part: i64, whole: i64) -> u32 {
+pub(crate) fn mix(from: u32, to: u32, part: i64, whole: i64) -> u32 {
     let whole = whole.max(1);
     let part = part.clamp(0, whole);
     (0..3).fold(0, |pixel, channel| {
@@ -336,6 +353,57 @@ fn mix(from: u32, to: u32, part: i64, whole: i64) -> u32 {
         );
         (pixel << 8) | ((a * (whole - part) + b * part + whole / 2) / whole) as u32
     })
+}
+
+#[cfg(test)]
+/// A PNG of `pixels`, rows of `width`, stored without compression.
+pub(crate) fn png(width: usize, pixels: &[u32]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+    let mut raw = Vec::new();
+    for row in pixels.chunks(width) {
+        raw.push(0);
+        for &pixel in row {
+            raw.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.chunks(0xffff).count();
+    for (index, block) in raw.chunks(0xffff).enumerate() {
+        zlib.push(u8::from(index + 1 == blocks));
+        let length = block.len() as u16;
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut header = Vec::new();
+    header.extend_from_slice(&(width as u32).to_be_bytes());
+    header.extend_from_slice(&((pixels.len() / width) as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(b"IHDR", &header[..]), (b"IDAT", &zlib), (b"IEND", &[])] {
+        file.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = file.len();
+        file.extend_from_slice(kind);
+        file.extend_from_slice(data);
+        let sum = crc(&file[start..]);
+        file.extend_from_slice(&sum.to_be_bytes());
+    }
+    file
 }
 
 #[cfg(test)]
@@ -621,9 +689,7 @@ mod tests {
         pixels
     }
 
-    /// `ui::BACKGROUND` and `ui::TEXT`.
-    const BACKGROUND: u32 = 0x18191c;
-    const TEXT: u32 = 0xe6e7ea;
+    use crate::paint::{BACKGROUND, TEXT};
 
     /// The console font (`stela-boot`'s `console::font`): PSF1, 8 by 16.
     static SPLEEN: &[u8] = include_bytes!("../../stela-boot/src/console/spleen-8x16.psfu");
@@ -667,56 +733,6 @@ mod tests {
             }
         }
         (columns, pixels)
-    }
-
-    /// A PNG of `pixels`, rows of `width`, stored without compression.
-    fn png(width: usize, pixels: &[u32]) -> Vec<u8> {
-        fn crc(bytes: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &byte in bytes {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-                }
-            }
-            !crc
-        }
-        let mut raw = Vec::new();
-        for row in pixels.chunks(width) {
-            raw.push(0);
-            for &pixel in row {
-                raw.extend_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
-            }
-        }
-        let mut zlib = vec![0x78, 0x01];
-        let blocks = raw.chunks(0xffff).count();
-        for (index, block) in raw.chunks(0xffff).enumerate() {
-            zlib.push(u8::from(index + 1 == blocks));
-            let length = block.len() as u16;
-            zlib.extend_from_slice(&length.to_le_bytes());
-            zlib.extend_from_slice(&(!length).to_le_bytes());
-            zlib.extend_from_slice(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in &raw {
-            a = (a + u32::from(byte)) % 65521;
-            b = (b + a) % 65521;
-        }
-        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        let mut header = Vec::new();
-        header.extend_from_slice(&(width as u32).to_be_bytes());
-        header.extend_from_slice(&((pixels.len() / width) as u32).to_be_bytes());
-        header.extend_from_slice(&[8, 2, 0, 0, 0]);
-        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
-        for (kind, data) in [(b"IHDR", &header[..]), (b"IDAT", &zlib), (b"IEND", &[])] {
-            file.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let start = file.len();
-            file.extend_from_slice(kind);
-            file.extend_from_slice(data);
-            let sum = crc(&file[start..]);
-            file.extend_from_slice(&sum.to_be_bytes());
-        }
-        file
     }
 
     /// The logo and the header render; with `STELA_BRAND_SHOTS=DIR` they

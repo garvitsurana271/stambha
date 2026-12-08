@@ -65,7 +65,7 @@ unsafe fn reserve_rank<K: KernelThreadPlatform + 'static, P: Provider + 'static,
     rank: *const Rank,
 ) -> i32 {
     if rank.is_null() {
-        fatal();
+        fatal("Linux reserved a child's rank with no rank");
     }
     // SAFETY: dispatch retains the typed broker.
     let b = unsafe { broker::<K, P, N>(context) };
@@ -85,7 +85,7 @@ unsafe fn publish_child<
     rank: *const Rank,
 ) {
     if rank.is_null() {
-        fatal();
+        fatal("Linux published a child with no rank");
     }
     // SAFETY: The dispatch pairs this trampoline with its typed broker.
     let b = unsafe { broker::<K, P, N>(context) };
@@ -131,8 +131,11 @@ unsafe fn abort<K: KernelThreadPlatform + 'static, P: Provider + 'static, const 
     // SAFETY: The generation-checked read guard pins this request.
     let request = unsafe { &*read.pointer };
     // SAFETY: C retains the source borrow while cancelling this unpublished request.
-    if unsafe { request.cancel() }.is_err() {
-        fatal();
+    if let Err(error) = unsafe { request.cancel() } {
+        fatal_with(
+            "Linux aborted a child the task broker could not cancel",
+            request.failure(&error),
+        );
     }
     // Stable NoPub is retained while original C's source_borrow is STILL live;
     // no source metadata finalization/release happens on this callback tail.

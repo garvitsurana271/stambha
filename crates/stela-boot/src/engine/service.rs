@@ -31,7 +31,8 @@
 //! waited; a wait that began before the part is the turn's, in one
 //! `HOST SERVICE LATE` line.
 use super::{
-    bluetooth, host, input, install_progress, network, nor, output, parallel, power, restore, usb,
+    audio, bluetooth, host, input, install_progress, network, nor, output, parallel, power,
+    restore, usb,
 };
 use alloc::{format, string::String};
 use core::{
@@ -112,6 +113,12 @@ const ANCHOR_SECONDS: u64 = 600;
 /// hold it for milliseconds, while that part ran recently.
 const DEFERRED_MILLIS: u64 = 20;
 
+/// Minimum interval between idle network polls on the host core when the
+/// previous turn saw no TX or RX frames and no partial burst: keeps Wi-Fi
+/// adapters from waking PCIe ASPM L1 on every 500 us turn and contending on
+/// the host drivers' lock while keeping full cadence during active traffic.
+const NETWORK_IDLE_MILLIS: u64 = 3;
+
 /// The parts a turn runs, in order: the inputs first, as a pointer's motion
 /// is what the guest's user waits on.
 const INPUTS: usize = 0;
@@ -129,6 +136,7 @@ pub(super) struct Service {
     input: Option<input::HostInput>,
     usb: Option<usb::HostUsb>,
     bluetooth: Option<bluetooth::HostBluetooth>,
+    audio: Option<audio::GuestAudio>,
     network: Option<network::GuestNetwork>,
     nor: Option<nor::HostNor>,
     power: power::HostPowerControl,
@@ -142,6 +150,8 @@ pub(super) struct Service {
     next: usize,
     /// When each part last ran, for [`DEFERRED_MILLIS`].
     ran: [u64; TURN_PARTS],
+    /// Whether the last network turn moved no frames and left no cut burst.
+    network_idle: bool,
     #[cfg(feature = "diagnostics")]
     input_peak: Option<InputTurn>,
 }
@@ -152,6 +162,8 @@ pub(super) struct Peripherals {
     pub input: Option<input::HostInput>,
     pub usb: Option<usb::HostUsb>,
     pub bluetooth: Option<bluetooth::HostBluetooth>,
+    /// The guest's USB speaker (`--audio`).
+    pub audio: Option<audio::GuestAudio>,
 }
 
 impl Service {
@@ -162,6 +174,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
         }: Peripherals,
         network: Option<network::GuestNetwork>,
         nor: Option<nor::HostNor>,
@@ -177,6 +190,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
             network,
             nor,
             power,
@@ -186,6 +200,7 @@ impl Service {
             anchored: None,
             next: 0,
             ran: [now; TURN_PARTS],
+            network_idle: false,
             #[cfg(feature = "diagnostics")]
             input_peak: None,
         }
@@ -221,6 +236,9 @@ impl Service {
         }
         #[cfg(feature = "nvk")]
         super::gpu::gate::stop(|| self.devices.serve(|devices| devices.stop_gpu_gates()));
+        // A host Bluetooth controller lent to the guest is shut down as
+        // Linux closes one, so the next system finds it (its drop).
+        drop(self.bluetooth.take());
     }
 
     /// One service: its quick parts first, the restore's copy of what it
@@ -251,6 +269,7 @@ impl Service {
             input,
             usb,
             bluetooth,
+            audio,
             network,
             nor,
             power,
@@ -260,6 +279,7 @@ impl Service {
             anchored,
             next,
             ran,
+            network_idle,
             #[cfg(feature = "diagnostics")]
             input_peak,
         } = self;
@@ -285,6 +305,7 @@ impl Service {
         let deferred = millis * DEFERRED_MILLIS;
         let mut turn = Turn::new(from, now, step.then_some(limit));
         let guest = || watch.pending(host::fresh_counter()).is_some();
+        let network_idle_window = stamp.wrapping_sub(ran[NETWORK]) < NETWORK_IDLE_MILLIS * millis;
         // Whether `part` runs in this turn; `drivers` when it calls the host
         // drivers, whose lock another core may hold: such a part is left
         // to a later turn without ending this one.
@@ -352,6 +373,8 @@ impl Service {
                     }
                     input.deliver_all(devices, inputs);
                 });
+            } else if input.leds_due() {
+                devices.serve(|devices| input.note_leds(devices));
             }
             lap.part(Part::Input);
             #[cfg(feature = "diagnostics")]
@@ -379,7 +402,19 @@ impl Service {
             });
             lap.part_of(Part::Log, |_| drivers);
         }
-        if let Some(network) = network.as_mut().filter(|_| due(NETWORK, true, &mut turn)) {
+        let network_due = network.as_ref().is_some_and(|net| {
+            let idle_skip = !boot
+                && super::host_core::here()
+                && net.wireless()
+                && *network_idle
+                && !net.has_unsent()
+                && network_idle_window
+                && !devices
+                    .try_with(|devices| devices.network_has_outbound())
+                    .unwrap_or(true);
+            !idle_skip && due(NETWORK, true, &mut turn)
+        });
+        if let Some(network) = network.as_mut().filter(|_| network_due) {
             // The host adapter's sends and receives wait outside the
             // devices' lock, which every PE's device accesses take.
             let mut split = Split::new(NETWORK_PIECES);
@@ -409,6 +444,7 @@ impl Service {
             let delivering = host::rdtsc();
             split.add(3, receiving, delivering);
             network_cut = budget.cut();
+            *network_idle = to_send == 0 && read == 0 && !network_cut;
             // Served, as a received frame is: a carrier change is a
             // notification the guest's controller must pick up.
             devices.serve(|devices| {
@@ -417,6 +453,14 @@ impl Service {
                 }
                 if let Some(frame) = reusable {
                     devices.network_recycle(frame);
+                }
+                // The guest's native Wi-Fi function, when it has one,
+                // scans and joins through the host adapter.
+                network.serve_wifi(devices);
+                // A join or a leave moves the guest's network between the
+                // two: the adapter's cable follows in the same turn.
+                if let Some(carrier) = network.last_carrier() {
+                    devices.network_carrier(carrier);
                 }
                 network.deliver(devices);
             });
@@ -457,6 +501,11 @@ impl Service {
                 devices.serve(|devices| bluetooth.deliver(devices, received));
             }
             lap.part(Part::Bluetooth);
+        }
+        // The guest's speaker calls no host driver: it runs each turn, at
+        // most every few milliseconds, outside the parts' order.
+        if let Some(audio) = audio.as_mut() {
+            audio.serve(devices, stamp);
         }
         if due(NOR, true, &mut turn) {
             let mut drivers = String::new();
@@ -534,6 +583,9 @@ impl Service {
                 None => network::report_absent(),
             }
             power.disks().report(*tsc_hz);
+            if let Some(audio) = audio.as_mut() {
+                audio.report();
+            }
             *reported = stamp;
         }
         lap.end_turn(now);

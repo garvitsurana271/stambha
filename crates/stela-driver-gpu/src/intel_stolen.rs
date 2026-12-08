@@ -8,6 +8,9 @@
 //! boot computes it here from the same registers. The build reads
 //! `intel_early_ids` (`build.rs`), so the device to method map is Linux's
 //! own.
+//!
+//! Meteor Lake and Arrow Lake take theirs from the GPU's registers, and i915
+//! maps it at its own physical addresses, not through a BAR ([`direct`]).
 
 include!(concat!(env!("OUT_DIR"), "/intel_stolen.rs"));
 
@@ -81,6 +84,78 @@ pub fn method(device: u16) -> Option<&'static str> {
         .binary_search_by_key(&device, |(id, _)| *id)
         .ok()
         .map(|index| STOLEN[index].1)
+}
+
+/// Registers of Meteor Lake's and Arrow Lake's graphics memory, by their
+/// offsets in BAR 0 (`i915_reg.h`).
+const GGC: usize = 0x10_8040;
+const GEN6_DSMBASE: usize = 0x10_80c0;
+const GEN6_GSMBASE: usize = 0x10_8100;
+const MTL_PCODE_STOLEN_ACCESS: usize = 0x13_8914;
+const STOLEN_ACCESS_ALLOWED: u32 = 1;
+
+/// The graphics memory i915 maps at its own physical addresses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Direct {
+    /// The GGTT's page table (GSM).
+    pub table: Stolen,
+    /// The stolen memory (DSM), where its size is one i915 takes.
+    pub stolen: Option<Stolen>,
+}
+
+/// Why i915 maps no graphics memory directly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotDirect {
+    /// A register could not be read.
+    Unreadable(usize),
+    /// The firmware did not open the memory to the processor: the access
+    /// register reads this, and i915 goes through the BARs.
+    Closed(u32),
+    /// The page table's size or base reads as zero.
+    NoTable,
+}
+
+/// What i915 maps directly on Meteor Lake and Arrow Lake, read through
+/// `read` (32 bits at an offset of BAR 0) as i915 reads it. Access through
+/// the BARs can hang these GPUs, so where the firmware opened the memory
+/// `ggtt_probe_common` maps the GGTT's page table at GSMBASE and
+/// `i915_gem_stolen_lmem_setup` the stolen memory at DSMBASE
+/// (`i915_direct_stolen_access`, Wa_22018444074).
+pub fn direct(read: &mut dyn FnMut(usize) -> Option<u32>) -> Result<Direct, NotDirect> {
+    let mut dword = |offset: usize| read(offset).ok_or(NotDirect::Unreadable(offset));
+    let access = dword(MTL_PCODE_STOLEN_ACCESS)?;
+    if access != STOLEN_ACCESS_ALLOWED {
+        return Err(NotDirect::Closed(access));
+    }
+    let control = dword(GGC)?;
+    // `GEN11_BDSM_MASK`: bits 63:20.
+    let mut base = |offset: usize| -> Result<u64, NotDirect> {
+        Ok(u64::from(dword(offset)? & INTEL_BSM_MASK) | u64::from(dword(offset + 4)?) << 32)
+    };
+    // GGMS, bits 7:6 (`gen8_get_total_gtt_size`): 3, 8 MiB, on these GPUs.
+    let ggms = control >> 6 & 3;
+    let table = Stolen {
+        base: base(GEN6_GSMBASE)?,
+        size: if ggms == 0 { 0 } else { MB << ggms },
+    };
+    if table.base == 0 || table.size == 0 {
+        return Err(NotDirect::NoTable);
+    }
+    // GMS, bits 15:8 (`mtl_get_gms_size`, which also requires GGMS 3).
+    let size = match u64::from(control >> 8 & 0xff) {
+        _ if ggms != 3 => 0,
+        gms @ 0..=4 => gms * 32 * MB,
+        gms @ 0xf0..=0xfe => (gms - 0xf0 + 1) * 4 * MB,
+        _ => 0,
+    };
+    let stolen = Stolen {
+        base: base(GEN6_DSMBASE)?,
+        size,
+    };
+    Ok(Direct {
+        table,
+        stolen: (stolen.base != 0 && stolen.size != 0).then_some(stolen),
+    })
 }
 
 #[cfg(test)]
@@ -164,6 +239,78 @@ mod tests {
                 size: 32 * MB
             })
         );
+    }
+
+    /// Arrow Lake's registers (8086:7d51) with the firmware's screen at the
+    /// start of the stolen memory, 0x7080_0000, 8 MiB above the page table.
+    fn arrow_lake(offset: usize) -> Option<u32> {
+        Some(match offset {
+            0x13_8914 => 1,
+            // GMS 2 (64 MiB), GGMS 3 (8 MiB).
+            0x10_8040 => 0x02c1,
+            0x10_8100 => 0x7000_0001,
+            0x10_80c0 => 0x7080_0001,
+            0x10_8104 | 0x10_80c4 => 0,
+            _ => panic!("{offset:#x}"),
+        })
+    }
+
+    #[test]
+    fn meteor_lake_maps_its_page_table_and_stolen_memory_directly() {
+        assert_eq!(
+            direct(&mut arrow_lake),
+            Ok(Direct {
+                table: Stolen {
+                    base: 0x7000_0000,
+                    size: 8 * MB
+                },
+                stolen: Some(Stolen {
+                    base: 0x7080_0000,
+                    size: 64 * MB
+                }),
+            })
+        );
+        // A size i915 refuses leaves the page table alone; 4 MiB steps from
+        // 0xf0, and bases above 4 GiB.
+        let mut unknown = |at| {
+            if at == GGC {
+                Some(0x05c0)
+            } else {
+                arrow_lake(at)
+            }
+        };
+        assert_eq!(direct(&mut unknown).unwrap().stolen, None);
+        let mut high = |at| match at {
+            GGC => Some(0xf1c0),
+            0x10_8104 | 0x10_80c4 => Some(1),
+            _ => arrow_lake(at),
+        };
+        let high = direct(&mut high).unwrap();
+        assert_eq!(high.table.base, 0x1_7000_0000);
+        assert_eq!(
+            high.stolen,
+            Some(Stolen {
+                base: 0x1_7080_0000,
+                size: 8 * MB
+            })
+        );
+    }
+
+    #[test]
+    fn meteor_lake_goes_through_the_bars_where_firmware_kept_the_memory_closed() {
+        for closed in [0, 2, u32::MAX] {
+            let mut read = |at| {
+                assert_eq!(at, MTL_PCODE_STOLEN_ACCESS);
+                Some(closed)
+            };
+            assert_eq!(direct(&mut read), Err(NotDirect::Closed(closed)));
+        }
+        assert_eq!(
+            direct(&mut |_| None),
+            Err(NotDirect::Unreadable(MTL_PCODE_STOLEN_ACCESS))
+        );
+        let mut none = |at| if at == GGC { Some(0) } else { arrow_lake(at) };
+        assert_eq!(direct(&mut none), Err(NotDirect::NoTable));
     }
 
     #[test]

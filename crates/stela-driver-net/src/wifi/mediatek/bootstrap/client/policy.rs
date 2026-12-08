@@ -744,6 +744,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
     pub fn station(&self) -> &Station {
         self.client.station()
     }
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        self.client.transmit_detail()
+    }
     pub fn country(&self) -> [u8; 2] {
         self.country.alpha2()
     }
@@ -1029,22 +1032,25 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
         let parameters = context.negotiated().edca();
         let effective = reg::wmm::station(&parameters, rule.wmm.as_ref())
             .map_err(|_| PolicyError::RestrictionMismatch)?;
-        self.client
-            .restrict_prepared_edca(&effective)
-            .map_err(PolicyError::Client)?;
-        for link in self.client.station().link_contexts().to_vec() {
-            let rule = self
-                .country
-                .rule(u32::from(link.channel().frequency_mhz) * 1000, 20_000)
-                .ok_or(PolicyError::RestrictionMismatch)?;
-            let effective = reg::wmm::station(&link.negotiated().edca(), rule.wmm.as_ref())
-                .map_err(|_| PolicyError::RestrictionMismatch)?;
+        // A chain already begun keeps what it was prepared with.
+        if self.client.completed_modern_requests() == 0 {
             self.client
-                .restrict_link_edca(
-                    link.affiliation().ok_or(PolicyError::Bss)?.link_id,
-                    &effective,
-                )
+                .restrict_prepared_edca(&effective)
                 .map_err(PolicyError::Client)?;
+            for link in self.client.station().link_contexts().to_vec() {
+                let rule = self
+                    .country
+                    .rule(u32::from(link.channel().frequency_mhz) * 1000, 20_000)
+                    .ok_or(PolicyError::RestrictionMismatch)?;
+                let effective = reg::wmm::station(&link.negotiated().edca(), rule.wmm.as_ref())
+                    .map_err(|_| PolicyError::RestrictionMismatch)?;
+                self.client
+                    .restrict_link_edca(
+                        link.affiliation().ok_or(PolicyError::Bss)?.link_id,
+                        &effective,
+                    )
+                    .map_err(PolicyError::Client)?;
+            }
         }
         let admission = self
             .authority

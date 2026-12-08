@@ -26,6 +26,10 @@ const SPA: u32 = 1 << 16;
 const CPA: u32 = 1 << 23;
 const SCF: u32 = 15;
 const FREQUENCIES: u32 = 0x3f;
+/// PPCTL's interrupt enable and global processing enable; bits 0-29 are the
+/// per-engine PROCEN (decouple) bits.
+const PIE: u32 = 1 << 31;
+const GPROCEN: u32 = 1 << 30;
 const POWER_TIMEOUT_US: u64 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,8 +148,19 @@ pub(super) fn inspect<R: Registers>(
                 }
             }
             CAP_PP | CAP_SPB | CAP_DRSM => {
-                if control(registers, offset + 4)? != 0 {
-                    return Err(Error::ProcessingOwned { offset: offset + 4 });
+                let value = control(registers, offset + 4)?;
+                // PPCTL's global processing enable and its interrupt enable
+                // alone leave every DMA engine coupled to the link, as plain
+                // HD Audio. Firmware of DSP-mode controllers sets them (dev64's
+                // 8086:51ca, PPCTL at 0x804), and Linux's snd_hda_intel, which
+                // never reads or writes PPCTL, drives such controllers. Only
+                // a decoupled engine (PROCEN) is the DSP's.
+                let tolerated = if id == CAP_PP { GPROCEN | PIE } else { 0 };
+                if value & !tolerated != 0 {
+                    return Err(Error::ProcessingOwned {
+                        offset: offset + 4,
+                        value,
+                    });
                 }
             }
             CAP_ML => {

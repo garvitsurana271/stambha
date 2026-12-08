@@ -867,7 +867,7 @@ fn stick_volume(host: &dyn Host, stick: &Path) -> Result<PathBuf> {
              installer on it with `stambha create {}`",
             disk.identifier,
             disk.name,
-            create::USB_VOLUME,
+            create::USB_VOLUME_NAMED,
             stick.display()
         )
     })
@@ -893,7 +893,7 @@ fn choose_setup(host: &dyn Host, words: &str) -> Result<(PathBuf, String)> {
         [one] => Ok(one.clone()),
         [] => bail!(
             "no mounted volume on this computer holds Stambha: plug in the stick and mount its \
-             STELA volume, or make an installer with `stambha create`"
+             STAMBHA volume (STELA on older sticks), or make an installer with `stambha create`"
         ),
         several => {
             let list: String = several

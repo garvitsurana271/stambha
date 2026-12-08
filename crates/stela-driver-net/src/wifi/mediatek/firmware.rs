@@ -655,6 +655,13 @@ pub(crate) mod tests {
         let root = std::path::PathBuf::from(std::env::var("STELA_MT792X_FIRMWARE").unwrap());
         for (chip, patch_count, ram_count, patch_hash, ram_hash) in [
             (
+                Chip::Mt7902,
+                1,
+                4,
+                "d73ba9e982f781221a2b9f10c42031f20a9dce046929fc0d55c791a417efe30a",
+                "b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998",
+            ),
+            (
                 Chip::Mt7921,
                 1,
                 5,

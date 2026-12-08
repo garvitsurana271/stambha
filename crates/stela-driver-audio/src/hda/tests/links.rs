@@ -68,6 +68,47 @@ fn clock_selection_preserves_other_links() {
     }
 }
 
+/// dev64's 8086:51ca: firmware left PPCTL's global processing and interrupt
+/// enables set, no engine decoupled. The controller comes up as plain HD
+/// Audio, as under Linux's snd_hda_intel, and PPCTL is never written.
+#[test]
+fn firmware_processing_enable_runs_as_plain_hd_audio() {
+    let mut fixture = Fixture::new();
+    let model = extended_model();
+    model.borrow_mut().set(0x804, 0xc000_0000, 4);
+    let (mut function, _state) = reset_pci(&model);
+    let prepared = pci::tests::modern_prepared_model(function.address);
+    let registers =
+        // SAFETY: The prepared PCI fixture and ModelRegisters share the same BDF/BAR.
+        // The Rc-backed model is driven synchronously and outlives this adapter.
+        unsafe { prepared.bind_registers(&mut function, ModelRegisters(model.clone())) }
+            .unwrap();
+    let timer = model.borrow().clock.clone();
+    // SAFETY: The bound PCI fixture owns the register model exclusively. fixture
+    // keeps the aligned DMA backing, and polling is the only model execution.
+    let mut controller = unsafe {
+        Controller::new(registers, timer, &mut fixture.allocator, modern_config())
+            .map_err(|failure| failure.error)
+    }
+    .unwrap();
+    assert_eq!(controller.link_clock().unwrap().unwrap().encoding, 2);
+    let id = controller
+        .allocate_stream(Direction::Playback, pcm(), 128, 2, &mut fixture.allocator)
+        .unwrap();
+    controller.start(id).unwrap();
+    controller.shutdown().unwrap();
+    controller.reinitialize().unwrap();
+    controller.verb(verb()).unwrap();
+    assert!(
+        !model
+            .borrow()
+            .writes
+            .iter()
+            .any(|(offset, _, _)| *offset == 0x804)
+    );
+    assert_eq!(model.borrow().get(0x804, 4), 0xc000_0000);
+}
+
 #[test]
 fn raptor_lake_capability_layout_is_accepted() {
     // 8086:7a50: version-0 headers and an alternate second link. Only the
@@ -105,7 +146,7 @@ fn invalid_link_preflight() {
         let mut fixture = Fixture::new();
         let model = extended_model();
         match variant {
-            0 => model.borrow_mut().set(0x804, 1 << 30, 4),
+            0 => model.borrow_mut().set(0x804, (1 << 30) | (1 << 3), 4),
             1 => model.borrow_mut().set(0x804, 1, 4),
             2 => model.borrow_mut().set(0x704, 1, 4),
             3 => model.borrow_mut().set(0x1004, 1, 4),
@@ -256,17 +297,25 @@ fn dsp_ownership_blocks_reset_and_shutdown() {
         .allocate_stream(Direction::Playback, pcm(), 128, 2, &mut fixture.allocator)
         .unwrap();
     controller.start(id).unwrap();
-    model.borrow_mut().set(0x804, 1 << 30, 4);
+    // A DSP taking the running stream decouples its engine (PROCEN).
+    let owned = (1 << 30) | (1u32 << id.descriptor_index());
+    model.borrow_mut().set(0x804, owned, 4);
     let generation = controller.token;
     let writes = model.borrow().writes.len();
     let pci_writes = state.borrow().writes.len();
     assert_eq!(
         controller.reinitialize(),
-        Err(Error::ProcessingOwned { offset: 0x804 })
+        Err(Error::ProcessingOwned {
+            offset: 0x804,
+            value: owned
+        })
     );
     assert_eq!(
         controller.shutdown(),
-        Err(Error::ProcessingOwned { offset: 0x804 })
+        Err(Error::ProcessingOwned {
+            offset: 0x804,
+            value: owned
+        })
     );
     assert_eq!(model.borrow().writes.len(), writes);
     assert_eq!(state.borrow().writes.len(), pci_writes);

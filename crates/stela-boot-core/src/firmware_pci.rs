@@ -58,8 +58,16 @@ impl FramebufferBar {
         {
             return None;
         }
+        // Each BAR's register slot, in header order: a 64-bit BAR takes two
+        // slots. EDK2's PciBusDxe (GatherDeviceInfo / PciParseBar) numbers
+        // the BARs it hands to GetBarAttributes one per BAR, so on Intel
+        // graphics (64-bit GTTMMADR in slots 0-1, 64-bit GMADR holding the
+        // screen in slots 2-3) firmware's BAR 1 is slot 2. A firmware index
+        // is read both ways, as a slot and as that BAR count; only the BAR
+        // whose own address is the region's start is taken.
         let mut lows = [None; 6];
-        let mut index = 0;
+        let mut ordinals = [None; 6];
+        let (mut index, mut ordinal) = (0, 0);
         while index < lows.len() {
             let low = word(0x10 + index * 4);
             let width = low & 7;
@@ -67,33 +75,43 @@ impl FramebufferBar {
             if width == 0 || high.is_some() {
                 lows[index] = Some((low, high));
             }
+            ordinals[ordinal] = Some(index);
+            ordinal += 1;
             index += if high.is_some() { 2 } else { 1 };
         }
-        let mut found = None;
+        let mut found: Option<Self> = None;
         for (index, region) in regions {
-            let Some((low, high)) = lows.get(usize::from(index)).copied().flatten() else {
-                continue;
-            };
-            let base = u64::from(low & !15) | u64::from(high.unwrap_or_default()) << 32;
-            if region.resource_type == 0
-                && region.host == region.pci
-                && region.granularity == if high.is_some() { 64 } else { 32 }
-                && region.host.start == base
-                && base != 0
-                && base <= screen.start
-                && screen.end <= region.host.end
-            {
-                if found.is_some() {
-                    return None;
+            let named = usize::from(index);
+            let slots = [Some(named), ordinals.get(named).copied().flatten()];
+            for (position, slot) in slots.into_iter().enumerate() {
+                let Some(slot) = slot else { continue };
+                if position == 1 && Some(slot) == slots[0] {
+                    continue;
                 }
-                found = Some(Self {
-                    index,
-                    identity,
-                    class_revision: word(8),
-                    layout: word(0x0c),
-                    low,
-                    high,
-                });
+                let Some((low, high)) = lows.get(slot).copied().flatten() else {
+                    continue;
+                };
+                let base = u64::from(low & !15) | u64::from(high.unwrap_or_default()) << 32;
+                if region.resource_type == 0
+                    && region.host == region.pci
+                    && region.granularity == if high.is_some() { 64 } else { 32 }
+                    && region.host.start == base
+                    && base != 0
+                    && base <= screen.start
+                    && screen.end <= region.host.end
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(Self {
+                        index: slot as u8,
+                        identity,
+                        class_revision: word(8),
+                        layout: word(0x0c),
+                        low,
+                        high,
+                    });
+                }
             }
         }
         found
@@ -244,6 +262,47 @@ mod tests {
         header[0x0e] = 0;
         header[0x0b] = 2;
         assert!(FramebufferBar::observe(&header, [(2, &region)], screen).is_none());
+    }
+
+    /// cranberry314's Galaxy Book4 Pro (Meteor Lake 8086:7d55, 0.6.2 log,
+    /// 2026-12-05): firmware describes the 64-bit GMADR in slots 2-3 as its
+    /// BAR 1, after the 64-bit GTTMMADR in slots 0-1, and the screen at
+    /// 0x40_0080_0000 lies in it. Read as slot 1 (GTTMMADR's high word) the
+    /// owner stayed unknown on every Intel laptop with that layout.
+    #[test]
+    fn a_firmware_bar_index_counting_64_bit_bars_once_names_its_slot() {
+        let mut header = [0u8; 64];
+        header[..4].copy_from_slice(&0x7d55_8086u32.to_le_bytes());
+        header[0x0b] = 3;
+        header[0x10..0x14].copy_from_slice(&0x1000_000cu32.to_le_bytes());
+        header[0x14..0x18].copy_from_slice(&0x50u32.to_le_bytes());
+        header[0x18..0x1c].copy_from_slice(&0xcu32.to_le_bytes());
+        header[0x1c..0x20].copy_from_slice(&0x40u32.to_le_bytes());
+        let registers = decode_qword(&descriptor(0x50_1000_0000, 0x100_0000, 0)).unwrap();
+        let aperture = decode_qword(&descriptor(0x40_0000_0000, 0x1000_0000, 0)).unwrap();
+        let screen = 0x40_0080_0000..0x40_01bc_6800;
+        let bar =
+            FramebufferBar::observe(&header, [(0, &registers), (1, &aperture)], screen.clone())
+                .unwrap();
+        assert_eq!(bar.index(), 2);
+        assert_eq!(
+            bar.words().collect::<alloc::vec::Vec<_>>(),
+            [
+                (0, 0x7d55_8086),
+                (8, 0x0300_0000),
+                (0x0c, 0),
+                (0x18, 0xc),
+                (0x1c, 0x40)
+            ]
+        );
+        // The same region named by its slot is found the same.
+        assert_eq!(
+            FramebufferBar::observe(&header, [(2, &aperture)], screen.clone()),
+            Some(bar)
+        );
+        // A region that is not where either reading's BAR is matches none.
+        let elsewhere = decode_qword(&descriptor(0x30_0000_0000, 0x1000_0000, 0)).unwrap();
+        assert!(FramebufferBar::observe(&header, [(1, &elsewhere)], screen).is_none());
     }
 
     #[test]

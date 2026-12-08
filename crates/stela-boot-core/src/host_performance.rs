@@ -996,7 +996,7 @@ impl Tally {
         if off != 0 {
             line.push_str(&format!(
                 "HOST POWER turbo is off on {off} processors: the PC's firmware switched it off \
-                 and Stela leaves it so, so they run at most at their base clock; the turbo or \
+                 and Stambha leaves it so, so they run at most at their base clock; the turbo or \
                  boost setting in the firmware's setup switches it on\n"
             ));
         }

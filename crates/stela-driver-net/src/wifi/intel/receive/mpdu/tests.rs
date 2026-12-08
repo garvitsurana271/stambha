@@ -27,7 +27,7 @@ fn buffer(payload: &[u8]) -> Vec<u8> {
     b
 }
 #[test]
-fn wifi_7_descriptors_keep_their_layout_through_three_versions() {
+fn a_wifi_7_macs_descriptors_keep_their_layout_through_four_versions() {
     let mut descriptor = alloc::vec![0; 65];
     descriptor[..2].copy_from_slice(&1u16.to_le_bytes());
     descriptor[64] = 0xab;
@@ -37,7 +37,7 @@ fn wifi_7_descriptors_keep_their_layout_through_three_versions() {
             let b = firmware(Some(version), false);
             let fw = Firmware::parse(&b).unwrap();
             let observed = Observation::parse_raw(&fw, family, &raw[..73]);
-            if (6..=8).contains(&version) {
+            if (5..=8).contains(&version) {
                 assert_eq!(observed.unwrap().raw_mpdu(), [0xab]);
             } else {
                 assert_eq!(observed, Err(Error::Version(Some(version))));

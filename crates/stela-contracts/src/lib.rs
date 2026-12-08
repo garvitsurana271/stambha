@@ -15,6 +15,7 @@ pub mod dma;
 pub mod gate;
 pub mod identity;
 pub mod interrupt;
+pub mod log_names;
 pub mod masked;
 pub mod pauth;
 pub mod processor;

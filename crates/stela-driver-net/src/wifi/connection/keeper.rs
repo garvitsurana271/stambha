@@ -160,6 +160,10 @@ pub trait Radio: Link {
     fn take_event(&mut self) -> Option<Event>;
     fn stage(&self) -> Stage;
     fn station(&self) -> &Station;
+    /// The radio's transmit state, for a join that went unanswered.
+    fn transmit_detail(&self) -> String {
+        String::new()
+    }
 
     /// The channels of `band` that may transmit, with their rule flags.
     fn channels(&self, band: Band) -> Vec<(Channel, u32)>;
@@ -328,6 +332,8 @@ const SCAN_INTERVAL_US: u64 = 5_000_000;
 const RECONNECT_US: u64 = 100_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
 const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
+/// How long a MediaTek join may wait for the AP's association answer.
+const JOIN_TIMEOUT_US: u64 = 10_000_000;
 /// How long a station may take from its start to carrier: one whole scan,
 /// then authentication and association, then the 4-way handshake within
 /// its timeout. A wired PHY's wait would end before the scan does.
@@ -337,6 +343,13 @@ pub const CARRIER_WAIT_US: u64 = SCAN_BUDGET_US + 5_000_000 + HANDSHAKE_TIMEOUT_
 const SAE_BUDGET_US: u64 = 10_000_000;
 /// WLAN_REASON_DEAUTH_LEAVING, which `wpa_supplicant_timeout` sends.
 const LEAVING: u16 = 3;
+/// The shortest gap between two scans a guest's requests start
+/// ([`Link::request_scan`]): macOS's menu asks every few seconds while open,
+/// and each scan takes the radio off its channel.
+pub const GUEST_SCAN_INTERVAL_US: u64 = 10_000_000;
+/// How often a station with no network to join scans by itself
+/// ([`Network::scan_only`]), so a guest's list stays fresh.
+const IDLE_SCAN_US: u64 = 30_000_000;
 
 /// wpa_supplicant's `wpas_auth_failed` delay after `failures` consecutive
 /// failed connections.
@@ -627,6 +640,17 @@ pub struct Keeper<R: Radio> {
     noticed: Vec<String>,
     /// The radio's latest error, the reason if it is lost.
     last_error: Option<String>,
+    /// The stage last named in a notice, so each change of stage is logged.
+    named_stage: &'static str,
+    /// When the keeper entered the stage `named_stage` names.
+    stage_since: u64,
+    /// The `stage_since` a departure stuck for 10 s was named at, so that it
+    /// is named once though its counters go on.
+    leaving_named: Option<u64>,
+    /// When the running chip reset attempt started, and whether a slow one
+    /// was named (MediaTek bring-up).
+    recovery_since: Option<u64>,
+    recovery_slow_noted: bool,
     /// Why the radio stopped for good; the keeper no longer retries.
     lost: Option<String>,
     /// wpa_supplicant's PMKSA cache: an SAE exchange's PMK and PMKID per AP.
@@ -636,6 +660,9 @@ pub struct Keeper<R: Radio> {
     resuming: Option<Mac>,
     /// Recovery attempts that failed since the radio was lost.
     recovery_failures: u32,
+    /// What made the radio need its first chip reset, kept for the lost
+    /// message: later failures replace a diagnostic a receive has not read.
+    first_cause: Option<String>,
     /// When the next recovery attempt may start.
     recover_at: u64,
     /// wpa_supplicant's `last_michael_mic_error`.
@@ -650,20 +677,75 @@ pub struct Keeper<R: Radio> {
     /// last one given, so each change is given once.
     join: Option<crate::Join>,
     joined: Option<crate::Join>,
+    /// What the latest scan heard ([`Link::scan_results`]), and how many
+    /// scans have completed.
+    scanned: Vec<crate::Scanned>,
+    scans: u64,
+    /// When a guest's request last cut a wait short for a scan
+    /// ([`GUEST_SCAN_INTERVAL_US`]).
+    scan_requested: Option<u64>,
+    /// The end of the wait a guest's scan cut short: the scan does not join
+    /// before it, so a failure's delay still holds.
+    hold_until: Option<u64>,
+    /// The BSS chosen for the association, as the scan heard it
+    /// ([`Link::association`]).
+    chosen: Option<crate::Scanned>,
+    /// A network a guest asked to join ([`Link::join_network`]) until its
+    /// first outcome: one that fails gives the preferred place back.
+    trial: Option<Trial>,
+    /// The running scan listens for the chosen BSS's beacon
+    /// ([`Keeper::choose`]).
+    confirming: bool,
+}
+
+/// A network the keeper may join and its PMK.
+type Saved = (Network, Zeroizing<[u8; 32]>);
+
+/// A guest's join on trial: its network's name, and the candidate it
+/// replaced, at its place, to restore when the join fails.
+struct Trial {
+    ssid: Vec<u8>,
+    replaced: Option<(usize, Saved)>,
+    /// Its first attempt came to nothing and the second runs: the guest
+    /// gives a join one wait, in which a scan that missed a beacon or an AP
+    /// that missed a frame is tried once more, at once.
+    retried: bool,
+}
+
+impl crate::Scanned {
+    /// What `bss` gives a guest's list; none for a BSS that hides its name.
+    pub fn of(bss: &Bss) -> Option<Self> {
+        if bss.hides_ssid() {
+            return None;
+        }
+        Some(Self {
+            bssid: bss.bssid,
+            ssid: bss.ssid.clone()?,
+            band: bss.channel.band,
+            channel: bss.channel.number,
+            signal_dbm: bss.signal_dbm.or(bss.observed.signal_dbm).unwrap_or(-90),
+            capabilities: bss.capabilities,
+            beacon_interval: bss.beacon_interval,
+            elements: bss.elements.clone(),
+        })
+    }
 }
 
 impl<R: Radio> Keeper<R> {
     /// Keep `link` connected to `network`; `entropy` gives each handshake's
     /// SNonce.
+    /// A [`Network::scan_only`] network gives a keeper that only scans until
+    /// a guest asks it to join one.
     pub fn keep(link: R, network: Network, entropy: Arc<dyn Entropy>, clock: Clock) -> Self {
         let pmk = network.secret.pmk(&network.ssid);
-        let mut candidates = vec![(
-            Network {
-                alternates: Vec::new(),
-                ..network.clone()
-            },
-            pmk.clone(),
-        )];
+        let preferred = Network {
+            alternates: Vec::new(),
+            ..network.clone()
+        };
+        let mut candidates = Vec::new();
+        if !network.ssid.is_empty() {
+            candidates.push((preferred.clone(), pmk.clone()));
+        }
         for alternate in &network.alternates {
             if candidates
                 .iter()
@@ -681,7 +763,11 @@ impl<R: Radio> Keeper<R> {
                 alternate.secret.pmk(&alternate.ssid),
             ));
         }
-        let network = candidates[0].0.clone();
+        let (network, pmk) = candidates
+            .first()
+            .map_or((preferred, pmk), |(network, pmk)| {
+                (network.clone(), pmk.clone())
+            });
         Self {
             link,
             network,
@@ -696,16 +782,29 @@ impl<R: Radio> Keeper<R> {
             notices: VecDeque::new(),
             noticed: Vec::new(),
             last_error: None,
+            named_stage: "",
+            stage_since: 0,
+            leaving_named: None,
+            recovery_since: None,
+            recovery_slow_noted: false,
             lost: None,
             pmksa: Vec::new(),
             resuming: None,
             recovery_failures: 0,
+            first_cause: None,
             recover_at: 0,
             michael_failed: None,
             directed: false,
             slowest: None,
             join: None,
             joined: None,
+            scanned: Vec::new(),
+            scans: 0,
+            scan_requested: None,
+            hold_until: None,
+            chosen: None,
+            trial: None,
+            confirming: false,
         }
     }
 
@@ -757,10 +856,141 @@ impl<R: Radio> Keeper<R> {
 
     /// What the join came to, for [`Link::take_join`] when it changed.
     fn note_join(&mut self, join: crate::Join) {
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|trial| trial.ssid == join.ssid())
+        {
+            self.end_trial(matches!(join, crate::Join::Joined { .. }));
+        }
         if self.joined.as_ref() != Some(&join) {
             self.joined = Some(join.clone());
             self.join = Some(join);
         }
+    }
+
+    /// A guest's join came to its first outcome: one that `joined` keeps its
+    /// network preferred; one that failed gives the network it replaced its
+    /// place and key back, so the keeper goes back to what the boot set.
+    fn end_trial(&mut self, joined: bool) {
+        let Some(trial) = self.trial.take() else {
+            return;
+        };
+        if joined {
+            return;
+        }
+        self.candidates
+            .retain(|(network, _)| network.ssid != trial.ssid);
+        if let Some((at, replaced)) = trial.replaced {
+            let at = at.min(self.candidates.len());
+            self.candidates.insert(at, replaced);
+        }
+    }
+
+    /// Join `ssid` with `secret` for a guest ([`Link::join_network`]).
+    pub fn join_network(&mut self, ssid: &[u8], secret: Secret) -> bool {
+        if ssid.is_empty() || ssid.len() > crate::wifi::network::SSID_BYTES {
+            return false;
+        }
+        let now = self.clock.now_us();
+        let pmk = secret.pmk(ssid);
+        let open = matches!(secret, Secret::Open);
+        // A join still on trial gives its place back first.
+        self.end_trial(false);
+        let same_key = matches!(self.state, State::Connected { .. } | State::Open)
+            && self.network.ssid == ssid
+            && *self.pmk == *pmk
+            && matches!(self.network.secret, Secret::Open) == open;
+        let replaced = self
+            .candidates
+            .iter()
+            .position(|(network, _)| network.ssid == ssid)
+            .map(|at| (at, self.candidates.remove(at)));
+        let network = Network {
+            ssid: ssid.to_vec(),
+            secret,
+            country: self.network.country,
+            alternates: Vec::new(),
+        };
+        self.candidates.insert(0, (network, pmk));
+        // The outcome is given even when it repeats the last one.
+        self.joined = None;
+        if same_key {
+            self.note_join(crate::Join::Joined {
+                ssid: ssid.to_vec(),
+            });
+            return true;
+        }
+        self.trial = Some(Trial {
+            ssid: ssid.to_vec(),
+            replaced,
+            retried: false,
+        });
+        self.failures = 0;
+        // The next scan names the network, which may hide its name.
+        self.directed = true;
+        self.hold_until = None;
+        match self.state {
+            // The scan running chooses among the candidates as they are now.
+            State::Scanning(_) => {}
+            State::Waiting { .. } => self.state = State::Waiting { at: now },
+            _ => {
+                if self.link.stage() != Stage::Idle {
+                    let _ = self.link.deauthenticate(LEAVING);
+                }
+                self.state = State::Leaving { at: now };
+            }
+        }
+        true
+    }
+
+    /// A scan for a guest ([`Link::request_scan`]): one running, or a wait
+    /// cut short at most once per [`GUEST_SCAN_INTERVAL_US`]. A wait a
+    /// failure set still holds the join after the scan ([`Self::choose`]).
+    pub fn request_scan(&mut self) -> bool {
+        let now = self.clock.now_us();
+        match self.state {
+            State::Scanning(_) => true,
+            State::Waiting { at } if at <= now => true,
+            State::Waiting { at } => {
+                if self
+                    .scan_requested
+                    .is_some_and(|last| now < last.saturating_add(GUEST_SCAN_INTERVAL_US))
+                {
+                    return false;
+                }
+                self.scan_requested = Some(now);
+                if !self.candidates.is_empty() {
+                    self.hold_until = Some(at);
+                }
+                self.state = State::Waiting { at: now };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep what the scan heard for a guest's list, the strongest record of
+    /// each BSS, and refresh the chosen BSS's signal from it.
+    fn snapshot(&mut self) {
+        let mut heard: Vec<crate::Scanned> = Vec::new();
+        for (_, bss) in self.link.bss() {
+            let Some(entry) = crate::Scanned::of(bss) else {
+                continue;
+            };
+            match heard.iter_mut().find(|known| known.bssid == entry.bssid) {
+                Some(known) if entry.signal_dbm > known.signal_dbm => *known = entry,
+                Some(_) => {}
+                None => heard.push(entry),
+            }
+        }
+        if let Some(chosen) = &mut self.chosen
+            && let Some(again) = heard.iter().find(|entry| entry.bssid == chosen.bssid)
+        {
+            chosen.signal_dbm = again.signal_dbm;
+        }
+        self.scanned = heard;
+        self.scans += 1;
     }
 
     /// A diagnostic, queued for [`Link::take_diagnostic`] once per message, as
@@ -812,12 +1042,35 @@ impl<R: Radio> Keeper<R> {
             return;
         }
         if let Some(reason) = self.last_error.take() {
+            if self.first_cause.is_none() {
+                self.first_cause = Some(reason.clone());
+            }
             self.fail(reason);
         }
-        match self.link.recover() {
+        let result = self.link.recover();
+        if matches!(result, Ok(Recovery::Pending)) {
+            let since = *self.recovery_since.get_or_insert(now);
+            if R::NAME.starts_with("MT")
+                && !R::FAILS_THROUGH_RECEIVE
+                && !self.recovery_slow_noted
+                && now.saturating_sub(since) >= 5_000_000
+            {
+                self.recovery_slow_noted = true;
+                self.fail(format!(
+                    "{}: chip reset {} still running after 5 s",
+                    R::NAME,
+                    self.recovery_failures + 1
+                ));
+            }
+        } else {
+            self.recovery_since = None;
+            self.recovery_slow_noted = false;
+        }
+        match result {
             Ok(Recovery::Pending) => {}
             Ok(Recovery::Done) => {
                 self.recovery_failures = 0;
+                self.first_cause = None;
                 self.fail(format!(
                     "{}: recovered by a chip reset; joining again",
                     R::NAME
@@ -832,6 +1085,10 @@ impl<R: Radio> Keeper<R> {
                     self.recovery_failures
                 );
                 if self.recovery_failures >= RECOVERY_ATTEMPTS {
+                    let message = match &self.first_cause {
+                        Some(cause) => format!("{message} (first failure: {cause})"),
+                        None => message,
+                    };
                     self.last_error = Some(message);
                     self.lose();
                 } else {
@@ -898,6 +1155,27 @@ impl<R: Radio> Keeper<R> {
         if let Some(bssid) = self.resuming.take() {
             self.pmksa.retain(|entry| entry.bssid != bssid);
         }
+        if let Some(trial) = &mut self.trial
+            && trial.ssid == self.network.ssid
+            && !core::mem::replace(&mut trial.retried, true)
+        {
+            self.fail(message);
+            if self.link.stage() != Stage::Idle {
+                let _ = self.link.deauthenticate(LEAVING);
+            }
+            self.state = State::Leaving { at: now };
+            return;
+        }
+        // A guest's join that failed short of its key tells the guest so.
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|trial| trial.ssid == self.network.ssid)
+        {
+            self.note_join(crate::Join::Failed {
+                ssid: self.network.ssid.clone(),
+            });
+        }
         self.failures = self.failures.saturating_add(1);
         self.fail(message);
         if self.link.stage() != Stage::Idle {
@@ -908,8 +1186,33 @@ impl<R: Radio> Keeper<R> {
         };
     }
 
-    /// Service the link, take its notices and advance the connection.
+    /// Service the link, take its notices and advance the connection, and
+    /// name each stage the connection reaches once, so a log shows where a
+    /// join that never connects stops.
     fn poll(&mut self) {
+        self.poll_inner();
+        let stage = match &self.state {
+            State::Waiting { .. } => "waiting to scan",
+            State::Scanning(_) => "scanning",
+            State::Authenticating(_) => "authenticating (SAE)",
+            State::Joining(_) => "joining",
+            State::Handshake { .. } => "4-way handshake",
+            State::Connected { .. } => "connected",
+            State::Open => "connected (open network)",
+            State::Leaving { .. } => "leaving the network",
+        };
+        // MediaTek only, for its bring-up: a radio that fails through
+        // receive takes a notice as a failure.
+        if stage != self.named_stage {
+            self.named_stage = stage;
+            self.stage_since = self.clock.now_us();
+            if !R::FAILS_THROUGH_RECEIVE && R::NAME.starts_with("MT") {
+                self.fail(format!("{}: Wi-Fi stage: {stage}", R::NAME));
+            }
+        }
+    }
+
+    fn poll_inner(&mut self) {
         if self.lost.is_some() {
             return;
         }
@@ -941,6 +1244,17 @@ impl<R: Radio> Keeper<R> {
                 }),
                 Event::Sae(received) => self.timed("sae", |keeper| keeper.sae(&received, now)),
                 Event::SaeEnded(failure) if matches!(self.state, State::Authenticating(_)) => {
+                    // The AP refused the exchange: for a guest's join, the
+                    // password it gave (wpa_supplicant's WRONG_KEY for SAE).
+                    if self
+                        .trial
+                        .as_ref()
+                        .is_some_and(|trial| trial.ssid == self.network.ssid)
+                    {
+                        self.note_join(crate::Join::WrongPassword {
+                            ssid: self.network.ssid.clone(),
+                        });
+                    }
                     self.failed(
                         now,
                         format!("{}: SAE authentication ended: {failure}", R::NAME),
@@ -994,6 +1308,24 @@ impl<R: Radio> Keeper<R> {
                 self.associate(now)
             }
             State::Joining(_) if stage == Stage::Admitted => self.configure(now),
+            // MediaTek: an AP that never answers the association (or a
+            // firmware that never reports it) leaves the join waiting for
+            // good; mac80211 gives up after its few tries, and so does this.
+            State::Joining(_)
+                if R::NAME.starts_with("MT")
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+            {
+                // Where the join stood (authentication or association), and
+                // the link's own stage, for the next bring-up step.
+                let message = format!(
+                    "{}: the association timed out (station {:?}, link {:?}, {})",
+                    R::NAME,
+                    self.link.station().phase(),
+                    stage,
+                    self.link.transmit_detail(),
+                );
+                self.failed(now, message);
+            }
             State::Authenticating(_)
             | State::Joining(_)
             | State::Handshake { .. }
@@ -1033,6 +1365,23 @@ impl<R: Radio> Keeper<R> {
                     }
                 }
                 Stage::Idle => self.state = State::Waiting { at: *at },
+                // MediaTek: a departure from a join the AP never answered can
+                // wait for good; name it once, with where the station stood.
+                _ if R::NAME.starts_with("MT")
+                    && !R::FAILS_THROUGH_RECEIVE
+                    && self.leaving_named != Some(self.stage_since)
+                    && now.saturating_sub(self.stage_since) >= JOIN_TIMEOUT_US =>
+                {
+                    self.leaving_named = Some(self.stage_since);
+                    let message = format!(
+                        "{}: still leaving after 10 s (station {:?}, link {:?}, {})",
+                        R::NAME,
+                        self.link.station().phase(),
+                        stage,
+                        self.link.transmit_detail(),
+                    );
+                    self.fail(message);
+                }
                 _ => {}
             },
             _ => {}
@@ -1048,6 +1397,7 @@ impl<R: Radio> Keeper<R> {
     /// network once the last one missed it, so that a visible network's name
     /// stays off the air.
     fn scan(&mut self, now: u64) {
+        self.confirming = false;
         let mut ssids = vec![Vec::new()];
         if self.directed {
             // The wildcard and as many saved names as a scan carries,
@@ -1136,7 +1486,25 @@ impl<R: Radio> Keeper<R> {
     /// exchange when that is the security. A 6 GHz BSS whose power type its
     /// channel bars is not one cfg80211 connects to. A failure names the
     /// preferred network only: an alternate is "saved network N".
+    ///
+    /// The association takes its BSS's beacon (`AssociationContext`), which
+    /// an active scan's 10 to 30 ms on a channel seldom hears: a BSS known by
+    /// its probe response alone is listened for on its channel first.
     fn choose(&mut self, now: u64) {
+        self.snapshot();
+        // A guest's scan that cut a failure's wait short joins nothing.
+        if let Some(at) = self.hold_until.take()
+            && at > now
+        {
+            self.state = State::Waiting { at };
+            return;
+        }
+        if self.candidates.is_empty() {
+            self.state = State::Waiting {
+                at: now + IDLE_SCAN_US,
+            };
+            return;
+        }
         // The candidate index, the BSS and its security, none for an open
         // network.
         let mut best: Option<(usize, R::Handle, &Bss, Option<Security>)> = None;
@@ -1202,6 +1570,36 @@ impl<R: Radio> Keeper<R> {
             }
         }
         self.directed = best.is_none() && refusal.is_none();
+        // A guest's network (always the preferred one while on trial) that
+        // the scan missed or refused, while another may be joined.
+        let trial = self
+            .trial
+            .as_ref()
+            .filter(|_| best.as_ref().is_none_or(|&(index, ..)| index != 0))
+            .map(|trial| match refusal {
+                Some((0, _)) => crate::Join::Failed {
+                    ssid: trial.ssid.clone(),
+                },
+                _ => crate::Join::NotInRange {
+                    ssid: trial.ssid.clone(),
+                },
+            });
+        if let (Some(crate::Join::NotInRange { .. }), Some(missed)) = (&trial, &mut self.trial)
+            && !core::mem::replace(&mut missed.retried, true)
+        {
+            self.directed = true;
+            self.state = State::Waiting { at: now };
+            return;
+        }
+        if let Some((_, _, bss, _)) = &best
+            && bss.kind == scan::result::Kind::ProbeResponse
+            && bss.channel.band != Band::Ghz6
+            && !self.confirming
+            && let Ok(listen) = scan::Request::new(vec![bss.channel], Vec::new(), Vec::new())
+        {
+            self.confirming = true;
+            return self.next_scan(now, vec![listen]);
+        }
         let Some((index, handle, bss, security)) = best else {
             let preferred = String::from_utf8_lossy(&self.candidates[0].0.ssid).into_owned();
             let others = self.candidates.len() - 1;
@@ -1209,6 +1607,8 @@ impl<R: Radio> Keeper<R> {
                 self.note_join(crate::Join::NotInRange {
                     ssid: self.candidates[0].0.ssid.clone(),
                 });
+            } else if let Some(trial) = trial {
+                self.note_join(trial);
             }
             self.fail(match (refusal, others) {
                 (Some((0, reason)), _) => format!("{}: {preferred} {reason}", R::NAME),
@@ -1229,10 +1629,15 @@ impl<R: Radio> Keeper<R> {
         };
         let bss = bss.clone();
         drop(observed);
+        self.chosen = crate::Scanned::of(&bss);
         // The rest of the attempt (SAE, association, the handshake) is the
         // chosen network's.
         self.network = self.candidates[index].0.clone();
         self.pmk = self.candidates[index].1.clone();
+        // Ended after the choice: the trial's end reorders the candidates.
+        if let Some(trial) = trial {
+            self.note_join(trial);
+        }
         let Some(security) = security else {
             let started =
                 self.association_for(&bss, None, None, None)
@@ -2144,6 +2549,23 @@ impl<R: Radio> Link for Keeper<R> {
     }
     fn take_join(&mut self) -> Option<crate::Join> {
         self.join.take()
+    }
+    fn scan_generation(&self) -> u64 {
+        self.scans
+    }
+    fn scan_results(&self) -> Vec<crate::Scanned> {
+        self.scanned.clone()
+    }
+    fn request_scan(&mut self) -> bool {
+        Keeper::request_scan(self)
+    }
+    fn join_network(&mut self, ssid: &[u8], secret: Secret) -> bool {
+        Keeper::join_network(self, ssid, secret)
+    }
+    fn association(&self) -> Option<crate::Scanned> {
+        matches!(self.state, State::Connected { .. } | State::Open)
+            .then(|| self.chosen.clone())
+            .flatten()
     }
 }
 

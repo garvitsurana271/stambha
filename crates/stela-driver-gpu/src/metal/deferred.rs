@@ -12,8 +12,27 @@
 //! runs a job in slices ([`Sliced`]): the job gives its processor back at
 //! points the platform chooses and any processor resumes it later. It
 //! computes the same; it holds the compile lock from its first slice to its
-//! end.
-use super::compiler::CompileLock;
+//! end, unless it is set aside.
+//!
+//! Jobs ran one at a time, oldest first, so one long job held every other:
+//! on italiano's i7-8565U (UHD 620) the anv compile of WindowServer's
+//! `glass_background_sdf_cr_lph` took 45 s of slices, and the compiles of
+//! the pipelines WindowServer asked for next queued 83 s behind it. A
+//! pipeline creation that has run [`ASIDE_AFTER_MILLIS`] while another job
+//! waits is set aside ([`sets_aside`]): it keeps its compile stack and gives
+//! up the compile lock, and the queue runs on a second stack, the job set
+//! aside taking one slice in [`ASIDE_EVERY`] while others run and every
+//! slice while none does ([`pick`]).
+//!
+//! A guest call waits for a render pipeline's creation, as a draw left out
+//! of a texture that is kept stays missing there. Only once its process
+//! waited [`BACKGROUND_AFTER_MILLIS`] for jobs, in this call and those just
+//! before it ([`Waited`]), does it go on without it ([`COMPILING`]): the
+//! pipeline is answered and its draws draw nothing until the job made it,
+//! where WindowServer's `newRenderPipelineState` waited for the whole
+//! compile, drew no frame meanwhile, and was ended 55 s later, the session
+//! with it.
+use super::{compiler::CompileLock, error::Error};
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     any::Any,
@@ -193,12 +212,31 @@ impl Taker {
     }
 }
 
+/// How long a guest call may wait for its job (`SharedService::
+/// longest_parked_wait`) before busy processors give the job about one
+/// processor rather than half of one, in milliseconds.
+pub const URGENT_WAIT_MILLIS: u64 = 1000;
+
 /// How long busy processors leave the queue after one of them ran a slice
-/// of `slice` ticks, with `millis` ticks to a millisecond: as long as the
-/// slice and at least a millisecond, so that a job in slices costs busy
-/// guests about half of one processor at most.
-pub const fn busy_pause_after_slice(slice: u64, millis: u64) -> u64 {
-    if slice > millis { slice } else { millis }
+/// of `slice` ticks, with `millis` ticks to a millisecond, while the guest
+/// call that waited longest for a job still to run has waited `waited`
+/// ticks: as long as the slice and at least a millisecond, so that a job in
+/// slices costs busy guests about half of one processor at most; once that
+/// call waited [`URGENT_WAIT_MILLIS`], a tenth of a millisecond, so that the
+/// job and those queued behind it run on about one processor's time.
+///
+/// On italiano's i7-8565U, every guest CPU busy after the login, one 42 s
+/// compile ran from 434 s to 538 s at half a processor while
+/// WindowServer's next pipelines queued behind it: WindowServer stopped
+/// drawing at 491 s and was gone at 522 s, the session with it.
+pub const fn busy_pause_after_slice(slice: u64, millis: u64, waited: u64) -> u64 {
+    if waited >= URGENT_WAIT_MILLIS * millis {
+        millis / 10
+    } else if slice > millis {
+        slice
+    } else {
+        millis
+    }
 }
 
 /// How long busy processors leave the queue after one of them looked, in
@@ -217,9 +255,261 @@ pub const fn busy_wait_millis() -> u64 {
     Taker::Busy.after_millis() + busy_pause_millis(false)
 }
 
+/// What a draw meets whose render pipeline, or the variant it binds, a job
+/// still makes in the background: it draws nothing, and the call goes on.
+pub const COMPILING: Error =
+    Error::Unsupported("a render pipeline still compiles in the background");
+
+/// A creation in the background whose job failed: the call goes on without
+/// the pipeline, rather than compile it in its turn, and a later look leaves
+/// a job for it again.
+pub const FAILED_IN_BACKGROUND: Error =
+    Error::Unsupported("a render pipeline whose compile in the background failed");
+
+/// How long a process waits for jobs ([`Waited`]) before its calls go on
+/// without the render pipelines jobs still make ([`COMPILING`]), in
+/// milliseconds: well under the 40 s WindowServer's watchdog gives it, with
+/// the AIR compiles and the work a slow PC adds to them, and over the 4 s
+/// compiles of PCs that need no more than that. At 250 ms, as 0.6.5 test 6 had it, every first boot left draws out of
+/// textures macOS keeps, and its glass was black.
+pub const BACKGROUND_AFTER_MILLIS: u64 = 15_000;
+
+/// How much faster a process's wait is forgotten while it waits for no job
+/// than it grew: one that runs a third of the time never goes on without
+/// a pipeline, and one that hardly runs between its waits does, however
+/// many calls they are.
+const FORGOTTEN: u64 = 2;
+
+/// How long one process has waited for jobs of late, in the platform's
+/// ticks: what its calls waited, less [`FORGOTTEN`] times what it ran
+/// between them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Waited {
+    ticks: u64,
+    /// When a call of it last began to wait or was made again.
+    last: u64,
+}
+
+impl Waited {
+    /// A call begins to wait at `now`: the process ran until then.
+    pub fn begin(&mut self, now: u64) {
+        let ran = now.saturating_sub(self.last);
+        self.ticks = self.ticks.saturating_sub(ran.saturating_mul(FORGOTTEN));
+        self.last = now;
+    }
+
+    /// A call that waits is made again at `now`: whether the process has
+    /// now waited `after`. A waiting call is made again every few
+    /// milliseconds, so one step counts at most a twentieth of `after`: a
+    /// record its thread gave up long ago counts for no more.
+    pub fn again(&mut self, now: u64, after: u64) -> bool {
+        let step = now.saturating_sub(self.last).min((after / 20).max(1));
+        self.ticks = self.ticks.saturating_add(step);
+        self.last = now;
+        self.ticks >= after
+    }
+}
+
+/// How long a pipeline creation runs, in its slices' time, before it is set
+/// aside while another job waits ([`sets_aside`]), in milliseconds.
+pub const ASIDE_AFTER_MILLIS: u64 = 250;
+
+/// While other jobs run, the job set aside takes one slice after this many
+/// of theirs ([`pick`]): it still ends, and a lock of the driver's it holds
+/// between its slices, which they may wait for, is let go.
+/// One: calls wait for it as for the others, so it takes at most twice as
+/// long as alone.
+pub const ASIDE_EVERY: u32 = 1;
+
+/// The jobs a processor that offers to run one may take ([`pick`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Lanes {
+    /// A job runs in slices and waits between them: whether it is due.
+    pub foreground: Option<bool>,
+    /// The oldest queued job waited long enough for this processor.
+    pub queued: bool,
+    /// A job set aside waits between its slices: whether it is due.
+    pub aside: Option<bool>,
+    /// Slices of other jobs since the job set aside last ran.
+    pub since_aside: u32,
+}
+
+/// What a processor runs of [`Lanes`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pick {
+    /// The next slice of the job in slices.
+    Foreground,
+    /// The oldest queued job, on the stack the job set aside leaves free.
+    Start,
+    /// The next slice of the job set aside.
+    Aside,
+    Nothing,
+}
+
+/// The job set aside runs one slice in [`ASIDE_EVERY`] while others are
+/// due, and whenever nothing else is; otherwise the job in slices runs on,
+/// and with none, the oldest queued job starts.
+pub const fn pick(lanes: Lanes) -> Pick {
+    let aside = matches!(lanes.aside, Some(true));
+    if aside && lanes.since_aside >= ASIDE_EVERY {
+        return Pick::Aside;
+    }
+    match lanes.foreground {
+        Some(true) => Pick::Foreground,
+        None if lanes.queued => Pick::Start,
+        _ if aside => Pick::Aside,
+        _ => Pick::Nothing,
+    }
+}
+
+/// Whether a job of `owner` that ran `ran` ticks in its slices is set aside
+/// for the queue: a pipeline creation (the driver's compile, which takes no
+/// lock of the AIR compiler's), past `after` ticks (zero sets none aside),
+/// while another job waits and no other job is set aside.
+pub const fn sets_aside(
+    owner: Owner,
+    ran: u64,
+    after: u64,
+    queued: bool,
+    aside_free: bool,
+) -> bool {
+    matches!(owner, Owner::Backend) && after != 0 && ran >= after && queued && aside_free
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Taker, busy_pause_after_slice, busy_pause_millis, busy_wait_millis};
+    use super::{
+        ASIDE_EVERY, BACKGROUND_AFTER_MILLIS, Lanes, Owner, Pick, Taker, URGENT_WAIT_MILLIS,
+        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, pick, sets_aside,
+    };
+
+    /// Runs calls that each wait `wait` ms for a job, polled every 4 ms,
+    /// `run` ms apart: when each was answered, and whether it went on
+    /// without its job.
+    fn calls(wait: u64, run: u64, count: usize) -> alloc::vec::Vec<(u64, bool)> {
+        let mut waited = Waited::default();
+        let mut now = 1_000_000;
+        (0..count)
+            .map(|_| {
+                now += run;
+                waited.begin(now);
+                let ends = now + wait;
+                loop {
+                    now += 4;
+                    if waited.again(now, BACKGROUND_AFTER_MILLIS) {
+                        break (now - 1_000_000, true);
+                    }
+                    if now >= ends {
+                        break (now - 1_000_000, false);
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// WindowServer's watchdog gives it 40 s.
+    #[test]
+    fn a_compile_of_a_minute_lets_its_call_return_in_time() {
+        assert_eq!(calls(60_000, 10, 1), [(15_010, true)]);
+        // The calls right after it wait no more than they ran, twice.
+        let ended = calls(60_000, 10, 100).last().unwrap().0;
+        assert!(ended < 19_000, "{ended}");
+        // Waits in a row count together, with a little work between them.
+        let ended = calls(12_000, 300, 3);
+        assert_eq!(ended.iter().filter(|call| call.1).count(), 2);
+        assert!(ended[2].0 < 18_000, "{ended:?}");
+        // A slow PC that works 4 s between its calls, and waits 5 s for AIR
+        // compiles, which are always waited for.
+        let ended = calls(60_000, 400, 10).last().unwrap().0;
+        assert!(ended + 5_000 < 32_000, "{ended}");
+    }
+
+    /// No draw is left out below the limit: one long compile, and a login's
+    /// many, by a process that runs a third of the time.
+    #[test]
+    fn compiles_below_the_limit_are_waited_for() {
+        assert!(!calls(14_000, 10, 1)[0].1);
+        assert!(calls(3_000, 1_510, 1_000).iter().all(|call| !call.1));
+        assert!(calls(100, 55, 10_000).iter().all(|call| !call.1));
+        // A record given up an hour ago counts one step.
+        let mut waited = Waited::default();
+        waited.begin(1);
+        assert!(!waited.again(3_600_000, BACKGROUND_AFTER_MILLIS));
+    }
+
+    /// One processor's offers, each running what [`pick`] picks, of a job
+    /// in slices that ends after `foreground` slices, a queue of `queued`
+    /// one-slice jobs and a job set aside that ends after `aside` slices:
+    /// the order slices ran in, `F`, `S` (a queued job) and `A`.
+    fn schedule(mut foreground: u32, mut queued: u32, mut aside: u32) -> alloc::string::String {
+        let mut ran = alloc::string::String::new();
+        let mut since_aside = 0;
+        loop {
+            let lanes = Lanes {
+                foreground: (foreground != 0).then_some(true),
+                queued: queued != 0,
+                aside: (aside != 0).then_some(true),
+                since_aside,
+            };
+            match pick(lanes) {
+                Pick::Foreground => {
+                    foreground -= 1;
+                    since_aside += 1;
+                    ran.push('F');
+                }
+                Pick::Start => {
+                    queued -= 1;
+                    since_aside += 1;
+                    ran.push('S');
+                }
+                Pick::Aside => {
+                    aside -= 1;
+                    since_aside = 0;
+                    ran.push('A');
+                }
+                Pick::Nothing => return ran,
+            }
+        }
+    }
+
+    /// italiano's login: the 45 s compile is set aside, and the jobs queued
+    /// behind it run at once, the compile taking every other slice, then
+    /// every slice once they are done. Before, the queue waited for its end.
+    #[test]
+    fn a_job_set_aside_leaves_the_queue_to_run_and_still_ends() {
+        assert_eq!(ASIDE_EVERY, 1);
+        assert_eq!(schedule(0, 6, 3), "SASASASSS");
+        assert_eq!(schedule(0, 2, 4), "SASAAA");
+        assert_eq!(schedule(0, 0, 3), "AAA");
+        // A job in slices runs before the queue, and the aside one still
+        // has its share.
+        assert_eq!(schedule(5, 2, 2), "FAFAFFFSS");
+        // Not due, it waits; nothing else due, a due one set aside runs.
+        let lanes = Lanes {
+            foreground: Some(false),
+            queued: true,
+            aside: Some(true),
+            since_aside: 0,
+        };
+        assert_eq!(pick(lanes), Pick::Aside);
+        let none_due = Lanes {
+            aside: Some(false),
+            ..lanes
+        };
+        assert_eq!(pick(none_due), Pick::Nothing);
+    }
+
+    #[test]
+    fn only_a_long_pipeline_creation_with_others_waiting_is_set_aside() {
+        let after = 250;
+        assert!(sets_aside(Owner::Backend, after, after, true, true));
+        assert!(!sets_aside(Owner::Backend, after - 1, after, true, true));
+        // The AIR compiler's jobs hold its lock: never set aside.
+        assert!(!sets_aside(Owner::Compiler, 10 * after, after, true, true));
+        assert!(!sets_aside(Owner::Backend, 10 * after, after, false, true));
+        assert!(!sets_aside(Owner::Backend, 10 * after, after, true, false));
+        assert!(!sets_aside(Owner::Backend, u64::MAX, 0, true, true));
+    }
 
     #[test]
     fn a_job_waits_about_a_frame_with_every_processor_busy() {
@@ -239,7 +529,30 @@ mod tests {
             Taker::Boot.resume_after_millis(),
             Taker::Boot.after_millis()
         );
-        assert_eq!(busy_pause_after_slice(2_000, 1_000), 2_000);
-        assert_eq!(busy_pause_after_slice(10, 1_000), 1_000);
+        assert_eq!(busy_pause_after_slice(2_000, 1_000, 0), 2_000);
+        assert_eq!(busy_pause_after_slice(10, 1_000, 0), 1_000);
+    }
+
+    /// A slice of `slice` ticks, then the pause before the next: the
+    /// share of wall time the job runs, in percent.
+    fn share(slice: u64, millis: u64, waited: u64) -> u64 {
+        slice * 100 / (slice + busy_pause_after_slice(slice, millis, waited))
+    }
+
+    #[test]
+    fn a_job_a_guest_call_waited_a_second_for_takes_about_a_whole_processor() {
+        let millis = 1_000;
+        let urgent = URGENT_WAIT_MILLIS * millis;
+        // Under a second's wait, half a processor, slices of 2 ms or 200.
+        assert_eq!(share(2 * millis, millis, urgent - 1), 50);
+        assert_eq!(share(200 * millis, millis, urgent - 1), 50);
+        // From a second on, the job runs nearly whole: italiano's 42 s
+        // compile takes about 44 s, not 84 s and more.
+        assert_eq!(busy_pause_after_slice(2 * millis, millis, urgent), 100);
+        assert!(share(2 * millis, millis, urgent) >= 95);
+        assert!(share(200 * millis, millis, urgent) >= 99);
+        assert!(42_000 * 100 / share(2 * millis, millis, urgent) < 45_000);
+        // A slice as short as the pause still leaves the guests half.
+        assert_eq!(share(millis / 10, millis, urgent), 50);
     }
 }

@@ -227,11 +227,34 @@ pub(crate) struct ChildMetadataFailure {
     _execution: ManuallyDrop<crate::kernel::ExecutionPin>,
 }
 
+impl ChildMetadataFailure {
+    /// Which part of a new child's metadata was refused, and its error.
+    pub(crate) fn account(&self) -> (&'static str, crate::task_stop::Detail) {
+        let reason = if self._data_backing.is_none() {
+            "the task data backing was refused for a new child"
+        } else if self._data_preparation.is_some() {
+            "a new child's task data was refused"
+        } else {
+            "a new child's task record was refused"
+        };
+        (reason, self._error.detail())
+    }
+}
+
 /// Original C initialization status, not a completion/admission receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceBootstrapError {
     Work(WorkError),
     Native(i32),
+}
+impl ResourceBootstrapError {
+    /// What a failed check names of this refusal.
+    pub(crate) fn detail(self) -> crate::task_stop::Detail {
+        match self {
+            Self::Work(error) => crate::task_stop::Detail::Work("error", error),
+            Self::Native(value) => crate::task_stop::Detail::Signed("errno", i64::from(value)),
+        }
+    }
 }
 
 /// Keeps the C task independently of a per-enter borrowed service owner.
@@ -711,9 +734,9 @@ impl<const N: usize> TaskBinding<N> {
         {
             return reserved;
         }
-        // An invalid role provider cannot silently authorize signal mutation.
-        // SAFETY: fail closed before the C caller's first signal/ref effect.
-        unsafe { core::arch::asm!("ud2", options(noreturn)) };
+        // An invalid role provider cannot silently authorize signal mutation:
+        // fail closed before the C caller's first signal/ref effect.
+        crate::task_stop::fatal("a task's first job could not say whether it reserves the service")
     }
 
     unsafe extern "C" fn rank(
@@ -854,10 +877,11 @@ impl<const N: usize> TaskBinding<N> {
             .reschedule_requested()
         {
             Ok(requested) => requested,
-            Err(_) => {
-                // SAFETY: invalid/closed providers cannot become a false query.
-                unsafe { core::arch::asm!("ud2", options(noreturn)) };
-            }
+            // Invalid/closed providers cannot become a false query.
+            Err(error) => crate::task_stop::fatal_with(
+                "a task's reschedule query was refused",
+                crate::task_stop::Detail::Work("error", error),
+            ),
         }
     }
 
@@ -917,9 +941,13 @@ unsafe fn run_scope<S>(
     // SAFETY: caller retains the body/context and forbids unwind or escape.
     unsafe { body(context) };
     // SAFETY: the same original source body returned on its own stack.
-    if unsafe { stela_linux_task_scope_end(task.as_ptr()) } != 0 {
-        // SAFETY: retain the live scope and all owners on uncertain C exit.
-        unsafe { core::arch::asm!("ud2", options(noreturn)) };
+    let ended = unsafe { stela_linux_task_scope_end(task.as_ptr()) };
+    if ended != 0 {
+        // Retain the live scope and all owners on uncertain C exit.
+        crate::task_stop::fatal_with(
+            "a task's source scope could not end",
+            crate::task_stop::Detail::Signed("status", i64::from(ended)),
+        );
     }
     Ok(())
 }

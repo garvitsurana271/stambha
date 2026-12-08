@@ -85,20 +85,20 @@ impl Csr for Model {
         if state.all_ff {
             return Ok(u32::MAX);
         }
-        let value = if let Some((at, value)) = state.sentinel
+        // An injected word reaches the driver as it is: 0xa5a5a5a0 has a Bz
+        // MAC's stop request set, which the answer below would change.
+        if let Some((at, value)) = state.sentinel
             && at == state.ops.len() - 1
         {
-            value
-        } else {
-            state.registers.get(&register).copied().unwrap_or(0)
-        };
-        Ok(
-            if register == 0x20 && value & 0x200 != 0 && state.stop_ack {
-                value | 0x100
-            } else {
-                value
-            },
-        )
+            return Ok(value);
+        }
+        let value = state.registers.get(&register).copied().unwrap_or(0);
+        Ok(match register {
+            0x20 if value & 0x200 != 0 && state.stop_ack => value | 0x100,
+            // A Bz MAC's bus master stop, which no other family asks for.
+            0x24 if value & 1 << 29 != 0 && state.stop_ack => value | 1 << 28,
+            _ => value,
+        })
     }
     fn write32(&mut self, register: u32, value: u32) -> Result<(), power::AccessError> {
         let mut state = self.operation(Op::Write(register, value))?;

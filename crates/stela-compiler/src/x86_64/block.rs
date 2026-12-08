@@ -726,7 +726,11 @@ fn emit_selected(
                     .cloned()
                     .collect();
                 let mut rows = vec![true; tripled.len()];
-                let starts: Vec<bool> = (0..tripled.len()).map(|at| landing[at % count]).collect();
+                // A join onto the terminal lands on the next copy's start:
+                // the iteration before may have run past what it skips.
+                let starts: Vec<bool> = (0..tripled.len())
+                    .map(|at| landing[at % count] || (at % count == 0 && landing[count]))
+                    .collect();
                 segmented(super::guest_range::checks, &tripled, &starts, &mut rows);
                 for (index, row) in loop_rows[..count].iter_mut().enumerate() {
                     *row = rows[count + index] || rows[2 * count + index];

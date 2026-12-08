@@ -520,7 +520,7 @@ void stela_linux_workqueue_test_main(void)
 	assert(enable_primary_calls == 1);
 	enable_notify = false;
 	free_irq(7, &enable_primary_calls);
-	line_enables = line_disables = 0;
+	line_enables = line_disables = enable_primary_calls = 0;
 
 	/* A line its first driver freed stays retired (an i915 probe that failed
 	 * after it requested its IRQ). The next driver's request on the same

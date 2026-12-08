@@ -198,6 +198,89 @@ fn msi_programs_its_one_message_by_width() {
     }
 }
 
+/// A function that keeps some bits clear whatever is written: `(offset, bits)`.
+struct Hardwired(Config, u16, u16);
+impl ConfigSpace for Hardwired {
+    fn read8(&self, offset: u16) -> Result<u8, ConfigError> {
+        self.0.read8(offset)
+    }
+    fn read16(&self, offset: u16) -> Result<u16, ConfigError> {
+        self.0.read16(offset)
+    }
+    fn read32(&self, offset: u16) -> Result<u32, ConfigError> {
+        self.0.read32(offset)
+    }
+    fn write8(&mut self, offset: u16, value: u8) -> Result<(), ConfigError> {
+        self.0.write8(offset, value)
+    }
+    fn write16(&mut self, offset: u16, value: u16) -> Result<(), ConfigError> {
+        let clear = if offset == self.1 { self.2 } else { 0 };
+        self.0.write16(offset, value & !clear)
+    }
+    fn write32(&mut self, offset: u16, value: u32) -> Result<(), ConfigError> {
+        self.0.write32(offset, value)
+    }
+}
+
+/// Lunar Lake's GPU has no INTx pin and keeps INTx Disable clear: its MSI
+/// masks and opens. A function with a pin must read the bit back set, and
+/// neither passes with MSI Enable in the wrong state.
+#[test]
+fn msi_masks_without_intx_disable_only_where_there_is_no_intx_pin() {
+    const CAPABILITY: u16 = 0xac;
+    const CONTROL: u16 = CAPABILITY + 2;
+    let function = |pin: u8, at: u16, clear: u16| {
+        let mut config = Hardwired(Config([0; 256]), at, clear);
+        config.0.write16(regs::COMMAND, 0x0007).unwrap();
+        config.0.write8(regs::INTERRUPT_PIN, pin).unwrap();
+        config.0.write16(CONTROL, 1 << 8 | Msi::WIDE | 1).unwrap();
+        config
+    };
+    let msi = Msi::at(CAPABILITY);
+
+    let mut lunar_lake = function(0, regs::COMMAND, regs::COMMAND_INTX_DISABLE);
+    let readback = msi.mask(&mut lunar_lake).unwrap();
+    assert_eq!(
+        readback,
+        MsiReadback {
+            capability: CAPABILITY,
+            control: 0x0180,
+            command: 0x0007,
+            pin: 0,
+        }
+    );
+    assert!(readback.masked() && !readback.enabled());
+    msi.enable(&mut lunar_lake).unwrap();
+    let readback = msi.readback(&lunar_lake).unwrap();
+    assert!(readback.enabled() && !readback.masked());
+
+    // The same stuck bit with a pin, and what the log says of it.
+    let mut stuck = function(1, regs::COMMAND, regs::COMMAND_INTX_DISABLE);
+    let readback = msi.mask(&mut stuck).unwrap();
+    assert!(!readback.masked() && !readback.failed());
+    assert_eq!(
+        std::format!("{readback}"),
+        "MSI capability 0xac: Message Control reads 0180 (enable 0, messages 1, 64-bit 1, per-vector mask 1), COMMAND reads 0007 (INTx Disable 0), Interrupt Pin 1"
+    );
+
+    // A pin whose INTx Disable works, as on the other Intel GPUs.
+    let mut usual = function(1, regs::COMMAND, 0);
+    let readback = msi.mask(&mut usual).unwrap();
+    assert_eq!(readback.command, 0x0407);
+    assert!(readback.masked());
+
+    // MSI Enable that does not take is refused, pin or not.
+    let mut dead = function(0, CONTROL, Msi::ENABLE);
+    msi.enable(&mut dead).unwrap();
+    assert!(!msi.readback(&dead).unwrap().enabled());
+
+    // A function that is gone: refused as a failed read, nothing written.
+    let mut gone = Hardwired(Config([0xff; 256]), regs::COMMAND, u16::MAX);
+    let readback = msi.mask(&mut gone).unwrap();
+    assert!(readback.failed() && !readback.masked() && !readback.enabled());
+    assert!(gone.0.0.iter().all(|&byte| byte == 0xff));
+}
+
 #[derive(Default)]
 struct Identity {
     next: AtomicU64,

@@ -188,10 +188,19 @@ impl Translator {
     /// ID and wire bytes. `leds` holds input LED codes as bits (LED_NUML is
     /// bit 0); each LED-page usage `hidinput_configure_usage` maps takes its
     /// bit. The output report holding the first such field is built with
-    /// those fields set and every other field zero. `None` when the device
-    /// has no LEDs.
+    /// those fields set and every other field zero. A keyboard read in the
+    /// boot protocol has no descriptor: its output report is HID 1.11
+    /// Appendix B.1's one byte, Num, Caps, Scroll Lock, Compose and Kana in
+    /// bits 0 to 4, as Linux `usb_kbd_event` (drivers/hid/usbhid/usbkbd.c)
+    /// sends it. `None` when the device has no LEDs.
     pub fn led_report(&self, leds: u16) -> Option<(u8, Vec<u8>)> {
-        let descriptor = self.descriptor.as_ref()?;
+        let Some(descriptor) = self.descriptor.as_ref() else {
+            return self
+                .reports
+                .keys
+                .is_some()
+                .then(|| (0, alloc::vec![(leds & 0x1f) as u8]));
+        };
         let led = |usage: u32| {
             (usage >> 16 == LED_PAGE)
                 .then(|| {
@@ -335,10 +344,11 @@ impl Translator {
                 buttons |= 1 << n;
             }
         }
-        // The legacy absolute-pointer frontend has three buttons. Complete
-        // extra-button values remain in poll_hid's descriptor samples.
+        // The guest's absolute pointer has five buttons (left, right,
+        // middle, back, forward), as its mouse has. Complete extra-button
+        // values remain in poll_hid's descriptor samples.
         if !mouse {
-            buttons &= 7;
+            buttons &= 0x1f;
         }
         if buttons != self.buttons {
             self.buttons = buttons;

@@ -501,7 +501,8 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                         .as_ref()
                         .unwrap()
                         .configuration(1, 15)
-                        .map_err(Ax200ManagementQueueError::Queue)?;
+                        .map_err(Ax200ManagementQueueError::Queue)?
+                        .accepting_enabled(boot.profile.cnvi_bring_up());
                     // SAFETY: exclusive fresh queue mappings, before any
                     // address is submitted, under both same-device policy leases.
                     memory

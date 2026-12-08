@@ -234,6 +234,19 @@ fn root_bridges() -> Vec<(u16, core::ops::RangeInclusive<u8>)> {
 /// functions.
 const CENSUS_LINES: usize = 256;
 
+/// Whether the firmware PCI census saw a MediaTek Wi-Fi controller the
+/// driver takes (MT7921, MT7922 or MT7925), whose rings need a larger
+/// 32-bit passthrough DMA pool below 4 GiB
+/// (`stela_drivers::net::wifi::mediatek::identity::takes`). On 16 MiB an
+/// MT7925, a MECHREVO laptop's MT7922 (#57) and a Ryzen 5 5500U laptop's
+/// MT7921 (14c3:7961) each failed `Ring(Memory(OutOfMemory))`.
+static MT792X_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the PCI census observed such a controller.
+pub(crate) fn mt792x_present() -> bool {
+    MT792X_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// One `HOST PCI` line for each function the firmware lists, with what the
 /// drivers will do with it, written while the firmware still stores the
 /// boot log: a later report that names only a PCI address then maps to a
@@ -242,6 +255,12 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         return;
+    }
+    if functions.iter().any(|function| {
+        let identity = function.identity();
+        stela_drivers::net::wifi::mediatek::identity::takes(identity.vendor, identity.device)
+    }) {
+        MT792X_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     let displays: Vec<_> = functions
         .iter()
@@ -305,10 +324,10 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
                 functions.len()
             )),
             NvidiaNotice::NotDriven => output::arguments(format_args!(
-                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stela drives: {nvidia:04x?}\n"
+                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stambha drives: {nvidia:04x?}\n"
             )),
             NvidiaNotice::NotYet => output::arguments(format_args!(
-                "HOST GPU: no NVIDIA display controller of a chip Stela drives among {} PCI \
+                "HOST GPU: no NVIDIA display controller of a chip Stambha drives among {} PCI \
                  functions yet (NVIDIA devices {nvidia:04x?}); {} PCI ports show nothing below \
                  them, and each whose power ACPI reports off is powered on after the firmware's \
                  exit\n",
@@ -663,7 +682,7 @@ pub fn install_caution() -> Option<stela_boot_core::install_caution::Caution> {
     let caution = stela_boot_core::install_caution::Caution::new(notice, other);
     if caution.is_some() {
         output::arguments(format_args!(
-            "INSTALL CAUTION {notice:?}: no graphics card Stela drives among {} PCI functions; \
+            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions; \
              Install macOS asks before its disk picker\n",
             functions.len()
         ));

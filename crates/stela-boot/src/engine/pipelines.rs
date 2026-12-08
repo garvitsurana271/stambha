@@ -80,7 +80,7 @@ pub fn read() -> Option<Region> {
         let path = format!("{}\\{NAME}", translations::DIRECTORY);
         let Some(mut file) = translations::open(&mut root, &path, FileMode::Read) else {
             output::arguments(format_args!(
-                "PIPELINES no {path}: compiled pipelines compile every boot; `stela repair` \
+                "PIPELINES no {path}: compiled pipelines compile every boot; `stambha repair` \
                  prepares the file\n"
             ));
             return None;

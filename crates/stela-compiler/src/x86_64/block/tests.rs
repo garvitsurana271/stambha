@@ -4067,3 +4067,52 @@ fn a_position_independent_block_runs_as_compiled_at_each_address_of_its_page() {
         .is_none()
     );
 }
+
+/// A self-loop's branch onto its terminal skips the rest of the body, so
+/// the next iteration cannot rely on a range check that rest made: the
+/// body's later copy checks the base again, where a body without the
+/// branch leaves both its bases to the first copy's checks.
+#[test]
+fn a_self_loop_checks_again_what_a_join_onto_its_terminal_skipped() {
+    use crate::{
+        GuestState, Options, TargetCpu,
+        block::{BlockProfile, CompilationPlan, Features},
+        x86_64::{MemoryChecks, NativeSystem, RangeCheck},
+    };
+    let range_checks = |words: &[u32]| {
+        let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let options = Options::new(
+            BlockProfile::new(Features::SYSTEM_MODE),
+            TargetCpu::Baseline,
+        )
+        .with_memory_checks(
+            MemoryChecks::system(true, false, true, false)
+                .with_range(RangeCheck::FIVE_LEVEL.one_sided(true)),
+        )
+        .with_native_system(NativeSystem {
+            self_loops: true,
+            ..NativeSystem::NONE
+        });
+        let block = CompilationPlan::new(&source, GuestAddress(0x1000), &options)
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert!(block.self_loop, "{words:08x?}");
+        // cmp r64,[rdi+lower_limit]
+        let limit = (core::mem::offset_of!(GuestState, lower_limit) as u32).to_le_bytes();
+        block
+            .native
+            .x86_64_code
+            .windows(6)
+            .filter(|bytes| bytes[0] == 0x3b && bytes[1] & 0xc7 == 0x87 && bytes[2..] == limit)
+            .count()
+    };
+    const LOAD_X5: u32 = 0xf840_8465; // ldr x5,[x3],#8
+    const LOAD_X1: u32 = 0xf940_0001; // ldr x1,[x0]
+    const BACK: u32 = 0xb5ff_ffa2; // cbnz x2, to the first load
+    // nop: each base is checked once, in the first copy.
+    assert_eq!(range_checks(&[LOAD_X5, 0xd503_201f, LOAD_X1, BACK]), 2);
+    // cbz x5, to the cbnz: an iteration that skips the load through X0
+    // has not checked X0 for the next one.
+    assert_eq!(range_checks(&[LOAD_X5, 0xb400_0045, LOAD_X1, BACK]), 4);
+}

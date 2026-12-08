@@ -44,7 +44,7 @@
 //! option they do not, and the check keeps nothing itself. One line says
 //! whether the firmware holds them. Then a key restarts the machine (back
 //! to the boot manager), the power button powers it off, and `--deadline`
-//! (counted from the start) stops it with `STELA STOPPED`, the lines so far
+//! (counted from the start) stops it with `STAMBHA STOPPED`, the lines so far
 //! kept first with `--keep-lines` when the deadline comes before the
 //! summary. Every wait prints `BEAT` every 10 s and flushes the log, the
 //! Bluetooth bring-up's and scan's waits in their drivers too; a fatal
@@ -204,7 +204,7 @@ impl Timing {
         match output::keep_lines_in_firmware() {
             Ok(()) => output::arguments(format_args!(
                 "HOST CHECK lines kept in the firmware (StelaStop variables): the next start of \
-                 Stela on this PC copies them into the USB's log and deletes them\n"
+                 Stambha on this PC copies them into the USB's log and deletes them\n"
             )),
             Err(why) => output::arguments(format_args!(
                 "HOST CHECK lines not kept in the firmware: {why}\n"
@@ -439,7 +439,7 @@ extern "sysv64" fn run(machine: &mut Machine) -> ! {
         console::install(screen.top(top));
         top
     });
-    output::arguments(format_args!("STELA HOST CHECK\n"));
+    output::arguments(format_args!("STAMBHA HOST CHECK\n"));
     // SAFETY: interrupts are disabled and nothing else uses the tables.
     unsafe { interrupts::install(interrupt) };
     APIC_BASE.store(machine.apic_base, Ordering::Relaxed);

@@ -747,7 +747,7 @@ pub fn prepare<R: ReadAt>(
     let unresolved = &mut bundle.manifest.unresolved;
     unresolved.push(format!(
         "{directory}/{BASE_SYSTEM_IMAGE}: its seal is not compared with the forwarded csys root \
-         hash before the boot (a UDIF image Stela's reader does not open); APFS's \
+         hash before the boot (a UDIF image Stambha's reader does not open); APFS's \
          validate_root_hash compares them at the image root"
     ));
     unresolved.push(format!(

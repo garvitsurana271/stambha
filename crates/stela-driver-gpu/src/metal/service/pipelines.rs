@@ -83,6 +83,13 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         {
             self.note_unlinked_varyings(&pipeline);
         }
+        // Answered while its compile goes on: the log names it once more.
+        if let Ok(id) = &made
+            && self.device.render_pipeline_pending(*id)
+            && let Some(noted) = self.noted.as_mut()
+        {
+            noted.push_str(" compiling_in_background");
+        }
         self.adopt_render_pipeline(call, made?)
     }
 

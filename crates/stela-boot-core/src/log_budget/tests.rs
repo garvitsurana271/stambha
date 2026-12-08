@@ -389,6 +389,8 @@ fn a_boot_s_end_passes_a_spent_budget() {
     );
     assert_eq!(log.lines().len(), kept + 2);
     assert!(names_an_end(b"STELA FATAL x"));
+    assert!(names_an_end(b"STAMBHA FATAL x"));
+    assert!(names_an_end(b"STAMBHA RESTART code=0x15"));
     assert!(!names_an_end(b"STEP Restarting"));
 }
 

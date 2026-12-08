@@ -345,7 +345,8 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                     .as_ref()
                     .unwrap()
                     .configuration(stations, tid)
-                    .map_err(Ax200ManagementQueueError::Queue)?;
+                    .map_err(Ax200ManagementQueueError::Queue)?
+                    .accepting_enabled(boot.profile.cnvi_bring_up());
                 memory
                     .as_mut()
                     .unwrap()

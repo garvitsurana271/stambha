@@ -14,6 +14,7 @@
 //! this crate's own tests; without it the machine refuses to cable one
 //! ([`super::TRACKPAD`]).
 use alloc::{format, string::String};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_drivers::input::multitouch::Surface;
 
 #[cfg(any(feature = "trackpad", test))]
@@ -24,6 +25,15 @@ mod function;
 pub mod report;
 #[cfg(any(feature = "trackpad", test))]
 pub use function::{QUEUE, Trackpad};
+
+/// Whether the guest's trackpad holds frames of a tap still to be read.
+static TAP: AtomicBool = AtomicBool::new(false);
+
+/// Whether the guest has yet to read a tap given its trackpad: later moves
+/// of the pointer wait for it (`dcp::host_cursor`).
+pub fn tap_waiting() -> bool {
+    TAP.load(Ordering::Relaxed)
+}
 
 /// Apple's USB vendor ID (Linux hid-ids.h `USB_VENDOR_ID_APPLE`).
 pub const VENDOR: u16 = 0x05ac;

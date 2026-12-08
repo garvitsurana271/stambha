@@ -721,6 +721,7 @@ impl DeviceIo {
 }
 pub(crate) fn identity(chip: Chip) -> Identity {
     let id = match chip {
+        Chip::Mt7902 => 0x7902,
         Chip::Mt7921 => 0x7961,
         Chip::Mt7922 => 0x7922,
         Chip::Mt7925 => 0x7925,

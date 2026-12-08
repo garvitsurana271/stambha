@@ -159,8 +159,16 @@ pub struct Update {
     pub volume: Volume,
     /// The root objects, in iBoot's order; an optional one may be absent.
     pub root: Vec<Staged>,
+    /// The SPTM the update boots. Of two staged variants it is the restore
+    /// one, until [`prepare`] finds that the update's manifest records only
+    /// the other.
     pub sptm: Staged,
+    /// The other SPTM variant, when the update staged both; not booted.
+    pub sptm_set_aside: Option<Staged>,
+    /// The TXM the update boots, chosen as [`Update::sptm`] is.
     pub txm: Staged,
+    /// The other TXM variant, when the update staged both; not booted.
+    pub txm_set_aside: Option<Staged>,
     /// Trust caches, the first the static one.
     pub trust_caches: Vec<Staged>,
     /// Coprocessor firmware iBoot loads that Stela's models replace.
@@ -222,7 +230,9 @@ fn tag(staged: &Staged) -> String {
 struct Parts {
     root: Vec<Staged>,
     sptm: Staged,
+    sptm_set_aside: Option<Staged>,
     txm: Staged,
+    txm_set_aside: Option<Staged>,
     trust_caches: Vec<Staged>,
     other_firmware: Vec<Staged>,
 }
@@ -311,14 +321,16 @@ fn classify_staged(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts
     let firmware = firmware.ok_or_else(|| {
         firmware_failure(format!("the Update volume has no /{FIRMWARE_DIRECTORY}"))
     })?;
-    // The update's ramdisk boots as a restore does: when both variants are
-    // staged, the restore one (last in `kinds`) is the one it loads.
-    let single = |kinds: &[[u8; 4]]| -> Result<Staged, Failure> {
+    // At most one object of each variant; when both are staged, the restore
+    // one (last in `kinds`) comes first and the other is kept beside it for
+    // [`choose_variant`].
+    let single = |kinds: &[[u8; 4]]| -> Result<(Staged, Option<Staged>), Failure> {
+        let mut staged = Vec::new();
         for kind in kinds.iter().rev() {
             let mut it = firmware.iter().filter(|s| s.payload_type == Some(*kind));
             match (it.next(), it.next()) {
-                (None, _) => continue,
-                (Some(one), None) => return Ok(one.clone()),
+                (None, _) => {}
+                (Some(one), None) => staged.push(one.clone()),
                 _ => {
                     return Err(firmware_failure(format!(
                         "/{FIRMWARE_DIRECTORY} has several `{}` objects",
@@ -327,13 +339,17 @@ fn classify_staged(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts
                 }
             }
         }
-        Err(firmware_failure(format!(
-            "/{FIRMWARE_DIRECTORY} has no `{}` object",
-            String::from_utf8_lossy(&kinds[0])
-        )))
+        let mut staged = staged.into_iter();
+        let first = staged.next().ok_or_else(|| {
+            firmware_failure(format!(
+                "/{FIRMWARE_DIRECTORY} has no `{}` object",
+                String::from_utf8_lossy(&kinds[0])
+            ))
+        })?;
+        Ok((first, staged.next()))
     };
-    let sptm = single(&SPTM_TYPES)?;
-    let txm = single(&TXM_TYPES)?;
+    let (sptm, sptm_set_aside) = single(&SPTM_TYPES)?;
+    let (txm, txm_set_aside) = single(&TXM_TYPES)?;
     let mut trust_caches = Vec::new();
     for kind in TRUST_CACHE_TYPES {
         trust_caches.extend(
@@ -367,7 +383,9 @@ fn classify_staged(root: &[Staged], firmware: Option<&[Staged]>) -> Result<Parts
     Ok(Parts {
         root: found,
         sptm,
+        sptm_set_aside,
         txm,
+        txm_set_aside,
         trust_caches,
         other_firmware,
     })
@@ -404,7 +422,9 @@ pub fn find<R: ReadAt>(container: &mut Container<R>) -> Result<Result<Update, Fa
         volume,
         root: parts.root,
         sptm: parts.sptm,
+        sptm_set_aside: parts.sptm_set_aside,
         txm: parts.txm,
+        txm_set_aside: parts.txm_set_aside,
         trust_caches: parts.trust_caches,
         other_firmware: parts.other_firmware,
     }))
@@ -475,6 +495,13 @@ impl<R: ReadAt> Reader<'_, R> {
         })
     }
 
+    /// The SHA-384 of a staged object's `IM4P`, without decoding it.
+    fn im4p_sha384(&mut self, staged: &Staged) -> Result<[u8; 48]> {
+        let file = self.file(staged)?;
+        let parts = img4::parse(&file).within(|| refuse!("{path}", path = staged.path.as_str()))?;
+        Ok(im4m::sha384(parts.payload))
+    }
+
     /// Keep an object as its encoded `IM4P` (the SEP firmware), with its hash.
     fn encoded(&mut self, staged: &Staged, component: &str) -> Result<Decoded> {
         let file = self.file(staged)?;
@@ -503,15 +530,65 @@ impl<R: ReadAt> Reader<'_, R> {
     }
 }
 
+/// The `DGST` the manifest records for the object personalized under `tag`.
+fn recorded_digest<'a>(manifest: &'a im4m::Manifest, tag: &str) -> Option<&'a im4m::Value> {
+    manifest
+        .object(tag)
+        .and_then(|o| o.properties.iter().find(|p| p.name == "DGST"))
+        .map(|p| &p.value)
+}
+
+/// Of an SPTM or TXM, the variant the update boots and the one set aside.
+/// `taken` is the restore variant when `set_aside` holds the other: the
+/// update's ramdisk boots as a restore does, with the `rspt` and `rtrx`
+/// the update brain personalizes ([`SPTM_TYPES`], [`TXM_TYPES`]).
+/// With a manifest, the one booted is the one it records with that
+/// object's digest (`digest`, the SHA-384 of its `IM4P`), so a restore
+/// object left from an earlier staging does not displace this update's
+/// own; when neither matches, the restore one stays and its digest check
+/// refuses the boot.
+fn choose_variant(
+    taken: Staged,
+    set_aside: Option<Staged>,
+    manifest: Option<&im4m::Manifest>,
+    mut digest: impl FnMut(&Staged) -> Result<[u8; 48]>,
+) -> Result<(Staged, Option<Staged>)> {
+    let (Some(manifest), Some(other)) = (manifest, &set_aside) else {
+        return Ok((taken, set_aside));
+    };
+    let mut recorded = |staged: &Staged| -> Result<bool> {
+        Ok(match recorded_digest(manifest, &tag(staged)) {
+            Some(im4m::Value::Data(d)) => d.as_slice() == digest(staged)?.as_slice(),
+            _ => false,
+        })
+    };
+    if !recorded(&taken)? && recorded(other)? {
+        let other = other.clone();
+        return Ok((other, Some(taken)));
+    }
+    Ok((taken, set_aside))
+}
+
+/// The gap a set-aside variant leaves: which one boots instead, and why.
+fn set_aside_note(taken: &Staged, set_aside: &Staged, manifest: bool) -> String {
+    let why = match manifest {
+        true => "the one the update manifest records",
+        false => "the restore one, as there is no update manifest to choose by",
+    };
+    format!(
+        "{} (`{}`) is set aside: the update boots {} (`{}`), {why}",
+        set_aside.path,
+        tag(set_aside),
+        taken.path,
+        tag(taken)
+    )
+}
+
 fn check_digest(manifest: Option<&im4m::Manifest>, tag: &str, decoded: &Decoded) -> Result<()> {
     let Some(manifest) = manifest else {
         return Ok(());
     };
-    let digest = manifest
-        .object(tag)
-        .and_then(|o| o.properties.iter().find(|p| p.name == "DGST"))
-        .map(|p| &p.value);
-    match digest {
+    match recorded_digest(manifest, tag) {
         Some(im4m::Value::Data(d)) if d.as_slice() == decoded.im4p_sha384.as_slice() => Ok(()),
         Some(im4m::Value::Data(_)) => Err(refuse!(
             "the update manifest's {tag} digest is not the staged object's",
@@ -528,7 +605,7 @@ fn check_digest(manifest: Option<&im4m::Manifest>, tag: &str, decoded: &Decoded)
 /// signature is checked only when `authority` is given.
 pub fn prepare<R: ReadAt>(
     container: &mut Container<R>,
-    found: Update,
+    mut found: Update,
     authority: Option<&dyn PolicyAuthority>,
     options: &Options,
 ) -> Result<Staged2> {
@@ -547,6 +624,18 @@ pub fn prepare<R: ReadAt>(
     if let (Some(bytes), Some(authority)) = (&manifest_bytes, authority) {
         authority.verify(bytes)?;
     }
+    (found.sptm, found.sptm_set_aside) = choose_variant(
+        found.sptm,
+        found.sptm_set_aside,
+        manifest.as_ref(),
+        |staged| reader.im4p_sha384(staged),
+    )?;
+    (found.txm, found.txm_set_aside) = choose_variant(
+        found.txm,
+        found.txm_set_aside,
+        manifest.as_ref(),
+        |staged| reader.im4p_sha384(staged),
+    )?;
     let sptm = reader.decode(&found.sptm, "Update SPTM", COMPONENT_LIMIT)?;
     let txm = reader.decode(&found.txm, "Update TXM", COMPONENT_LIMIT)?;
     let device_tree = reader.decode(
@@ -658,6 +747,17 @@ pub fn prepare<R: ReadAt>(
             .manifest
             .unresolved
             .push("the update manifest's signature is not verified; no SEP PolicyAuthority".into());
+    }
+    for (taken, set_aside) in [
+        (&found.sptm, &found.sptm_set_aside),
+        (&found.txm, &found.txm_set_aside),
+    ] {
+        if let Some(set_aside) = set_aside {
+            bundle
+                .manifest
+                .unresolved
+                .push(set_aside_note(taken, set_aside, manifest.is_some()));
+        }
     }
     for staged in &found.other_firmware {
         bundle.manifest.unresolved.push(format!(
@@ -819,11 +919,17 @@ mod tests {
         assert_eq!((failure.result, failure.step), (IBEC_FAILURE, "devicetree"));
         assert!(failure.detail.contains("`logo` object, not `dtre`"));
         // With both the usual and the restore SPTM staged, the restore one
-        // boots and neither is set aside; two of one type is ambiguous.
+        // comes first and the usual one is kept for `choose_variant`, not
+        // taken as coprocessor firmware; two of one type is ambiguous.
         let mut firmware = full_firmware();
         firmware.push(staged("/iboot_firmware/rsptm", Some(b"rspt")));
         let parts = classify(&full_root(), Some(&firmware)).unwrap();
         assert_eq!(parts.sptm.path, "/iboot_firmware/rsptm");
+        assert_eq!(
+            parts.sptm_set_aside.map(|s| s.path).as_deref(),
+            Some("/iboot_firmware/sptm")
+        );
+        assert_eq!(parts.txm_set_aside, None);
         assert_eq!(parts.other_firmware.len(), 1);
         firmware.push(staged("/iboot_firmware/rsptm2", Some(b"rspt")));
         let failure = classify(&full_root(), Some(&firmware)).unwrap_err();
@@ -833,6 +939,87 @@ mod tests {
         firmware.remove(0);
         let failure = classify(&full_root(), Some(&firmware)).unwrap_err();
         assert!(failure.detail.contains("no `sptm` object"));
+    }
+
+    #[test]
+    fn of_two_staged_sptm_variants_the_update_boots_the_one_its_manifest_records() {
+        use crate::im4m::tests::{der, entry, manifest};
+        let usual = staged("/iboot_firmware/sptm", Some(b"sptm"));
+        let restore = staged("/iboot_firmware/rsptm", Some(b"rspt"));
+        // The staged objects' IM4P digests: 1s for the usual one.
+        fn digest(staged: &Staged) -> Result<[u8; 48]> {
+            Ok([if staged.payload_type == Some(*b"sptm") {
+                1
+            } else {
+                2
+            }; 48])
+        }
+        // A manifest recording each tag with a digest of `fill`s.
+        let recording = |objects: &[(&str, u8)]| {
+            let objects: Vec<_> = objects
+                .iter()
+                .map(|(tag, fill)| {
+                    entry(
+                        tag,
+                        &der(&[0x31], &entry("DGST", &der(&[0x04], &[*fill; 48]))),
+                    )
+                })
+                .collect();
+            im4m::parse(&manifest(&[], &objects)).unwrap()
+        };
+        let choose = |manifest: Option<&im4m::Manifest>| {
+            let (taken, set_aside) =
+                choose_variant(restore.clone(), Some(usual.clone()), manifest, digest).unwrap();
+            (taken.path, set_aside.unwrap().path)
+        };
+        let (usual_path, restore_path) = (usual.path.clone(), restore.path.clone());
+        // A restore SPTM left from an earlier staging, beside a manifest that
+        // records this update's usual one: the usual one boots.
+        let named_usual = recording(&[("sptm", 1)]);
+        assert_eq!(
+            choose(Some(&named_usual)),
+            (usual_path.clone(), restore_path.clone())
+        );
+        // So it does when the manifest records the restore one with
+        // another digest.
+        let stale_restore = recording(&[("sptm", 1), ("rspt", 9)]);
+        assert_eq!(
+            choose(Some(&stale_restore)),
+            (usual_path.clone(), restore_path.clone())
+        );
+        // Both recorded: the restore one, as a restore boots.
+        let both = recording(&[("sptm", 1), ("rspt", 2)]);
+        assert_eq!(
+            choose(Some(&both)),
+            (restore_path.clone(), usual_path.clone())
+        );
+        // Neither recorded: the restore one stays, for its digest check
+        // to refuse.
+        let neither = recording(&[("trxm", 1)]);
+        assert_eq!(
+            choose(Some(&neither)),
+            (restore_path.clone(), usual_path.clone())
+        );
+        // No manifest: the restore one, with the usual one's set-aside
+        // recorded.
+        assert_eq!(choose(None), (restore_path.clone(), usual_path.clone()));
+        assert_eq!(
+            set_aside_note(&restore, &usual, false),
+            "/iboot_firmware/sptm (`sptm`) is set aside: the update boots \
+             /iboot_firmware/rsptm (`rspt`), the restore one, as there is no \
+             update manifest to choose by"
+        );
+        assert_eq!(
+            set_aside_note(&usual, &restore, true),
+            "/iboot_firmware/rsptm (`rspt`) is set aside: the update boots \
+             /iboot_firmware/sptm (`sptm`), the one the update manifest records"
+        );
+        // One variant alone is taken without reading either digest.
+        let (taken, set_aside) = choose_variant(usual.clone(), None, Some(&named_usual), |_| {
+            panic!("a digest was read")
+        })
+        .unwrap();
+        assert_eq!((taken, set_aside), (usual, None));
     }
 
     #[test]

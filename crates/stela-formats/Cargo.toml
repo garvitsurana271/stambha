@@ -16,8 +16,13 @@ default = ["std"]
 test-support = []
 # The copy-on-write APFS writer in `apfs::write`, ported from linux-apfs-rw.
 # That code is GPL-2.0-only, so a program that enables this feature is
-# distributed as a whole under GPL-2.0-only (see NOTICE); it is off by default
-# so that programs linking Apache-2.0 crates stay free of it.
+# distributed as a whole under GPL-2.0-only (see NOTICE). It is meant for
+# stela.efi alone and off by default, so that programs linking Apache-2.0
+# crates stay free of it: the GPL-3.0-or-later CLI refuses to build with it
+# (`apfs::WRITER`, crates/stela-cli/src/lib.rs). No workspace crate may enable
+# it, not even as this crate's own dev-dependency, or feature unification
+# would carry it into the CLI; the writer's tests ask for it instead
+# (`--features apfs-write`, see [[test]] below).
 apfs-write = []
 std = ["serde/std", "serde_json/std", "stela-contracts/std"]
 
@@ -40,5 +45,11 @@ iri-string = { version = "=0.7.14", default-features = false, features = ["alloc
 lzfse_rust = "0.2"
 # An independent SHA-1 for the CMS hash-agility fixtures.
 sha1 = { version = "0.10", default-features = false }
-# The tests exercise the APFS writer and its test-only create paths.
-stela-formats = { path = ".", features = ["apfs-write", "test-support"] }
+# The tests use the APFS writer's test-only create paths; the writer itself
+# comes from `--features apfs-write` (see the feature).
+stela-formats = { path = ".", features = ["test-support"] }
+
+# Built only with the writer: `cargo test -p stela-formats --features apfs-write`.
+[[test]]
+name = "apfs_write"
+required-features = ["apfs-write"]

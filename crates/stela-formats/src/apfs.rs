@@ -30,6 +30,10 @@ pub mod volume;
 #[cfg(feature = "apfs-write")]
 pub mod write;
 
+/// Whether this build carries the GPL-2.0-only writer (the `apfs-write`
+/// feature): stela.efi may, the GPL-3.0-or-later CLI must not.
+pub const WRITER: bool = cfg!(feature = "apfs-write");
+
 pub use container::Container;
 pub use volume::{Entry, FileKind, Inode, Volume};
 

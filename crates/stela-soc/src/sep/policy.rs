@@ -97,17 +97,13 @@ pub fn reset<B: Backend>(store: &mut Nonces<B>, which: PolicyNonce) -> Result<()
     store.commit_policy_nonce(which, None)
 }
 
-/// Draw and commit the first policy nonce of a store that has none
-/// ([`Nonces::bless_policy_nonce`]), answering its digest.
-pub fn bless<B: Backend>(
-    store: &mut Nonces<B>,
-    which: PolicyNonce,
-    entropy: &mut dyn Entropy,
-) -> Result<[u8; DIGEST_BYTES]> {
-    let mut nonce = Zeroizing::new([0; POLICY_NONCE_BYTES]);
-    entropy.fill(&mut *nonce)?;
-    store.bless_policy_nonce(which, *nonce)?;
-    Ok(Sha384::digest(*nonce).into())
+/// Commit a nonce drawn by [`begin`] as the first policy nonce of a store
+/// that has none ([`Nonces::bless_policy_nonce`]), answering its digest. The
+/// draw is the caller's, apart from this write, so a failed draw is known to
+/// have written nothing.
+pub fn bless<B: Backend>(store: &mut Nonces<B>, drawn: Update) -> Result<[u8; DIGEST_BYTES]> {
+    store.bless_policy_nonce(drawn.which, *drawn.proposed)?;
+    Ok(drawn.proposed_digest())
 }
 
 /// The committed policy nonce's digest (`ronh`/`lpnh`), if one is committed.

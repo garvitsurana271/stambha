@@ -90,6 +90,16 @@ fn ask<B: Backend>(
     store: &mut Nonces<B>,
     buffers: &mut Buffers,
 ) -> Result<Frame, Refusal> {
+    ask_drawing(policy, store, buffers, &mut entropy)
+}
+
+/// [`ask`] with its own entropy.
+fn ask_drawing<B: Backend>(
+    policy: &mut BootPolicy,
+    store: &mut Nonces<B>,
+    buffers: &mut Buffers,
+    entropy: &mut dyn Entropy,
+) -> Result<Frame, Refusal> {
     let frame = Frame {
         service: super::super::ID,
         tag: 2,
@@ -97,7 +107,7 @@ fn ask<B: Backend>(
         parameter: 0,
         data: buffers.input.len() as u32,
     };
-    policy.request(frame, buffers, store, &mut entropy)
+    policy.request(frame, buffers, store, entropy)
 }
 
 fn success<B: Backend>(policy: &mut BootPolicy, store: &mut Nonces<B>, op: u32) -> Vec<u8> {
@@ -259,6 +269,46 @@ fn entropy_and_begin_output_failures_never_publish_a_proposal() {
     let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
     assert!(unproposed(&mut policy, &mut store));
     success(&mut policy, &mut store, BEGIN);
+}
+
+/// The guest holds the digest of the last begin it was answered; a later
+/// begin whose answer never arrived leaves that proposal the live one.
+#[test]
+fn a_begin_whose_reply_fails_leaves_the_answered_proposal_live() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    let answered = success(&mut policy, &mut store, LOCAL.proposed);
+    let mut other = |bytes: &mut [u8]| -> Result<()> {
+        bytes.fill(0x77);
+        Ok(())
+    };
+    let mut failed = command(LOCAL.begin);
+    failed.fail_output = true;
+    let refused = ask_drawing(&mut policy, &mut store, &mut failed, &mut other).unwrap_err();
+    assert!(refused.answer.is_some());
+    assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), answered);
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), answered);
+    success(&mut policy, &mut store, LOCAL.end);
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), answered);
+}
+
+/// The first blessed local nonce is drawn before it is written: a failed
+/// draw wrote nothing, so it is answered and the next ask draws again.
+#[test]
+fn a_blessing_whose_draw_fails_is_answered_and_writes_nothing() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    let generation = store.generation().unwrap();
+    let mut broken = |_: &mut [u8]| Err(refuse!("entropy unavailable"));
+    let mut buffers = command(LOCAL.blessed);
+    let refused = ask_drawing(&mut policy, &mut store, &mut buffers, &mut broken).unwrap_err();
+    assert!(refused.answer.is_some());
+    assert!(buffers.output.is_empty());
+    assert_eq!(store.generation(), Ok(generation));
+    assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
+    success(&mut policy, &mut store, LOCAL.blessed);
 }
 
 /// A software update's proposals survive a Stela power-off inside the
@@ -523,7 +573,12 @@ fn uncertain_end_or_reset_poison_the_shared_store_without_an_acknowledgement() {
         let refusal = ask(&mut policy, &mut store, &mut command(op)).unwrap_err();
         assert!(refusal.answer.is_none());
         assert!(store.generation().is_err());
-        assert!(ask(&mut policy, &mut store, &mut command(BEGIN)).is_err());
+        // A later mutation refuses before any write of its own: it changed
+        // nothing and is answered.
+        for later in [BEGIN, RESET] {
+            let refused = ask(&mut policy, &mut store, &mut command(later)).unwrap_err();
+            assert!(refused.answer.is_some());
+        }
         fail.set(false);
         let mut reopened = Nonces::open(&roots(), store.into_backend()).unwrap();
         if op == END {

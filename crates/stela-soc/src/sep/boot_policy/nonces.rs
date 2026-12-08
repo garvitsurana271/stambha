@@ -27,10 +27,11 @@
 //! and a power cycle alike; `start` and `stop` only require a live local
 //! proposal and change nothing.
 //!
-//! `begin` records its proposal durably before it answers, and withdraws it
-//! if the answer cannot be delivered, so no answered proposal is missing and
-//! no unanswered one stays. A store write whose outcome is uncertain poisons
-//! the store and is never answered (the store's contract).
+//! `begin` records its proposal durably before it answers, and restores the
+//! earlier one if the answer cannot be delivered, so no answered proposal is
+//! missing and no unanswered one stays. A store write whose outcome is
+//! uncertain poisons the store and is never answered (the store's contract);
+//! an error before a request's write changed nothing and is answered.
 //!
 //! A real SEP always has a blessed local nonce: setup's first local nonce
 //! update commits it with the default LocalPolicy, and a volume "has no
@@ -198,6 +199,11 @@ impl PolicyNonces {
                 )));
             }
         }
+        // Every error before this request's store write changed nothing and
+        // is answered, a store an earlier uncertain write poisoned among
+        // them (refused here). Only the write and what follows it go
+        // unanswered.
+        store.flush().map_err(unsupported)?;
         let header = reply_header(SUCCESS);
         // The live proposal of this nonce, refused as `absent` when there is
         // none, and when it is stale.
@@ -222,6 +228,15 @@ impl PolicyNonces {
                 Some(chosen) => policy::begin_with(nonce.which, chosen),
                 None => policy::begin(nonce.which, entropy).map_err(unsupported)?,
             };
+            // What an undelivered answer restores: the proposal the guest
+            // was last answered, if it can still commit (a stale one cannot,
+            // and is not restamped into the current epoch).
+            let epoch = store.policy_epoch(nonce.which).map_err(unsupported)?;
+            let previous = store
+                .proposal(nonce.which)
+                .map_err(unsupported)?
+                .filter(|&(made, _)| made == epoch)
+                .map(|(_, proposed)| proposed);
             // Durable before the answer: an answered proposal survives a
             // power cycle. A write whose outcome is uncertain poisons the
             // store and is never answered.
@@ -229,10 +244,11 @@ impl PolicyNonces {
                 .propose(nonce.which, Some(*update.proposed()))
                 .map_err(Refusal::unanswerable)?;
             if let Err(reason) = payload.output(&header) {
-                // Undelivered: withdraw it rather than leave a proposal the
-                // guest never saw, and keep the chosen nonce for the next.
+                // Undelivered: restore the earlier proposal rather than
+                // leave one the guest never saw, and keep the chosen nonce
+                // for the next.
                 store
-                    .propose(nonce.which, None)
+                    .propose(nonce.which, previous)
                     .map_err(Refusal::unanswerable)?;
                 return Err(unsupported(reason));
             }
@@ -317,9 +333,11 @@ impl PolicyNonces {
                     Some(digest) => digest,
                     // A Mac's SEP holds a blessed local nonce from its first
                     // setup; an install that skipped the default LocalPolicy
-                    // left this one none, so it is drawn on first ask.
+                    // left this one none, so it is drawn on first ask. The
+                    // draw comes before the write: a failed one is answered.
                     None if nonce.which == PolicyNonce::MacOs => {
-                        policy::bless(store, nonce.which, entropy).map_err(Refusal::unanswerable)?
+                        let drawn = policy::begin(nonce.which, entropy).map_err(unsupported)?;
+                        policy::bless(store, drawn).map_err(Refusal::unanswerable)?
                     }
                     None => {
                         return Err(unsupported(refuse!(

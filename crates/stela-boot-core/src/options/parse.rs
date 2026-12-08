@@ -180,7 +180,11 @@ impl ParseState<'_> {
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
-            INTEL_CCS => options.intel_ccs = true,
+            NO_INTEL_CCS => options.intel_ccs = false,
+            GPU_INTEL => options.gpu_intel = true,
+            // A setup written before CCS went on by default: accepted, now a
+            // no-op.
+            "--intel-ccs" => {}
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
             "--native-shared-check" => flag(

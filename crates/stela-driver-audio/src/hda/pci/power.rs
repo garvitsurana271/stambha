@@ -8,8 +8,8 @@
 //! Copyright 1993 -- 1997 Drew Eckhardt, Frederic Potter, David Mosberger-Tang
 //! Copyright 1997 -- 2000 Martin Mares <mj@ucw.cz>
 use super::{
-    AttachError, PM_NO_SOFT_RESET, PM_PME_ENABLE, PM_PME_STATUS, PM_STATE, PciRegisters,
-    capabilities, registers::associated,
+    AttachError, PM_NO_SOFT_RESET, PM_PME_ENABLE, PM_PME_STATUS, PM_STATE, PciRegisters, Rejection,
+    Site, capabilities, registers::associated,
 };
 use crate::Timer;
 use crate::bus::pci::regs;
@@ -132,7 +132,13 @@ impl<
         config.write16(regs::COMMAND, disabled)?;
         let observed = config.read16(regs::COMMAND)?;
         if observed == u16::MAX || observed != disabled {
-            return Err(AttachError::ConfigurationRejected.into());
+            return Err(Rejection::wrote(
+                Site::DecodeNotCleared,
+                regs::COMMAND,
+                disabled,
+                observed,
+            )
+            .into());
         }
         let value = config.read16(pm + 4)?;
         if value == u16::MAX || value & PM_STATE != 0 {
@@ -194,7 +200,13 @@ impl<
         config.write16(regs::COMMAND, disabled)?;
         let observed = config.read16(regs::COMMAND)?;
         if observed == u16::MAX || observed != disabled {
-            return Err(AttachError::ConfigurationRejected.into());
+            return Err(Rejection::wrote(
+                Site::DecodeNotCleared,
+                regs::COMMAND,
+                disabled,
+                observed,
+            )
+            .into());
         }
         config.write16(
             snapshot.pm + 4,
@@ -218,21 +230,27 @@ impl<
         if !bars_match(config, &snapshot.bars)? {
             return Err(AttachError::InvalidBar.into());
         }
-        for control in r.identity.setup.controls() {
-            control.apply(config)?;
-        }
+        r.readbacks = super::ControlReadbacks::apply(r.identity.setup.controls(), config)?;
         // The original adapter has always used polled delivery. Keep every PCI
         // interrupt path masked before making MMIO available again.
         for (offset, enable) in [(caps.msi, 1), (caps.msix, 1 << 15)] {
             if let Some(offset) = offset {
                 let previous = config.read16(offset + 2)?;
                 if previous == u16::MAX {
-                    return Err(AttachError::ConfigurationRejected.into());
+                    return Err(
+                        Rejection::read(Site::InterruptUnreadable, offset + 2, previous).into(),
+                    );
                 }
                 config.write16(offset + 2, previous & !enable)?;
                 let observed = config.read16(offset + 2)?;
                 if observed == u16::MAX || observed & enable != 0 {
-                    return Err(AttachError::ConfigurationRejected.into());
+                    return Err(Rejection::wrote(
+                        Site::InterruptNotDisabled,
+                        offset + 2,
+                        previous & !enable,
+                        observed,
+                    )
+                    .into());
                 }
             }
         }
@@ -241,7 +259,13 @@ impl<
         let observed = config.read16(regs::COMMAND)?;
         if observed == u16::MAX || observed != enabled {
             config.write16(regs::COMMAND, disabled)?;
-            return Err(AttachError::ConfigurationRejected.into());
+            return Err(Rejection::wrote(
+                Site::CommandNotAccepted,
+                regs::COMMAND,
+                enabled,
+                observed,
+            )
+            .into());
         }
         r.suspended = None;
         // `reinitialize` performs fresh RUN-off acknowledgements and reset

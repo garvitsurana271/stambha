@@ -15,6 +15,7 @@ use crate::metal::{
     abi::{ConversionRounding, DataType, FunctionType, PrimitiveTopologyClass},
     command_buffer::{BoundPipeline, ComputePipelineState, IndirectCompute, RenderPipelineState},
     compiler::DEFERRED,
+    deferred::{COMPILING, FAILED_IN_BACKGROUND, Job},
     error::{Error, Result, ensure, require},
     library::{self, Function, Header, Library},
     pipeline::{
@@ -289,6 +290,70 @@ struct RenderObject {
     /// own, [`RenderPipelinePlan::topology_variants`]), and whether their
     /// process had made such samplers when they compiled.
     bicubic: Vec<([u32; 2], PrimitiveTopologyClass, bool, Pipeline)>,
+    /// A vertex pipeline answered while a job still creates its Vulkan
+    /// pipeline ([`COMPILING`]): its state has none and is outdated, so its
+    /// draws ask for it ([`Device::render_variant`]), and draw nothing
+    /// until the job made it.
+    pending: Option<PendingCreation>,
+}
+
+/// A render pipeline whose creation goes on in the background.
+#[derive(Clone, Copy, Debug)]
+struct PendingCreation {
+    /// The device's count of adopted jobs when a draw last looked for the
+    /// pipeline: until another job is adopted, draws skip without looking.
+    looked: u64,
+    /// How often its creation failed after it was answered: it is tried
+    /// again, each time after twice as many jobs, up to 256.
+    failed: u32,
+}
+
+/// What the device does of render pipelines whose creation goes on in the
+/// background ([`COMPILING`]).
+#[derive(Debug, Default)]
+pub(super) struct Background {
+    /// Set while the call served now may go on without a pipeline a job
+    /// still makes ([`Device::set_background`]).
+    allowed: bool,
+    /// The jobs of creations that went on in the background, for the
+    /// service to queue ([`Device::take_background_jobs`]).
+    jobs: Vec<Job>,
+    /// Jobs adopted since the device opened ([`Device::note_adopted`]).
+    adopted: u64,
+    report: BackgroundReport,
+}
+
+/// Render pipelines whose creation went on in the background, since the
+/// last [`Device::take_background_report`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BackgroundReport {
+    /// Pipelines answered while a job still made them.
+    pub pipelines: u64,
+    /// Of those, pipelines a draw then found made.
+    pub made: u64,
+    /// Draws that drew nothing, as their pipeline or the variant they bind
+    /// was still made.
+    pub skipped_draws: u64,
+    /// Jobs left in the background, by pipelines or variants.
+    pub jobs: u64,
+    /// Pipelines still made in the background now.
+    pub pending: u64,
+}
+
+impl BackgroundReport {
+    fn quiet(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl core::fmt::Display for BackgroundReport {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            formatter,
+            "GPU BACKGROUND pipelines={} made={} pending={} skipped_draws={} jobs={}",
+            self.pipelines, self.made, self.pending, self.skipped_draws, self.jobs
+        )
+    }
 }
 
 /// The object and mesh functions of a mesh pipeline, which its variants
@@ -1310,10 +1375,79 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.compiler.deferred() || self.backend.deferred()
     }
 
+    /// Lets the call served now go on without a render pipeline a job still
+    /// makes ([`COMPILING`]): its pipeline creation is answered and draws
+    /// nothing until the job made it, and its draws whose variant a job
+    /// still makes draw nothing. The service sets it for a call that has
+    /// waited for its job long enough, and clears it after.
+    pub fn set_background(&mut self, allowed: bool) {
+        self.background.allowed = allowed;
+    }
+
+    /// The jobs of creations that went on in the background, which the
+    /// service queues without the call waiting for them.
+    pub fn take_background_jobs(&mut self) -> Vec<Job> {
+        core::mem::take(&mut self.background.jobs)
+    }
+
+    /// The service adopted `jobs` jobs: a pipeline made in the background
+    /// may now be found.
+    pub fn note_adopted(&mut self, jobs: u64) {
+        self.background.adopted += jobs;
+    }
+
+    /// Whether `id`'s creation still goes on in the background.
+    pub fn render_pipeline_pending(&self, id: RenderPipelineId) -> bool {
+        self.pipelines
+            .render
+            .get(id.0)
+            .is_ok_and(|render| render.pending.is_some())
+    }
+
+    /// What went on in the background since the last call, with the
+    /// pipelines still made there; `None` when nothing did.
+    pub fn take_background_report(&mut self) -> Option<BackgroundReport> {
+        let mut report = core::mem::take(&mut self.background.report);
+        report.pending = self
+            .pipelines
+            .render
+            .iter()
+            .filter(|render| render.pending.is_some())
+            .count() as u64;
+        (!report.quiet()).then_some(report)
+    }
+
+    /// The creation that just failed with `DEFERRED` goes on in the
+    /// background, the call served now having deferred nothing before it:
+    /// the jobs it left are the service's to queue, and the call goes on.
+    /// False when the call still runs again, as a host call of it was
+    /// withdrawn: the jobs are queued all the same.
+    fn go_background(&mut self) -> bool {
+        let jobs: Vec<Job> = core::iter::from_fn(|| self.compiler.take_job())
+            .chain(core::iter::from_fn(|| self.backend.take_job()))
+            .collect();
+        self.backend.clear_deferred();
+        self.background.report.jobs += jobs.len() as u64;
+        self.background.jobs.extend(jobs);
+        !self.deferred()
+    }
+
     /// Compiles and creates pipelines in the call from here on: the call
     /// changes what a second run would change again. A call that left a job
     /// already runs again: it fails with `DEFERRED` and changes nothing.
     pub fn stop_deferring(&mut self) -> Result<()> {
+        // Its draws cannot look for a pipeline made in the background once
+        // it creates in its turn: they are looked for now.
+        let pending: Vec<u32> = self
+            .pipelines
+            .render
+            .iter()
+            .filter(|render| render.pending.is_some())
+            .filter_map(|render| u32::try_from(render.state.id).ok())
+            .collect();
+        for index in pending {
+            let _ = self.made_in_background(index);
+        }
         if self.deferred() {
             return Err(DEFERRED);
         }
@@ -1370,6 +1504,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         } else {
             [0; 2]
         };
+        // GPU-resident commands bind the pipeline itself: it is made now.
+        let background = self.background.allowed && !indirect_bindable && !self.deferred();
         let (vulkan, plan, interfaces) = self.create_render(
             request,
             linkings,
@@ -1377,6 +1513,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             bicubic,
             indirect_bindable,
             PrimitiveTopologyClass::Unspecified,
+            background,
         )?;
         if plan.topology_variants && plan.info.indirect_bindable {
             // GPU-resident commands bind no variants: such a pipeline's
@@ -1387,39 +1524,54 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             );
         }
         self.tests_fragments |= plan.tests_fragments;
-        let indirect = if plan.info.indirect_bindable {
-            match self.add_indirect_render(&plan, &interfaces, vulkan) {
+        let indirect = match (plan.info.indirect_bindable, vulkan) {
+            (true, Some(vulkan)) => match self.add_indirect_render(&plan, &interfaces, vulkan) {
                 Ok(indirect) => Some(indirect),
                 Err(error) => {
                     self.defer(Object::Pipeline(vulkan));
                     return Err(error);
                 }
-            }
-        } else {
-            None
+            },
+            // None goes on in the background ([`Self::create_render`]).
+            (true, None) => return Err(DEFERRED),
+            (false, _) => None,
         };
         self.keep(&kept)?;
+        // Answered while its job runs: its draws ask for the pipeline and
+        // draw nothing until the job made it, looked for once another job
+        // was adopted. Its archives' caches are what that job compiles from.
+        let pending = vulkan.is_none().then_some(PendingCreation {
+            looked: self.background.adopted,
+            failed: 0,
+        });
+        if pending.is_some() {
+            self.background.report.pipelines += 1;
+        }
         let index = self.pipelines.render.insert(RenderObject {
             kept,
             state: RenderPipelineState {
                 id: 0,
-                pipeline: Some(vulkan),
+                pipeline: vulkan,
                 plan,
                 interfaces,
                 indirect,
                 bicubic,
-                outdated: false,
+                outdated: pending.is_some(),
             },
             linked: alloc::vec![
                 (Stage::Vertex, vertex_linked),
                 (Stage::Fragment, fragment_linked)
             ],
-            sources: Sources::default(),
+            sources: match pending {
+                Some(_) => sources,
+                None => Sources::default(),
+            },
             fragment: None,
             mesh: None,
             variants: Vec::new(),
             request: Some(request.clone()),
             bicubic: Vec::new(),
+            pending,
         });
         self.pipelines.render.get_mut(index)?.state.id = u64::from(index);
         Ok(RenderPipelineId(index))
@@ -1437,7 +1589,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Compiles a vertex pipeline whose vertex and fragment functions filter
     /// the samplers at `bicubic` bicubically. A post-tessellation vertex
-    /// function compiles with the stages that feed it.
+    /// function compiles with the stages that feed it. With `background`,
+    /// a Vulkan pipeline whose creation defers goes on in the background
+    /// ([`Self::go_background`]) and is `None`, the plan and interfaces
+    /// made.
+    #[allow(clippy::too_many_arguments)]
     fn create_render(
         &mut self,
         request: &RenderPipelineRequest,
@@ -1446,7 +1602,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         [vertex_bicubic, fragment_bicubic]: [u32; 2],
         indirect_bindable: bool,
         class: PrimitiveTopologyClass,
-    ) -> Result<(Pipeline, RenderPipelinePlan, Vec<Interface>)> {
+        background: bool,
+    ) -> Result<(Option<Pipeline>, RenderPipelinePlan, Vec<Interface>)> {
+        // One that only its archives may hold compiles nothing, and whether
+        // they do is its call's answer: macOS makes it otherwise when not.
+        let background = background && !sources.required;
         let pipelines = &self.pipelines;
         let function = pipelines.interface(request.vertex_function)?;
         let fragment_function = request
@@ -1545,22 +1705,35 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .dynamic_primitive_topology_unrestricted;
         // The driver compiles the NIR into the pipeline, which outlives it.
         let start = self.timing.now();
-        let created =
-            pipeline::render_pipeline(&self.capabilities, &descriptor).and_then(|mut plan| {
-                let start = self.timing.since(Phase::PipelinePlan, start);
-                plan.info.indirect_bindable = indirect_bindable;
-                plan.topology_variants = fixed_class
-                    && plan.tessellation.is_none()
-                    && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
-                let pipeline = self.create_from(sources, |backend, source| {
-                    plan.info.source = source;
-                    backend.create_graphics_pipeline(&plan.info)
-                });
-                self.timing.since(Phase::PipelineCreate, start);
-                Ok((pipeline?, plan))
+        // A job that failed fails in the background, rather than compile
+        // in the call.
+        self.backend.set_background(background);
+        let created = pipeline::render_pipeline(&self.capabilities, &descriptor).map(|mut plan| {
+            let start = self.timing.since(Phase::PipelinePlan, start);
+            plan.info.indirect_bindable = indirect_bindable;
+            plan.topology_variants = fixed_class
+                && plan.tessellation.is_none()
+                && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
+            let pipeline = self.create_from(sources, |backend, source| {
+                plan.info.source = source;
+                backend.create_graphics_pipeline(&plan.info)
             });
+            self.timing.since(Phase::PipelineCreate, start);
+            (pipeline, plan)
+        });
+        self.backend.set_background(false);
         codes.iter().for_each(|code| self.compiler.release(*code));
         let (vulkan, plan) = created?;
+        let vulkan = match vulkan {
+            Ok(vulkan) => Some(vulkan),
+            Err(DEFERRED) if background => {
+                if !self.go_background() {
+                    return Err(DEFERRED);
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let interfaces = core::iter::once(vertex.interface)
             .chain(fragment.map(|shader| shader.interface))
             .collect();
@@ -1689,6 +1862,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             variants: Vec::new(),
             request: None,
             bicubic: Vec::new(),
+            pending: None,
         });
         let id = RenderPipelineId(index);
         let render = self.pipelines.render.get_mut(index)?;
@@ -1725,6 +1899,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             true => class,
             false => PrimitiveTopologyClass::Unspecified,
         };
+        if render.pending.is_some() {
+            // A variant waits for the pipeline, then compiles as any does:
+            // a pipeline drawn with only as variants has no other draw that
+            // looks for what its job made.
+            self.made_in_background(index)?;
+        }
+        let render = self.pipelines.render.get(index)?;
         if bicubic == render.state.bicubic
             && class == PrimitiveTopologyClass::Unspecified
             && !render.state.outdated
@@ -1754,20 +1935,131 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .unwrap_or_default()
         };
         let linkings = [linking(Stage::Vertex), linking(Stage::Fragment)];
-        let (pipeline, _, _) = self.create_render(
+        // A call that waited long enough for the variant's job draws
+        // nothing with it until it is made.
+        let background = self.background.allowed && !self.deferred();
+        let created = self.create_render(
             &request,
             [&linkings[0], &linkings[1]],
             &Sources::default(),
             bicubic,
             false,
             class,
-        )?;
+            background,
+        );
+        let pipeline = match created {
+            Ok((Some(pipeline), ..)) => pipeline,
+            Ok((None, ..)) => {
+                self.background.report.skipped_draws += 1;
+                return Err(COMPILING);
+            }
+            // Its AIR compiled in a job too.
+            Err(DEFERRED) if background => {
+                if !self.go_background() {
+                    return Err(DEFERRED);
+                }
+                self.background.report.skipped_draws += 1;
+                return Err(COMPILING);
+            }
+            // Tried again by a later call's draw.
+            Err(FAILED_IN_BACKGROUND) => {
+                self.background.report.skipped_draws += 1;
+                return Err(COMPILING);
+            }
+            Err(error) => return Err(error),
+        };
         self.pipelines
             .render
             .get_mut(index)?
             .bicubic
             .push((bicubic, class, arguments, pipeline));
         Ok(pipeline)
+    }
+
+    /// The Vulkan pipeline of the render pipeline at `index`, answered while
+    /// its creation went on in the background: once a job was adopted since
+    /// a draw last looked, the creation runs again, as its own call would,
+    /// and takes what the job made. Until then, and while the call cannot
+    /// look (it deferred, or creates in its turn), [`COMPILING`]: the draw
+    /// draws nothing. A creation that failed is tried again later.
+    fn made_in_background(&mut self, index: u32) -> Result<Pipeline> {
+        let adopted = self.background.adopted;
+        let render = self.pipelines.render.get(index)?;
+        let pending = render.pending.unwrap_or(PendingCreation {
+            looked: adopted,
+            failed: 0,
+        });
+        if adopted - pending.looked < 1 << pending.failed.min(8)
+            || !self.backend.may_defer()
+            || self.deferred()
+        {
+            self.background.report.skipped_draws += 1;
+            return Err(COMPILING);
+        }
+        let request = render
+            .request
+            .clone()
+            .ok_or(Error::Invalid("not a vertex pipeline"))?;
+        let sources = render.sources.clone();
+        let bicubic = render.state.bicubic;
+        let linking = |stage| {
+            render
+                .linked(stage)
+                .map(|linked| linked.linking.clone())
+                .unwrap_or_default()
+        };
+        let linkings = [linking(Stage::Vertex), linking(Stage::Fragment)];
+        let created = self.create_render(
+            &request,
+            [&linkings[0], &linkings[1]],
+            &sources,
+            bicubic,
+            false,
+            PrimitiveTopologyClass::Unspecified,
+            true,
+        );
+        let made = match created {
+            Ok((made, ..)) => Ok(made),
+            Err(DEFERRED) => {
+                self.go_background();
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+        let render = self.pipelines.render.get_mut(index)?;
+        match made {
+            Ok(Some(pipeline)) => {
+                render.state.pipeline = Some(pipeline);
+                // Made from the functions as they are now.
+                render.state.outdated = false;
+                render.pending = None;
+                render.sources = Sources::default();
+                self.background.report.made += 1;
+                Ok(pipeline)
+            }
+            // Still made, or memory ran short for now: looked for again
+            // once another job is adopted.
+            Ok(None) | Err(Error::OutOfMemory) => {
+                render.pending = Some(PendingCreation {
+                    looked: adopted,
+                    failed: pending.failed,
+                });
+                self.background.report.skipped_draws += 1;
+                Err(COMPILING)
+            }
+            Err(_) => {
+                render.pending = Some(PendingCreation {
+                    looked: adopted,
+                    failed: pending.failed.saturating_add(1),
+                });
+                self.background.report.skipped_draws += 1;
+                self.unsupported(
+                    "draws of a render pipeline whose compile in the background failed after it \
+                     was answered, which draw nothing until it is tried again",
+                );
+                Err(COMPILING)
+            }
+        }
     }
 
     /// The mesh pipeline for one draw's threadgroup sizes.

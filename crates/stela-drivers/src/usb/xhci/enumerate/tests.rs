@@ -515,3 +515,167 @@ fn the_settle_time_left_falls_with_the_time_the_ports_were_powered() {
     assert_eq!(settled[1], Ok((true, DEBOUNCE_STABLE_US)));
     assert_eq!(delays, DEBOUNCE_STABLE_US / DEBOUNCE_STEP_US);
 }
+
+/// Tries 0-1 use Linux's old scheme and tries 2-3 its new one, for USB 2.0
+/// speeds only; Linux's `USE_NEW_SCHEME` has them the other way round.
+#[test]
+fn usb2_tries_two_and_three_use_the_new_scheme_and_superspeed_never_does() {
+    for speed in [LOW_SPEED, FULL_SPEED, HIGH_SPEED] {
+        let schemes: Vec<_> = (0..PORT_INIT_TRIES)
+            .map(|attempt| Scheme::for_try(attempt, speed))
+            .collect();
+        assert_eq!(
+            schemes,
+            [Scheme::Old, Scheme::Old, Scheme::New, Scheme::New]
+        );
+    }
+    for attempt in 0..PORT_INIT_TRIES {
+        assert_eq!(Scheme::for_try(attempt, SUPER_SPEED), Scheme::Old);
+        assert_eq!(Scheme::for_try(attempt, SUPER_SPEED_PLUS), Scheme::Old);
+    }
+}
+
+/// A device that answers the old scheme is addressed once, on try 0,
+/// without BSR: its first request is the 8-byte read at its address.
+#[test]
+fn a_device_that_answers_the_old_scheme_is_addressed_once_without_bsr() {
+    for speed in [FULL_SPEED, HIGH_SPEED] {
+        let nodes = BTreeMap::from([(0, hub::model::Node::leaf(speed))]);
+        let mut dma = TestRegion::new(256 * 1024 * 8);
+        let (mut controller, model) = hub::tests::controller(&mut dma, 32, nodes);
+        let mut failures = Vec::new();
+        let devices = controller.enumerate(&mut dma, &mut failures);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(devices.len(), 1);
+        let model = model.borrow();
+        assert_eq!(model.address_commands.len(), 1, "{speed}");
+        assert!(!model.address_commands[0].1);
+        assert_eq!(
+            model.requests[0].2,
+            setup(
+                0x80,
+                GET_DESCRIPTOR,
+                u16::from(DEVICE_DESCRIPTOR) << 8,
+                0,
+                8
+            )
+        );
+    }
+}
+
+/// A USB stick on a Dell Latitude 5400 answered the old scheme's 8-byte
+/// read and then failed the 18-byte one with a transaction error on every
+/// try. A device that answers only the new scheme fails tries 0-1 and is
+/// enumerated on try 2: Address Device with BSR, the 64-byte read at the
+/// default address, then Address Device without BSR whose EP0 dequeue
+/// pointer is past that read's three TRBs, then the 18-byte read.
+#[test]
+fn a_device_that_answers_only_the_new_scheme_is_enumerated_on_try_two() {
+    for speed in [FULL_SPEED, HIGH_SPEED] {
+        let mut node = hub::model::Node::leaf(speed);
+        node.new_scheme_only = true;
+        let nodes = BTreeMap::from([(0, node)]);
+        let mut dma = TestRegion::new(256 * 1024 * 8);
+        let (mut controller, model) = hub::tests::controller(&mut dma, 32, nodes);
+        let mut failures = Vec::new();
+        let devices = controller.enumerate(&mut dma, &mut failures);
+        assert!(failures.is_empty(), "{speed}: {failures:?}");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].descriptor[0], 18);
+        let model = model.borrow();
+        let blocks: Vec<bool> = model.address_commands.iter().map(|c| c.1).collect();
+        assert_eq!(blocks, [false, false, true, false], "{speed}");
+        let (default, addressed) = (model.address_commands[2], model.address_commands[3]);
+        assert_eq!(default.0, addressed.0, "one slot for both Address Devices");
+        assert_eq!(default.2 & 1, 1);
+        assert_eq!(addressed.2, default.2 + 3 * TRB as u64);
+        let device = |length| {
+            setup(
+                0x80,
+                GET_DESCRIPTOR,
+                u16::from(DEVICE_DESCRIPTOR) << 8,
+                0,
+                length,
+            )
+        };
+        let reads: Vec<[u8; 8]> = model.requests.iter().map(|r| r.2).take(6).collect();
+        assert_eq!(
+            reads,
+            [
+                device(8),
+                device(18),
+                device(8),
+                device(18),
+                device(64),
+                device(18)
+            ],
+            "{speed}"
+        );
+        if speed == FULL_SPEED {
+            // Try 2's EP0 max packet, the 64-byte reply's bMaxPacketSize0,
+            // goes in the second Address Device's input context: no
+            // Evaluate Context follows the Address Device with BSR.
+            let blocked = model
+                .commands
+                .iter()
+                .enumerate()
+                .filter(|(_, (kind, _))| *kind == ADDRESS_DEVICE)
+                .nth(2)
+                .unwrap()
+                .0;
+            assert!(
+                !model.commands[blocked..]
+                    .iter()
+                    .any(|(kind, _)| *kind == EVALUATE_CONTEXT)
+            );
+        }
+    }
+}
+
+/// A SuperSpeed device keeps the old scheme on every try, and the failure
+/// names the scheme its last try used.
+#[test]
+fn a_superspeed_device_never_uses_bsr_and_the_failure_names_the_scheme() {
+    let mut node = hub::model::Node::leaf(SUPER_SPEED);
+    node.new_scheme_only = true;
+    let nodes = BTreeMap::from([(0, node)]);
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let (mut controller, model) = hub::tests::controller(&mut dma, 32, nodes);
+    let mut failures = Vec::new();
+    assert!(controller.enumerate(&mut dma, &mut failures).is_empty());
+    let model = model.borrow();
+    // Every try is addressed, none with BSR.
+    assert_eq!(model.address_commands.len(), PORT_INIT_TRIES);
+    assert!(model.address_commands.iter().all(|c| !c.1));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].0.ends_with("(last of 4 tries, old scheme)"),
+        "{failures:?}"
+    );
+}
+
+/// A USB 3 root port enables by itself once its link trains, so the first
+/// try sends no reset. A try that failed left the device's slot disabled
+/// and its upstream current reserved; each later try hot-resets the port,
+/// as Linux `hub_port_init` resets the port before every try, which also
+/// retires that reservation. Without it, a SuperSpeed device that failed
+/// once was never addressed again ("USB port still has an unretired current
+/// owner"). A USB 2 port is reset before every try already.
+#[test]
+fn a_root_device_that_fails_its_first_try_is_reset_and_enumerated_on_the_next() {
+    for speed in [SUPER_SPEED, HIGH_SPEED, FULL_SPEED] {
+        let mut node = hub::model::Node::leaf(speed);
+        node.failed_full_descriptors = 1;
+        let nodes = BTreeMap::from([(0, node)]);
+        let mut dma = TestRegion::new(256 * 1024 * 8);
+        let (mut controller, model) = hub::tests::controller(&mut dma, 32, nodes);
+        let mut failures = Vec::new();
+        let devices = controller.enumerate(&mut dma, &mut failures);
+        assert!(failures.is_empty(), "{speed}: {failures:?}");
+        assert_eq!(devices.len(), 1, "{speed}");
+        assert_eq!(devices[0].speed, speed);
+        let model = model.borrow();
+        assert_eq!(model.address_commands.len(), 2, "{speed}");
+        assert!(model.address_commands.iter().all(|c| !c.1), "{speed}");
+    }
+}

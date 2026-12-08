@@ -36,15 +36,15 @@ use stela_boot_core::options::System;
 use stela_drivers::{
     bluetooth::{bcm4377, intel_pcie},
     probe::native::{Bcm4377, IntelBluetooth, PcieController, PcieHci},
-    usb::bluetooth::{Packet, UsbHci},
+    usb::bluetooth::{InitializationReport, Packet, UsbHci},
 };
 use stela_soc::{
     machine::{
         AppleDevices, Outbound, UsbBluetooth, UsbBluetoothCaptured, UsbBluetoothCounters,
-        UsbBluetoothFallback, UsbBluetoothLendCounters, UsbBluetoothTrace,
+        UsbBluetoothFallback, UsbBluetoothLendCounters, UsbBluetoothNote, UsbBluetoothTrace,
     },
     usb::hci::{
-        bridge::{HostController, Link},
+        bridge::{HostController, Link, notes},
         capture::LOG_PREFIX,
     },
 };
@@ -143,7 +143,7 @@ pub struct HostBluetooth {
     /// Whether the failure is still to be told to the guest's function.
     failure_due: bool,
     /// Commands the model answered Unknown HCI Command, to report.
-    unknown: Vec<u16>,
+    unknown: Vec<stela_soc::usb::hci::model::Unknown>,
     /// The command count reported last.
     reported_commands: u64,
     /// The guest function's trace, to report.
@@ -158,20 +158,143 @@ pub struct HostBluetooth {
     /// whether the guest wrote another address than the controller's.
     lend: Option<(Option<UsbBluetoothFallback>, UsbBluetoothLendCounters, bool)>,
     /// Whether the fallback and the address were reported, and the
-    /// restarts reported.
+    /// restarts and power cycles reported.
     fell_back: bool,
     address_differs: bool,
     restarts: u64,
+    power_cycles: u64,
+    /// What the log said of the lent controller's LE scan.
+    le: LeLog,
+    /// The lent controller's pairing log, to report.
+    notes: Vec<UsbBluetoothNote>,
 }
+
+/// What the log said of a lent controller's LE scan: the last scan it
+/// named, whether that scan is still on, and the reports it counted; and of
+/// its connections, the count of opened, closed and ended ones it said.
+#[derive(Default)]
+struct LeLog {
+    scans: u64,
+    on: bool,
+    reports: (u64, u64),
+    connections: (u64, u64, u64),
+}
+
+impl LeLog {
+    /// The lines for what changed in `lend`: each scan's start and stop
+    /// (all at first, then sparsely), the reports' counts each time they
+    /// doubled and at each stop logged, and the connections' counts each
+    /// time one opens, closes or a fallback ends one.
+    fn report(&mut self, lend: &UsbBluetoothLendCounters) {
+        use stela_boot_core::guest_bluetooth as lines;
+        if lend.le_scans > self.scans {
+            self.scans = lend.le_scans;
+            self.on = true;
+            if let Some(scan) = lend
+                .le_last_scan
+                .filter(|_| lines::logs_le_scan(self.scans))
+            {
+                output::arguments(format_args!(
+                    "{}",
+                    lines::le_scan_on_line(
+                        scan.parameters.active,
+                        scan.interval_us(),
+                        scan.window_us(),
+                        scan.duplicates_filtered,
+                        self.scans,
+                    )
+                ));
+            }
+        }
+        let reports = (lend.le_reports_forwarded, lend.le_reports_dropped);
+        let total = reports.0 + reports.1;
+        let mut said = total > 0 && total >= 2 * (self.reports.0 + self.reports.1);
+        if self.on && lend.le_scan.is_none() {
+            self.on = false;
+            if lines::logs_le_scan(self.scans) {
+                output::arguments(format_args!("{}", lines::le_scan_off_line(self.scans)));
+                said |= reports != self.reports;
+            }
+        }
+        if said {
+            self.reports = reports;
+            output::arguments(format_args!(
+                "{}",
+                lines::le_reports_line(reports.0, reports.1)
+            ));
+        }
+        let acl = lend.acl;
+        let connections = (acl.opened, acl.closed, lend.connections_ended);
+        if connections != self.connections {
+            self.connections = connections;
+            output::arguments(format_args!(
+                "{}",
+                lines::connections_line(
+                    lend.connections,
+                    acl.opened,
+                    acl.closed,
+                    lend.connections_ended,
+                    [
+                        acl.to_chip,
+                        acl.packets_out,
+                        acl.to_guest,
+                        acl.dropped_in,
+                        acl.dropped_out
+                    ],
+                )
+            ));
+        }
+    }
+}
+
+/// The longest a USB controller's shutdown ([`UsbHci::shutdown`]) waits
+/// for its answer: a restart or power-off never waits longer on it.
+const SHUTDOWN_BUDGET_US: u64 = 500_000;
 
 /// The controller is dropped in the loader's root. An install runs without
 /// host input and drops the controller it found right after the device
 /// start; a USB controller's drop closes its endpoints through the xHCI,
-/// whose registers only that root maps.
+/// whose registers only that root maps. A USB controller is first sent
+/// what Linux's driver sends it when it closes it (`hdev->shutdown`: HCI
+/// Reset, or MediaTek's WMT function off), so the system started next,
+/// Windows on a dual-boot PC, finds it as Linux leaves it, not with the
+/// firmware this boot loaded running its radio. A boot whose guest has the
+/// model lets the controller go right after the device start; one that
+/// lends it lets it go as the PC restarts or powers off
+/// (`service::Service::stop`).
 impl Drop for HostBluetooth {
     fn drop(&mut self) {
-        let controller = core::mem::replace(&mut self.controller, Controller::Modeled);
-        super::network::in_loader_root(self.root, || drop(controller));
+        let mut controller = core::mem::replace(&mut self.controller, Controller::Modeled);
+        let (location, failed) = (core::mem::take(&mut self.location), self.failed);
+        super::network::in_loader_root(self.root, || {
+            if let Controller::Usb(hci) = &mut controller
+                && !failed
+            {
+                shutdown(hci, &location);
+            }
+            drop(controller)
+        });
+    }
+}
+
+/// Send `hci` Linux's shutdown and say what it answered.
+fn shutdown(hci: &mut UsbHci, location: &str) {
+    match hci.shutdown(SHUTDOWN_BUDGET_US) {
+        Ok(done) => {
+            let status = done
+                .status
+                .map_or(String::new(), |status| format!(" status={status:#04x}"));
+            output::arguments(format_args!(
+                "BLUETOOTH host controller {location} shut down as Linux closes it: {}{status} \
+                 in {} ms\n",
+                done.plan.name(),
+                done.took_us / 1000
+            ));
+        }
+        Err(error) => output::arguments(format_args!(
+            "BLUETOOTH host controller {location} shutdown as Linux closes it failed: {error}; \
+             it is left as it is\n"
+        )),
     }
 }
 
@@ -218,6 +341,9 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            power_cycles: 0,
+            le: LeLog::default(),
+            notes: Vec::new(),
         })
     }
 
@@ -242,6 +368,9 @@ impl HostBluetooth {
             fell_back: false,
             address_differs: false,
             restarts: 0,
+            power_cycles: 0,
+            le: LeLog::default(),
+            notes: Vec::new(),
         }
     }
 
@@ -274,6 +403,9 @@ impl HostBluetooth {
             Some(mut lent) if lend => {
                 let line = stela_boot_core::guest_bluetooth::lend_line(&lent.location);
                 output::arguments(format_args!("{line}"));
+                let address = lent.chip_address().map(|a| notes::peer(&a));
+                let line = stela_boot_core::guest_bluetooth::lend_address_line(address.as_deref());
+                output::arguments(format_args!("{line}"));
                 lent.lent = true;
                 lent
             }
@@ -294,11 +426,33 @@ impl HostBluetooth {
         Some(guest)
     }
 
-    /// The guest's USB function for this controller.
-    pub fn kind(&self) -> UsbBluetooth {
+    /// The controller's own address, in HCI order, as its driver read it
+    /// when it initialized it; `None` for a driver that reads none.
+    fn chip_address(&self) -> Option<[u8; 6]> {
+        let Controller::Usb(hci) = &self.controller else {
+            return None;
+        };
+        match hci.initialization()? {
+            Ok(InitializationReport::Intel(report)) => Some(report.address),
+            Ok(InitializationReport::Realtek(report)) => Some(report.address),
+            Ok(InitializationReport::Broadcom(report)) => Some(report.address),
+            Ok(InitializationReport::MediaTek(report)) => Some(report.address),
+            _ => None,
+        }
+    }
+
+    /// The lent controller's own address, for the machine state to keep.
+    pub fn lent_address(&self) -> Option<[u8; 6]> {
+        self.lent.then(|| self.chip_address()).flatten()
+    }
+
+    /// The guest's USB function for this controller. `last` is the last lent
+    /// controller's address, which the model takes, and a lent controller
+    /// whose driver gave none until the guest reads its own.
+    pub fn kind(&self, last: Option<[u8; 6]>) -> UsbBluetooth {
         match self.controller {
-            _ if self.lent => UsbBluetooth::Bridged,
-            Controller::Modeled => UsbBluetooth::Model,
+            _ if self.lent => UsbBluetooth::Bridged(self.chip_address().or(last)),
+            Controller::Modeled => UsbBluetooth::Model(last),
             _ => UsbBluetooth::Host,
         }
     }
@@ -314,6 +468,7 @@ impl HostBluetooth {
         }
         if self.lent {
             self.lend = devices.bluetooth_lend();
+            self.notes.extend(devices.bluetooth_notes());
         }
         // Asked at the first service turn, before the guest's USB stack
         // can configure the function.
@@ -354,16 +509,33 @@ impl HostBluetooth {
         if lend.restarts > self.restarts {
             self.restarts = lend.restarts;
             output::arguments(format_args!(
-                "BLUETOOTH LEND bluetoothd reset the guest's controller after its start-up \
-                 ({} of {}); at {} the model takes over\n",
+                "BLUETOOTH LEND bluetoothd began the guest's controller's bring-up again \
+                 after a session it left with no reset ({} of {}); at {} the model takes \
+                 over\n",
                 lend.restarts,
                 stela_soc::usb::hci::bridge::RESTARTS,
                 stela_soc::usb::hci::bridge::RESTARTS,
             ));
         }
+        if lend.power_cycles > self.power_cycles {
+            self.power_cycles = lend.power_cycles;
+            output::arguments(format_args!(
+                "BLUETOOTH LEND bluetoothd powered the guest's controller off with an HCI \
+                 Reset and on again ({}), which is no restart: the controller stays lent\n",
+                lend.power_cycles,
+            ));
+        }
         if let Some(fallback) = fallback.filter(|_| !self.fell_back) {
             self.fell_back = true;
             output::arguments(format_args!("BLUETOOTH LEND FELL BACK {fallback}\n"));
+        }
+        if self.lent {
+            self.le.report(&lend);
+        }
+        // Bounded by the bridge (`notes::NOTES` a boot).
+        for note in self.notes.drain(..) {
+            let prefix = stela_boot_core::guest_bluetooth::PAIRING_PREFIX;
+            output::arguments(format_args!("{prefix}{note}\n"));
         }
         if differs && !self.address_differs {
             self.address_differs = true;
@@ -372,12 +544,9 @@ impl HostBluetooth {
                  which keeps its own\n"
             ));
         }
-        for opcode in self.unknown.drain(..) {
+        for unknown in self.unknown.drain(..) {
             output::arguments(format_args!(
-                "BLUETOOTH model: unknown command {opcode:#06x} (OGF {:#04x} OCF {:#05x}) \
-                 answered Unknown HCI Command\n",
-                opcode >> 10,
-                opcode & 0x3ff
+                "BLUETOOTH model: unknown command {unknown} answered Unknown HCI Command\n"
             ));
         }
         let (up, counters) = status.unwrap_or_default();

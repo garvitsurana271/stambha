@@ -166,7 +166,12 @@ fn an_open_network_joins_its_unprotected_ap_and_opens_the_port_at_association() 
     if crate::test_process::isolate_model() {
         return;
     }
-    for chip in CHIPS {
+    // A firmware that answers at once, and one that takes 150 ms for each
+    // of the association's commands, as an MT7902's does.
+    for (chip, slow) in CHIPS
+        .into_iter()
+        .flat_map(|chip| [(chip, false), (chip, true)])
+    {
         let (link, model) = managed_link(chip);
         let (_, bss) = {
             let (client, _model) = setup_on(chip);
@@ -227,13 +232,26 @@ fn an_open_network_joins_its_unprotected_ap_and_opens_the_port_at_association() 
         association.extend_from_slice(&[0, 0, 1, 0xc0]);
         association.extend_from_slice(&open);
         incoming(&model, &response(0x10, &association), None, false);
-        // The association opens the port.
+        // The association opens the port, no poll holding its guest exit for
+        // more than a command past its slice.
         let mut carrier = false;
-        for _ in 0..4 {
+        let mut slices = 0;
+        for _ in 0..if slow { 20 } else { 4 } {
+            if slow && !carrier {
+                model.response.lock().unwrap().pause_next_index_us = 150_000;
+            }
+            let start = crate::Clock::ticks();
             carrier |= station.carrier();
+            let took = crate::Clock::ticks() - start;
+            assert!(took < 250_000, "a poll took {took} us");
+            slices += u32::from(took >= 150_000);
         }
         assert!(carrier);
-        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic()).collect();
+        assert_eq!(slices > 2, slow, "{slices}");
+        // Only the join's stages, no failure.
+        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic())
+            .filter(|notice| !notice.contains("Wi-Fi stage:"))
+            .collect();
         assert!(reported.is_empty(), "{reported:?}");
     }
 }
@@ -554,6 +572,14 @@ fn a_lost_sae_association_resumes_its_pmksa_and_runs_sae_again_once_refused() {
         };
         handshake(&mut station, &own_rsn);
 
+        // The MT7921/22 firmware reports a BSS loss while the AP's beacons still
+        // arrive, so the event leaves the association alone there.
+        if chip != Chip::Mt7925 {
+            bss_lost(&model);
+            assert!(station.carrier());
+            continue;
+        }
+
         // The firmware loses the BSS: the station leaves and scans again after
         // its reconnect delay, then resumes the PMKSA by open-system
         // authentication instead of a commit.
@@ -698,6 +724,13 @@ fn a_protected_psk_association_opens_its_port_once_the_igtk_installs_and_again_f
         assert!(!station.carrier());
         ap.signed_reply(&sent_eapol(&model), 0x308);
         assert!(station.carrier());
+
+        // The MT7921/22 firmware's BSS-lost event is ignored (see above).
+        if chip != Chip::Mt7925 {
+            bss_lost(&model);
+            assert!(station.carrier());
+            continue;
+        }
 
         // The firmware loses the BSS. The AP's beacon arrives while the station
         // leaves, and the scan after the reconnect delay misses it: the station
@@ -1117,13 +1150,17 @@ fn a_runtime_command_answered_past_the_bound_loses_the_radio_once() {
                 ticks_per_microsecond: 1,
             },
         );
-        // The firmware answers the first poll's scan request 60 ms late, which
-        // the attach's 3 s would wait out: the poll ends the command instead.
+        // The firmware answers the first poll's scan request 10 ms past the
+        // bound, which the attach's 3 s would wait out: the poll ends the
+        // command instead.
         model.response.lock().unwrap().pause_next_index_us =
             crate::wifi::connection::keeper::RUNTIME_COMMAND_TIMEOUT_US + 10_000;
         let start = crate::Clock::ticks();
         assert!(!station.carrier());
-        assert!(crate::Clock::ticks() - start < 100_000);
+        assert!(
+            crate::Clock::ticks() - start
+                < crate::wifi::connection::keeper::RUNTIME_COMMAND_TIMEOUT_US + 50_000
+        );
         // The next poll finds the radio lost and reports why once.
         assert!(!station.carrier());
         let Some(reason) = station.lost().map(alloc::string::String::from) else {

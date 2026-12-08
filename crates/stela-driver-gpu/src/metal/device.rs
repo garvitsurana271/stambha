@@ -213,6 +213,9 @@ pub struct Device<B: Backend, C: Compiler> {
     /// Who owned the GPU addresses of whole allocations, for a lost
     /// device's report.
     book: memory_book::MemoryBook,
+    /// Render pipelines whose creation goes on in the background
+    /// ([`crate::metal::deferred::COMPILING`]).
+    background: pipelines::Background,
 }
 
 /// What a device holds at one moment.
@@ -420,6 +423,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             unreported: Vec::new(),
             timing: Recorder::default(),
             book: memory_book::MemoryBook::default(),
+            background: pipelines::Background::default(),
         })
     }
 

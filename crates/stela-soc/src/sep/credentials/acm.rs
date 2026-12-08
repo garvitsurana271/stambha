@@ -25,6 +25,71 @@
 //! global set (`addCredential` 0xfffffe0009290c80, "scope ==
 //! kACMScopeContext" with scope 1).
 //!
+//! **Data.** ContextSetData (`Exec_ACMContextSetData` 0xfffffe0009289f48)
+//! and ContextGetData (`Exec_ACMContextGetData` 0xfffffe0009289c30) keep
+//! one item per data type in the context's storage (`Storage_SetData`
+//! 0xfffffe00092e14fc, `Storage_GetDataProperty` 0xfffffe00092e010c), whose
+//! fifteen types are the slots of `_storageSlots` 0xfffffe000cb40990 (0x70
+//! bytes each: the type, the read and write caller masks at +8 and +0x10,
+//! flags at +0x18, the largest item at +0x20, a provider at +0x58). SetData's
+//! input (`LibSer_StorageSetData_Deserialize` 0xfffffe00092dc2ac) is the
+//! handle, the u32 type, the u32 data length, the data and parameters; less
+//! than 24 bytes, or a length past the input, is -3. A type past the slots
+//! is -3 (`findSlot` 0xfffffe00092e0a80), a slot whose write mask names no
+//! AP caller -1 (`Permissions_VerifyCaller`, below), data past its slot's
+//! size -20 (`validateInputData` 0xfffffe00092e1c00), and no data clears
+//! the item. GetData's (`LibSer_StorageGetData_Deserialize`
+//! 0xfffffe00092dc78c) is the handle, a u32 whose low half is the type and
+//! high half the property (0, the data itself), a size-only byte and
+//! parameters; 20 bytes or fewer is -3. A slot whose read mask names no AP
+//! caller is -1. It answers the data, or with the size-only byte its u32
+//! length; an item never set is empty (inferred: `findItem`
+//! 0xfffffe00092e29e0 finds no item without an error).
+//!
+//! **Slots** (the 27.2 kernelcache's table, 0xfffffe000cb84f20, whose sizes
+//! and provider flags are 26B123's). `Permissions_VerifyCaller`
+//! 0xfffffe00092b98c4 answers -1 when the caller's bits miss the mask.
+//! `Permissions_ConvertToDomain` 0xfffffe00092b99b0 puts the AP in domain
+//! 1, 0xf_000f_ffff; the transport seed (13) is for LocalAuthentication to
+//! read and its read mask is 0xfffff, so the AP's callers are taken as
+//! those twenty bits. The passphrase (5) is written by the AP (write mask
+//! 0xf_000f_ffff) and read only inside the SEP (0x0800_0000_ff00_0000);
+//! `otiControl` 0xfffffe0009307bd8 moves a stashed passphrase there and
+//! `OTI_getPassphraseMetadataProvider` describes it. The kernel keystore
+//! reads it too, as exactly the passphrase (`fv_init_cred_from_secret`
+//! 0xfffffe0009d07008, when the context has no such credential), through the
+//! same endpoint: `ACMKernelTransport` 0xfffffe000930c998 gives the session
+//! UID -1 or -2, where a user session's client gives its own, so those two
+//! are also the caller 0x0200_0000. A daemon outside a user session gives -1
+//! as well; nothing in the request tells it from the kernel. The transport seed and
+//! the storage protection key (14) are made by their providers
+//! ([`transport`]); 14 is the SEP's alone.
+//!
+//! **The password sheet** (LocalAuthenticationCore and
+//! LocalAuthenticationCredentialServices, 27.2 shared cache).
+//! LocalAuthentication gets the transport seed, seals the password with it
+//! and sets it as type 5 (`LACCredentialSecurePassphrase`) or 7
+//! (`LACCredentialExtractablePassword`) with parameter 14
+//! (`-[LACSUnmanagedContext storeCredentialData:securely:error:]`
+//! 0x2963fc038, `-[LACACMHelper setData:type:encoded:error:]` 0x1b23e0d14).
+//! With no seed the latter sets nothing, and parameter 14 is 0: the 37 bytes
+//! of Pajerito79's 0.6.5 tests 3 and 5 at each try. Type 7 is read back
+//! sealed (`fetchCredentialData:` 0x2963fbbd4), after
+//! `LACCredentialExtractablePasswordAuthorizer` 0x1b246f28c checked its age:
+//! environment variable 71, the milliseconds since boot
+//! (`DataProvider_SEPTimeSinceBootInMs`), less the item's property 1, the
+//! same clock when it was set (0 with no item). The keystore's verify reads
+//! type 5 through [`Link::passphrase`] when the context holds no
+//! PassphraseEntered credential.
+//!
+//! **ACL constraints.** VerifyAclConstraint (11) and, with an operation, 32
+//! (`verifyAclConstraintSerialized` 0xfffffe00092aa610) answer as
+//! VerifyPolicy does. A DER boolean needs no credential: true is satisfied,
+//! false is not. LocalAuthentication sends one while System Settings is in use
+//! (38 bytes, a 3-byte constraint and a 2-byte operation), not for the
+//! password sheet. With an operation the context must exist
+//! (`getContextOperationCounter` 0xfffffe00092a0300).
+//!
 //! **Environment.** Get- and SetEnvironmentVariable reach the variables of
 //! [`environment`]; Lockdown Mode (41), which lives in the persistent
 //! locker, reads as off.
@@ -33,12 +98,15 @@
 //! comes from the keystore's verify ([`Link::passcode_validated`]), so no
 //! client can claim a passcode it did not give. The global set, other
 //! credential types, credential lifetimes beyond their context, usage
-//! counts and ACL parameters are not modeled; each is named once when a
-//! request needs it.
+//! counts, operation counts, ACL parameters and constraints other than a
+//! boolean, context data parameters other than transport encryption, data
+//! lifetimes and properties other than 1, and storage protection at rest (flags bit 1) are not
+//! modeled; each is named once when a request needs it.
 use super::super::Entropy;
 use super::super::observe::Journal;
 use super::environment::{Refused, Variables};
 use super::policy;
+use super::transport;
 use crate::Result;
 use alloc::{format, string::String, vec, vec::Vec};
 use stela_contracts::refuse;
@@ -62,6 +130,8 @@ const POOL_FULL: i32 = -31;
 const CONTEXT_CREATE: u8 = 1;
 const CONTEXT_DELETE: u8 = 2;
 const VERIFY_POLICY: u8 = 3;
+const VERIFY_ACL_CONSTRAINT: u8 = 11;
+const VERIFY_ACL_CONSTRAINT_FOR_OPERATION: u8 = 32;
 const CONTAINS_CREDENTIAL_TYPE: u8 = 4;
 const ADD_CREDENTIAL: u8 = 5;
 const REMOVE_CREDENTIAL_BY_TYPE: u8 = 9;
@@ -81,6 +151,72 @@ const SET_ENVIRONMENT_VARIABLE_EXTENDED: u8 = 44;
 const CONTEXT_CREATE_WITH_TRACKING: u8 = 36;
 const HANDLE_EXISTS_WITH_TRACKING: u8 = 37;
 const CONTEXT_CREATE_NON_AUTO_DISPOSABLE_WITH_TRACKING: u8 = 52;
+const CONTEXT_SET_DATA: u8 = 40;
+const CONTEXT_GET_DATA: u8 = 41;
+
+/// A storage data type's slot (`_storageSlots`).
+struct Slot {
+    /// The callers that may get it (+8) and set it (+0x10).
+    read: u64,
+    write: u64,
+    /// Its largest item (+0x20).
+    largest: usize,
+}
+
+const ALL: u64 = u64::MAX;
+const SEP_ONLY: u64 = 0x2000_0000_0000_0000;
+const AP_DOMAIN: u64 = 0xf_000f_ffff;
+/// The AP's callers (module docs).
+const AP_CALLERS: u64 = 0xf_ffff;
+/// The kernel's own requests, and the session UIDs they come with.
+const KERNEL_CALLER: u64 = 0x0200_0000;
+const KERNEL_SESSIONS: [u32; 2] = [-1i32 as u32, -2i32 as u32];
+
+const fn slot(read: u64, write: u64, largest: usize) -> Slot {
+    Slot {
+        read,
+        write,
+        largest,
+    }
+}
+
+const SLOTS: [Slot; 15] = [
+    slot(0, 0, 0),
+    slot(ALL, ALL, 0xe00),
+    slot(0x1200_0000_0000, 0x1200_0000_0000, 0x20),
+    slot(ALL, ALL, 0xe00),
+    slot(0x2000_0400_0000_0000, SEP_ONLY, 0x6f8),
+    slot(0x0800_0000_ff00_0000, AP_DOMAIN, 0x100),
+    slot(0x0400_0000_0000, 0x8000_0000_0000, 0xe00),
+    slot(ALL, ALL, 0x100),
+    slot(SEP_ONLY, SEP_ONLY, 0x2b),
+    slot(SEP_ONLY, 2, 0x14),
+    slot(ALL, ALL, 0x10),
+    slot(AP_CALLERS, AP_CALLERS, 0xe00),
+    slot(ALL, SEP_ONLY, 0x100),
+    slot(AP_CALLERS, 0, transport::SEED_BYTES),
+    slot(0, SEP_ONLY, 0x20),
+];
+/// The type whose item is the passphrase the SEP reads.
+const PASSPHRASE: u32 = 5;
+/// The type the seed provider answers.
+const TRANSPORT_SEED: u32 = 13;
+/// GetData's property for when the item was set.
+const SET_AT: u32 = 1;
+/// `Permissions_VerifyCaller` for a caller the mask does not name.
+const NOT_PERMITTED: i32 = -1;
+/// SetData's parameter whose one byte is the transport encryption version.
+const TRANSPORT_PARAMETER: u32 = 14;
+/// SetData's parameter whose one nonzero byte allows only no data
+/// (`Storage_SetData` 0xfffffe00092f3f94: -3 with data).
+const NO_DATA_PARAMETER: u32 = 16;
+/// SetData's bytes before its data: the handle, the type and the length.
+const SET_DATA_HEAD: usize = HANDLE_BYTES + 8;
+/// GetData's bytes before its parameters: the handle, the type and
+/// property, and the size-only byte.
+const GET_DATA_HEAD: usize = HANDLE_BYTES + 5;
+/// `validateInputData` for data past its slot's size.
+const TOO_LARGE: i32 = -20;
 
 /// `_getVersion` 0xfffffe0009299478's answer.
 const SUPPORTED_VERSION: u8 = 2;
@@ -90,6 +226,8 @@ const INITIAL_LOGGING_LEVEL: u8 = 0x28;
 /// The environment variable `LDMCheckParity` compares with NVRAM.
 const LOCKDOWN_MODE: u32 = 41;
 const LOCKDOWN_OFF: u8 = 0;
+/// The environment variable `DataProvider_SEPTimeSinceBootInMs` answers.
+const TIME_SINCE_BOOT: u32 = 71;
 /// The executor's answer to a command shorter than its input
 /// (`Exec_ACMGetEnvironmentVariable`+0x194,
 /// `Exec_ACMSetEnvironmentVariable` 0xfffffe0009289668 +0x1b8, +0x248).
@@ -127,6 +265,19 @@ pub(super) struct Head {
     pub argument: u8,
     /// Byte 7: the version the requirement serializer follows.
     pub version: u8,
+    /// The session UID of the request's payload.
+    pub session: u32,
+}
+
+impl Head {
+    /// The storage callers this request stands for.
+    fn callers(&self) -> u64 {
+        if KERNEL_SESSIONS.contains(&self.session) {
+            AP_CALLERS | KERNEL_CALLER
+        } else {
+            AP_CALLERS
+        }
+    }
 }
 
 /// Why a command produced no output.
@@ -146,7 +297,7 @@ impl From<i32> for Failure {
 /// What the keystore asks of the credential manager inside the SEP.
 pub trait Link {
     /// The passphrase of the newest PassphraseEntered credential in
-    /// `context`.
+    /// `context`, or with none its passphrase context data (type 5).
     fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>>;
     fn exists(&self, context: &Handle) -> bool;
     /// Give `context` a PasscodeValidated credential.
@@ -177,6 +328,14 @@ struct Credential {
     data: Zeroizing<Vec<u8>>,
 }
 
+/// One item of a context's storage.
+struct Item {
+    kind: u32,
+    /// [`Credentials::now`] when it was set.
+    set_at: u64,
+    data: Zeroizing<Vec<u8>>,
+}
+
 struct Set {
     handle: Handle,
     tracking: u32,
@@ -185,11 +344,19 @@ struct Set {
     /// Its place in the use order: larger is more recent.
     used: u64,
     credentials: Vec<Credential>,
+    /// The storage's items, one per data type.
+    data: Vec<Item>,
+    /// Its transport seed was made (flag 0x40).
+    seeded: bool,
 }
 
 /// ACM's credential sets, as the SEP keeps them for this boot.
 pub struct Credentials {
     sets: Vec<Set>,
+    /// The transport seeds' salt, drawn when a seed is first made.
+    salt: Option<Zeroizing<[u8; transport::SALT_BYTES]>>,
+    /// Milliseconds of the system counter at the request served.
+    now: u64,
     tracking: u32,
     uses: u64,
     logging: u8,
@@ -202,6 +369,8 @@ impl Default for Credentials {
     fn default() -> Self {
         Self {
             sets: Vec::new(),
+            salt: None,
+            now: 0,
             tracking: 0,
             uses: 0,
             logging: INITIAL_LOGGING_LEVEL,
@@ -230,6 +399,11 @@ impl Credentials {
     /// The diagnostics lines waiting for the boot log.
     pub(in super::super) fn diagnostics(&mut self) -> impl Iterator<Item = String> + '_ {
         self.diagnostics.drain()
+    }
+
+    /// The time, in milliseconds since boot, of the requests that follow.
+    pub(in super::super) fn set_time(&mut self, milliseconds: u64) {
+        self.now = milliseconds;
     }
 
     /// The contexts in the pool.
@@ -268,7 +442,7 @@ impl Credentials {
                 let handle = handle_input(input)?;
                 usable(&handle)?;
                 let at = self.position(&handle)?;
-                self.sets.remove(at);
+                self.delete(at);
                 Ok(Vec::new())
             }
             HANDLE_EXISTS | HANDLE_EXISTS_WITH_TRACKING => {
@@ -319,6 +493,12 @@ impl Credentials {
                 Ok(u32::from(found).to_le_bytes().to_vec())
             }
             VERIFY_POLICY => self.verify_policy(head.version, input),
+            VERIFY_ACL_CONSTRAINT | VERIFY_ACL_CONSTRAINT_FOR_OPERATION => self
+                .verify_acl_constraint(input, head.command == VERIFY_ACL_CONSTRAINT_FOR_OPERATION),
+            CONTEXT_SET_DATA => self
+                .set_data(head.callers(), input, entropy)
+                .map(|()| Vec::new()),
+            CONTEXT_GET_DATA => self.get_data(head.callers(), input, entropy),
             GET_ENVIRONMENT_VARIABLE => self.environment_variable(input),
             SET_ENVIRONMENT_VARIABLE | SET_ENVIRONMENT_VARIABLE_EXTENDED => self
                 .set_environment_variable(head.command == SET_ENVIRONMENT_VARIABLE_EXTENDED, input)
@@ -356,6 +536,9 @@ impl Credentials {
             // LDMCheckParity reads one byte: Lockdown Mode is off, so
             // enabling it does not survive a reboot.
             return Ok(vec![LOCKDOWN_OFF]);
+        }
+        if variable == TIME_SINCE_BOOT {
+            return Ok(self.now.to_le_bytes().to_vec());
         }
         let answer = self.variables.get(variable);
         answer.map_err(|refused| self.environment_refused(refused))
@@ -478,7 +661,7 @@ impl Credentials {
                 .min_by_key(|(_, set)| set.used)
                 .map(|(at, _)| at)
                 .ok_or(BAD_PARAMETER)?;
-            self.sets.remove(oldest);
+            self.delete(oldest);
         }
         let tracking = self.tracking % TRACKING_MODULUS + TRACKING_BASE;
         self.tracking = self.tracking.wrapping_add(1);
@@ -490,6 +673,8 @@ impl Credentials {
             externalized: false,
             used: self.uses,
             credentials: Vec::new(),
+            data: Vec::new(),
+            seeded: false,
         });
         let mut output = handle.to_vec();
         output.push(self.logging);
@@ -497,6 +682,15 @@ impl Credentials {
             output.extend_from_slice(&tracking.to_le_bytes());
         }
         Ok(output)
+    }
+
+    /// Delete the set at `at`; with no seeded set left, the seeds' salt
+    /// goes too (`deleteCredentialSetEntry`, [`transport`]).
+    fn delete(&mut self, at: usize) {
+        self.sets.remove(at);
+        if !self.sets.iter().any(|set| set.seeded) {
+            self.salt = None;
+        }
     }
 
     fn position(&self, handle: &Handle) -> core::result::Result<usize, Failure> {
@@ -569,6 +763,212 @@ impl Credentials {
         Ok(Vec::new())
     }
 
+    /// The slot of data type `kind`: -3 past the table.
+    fn slot(kind: u32) -> core::result::Result<&'static Slot, Failure> {
+        Ok(SLOTS.get(kind as usize).ok_or(BAD_PARAMETER)?)
+    }
+
+    /// The set of a storage command's `handle`.
+    fn storage(&mut self, handle: &Handle) -> core::result::Result<&mut Set, Failure> {
+        if *handle == GLOBAL_HANDLE {
+            return Err(self.global("context data"));
+        }
+        self.find(handle)
+    }
+
+    /// Name the parameters no slot evaluates here, such as an ACL (11).
+    fn parameters_unchecked(&mut self, parameters: &[(u32, &[u8])]) {
+        if parameters
+            .iter()
+            .any(|&(kind, _)| kind != TRANSPORT_PARAMETER)
+        {
+            self.report(String::from(
+                "context data parameters other than transport encryption, such as an ACL, are not evaluated",
+            ));
+        }
+    }
+
+    /// The transport seed of the context `handle`, which marks it seeded;
+    /// the salt is drawn first (`OTI_TransportSeed_StorageDataProvider`).
+    fn transport_seed(
+        &mut self,
+        handle: &Handle,
+        entropy: &mut dyn Entropy,
+    ) -> core::result::Result<Zeroizing<[u8; transport::SEED_BYTES]>, Failure> {
+        if self.salt.is_none() {
+            let mut salt = Zeroizing::new([0; transport::SALT_BYTES]);
+            entropy.fill(&mut *salt).map_err(Failure::Unmodeled)?;
+            self.salt = Some(salt);
+        }
+        self.find(handle)?.seeded = true;
+        let salt = self.salt.as_ref().expect("drawn above");
+        Ok(transport::seed(handle, salt))
+    }
+
+    /// ContextSetData: store `kind`'s data in the context, opened first
+    /// when it comes under transport encryption, or clear it.
+    fn set_data(
+        &mut self,
+        callers: u64,
+        input: &[u8],
+        entropy: &mut dyn Entropy,
+    ) -> core::result::Result<(), Failure> {
+        if input.len() < SET_DATA_HEAD {
+            return Err(BAD_PARAMETER.into());
+        }
+        let handle: Handle = input[..HANDLE_BYTES].try_into().expect("16 bytes");
+        let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().expect("4 bytes"));
+        let (kind, length) = (word(HANDLE_BYTES), word(HANDLE_BYTES + 4) as usize);
+        let data = input
+            .get(SET_DATA_HEAD..SET_DATA_HEAD + length)
+            .ok_or(BAD_PARAMETER)?;
+        let parameters = policy::parameter_list(&input[SET_DATA_HEAD + length..])?;
+        // The context first (`Storage_GetForContext`), then the slot.
+        self.storage(&handle)?;
+        let slot = Self::slot(kind)?;
+        if slot.write & callers == 0 {
+            return Err(NOT_PERMITTED.into());
+        }
+        if length > slot.largest {
+            return Err(TOO_LARGE.into());
+        }
+        self.parameters_unchecked(&parameters);
+        let no_data = parameters
+            .iter()
+            .any(|&(kind, value)| kind == NO_DATA_PARAMETER && value.len() == 1 && value[0] != 0);
+        if no_data && !data.is_empty() {
+            return Err(BAD_PARAMETER.into());
+        }
+        if data.is_empty() {
+            self.storage(&handle)?.data.retain(|item| item.kind != kind);
+            return Ok(());
+        }
+        let version = transport_version(&parameters);
+        let data = if version == 0 {
+            Zeroizing::new(data.to_vec())
+        } else {
+            let seed = self.transport_seed(&handle, entropy)?;
+            let opened = transport::open(version, &seed, &handle, data);
+            // For the boot log: which credential the password sheet sets,
+            // never its bytes or length.
+            self.report(match opened {
+                Ok(_) => format!("context data type {kind} was set under transport encryption"),
+                Err(code) => format!(
+                    "context data type {kind} under transport encryption did not open ({code})"
+                ),
+            });
+            opened?
+        };
+        let set_at = self.now;
+        let set = self.storage(&handle)?;
+        set.data.retain(|item| item.kind != kind);
+        set.data.push(Item { kind, set_at, data });
+        Ok(())
+    }
+
+    /// ContextGetData: the context's data of a type, or its length; the
+    /// transport seed is made, not stored.
+    fn get_data(
+        &mut self,
+        callers: u64,
+        input: &[u8],
+        entropy: &mut dyn Entropy,
+    ) -> core::result::Result<Vec<u8>, Failure> {
+        if input.len() < GET_DATA_HEAD {
+            return Err(BAD_PARAMETER.into());
+        }
+        let handle: Handle = input[..HANDLE_BYTES].try_into().expect("16 bytes");
+        let word = u32::from_le_bytes(
+            input[HANDLE_BYTES..HANDLE_BYTES + 4]
+                .try_into()
+                .expect("4 bytes"),
+        );
+        let (kind, property) = (word & 0xffff, word >> 16);
+        let size_only = input[HANDLE_BYTES + 4] != 0;
+        let parameters = policy::parameter_list(&input[GET_DATA_HEAD..])?;
+        self.storage(&handle)?;
+        if Self::slot(kind)?.read & callers == 0 {
+            return Err(NOT_PERMITTED.into());
+        }
+        if property > SET_AT || (property == SET_AT && kind == TRANSPORT_SEED) {
+            return Err(self.unmodeled(
+                format!("context data property {property} is not modeled"),
+                refuse!(
+                    "SEP credential manager does not model this context data property",
+                    property
+                ),
+            ));
+        }
+        self.parameters_unchecked(&parameters);
+        if kind == TRANSPORT_SEED {
+            let seed = self.transport_seed(&handle, entropy)?;
+            return Ok(if size_only {
+                (seed.len() as u32).to_le_bytes().to_vec()
+            } else {
+                seed.to_vec()
+            });
+        }
+        let item = self
+            .storage(&handle)?
+            .data
+            .iter()
+            .find(|item| item.kind == kind);
+        let data = if property == SET_AT {
+            let set_at = item.map_or(0, |item| item.set_at);
+            Zeroizing::new(set_at.to_le_bytes().to_vec())
+        } else {
+            item.map(|item| item.data.clone()).unwrap_or_default()
+        };
+        let version = transport_version(&parameters);
+        if version == 0 || data.is_empty() {
+            return Ok(if size_only {
+                (data.len() as u32).to_le_bytes().to_vec()
+            } else {
+                data.to_vec()
+            });
+        }
+        let length = transport::sealed_length(version, data.len())?;
+        if size_only {
+            return Ok((length as u32).to_le_bytes().to_vec());
+        }
+        let seed = self.transport_seed(&handle, entropy)?;
+        let mut iv = [0; transport::IV_BYTES];
+        entropy.fill(&mut iv).map_err(Failure::Unmodeled)?;
+        Ok(transport::seal(version, &seed, &handle, &iv, &data))
+    }
+
+    /// VerifyAclConstraint, with an operation for command 32: a boolean
+    /// constraint, whose answer rests on no credential.
+    fn verify_acl_constraint(
+        &mut self,
+        input: &[u8],
+        for_operation: bool,
+    ) -> core::result::Result<Vec<u8>, Failure> {
+        let request = policy::AclRequest::parse(input, for_operation)?;
+        if request.handle == NULL_HANDLE {
+            return Err(BAD_PARAMETER.into());
+        }
+        let Some(allowed) = request.boolean() else {
+            let tag = request.constraint[0];
+            return Err(self.unmodeled(
+                format!("an ACL constraint with DER tag {tag:#x} is not modeled"),
+                refuse!(
+                    "SEP credential manager evaluates only boolean ACL constraints",
+                    tag
+                ),
+            ));
+        };
+        if !request.operation.is_empty() {
+            if request.handle == GLOBAL_HANDLE {
+                return Err(self.global("ACL constraint"));
+            }
+            self.find(&request.handle)?;
+        }
+        let mut output = u32::from(allowed).to_le_bytes().to_vec();
+        output.extend_from_slice(&policy::constant(allowed));
+        Ok(output)
+    }
+
     fn verify_policy(
         &mut self,
         version: u8,
@@ -597,6 +997,7 @@ impl Credentials {
             .any(|credential| credential.kind == PASSCODE_VALIDATED);
         let (satisfied, requirement) = match policy {
             policy::Policy::Biometrics => policy::biometrics(version),
+            policy::Policy::Watch => policy::watch(),
             _ => policy::device_owner(policy, version, passcode),
         };
         if satisfied && !request.preflight {
@@ -617,18 +1018,26 @@ impl Link for Credentials {
             .iter()
             .find(|set| set.handle == *context)
             .ok_or(refuse!("SEP keybag verify's ACM secret names no context"))?;
-        let credential = set
+        if let Some(credential) = set
             .credentials
             .iter()
             .rev()
             .find(|credential| credential.kind == PASSPHRASE_ENTERED)
+        {
+            let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
+            return Ok(Zeroizing::new(
+                credential.data[8..8 + length as usize].to_vec(),
+            ));
+        }
+        // The passphrase the password sheet sets as context data.
+        let item = set
+            .data
+            .iter()
+            .find(|item| item.kind == PASSPHRASE)
             .ok_or(refuse!(
                 "SEP keybag verify's ACM context holds no entered passphrase"
             ))?;
-        let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
-        Ok(Zeroizing::new(
-            credential.data[8..8 + length as usize].to_vec(),
-        ))
+        Ok(item.data.clone())
     }
 
     fn exists(&self, context: &Handle) -> bool {
@@ -653,6 +1062,18 @@ impl Link for Credentials {
             data: Zeroizing::new(vec![0; PASSCODE_VALIDATED_DATA]),
         });
         Ok(())
+    }
+}
+
+/// The transport encryption version of parameter 14 when it is one byte,
+/// else 0, plain text (`checkTransportEncryptionVersion`).
+fn transport_version(parameters: &[(u32, &[u8])]) -> u8 {
+    match parameters
+        .iter()
+        .find(|&&(kind, _)| kind == TRANSPORT_PARAMETER)
+    {
+        Some(&(_, &[version])) => version,
+        _ => 0,
     }
 }
 

@@ -49,6 +49,8 @@ stela-soc-data = { path = "../stela-soc-data", features = ["test-support"] }
 stela-engine = { path = "../stela-engine", features = ["test-support"] }
 stela-formats = { path = "../stela-formats", features = ["test-support"] }
 stela-contracts = { path = "../stela-contracts", features = ["test-support"] }
+# The native Wi-Fi tree the mount's placement tests run on.
+stela-loader = { path = "../stela-loader" }
 # The drivers' RAM disk, which the mount and restore tests run on.
 stela-drivers = { path = "../stela-drivers", features = ["ram-disk"] }
 # Authored IPv6 DNS peer; production uses the built-in DNS client socket.

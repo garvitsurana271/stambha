@@ -14,8 +14,8 @@ fn bluetooth_function(kind: UsbBluetooth, ecid: u64) -> Hci {
     let address = || crate::usb::hci::model::address(ecid);
     match kind {
         UsbBluetooth::Host => Hci::new(),
-        UsbBluetooth::Model => Hci::modeled(address()),
-        UsbBluetooth::Bridged => Hci::bridged(address()),
+        UsbBluetooth::Model(last) => Hci::modeled(last.unwrap_or_else(address)),
+        UsbBluetooth::Bridged(chip) => Hci::bridged(chip.unwrap_or_else(address)),
     }
 }
 
@@ -163,9 +163,9 @@ impl AppleDevices {
     /// HPM reports the attach and the controller's host personality finds
     /// the hub on its USB2 port. The keyboard and pointer sit on the hub's
     /// first port, and `cables` names the USB Ethernet adapter, Bluetooth
-    /// controller, mass storage devices and trackpad on the next ones. The
-    /// trackpad's serial number is the board's, from its ECID, as the
-    /// Bluetooth model's address is. A build without the trackpad model
+    /// controller, mass storage devices, trackpad and speaker on the next
+    /// ones. The trackpad's serial number is the board's, from its ECID, as
+    /// the Bluetooth model's address is. A build without the trackpad model
     /// (stela-soc's `trackpad` feature) refuses one.
     pub fn attach_input(&mut self, connector: u32, cables: UsbCables) -> Result<()> {
         let UsbCables {
@@ -174,6 +174,7 @@ impl AppleDevices {
             bluetooth,
             system_control,
             trackpad,
+            audio,
         } = cables;
         // An address that is not a usable unicast one, as a Wi-Fi chip
         // whose firmware has not named its own yet has, places no USB
@@ -189,7 +190,8 @@ impl AppleDevices {
         }
         let extras = usize::from(network.is_some())
             + usize::from(bluetooth.is_some())
-            + usize::from(trackpad.is_some());
+            + usize::from(trackpad.is_some())
+            + usize::from(audio);
         if 1 + extras + disks.len() > hub::MAX_PORTS {
             return Err(refuse!("the native hub has seven ports"));
         }
@@ -217,6 +219,7 @@ impl AppleDevices {
             network,
             bluetooth: bluetooth.map(|kind| bluetooth_function(kind, self.ecid)),
             disks,
+            audio: audio.then(Audio::new),
             touch_dropped: 0,
         };
         master.peripheral = Some(Hub::new(attachments, "0001")?);
@@ -246,8 +249,32 @@ impl AppleDevices {
 
     /// Hand the USB Ethernet adapter an owned frame from the host link.
     pub fn network_deliver_owned(&mut self, frame: Vec<u8>) -> Result<()> {
+        if let Some(chip) = self.wlan_active() {
+            chip.deliver(&frame);
+            return Ok(());
+        }
         self.usb_network()?.deliver_owned(frame);
         Ok(())
+    }
+
+    fn usb_audio(&mut self) -> Option<&mut Audio> {
+        self.usb_masters
+            .iter_mut()
+            .find_map(|master| master.peripheral.as_mut()?.ports.audio.as_mut())
+    }
+
+    /// Moves up to `out.len()` frames the guest sent its USB speaker to
+    /// `out`, mute and volume applied ([`Audio::take`]); the number moved,
+    /// 0 without a speaker.
+    pub fn audio_take(&mut self, out: &mut [[i32; crate::usb::audio::CHANNELS]]) -> usize {
+        self.usb_audio().map_or(0, |audio| audio.take(out))
+    }
+
+    /// The guest's USB speaker's stream, controls and counters, and the
+    /// frames it holds for the host; `None` without a speaker.
+    pub fn audio_status(&mut self) -> Option<(UsbAudioStatus, usize)> {
+        let audio = self.usb_audio()?;
+        Some((audio.status(), audio.queued()))
     }
 
     fn usb_bluetooth(&mut self) -> Option<&mut Hci> {
@@ -306,9 +333,17 @@ impl AppleDevices {
         self.usb_bluetooth()?.take()
     }
 
+    /// The pairing log of a lent Bluetooth controller since it was last
+    /// taken.
+    pub fn bluetooth_notes(&mut self) -> Vec<UsbBluetoothNote> {
+        self.usb_bluetooth()
+            .map(|hci| hci.take_notes())
+            .unwrap_or_default()
+    }
+
     /// Opcodes the modeled controller answered Unknown HCI Command, each
     /// once.
-    pub fn bluetooth_unknown(&mut self) -> Vec<u16> {
+    pub fn bluetooth_unknown(&mut self) -> Vec<crate::usb::hci::model::Unknown> {
         self.usb_bluetooth()
             .map(|hci| hci.take_unknown())
             .unwrap_or_default()
@@ -355,19 +390,39 @@ impl AppleDevices {
     /// The carrier of the host link the guest's USB Ethernet adapter is
     /// bridged to, which the guest sees as its cable (`Ecm::set_carrier`).
     pub fn network_carrier(&mut self, carrier: bool) {
+        // While the guest's network is the native Wi-Fi function's, its USB
+        // Ethernet adapter is unplugged.
+        let carrier = carrier && self.wlan_active().is_none();
         if let Ok(network) = self.usb_network() {
             network.set_carrier(carrier);
         }
     }
 
-    /// Whether the guest's USB Ethernet adapter has room for a frame from
+    /// Whether the guest's adapter, its native Wi-Fi function while that has
+    /// the guest's network or its USB Ethernet, has room for a frame from
     /// the host network; false without an adapter.
     pub fn network_room(&mut self) -> bool {
+        if let Some(chip) = self.wlan_active() {
+            return chip.has_room();
+        }
         self.usb_network().is_ok_and(|network| network.has_room())
+    }
+
+    /// Whether that adapter has an outbound frame waiting
+    /// to be sent to the host network; false without an adapter.
+    pub fn network_has_outbound(&mut self) -> bool {
+        if let Some(chip) = self.wlan_active() {
+            return chip.has_frame();
+        }
+        self.usb_network()
+            .is_ok_and(|network| network.has_outbound())
     }
 
     /// The next frame the guest sent through its USB Ethernet adapter.
     pub fn network_take(&mut self) -> Option<Vec<u8>> {
+        if let Some(chip) = self.wlan_active() {
+            return chip.take_frame();
+        }
         self.usb_network().ok()?.take()
     }
 
@@ -594,12 +649,20 @@ mod tests {
     fn each_kind_of_guest_bluetooth_is_its_function() {
         let ecid = 0x1234;
         let address = crate::usb::hci::model::address(ecid);
-        let bridged = bluetooth_function(UsbBluetooth::Bridged, ecid);
+        let bridged = bluetooth_function(UsbBluetooth::Bridged(None), ecid);
         assert!(bridged.bridge_counters().is_some());
         assert_eq!(bridged.model_address(), Some(address));
-        let modeled = bluetooth_function(UsbBluetooth::Model, ecid);
+        // With the host controller's own address, the guest's is that.
+        let chip = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x02];
+        let bridged = bluetooth_function(UsbBluetooth::Bridged(Some(chip)), ecid);
+        assert_eq!(bridged.model_address(), Some(chip));
+        let modeled = bluetooth_function(UsbBluetooth::Model(None), ecid);
         assert!(modeled.bridge_counters().is_none());
         assert_eq!(modeled.model_address(), Some(address));
+        // With the last lent controller's address, the model's is that.
+        let modeled = bluetooth_function(UsbBluetooth::Model(Some(chip)), ecid);
+        assert!(modeled.bridge_counters().is_none());
+        assert_eq!(modeled.model_address(), Some(chip));
         let host = bluetooth_function(UsbBluetooth::Host, ecid);
         assert_eq!((host.model_address(), host.bridge_counters()), (None, None));
     }

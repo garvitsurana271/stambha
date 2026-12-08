@@ -172,21 +172,27 @@ pub const NOTIFY_DEC: u32 = 0x87;
 pub const NOTIFY_ZERO: u32 = 0x88;
 pub const NOTIFY_OFF: u32 = 0x89;
 
-/// Whether a display output device's notification `event` switches its
-/// brightness.
+/// Whether a display output device's notification `event` steps its
+/// brightness: CYCLE, INC and DEC. ZERO and OFF step nothing and leave the
+/// panel as it is: Linux's ACPI video driver, where the GPU's own backlight
+/// is used, only passes them on as keys (`KEY_BRIGHTNESS_ZERO`,
+/// `KEY_DISPLAY_OFF`), and firmware sends them unasked, as dev64's Dell
+/// sent 0x88 as macOS started.
 pub fn switches(event: u32) -> bool {
-    (NOTIFY_CYCLE..=NOTIFY_OFF).contains(&event)
+    (NOTIFY_CYCLE..=NOTIFY_DEC).contains(&event)
 }
 
 /// The level after `current` for brightness `event`, as Linux's
 /// `acpi_video_get_next_level` picks it among the panel's levels: `current`
 /// taken to the closest of them (the first listed of two as close), then
 /// for INC the next above it, for DEC the next below, for CYCLE the next
-/// above or the lowest after the highest, and 0 for ZERO and OFF; INC at
-/// the highest and DEC at the lowest stay, and any other event leaves the
-/// closest. Linux seeds its search with 255 where this takes the levels'
-/// own bounds, which is the same for levels up to 255, as ACPI's
-/// percentages are.
+/// above or the lowest after the highest; INC at the highest and DEC at the
+/// lowest stay, and any other event, ZERO and OFF among them, leaves the
+/// closest. The lowest here is the lowest level above 0, so no key darkens
+/// the panel, where Linux sets 0 for ZERO and OFF and steps DEC and CYCLE
+/// onto a 0 that `_BCL` lists. Linux seeds its search with 255 where this
+/// takes the levels' own bounds, which is the same for levels up to 255, as
+/// ACPI's percentages are.
 pub fn next_level(levels: &Levels, current: u64, event: u32) -> u64 {
     let steps = levels.steps();
     let closest = steps
@@ -194,16 +200,16 @@ pub fn next_level(levels: &Levels, current: u64, event: u32) -> u64 {
         .copied()
         .min_by_key(|level| level.abs_diff(current))
         .unwrap_or(current);
-    let min = steps.iter().copied().min().unwrap_or(closest);
+    let lit = || steps.iter().copied().filter(|&level| level != 0);
+    let min = lit().min().unwrap_or(closest);
     let max = steps.iter().copied().max().unwrap_or(closest);
-    let above = || steps.iter().copied().filter(|&level| level > closest).min();
-    let below = || steps.iter().copied().filter(|&level| level < closest).max();
+    let above = || lit().filter(|&level| level > closest).min();
+    let below = || lit().filter(|&level| level < closest).max();
     match event {
         NOTIFY_CYCLE if closest < max => above().unwrap_or(max),
         NOTIFY_CYCLE => min,
         NOTIFY_INC => above().unwrap_or(max),
         NOTIFY_DEC => below().unwrap_or(min),
-        NOTIFY_ZERO | NOTIFY_OFF => 0,
         _ => closest,
     }
 }
@@ -226,7 +232,8 @@ pub struct Switch {
 /// levels stands for it, so a first press goes no further than half the
 /// range the wrong way. A `_BQC` that answers an index of `_BCL`
 /// (`acpi_video_bqc_quirk`) names no level here, so the level last set is
-/// taken.
+/// taken. An event that steps nothing ([`switches`]), ZERO and OFF among
+/// them, calls no `_BCM` and leaves the level where it was.
 pub fn switch(
     levels: &Levels,
     panel: &mut impl Panel,
@@ -237,8 +244,13 @@ pub fn switch(
         .current()
         .filter(|level| levels.steps().contains(level));
     let from = read.or(last).unwrap_or_else(|| levels.middle());
-    let to = next_level(levels, from, event);
-    panel.set(to)?;
+    let to = if switches(event) {
+        let to = next_level(levels, from, event);
+        panel.set(to)?;
+        to
+    } else {
+        from
+    };
     Ok(Switch {
         from,
         to,
@@ -328,6 +340,80 @@ pub fn controls(session: &Session) -> Result<Controls<'_>, Error> {
         }
     }
     Ok(found)
+}
+
+/// The `_DOS` argument Linux's ACPI video driver starts a video bus with
+/// (`acpi_video_bus_start_devices`): bits 1:0 clear, so the firmware
+/// switches no display output by itself, and bit 2 where it asked `_OSI` of
+/// Windows 2012 or later (`acpi_osi_is_win8`, `win8`), so it does not change
+/// the panel's brightness itself on a brightness key but notifies the
+/// output (0x86, 0x87) for the OS to.
+pub fn dos_argument(win8: bool) -> u64 {
+    if win8 { 4 } else { 0 }
+}
+
+/// What [`start_buses`] did for one video bus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusStart {
+    pub path: String,
+    /// The `_DOS` argument evaluated; `None` where the bus has no `_DOS`,
+    /// which Linux leaves alone (`video->cap._DOS`).
+    pub argument: Option<u64>,
+    pub result: Result<(), Error>,
+}
+
+/// Linux's `acpi_video_bus_start_devices` on the video bus of each output
+/// of `outputs` (an output's parent device), each bus once: `_DOS` with
+/// [`dos_argument`] where the bus has one. Firmware that was never told
+/// may keep handling its brightness keys itself, through the GPU's OpRegion
+/// or not at all, and never notify the output whose notifications are
+/// followed.
+pub fn start_buses<'p>(
+    session: &Session,
+    outputs: impl IntoIterator<Item = &'p str>,
+    win8: bool,
+) -> Vec<BusStart> {
+    let mut buses: Vec<&str> = Vec::new();
+    for output in outputs {
+        if let Some((bus, _)) = output.rsplit_once('.')
+            && !buses.contains(&bus)
+        {
+            buses.push(bus);
+        }
+    }
+    let argument = dos_argument(win8);
+    buses
+        .into_iter()
+        .map(|bus| {
+            let path = String::from(bus);
+            let handle = match session.handle(bus) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return BusStart {
+                        path,
+                        argument: None,
+                        result: Err(error),
+                    };
+                }
+            };
+            match handle.child("_DOS") {
+                Ok(_) => BusStart {
+                    path,
+                    argument: Some(argument),
+                    result: handle.invoke(Some("_DOS"), &[Argument::Integer(argument)]),
+                },
+                Err(error) => BusStart {
+                    path,
+                    argument: None,
+                    result: if error == crate::platform::acpi::NOT_FOUND {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    },
+                },
+            }
+        })
+        .collect()
 }
 
 /// Whether `output` has an `_ADR` its video bus's `_DOD` lists, or the bus

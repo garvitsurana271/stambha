@@ -30,7 +30,7 @@
 use super::{
     gpt::{self, GptError, Guid},
     machine_state,
-    storage::Target,
+    storage::{DiskKey, Target},
 };
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::fmt;
@@ -147,7 +147,8 @@ pub struct Planned {
 /// chosen partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The disk's serial number, as the firmware reported it.
+    /// The disk's serial number, as the firmware reported it, or for a disk
+    /// it reported none for, its GPT's disk GUID ([`DiskKey`]).
     pub serial: String,
     /// The disk's block size and count, as the picker saw them.
     pub geometry: Disk,
@@ -180,6 +181,7 @@ pub enum Place {
 /// What the picker's last page confirmed.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
+    /// What names the disk ([`DiskKey`]).
     pub serial: &'a str,
     pub geometry: Disk,
     /// The disk's GPT blocks ([`Ends`]), as the picker read them.
@@ -713,11 +715,17 @@ impl Plan {
     /// the same disk under another (a USB bridge's INQUIRY serial against
     /// its USB string) or none. When no disk has the serial, the disk is
     /// the only one of the chosen size whose first blocks are what the
-    /// picker read.
+    /// picker read. A disk the firmware reported no serial for, which the
+    /// picker named by its GPT's disk GUID ([`DiskKey::DiskGuid`]), is
+    /// found by those alone: its GPT header, which holds that GUID, is in
+    /// them.
     pub fn locate(&self, devices: &mut [Box<dyn BlockDevice>]) -> Result<usize, LocateError> {
-        let named: Vec<usize> = (0..devices.len())
-            .filter(|&index| devices[index].identity().serial == self.serial)
-            .collect();
+        let named: Vec<usize> = match DiskKey::of(&self.serial) {
+            DiskKey::Serial(serial) => (0..devices.len())
+                .filter(|&index| devices[index].identity().serial == serial)
+                .collect(),
+            DiskKey::DiskGuid(_) => Vec::new(),
+        };
         let found = if named.is_empty() {
             (0..devices.len())
                 .filter(|&index| self.saw(&mut *devices[index]).unwrap_or(false))
@@ -888,7 +896,7 @@ impl Plan {
                 ));
             }
             say(&format!(
-                "PASS the {what} GPT's blocks, {}, read through Stela's driver are byte for byte \
+                "PASS the {what} GPT's blocks, {}, read through Stambha's driver are byte for byte \
                  what the picker read through the firmware",
                 self.span(span.lba, span.blocks)
             ));

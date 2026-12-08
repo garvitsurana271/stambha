@@ -155,8 +155,8 @@ impl Record {
             Self::Installed => "installed",
             Self::Retry => "retry",
             Self::Retried => "retried",
-            Self::Outdated => "attempted by another Stela version",
-            Self::Other => "a value Stela never writes",
+            Self::Outdated => "attempted by another Stambha version",
+            Self::Other => "a value Stambha never writes",
         }
     }
 }

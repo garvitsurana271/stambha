@@ -29,8 +29,8 @@ const CARD: usize = 244;
 /// one the page chose (`prefer`) or else stela.cfg's `--wifi` one
 /// (`configured`), and the key that changes it. With no `--wifi` the boot
 /// joins nothing, and saved networks (`saved`) can still be managed. With
-/// neither, the line says how to choose one: Wi-Fi works only once a
-/// network is chosen, and testers missed the key. No password reaches it.
+/// neither, the line says where one is chosen: in macOS, or here for a boot
+/// that needs it before, such as Install macOS. No password reaches it.
 pub fn status_line(configured: Option<&str>, prefer: Option<&str>, saved: bool) -> String {
     let network = match (configured, prefer) {
         (Some(_), Some(prefer)) => prefer,
@@ -41,15 +41,27 @@ pub fn status_line(configured: Option<&str>, prefer: Option<&str>, saved: bool) 
     format!("Wi-Fi: {network} \u{b7} press W to change")
 }
 
+/// The startup menu's Wi-Fi tile's line: the network this boot joins first,
+/// as [`status_line`] names it, else that saved networks are on the USB,
+/// else that none is set up.
+pub fn tile_detail(configured: Option<&str>, prefer: Option<&str>, saved: bool) -> String {
+    match (configured, prefer) {
+        (Some(_), Some(prefer)) => String::from(prefer),
+        (Some(configured), None) => String::from(configured),
+        (None, _) if saved => String::from("Saved networks"),
+        (None, _) => String::from("Choose in macOS or here"),
+    }
+}
+
 /// The startup menu's Wi-Fi line when no network is set up.
-pub const CHOOSE: &str = "Wi-Fi: press W to choose a network";
+pub const CHOOSE: &str = "Wi-Fi: choose a network in macOS, or press W";
 
 /// The boot log's line for a menu that offers Wi-Fi with no network set up
 /// (`configured` none and nothing `saved`): the hint the menu shows.
 pub fn hint_line(configured: Option<&str>, saved: bool) -> Option<&'static str> {
     (configured.is_none() && !saved).then_some(
-        "CHOICE Wi-Fi: no network is set up; press W in this menu to choose one, or Wi-Fi \
-         stays off\n",
+        "CHOICE Wi-Fi: no network is set up; macOS's own Wi-Fi menu chooses one, or W in this \
+         menu, which Install macOS and --no-wifi-native need\n",
     )
 }
 

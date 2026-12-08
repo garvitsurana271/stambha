@@ -690,6 +690,8 @@ pub(super) struct Drained {
     pub(super) sep: Vec<String>,
     pub(super) usb: Vec<stela_soc::machine::UsbLog>,
     pub(super) usb_host: Vec<(u32, String)>,
+    /// The PCIe root complex's bring-up steps (`APCIE` lines).
+    pub(super) pcie: Vec<String>,
     /// The controllers' recent transfer steps, after the guest reported on the
     /// mux control channel, which carries its errors.
     pub(super) usb_transfers: Vec<(u32, String)>,
@@ -729,6 +731,7 @@ impl Drained {
             },
             usb,
             usb_host: core::iter::from_fn(|| devices.take_usb_host_trace()).collect(),
+            pcie: devices.take_pcie_log(),
             smc: core::iter::from_fn(|| devices.take_smc_log()).collect(),
             display: core::iter::from_fn(|| devices.take_display_log()).collect(),
             power: core::iter::from_fn(|| devices.take_power_log()).collect(),

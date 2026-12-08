@@ -81,6 +81,14 @@ fn cards_initialize_and_complete_io() {
                 assert_eq!(card.info().bus_width, 4);
                 assert_eq!(card.info().clock_hz, 50_000_000);
                 assert_eq!(card.identity().serial, "42-12345678");
+                // As `stela.efi` names the card before boot, from the CID
+                // the firmware's SD/MMC disk information gives, an eMMC
+                // taken as SPEC_VERS 4.
+                let cid = crate::register_words(model.borrow().cid);
+                assert_eq!(
+                    crate::card_serial(cid, (kind == Kind::Mmc).then_some(4)),
+                    card.identity().serial
+                );
                 assert_eq!(
                     card.identity().model,
                     if kind == Kind::Sd { "STELA" } else { "STELA1" }

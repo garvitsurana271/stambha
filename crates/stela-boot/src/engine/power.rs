@@ -364,7 +364,7 @@ impl HostPowerControl {
             output::fatal(reason);
         }
         output::arguments(format_args!("{}", crate::stop_record::return_at_restart()));
-        output::arguments(format_args!("STELA RESTART code={RESTART_CODE:#x}\n"));
+        output::arguments(format_args!("STAMBHA RESTART code={RESTART_CODE:#x}\n"));
         output::close_logs();
         self.disks.shutdown(false);
         output::debug_exit(RESTART_CODE);
@@ -401,7 +401,7 @@ impl HostPowerControl {
 
     /// Power the host machine off.
     pub fn power_off(&self) -> ! {
-        output::arguments(format_args!("STELA POWER-OFF code={POWER_OFF_CODE:#x}\n"));
+        output::arguments(format_args!("STAMBHA POWER-OFF code={POWER_OFF_CODE:#x}\n"));
         output::close_logs();
         self.disks.shutdown(true);
         output::debug_exit(POWER_OFF_CODE);

@@ -309,7 +309,7 @@ pub(super) unsafe fn install(tsc_hz: u64) {
                     "AMD core counter 0"
                 },
                 if taken {
-                    ", which the firmware left enabled and Stela took, as Linux does"
+                    ", which the firmware left enabled and Stambha took, as Linux does"
                 } else {
                     ""
                 }

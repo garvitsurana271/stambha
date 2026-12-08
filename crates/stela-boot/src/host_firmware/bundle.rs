@@ -76,7 +76,7 @@ pub fn read(root: &mut Directory, room: Room) -> Option<Bundled> {
     if found.is_none() && unreadable > 0 {
         output::arguments(format_args!(
             "HOST FIRMWARE BUNDLE unreadable, the boot goes on without it: no volume holds a \
-             readable one, and {unreadable} could not be searched or held one Stela cannot \
+             readable one, and {unreadable} could not be searched or held one Stambha cannot \
              read, as named above\n"
         ));
     }
@@ -193,7 +193,7 @@ fn load_from(
         else {
             lacking += 1;
             output::arguments(format_args!(
-                "HOST FIRMWARE BUNDLE LACKS {} for {why}: `stela repair` adds it\n",
+                "HOST FIRMWARE BUNDLE LACKS {} for {why}: `stambha repair` adds it\n",
                 artifact.member
             ));
             continue;

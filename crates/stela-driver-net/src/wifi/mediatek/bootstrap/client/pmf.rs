@@ -7,7 +7,8 @@ use wifi::regulatory::{HardwarePolicy, OsPolicy, Owner, PmfAuthenticationGuard};
 
 impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     /// At most 256 native observations, each kept until it expires; a
-    /// newer one of the same BSS replaces it.
+    /// newer one of the same BSS replaces it, but a probe response leaves
+    /// the BSS's beacon beside it.
     pub fn pmf_bss_observations(&self) -> impl Iterator<Item = &Arc<PmfBssObservation>> {
         self.state()
             .pmf_observations

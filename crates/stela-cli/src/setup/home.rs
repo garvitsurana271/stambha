@@ -59,7 +59,7 @@ impl Stick {
         format!("{}{}", host::DISK_PREFIX, self.disk.identifier)
     }
 
-    /// One line naming it: `STELA · 64.0 GB · /dev/sdb`.
+    /// One line naming it: `SanDisk · 64.0 GB · /dev/sdb`.
     pub(super) fn name(&self) -> String {
         format!(
             "{} · {} · {}",
@@ -91,13 +91,13 @@ impl Stick {
         }
     }
 
-    /// The stick with its state: `STELA · 64.0 GB · /dev/sdb · Stela 0.3.0,
+    /// The stick with its state: `SanDisk · 64.0 GB · /dev/sdb · Stambha 0.6.2,
     /// update available`.
     pub(super) fn line(&self) -> String {
         format!("{} · {}", self.name(), self.summary())
     }
 
-    /// What its record says it installs: `Stela 0.3.0 · Offline · macOS
+    /// What its record says it installs: `Stambha 0.6.2 · Offline · macOS
     /// 27.0.1 (26A434)`.
     fn details(&self) -> Option<String> {
         let record = self.record.as_ref()?;

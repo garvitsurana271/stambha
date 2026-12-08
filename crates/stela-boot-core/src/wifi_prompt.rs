@@ -1,6 +1,11 @@
 //! Whether the startup menu opens the Wi-Fi page by itself, and the record
 //! a boot leaves for the next one's menu to decide it by.
 //!
+//! A boot that starts macOS by itself with macOS's own Wi-Fi hardware
+//! (`wifi_native`) opens no page: the network is chosen in macOS's Wi-Fi
+//! menu, as on a Mac. The rest is for every other boot, such as a new USB's,
+//! whose Install macOS may need a network before there is a macOS.
+//!
 //! On a PC with a Wi-Fi chip the driver starts, a boot with no network to
 //! join opens the page (`stela-boot`'s `wifi_menu`) before the menu, and a
 //! boot after one whose join failed opens it on that network with its
@@ -19,17 +24,16 @@
 //! place in `wifi.saved` ([`Which::Saved`]), never by its name; the menu
 //! shows the name, from those files.
 use alloc::{format, string::String};
+use stela_contracts::log_names;
 
 /// What each record line starts with, after the log's time stamp.
 pub const RECORD: &str = "WIFI RECORD ";
-/// The marker line each boot's log starts with
-/// (`stela_runtime::pc::device_starts::BOOT`).
-pub const BOOT: &str = "=== STELA BOOT ";
 /// The lines a boot ends with (`stela-boot`'s `engine::power` and
-/// `output::terminate`).
-const RESTART: &str = "STELA RESTART code=";
-const POWER_OFF: &str = "STELA POWER-OFF code=";
-const STOPPED: &str = "STELA STOPPED code=";
+/// `output::terminate`), after the program's name, of either name
+/// (`stela_contracts::log_names`).
+const RESTART: &str = "RESTART code=";
+const POWER_OFF: &str = "POWER-OFF code=";
+const STOPPED: &str = "STOPPED code=";
 
 /// A network, by where it is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +170,7 @@ pub struct Earlier {
 /// a boot whose marker the ring wrote over, which ended as its lines say.
 pub fn earlier(stream: &[u8]) -> Earlier {
     let text = String::from_utf8_lossy(stream);
-    let boot = match text.rfind(BOOT) {
+    let boot = match log_names::last_boot_marker(&text) {
         Some(at) => &text[at..],
         None if text.trim().is_empty() => {
             return Earlier {
@@ -183,11 +187,11 @@ pub fn earlier(stream: &[u8]) -> Earlier {
         wired: false,
     };
     for line in boot.lines() {
-        if line.contains(RESTART) {
+        if log_names::holds_own(line, RESTART) {
             earlier.ending = Ending::Restart;
-        } else if line.contains(POWER_OFF) {
+        } else if log_names::holds_own(line, POWER_OFF) {
             earlier.ending = Ending::PowerOff;
-        } else if line.contains(STOPPED) {
+        } else if log_names::holds_own(line, STOPPED) {
             earlier.ending = Ending::Stopped;
         }
         match Record::parse(line) {
@@ -213,6 +217,9 @@ pub struct Facts {
     pub no_menu: bool,
     /// The boot has a network to join: `--wifi`, or a usable saved one.
     pub network: bool,
+    /// The menu starts macOS by itself, and that boot gives it its own
+    /// Wi-Fi hardware wherever Wi-Fi is its network.
+    pub native: bool,
 }
 
 /// The page opens by itself.
@@ -230,6 +237,7 @@ pub enum Closed {
     Unsupported,
     Held,
     NoMenu,
+    Native,
     Unread,
     Restart,
     Stopped,
@@ -245,6 +253,7 @@ impl Closed {
             Self::Unsupported => "no Wi-Fi chip the driver starts",
             Self::Held => "the menu holds for setup",
             Self::NoMenu => "the startup choices open no menu",
+            Self::Native => "the network is chosen in macOS's own Wi-Fi menu",
             Self::Unread => "the earlier boot's log could not be read",
             Self::Restart => "the earlier boot ended in a restart macOS asked for",
             Self::Stopped => "the earlier boot stopped",
@@ -266,6 +275,9 @@ pub fn decide(facts: &Facts) -> Result<Prompt, Closed> {
     }
     if facts.no_menu {
         return Err(Closed::NoMenu);
+    }
+    if facts.native {
+        return Err(Closed::Native);
     }
     let earlier = facts.earlier.ok_or(Closed::Unread)?;
     match earlier.ending {

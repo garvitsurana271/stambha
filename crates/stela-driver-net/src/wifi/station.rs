@@ -44,7 +44,10 @@ const MANAGEMENT_RESPONSE_TIMEOUT_US: u64 = 500_000;
 const MANAGEMENT_ATTEMPTS: u8 = 3;
 /// IEEE80211_AUTH_TIMEOUT_SHORT and IEEE80211_ASSOC_TIMEOUT_SHORT.
 const MANAGEMENT_ACKED_TIMEOUT_US: u64 = 100_000;
-const CONFIGURATION_TIMEOUT_US: u64 = 500_000;
+/// The whole command chain of an association, each command within the
+/// driver's own bound. mac80211 has no such deadline; an MT7902 took about
+/// two seconds, and 500 ms ended its every join here.
+const CONFIGURATION_TIMEOUT_US: u64 = 5_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortPolicy {
@@ -203,6 +206,9 @@ pub struct Station {
     authorization: Option<Vec<(KeyIdentity, KeyIdentity)>>,
     rx_ba: ba::Sessions,
     tx_ba: ba::tx::Sessions,
+    /// Management frames check_peer refused: (frame control, receiver ours or
+    /// broadcast, transmitter is the peer, BSSID is the peer) and a count.
+    wrong_peer: Vec<((u16, bool, bool, bool), u32)>,
 }
 
 impl Station {
@@ -232,7 +238,19 @@ impl Station {
             authorization: None,
             rx_ba: ba::Sessions::new(),
             tx_ba: ba::tx::Sessions::new(),
+            wrong_peer: Vec::new(),
         })
+    }
+
+    /// The management frames refused as from the wrong peer, by kind.
+    pub fn wrong_peer_detail(&self) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        for ((fc, ra, ta, bssid), n) in &self.wrong_peer {
+            out.push_str(&alloc::format!(
+                "[fc={fc:#06x} ra_ok={ra} ta_ok={ta} bssid_ok={bssid} n={n}]"
+            ));
+        }
+        out
     }
 
     /// `ieee80211_send_smps_action`: an HT action frame telling `context`'s AP
@@ -785,7 +803,23 @@ impl Station {
         } else {
             peer
         };
-        wire::check_peer(frame, local, peer)?;
+        if let Err(error) = wire::check_peer(frame, local, peer) {
+            if error == wire::Error::WrongPeer {
+                let header = frame.header();
+                let key = (
+                    header.control,
+                    header.receiver == local || header.receiver == Mac::BROADCAST,
+                    header.transmitter == Some(peer),
+                    frame.bytes()[16..22] == peer.0,
+                );
+                if let Some(entry) = self.wrong_peer.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 = entry.1.saturating_add(1);
+                } else if self.wrong_peer.len() < 8 {
+                    self.wrong_peer.push((key, 1));
+                }
+            }
+            return Err(error.into());
+        }
         if join.request.pmf().is_some() && super::security::management::robust(frame) {
             return Err(Error::Unsupported(
                 "PMF requires authenticated management consumer",
@@ -797,6 +831,13 @@ impl Station {
         ) {
             let reason = wire::departure(frame)?;
             return self.remove(Some(Failure::PeerDeparture(reason)));
+        }
+        // ieee80211_rx_mgmt drops a management frame no exchange awaits.
+        // While the association is configured (a slower MT7902 takes about
+        // two seconds), the AP's next frame (an action or a repeated
+        // response) is dropped, not taken as a stale join that ends it.
+        if self.phase == Phase::Configuring {
+            return Err(Error::Unsupported("management frame while configuring"));
         }
         let pending = self.pending.ok_or(Error::Stale)?;
         if !pending.queued {

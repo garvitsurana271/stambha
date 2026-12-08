@@ -575,3 +575,21 @@ fn cs_registers_are_explicit() {
     assert!(bank.read(0xc48, Width::Word, &mut a).is_err());
     assert_eq!(bank.read(0x800, Width::Word, &mut a), Ok(0));
 }
+
+/// A pin nothing has configured, driven high and low as
+/// `AppleT8101GPIOIC::setGPIODirection` and `setGPIOData` do for a platform
+/// function (the Wi-Fi port's device wake): its word reads, takes the output
+/// mode and the level, and raises nothing.
+#[test]
+fn an_unused_pin_becomes_an_output_for_a_platform_function() {
+    let mut bank = Gpio::with_profile(Profile::T8101, 0xd5, lines(), &[], vec![]).unwrap();
+    let mut latch = InterruptLatch::new();
+    let mut access = Access::new(0, 0, &mut latch);
+    let at = 4 * 0xa5;
+    for level in [1, 0, 1] {
+        let word = bank.read(at, Width::Word, &mut access).unwrap();
+        let word = word & !u64::from(MODE | DATA) | u64::from(OUTPUT) | level;
+        bank.write(at, Width::Word, word, &mut access).unwrap();
+        assert_eq!(bank.output(0xa5), Some(level == 1));
+    }
+}

@@ -15,7 +15,7 @@ links="stela_mbedcrypto"
 native-reference-peer = ["rustls/ring"]
 
 [build-dependencies]
-cc="1"
+cc = { version = "1", features = ["parallel"] }
 stela-c-build={path="../stela-c-build"}
 sha2={version="0.10",default-features=false}
 [dev-dependencies]

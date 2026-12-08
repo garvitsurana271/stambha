@@ -140,7 +140,7 @@ impl Scanout for KmsScanout {
             self.look();
             return Ok(());
         };
-        self.composition.settle(name, self.tsc_hz);
+        self.composition.settle(name, display, self.tsc_hz);
         console::release();
         let presented = display.present(rows);
         self.blank &= presented.is_err();
@@ -159,7 +159,7 @@ impl Scanout for KmsScanout {
             self.look();
             return Ok(true);
         };
-        self.composition.settle(name, self.tsc_hz);
+        self.composition.settle(name, display, self.tsc_hz);
         let prepared = display.prepare_rows(damage, fill)?;
         console::release();
         let presented = prepared.present();
@@ -329,19 +329,18 @@ impl KmsScanout {
     }
     /// Apply a pending brightness-key notification from [`crate::engine::aml`]
     /// to the GPU's native Linux `BACKLIGHT_RAW` device (e.g. `amdgpu_bl0` on
-    /// eDP OLED panels), outside ACPI's lock on the boot CPU.
+    /// eDP OLED panels), outside ACPI's lock on the boot CPU. Only up, down
+    /// and cycle step it, never to 0 ([`stela_boot_core::panel_backlight::step`]).
     fn follow_brightness(&mut self) {
         use stela_boot_core::panel_backlight;
         let event = BRIGHTNESS_EVENT.swap(0, Ordering::AcqRel);
-        if event == 0 {
-            return;
-        }
         let what = match event {
             panel_backlight::NOTIFY_INC => "up",
             panel_backlight::NOTIFY_DEC => "down",
             panel_backlight::NOTIFY_CYCLE => "cycled",
-            panel_backlight::NOTIFY_ZERO => "to zero",
-            _ => "off",
+            // None pending, or ZERO, OFF or another, which leave the panel
+            // as it is; the boot log named each source once.
+            _ => return,
         };
         let (hw_current, max) = match client::backlight_info() {
             Ok((current, max)) if max > 0 => (current, max),
@@ -354,7 +353,9 @@ impl KmsScanout {
             }
         };
         let from = self.last_backlight.unwrap_or(hw_current).min(max);
-        let to = panel_backlight::step(from, max, event);
+        let Some(to) = panel_backlight::step(from, max, event) else {
+            return;
+        };
         match client::backlight_set(to) {
             Ok(()) => {
                 self.last_backlight = Some(to);

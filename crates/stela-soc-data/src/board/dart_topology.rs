@@ -30,7 +30,8 @@ pub(super) fn iommus(
         None => {
             let mut handles = Vec::new();
             for bank in &found {
-                for &(handle, _) in &bank.mappers {
+                let routed = bank.mappers.iter().map(|&(handle, _)| handle);
+                for handle in routed.chain(bank.runtime_mappers.iter().copied()) {
                     if handles.contains(&handle) {
                         return Err(refuse!(
                             "DART mapper phandle {handle:#x} has ambiguous native DMA routing",
@@ -205,6 +206,7 @@ pub(super) fn iommu(node: &Node<'_>, translate: &dyn Fn(u64, u64) -> Option<u64>
         ));
     }
     let mut mappers = Vec::new();
+    let mut runtime_mappers = Vec::new();
     let mut mapper_failure = None;
     node.visit(&mut |child| {
         if child.compatible(IOMMU_MAPPER) {
@@ -215,9 +217,16 @@ pub(super) fn iommu(node: &Node<'_>, translate: &dyn Fn(u64, u64) -> Option<u64>
             };
             match (word("AAPL,phandle"), word("reg")) {
                 (Some(handle), Some(sid)) => mappers.push((handle, sid)),
+                // A mapper with no `reg` names no stream of its own: J473AP's
+                // `dart-apcie0` mappers (`mapper-apcie0-wlan`, `-bt`), whose
+                // function's stream is the one its root port's RID2SID table
+                // maps the requester ID to (`stela_soc::apcie`).
+                (Some(handle), None) if child.property("reg").is_none() => {
+                    runtime_mappers.push(handle)
+                }
                 _ => {
                     mapper_failure = Some(refuse!(
-                        "{path} mapper requires one native phandle and SID word",
+                        "{path} mapper requires one native phandle and at most one SID word",
                         path
                     ))
                 }
@@ -310,6 +319,7 @@ pub(super) fn iommu(node: &Node<'_>, translate: &dyn Fn(u64, u64) -> Option<u64>
         streams,
         irq,
         mappers,
+        runtime_mappers,
         apf,
         clock_gates,
         power_gates,

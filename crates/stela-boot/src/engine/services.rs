@@ -192,7 +192,7 @@ unsafe impl NativeServices for Services<'_> {
             // The defect, on this function or on one whose VF it could be.
             if let Some(issue) = self.remappers.role_refusal(address) {
                 output::arguments(format_args!(
-                    "UNSUPPORTED Stela PCI function {address}: its role is unverified, as the \
+                    "UNSUPPORTED Stambha PCI function {address}: its role is unverified, as the \
                      PCI census found {issue:?}\n"
                 ));
             }
@@ -218,15 +218,15 @@ unsafe impl NativeServices for Services<'_> {
                         Access::Untranslated => "no unit routes it, but other units are taken, so the machine's interrupt and DMA state is not proven",
                         Access::Blocked => "its unit's blocked fabric did not qualify",
                     };
-                    output::arguments(format_args!("UNSUPPORTED Stela cold requester {address}: original DMA drain unavailable ({error:?}): {why}\n"));
+                    output::arguments(format_args!("UNSUPPORTED Stambha cold requester {address}: original DMA drain unavailable ({error:?}): {why}\n"));
                     ServiceError::Refused("cold requester original DMA drain unavailable")
                 }
                 PreparationError::Interrupt(error) => {
-                    output::arguments(format_args!("UNSUPPORTED Stela cold requester {address}: original interrupt containment unavailable ({error:?})\n"));
+                    output::arguments(format_args!("UNSUPPORTED Stambha cold requester {address}: original interrupt containment unavailable ({error:?})\n"));
                     ServiceError::Mapping(error)
                 }
                 PreparationError::Configuration(error) => {
-                    output::arguments(format_args!("UNSUPPORTED Stela cold requester {address}: original configuration handoff refused ({error})\n"));
+                    output::arguments(format_args!("UNSUPPORTED Stambha cold requester {address}: original configuration handoff refused ({error})\n"));
                     ServiceError::Refused("cold requester original configuration handoff refused")
                 }
                 PreparationError::AmdConfiguration => ServiceError::Refused("AMD-Vi original PCI configuration handoff unavailable"),
@@ -448,6 +448,12 @@ unsafe impl NativeServices for Services<'_> {
 
     fn acpi(&self) -> Option<&'static stela_drivers::platform::acpi::Session> {
         self.acpi.map(HostAcpi::session)
+    }
+
+    fn firmware_reserved(&self, physical: u64, bytes: u64) -> bool {
+        physical
+            .checked_add(bytes)
+            .is_some_and(|end| bytes != 0 && self.mmio.firmware_owned(physical, end))
     }
 
     fn firmware_memory(

@@ -122,8 +122,9 @@ const PACK_MARGIN: u64 = 16 * MIB;
 /// Windows let such a GPU map up to half of RAM, and macOS on Apple silicon
 /// about two thirds, but those are limits on memory the system takes back
 /// under pressure; here the share is held from the guest for the boot, so
-/// it is a quarter: 3.6 to 3.9 GiB on a 16 GB PC, 7.3 to 7.8 GiB on a 32 GB
-/// PC, and the floor's 2.5 GiB below 10 GiB free.
+/// it is a quarter: 3.6 to 3.9 GiB on a 16 GB PC, 5.8 GiB on a 24 GB PC,
+/// the ceiling's 6 GiB ([`GPU_CEILING`]) on a 32 GB PC and up, and the
+/// floor's 2.5 GiB below 10 GiB free.
 ///
 /// A sixth left a 16 GB PC with a 512 MiB carve-out (14 842 MiB free) on
 /// the floor, and its Metal device told the guest 1534 MiB: Setup's Liquid
@@ -154,7 +155,16 @@ pub const GPU_FLOOR: u64 = 2560 * MIB;
 /// The most an integrated GPU's share grows to. A GPU whose firmware gives
 /// it a large carve-out (up to many GiB on recent processors) works in that
 /// beside the share; the guest keeps the rest of a large host.
-const GPU_CEILING: u64 = 8 * GIB;
+///
+/// A quarter gave a 32 GB PC 7.3 to 7.8 GiB, held from its guest for the
+/// whole boot: a Framework 13 (Radeon 860M, `HOST MEMORY` 30 GiB free) had
+/// a share of 7522 MiB and Metal telling the guest 5641 MiB, and macOS saw
+/// 15.68 GB, about 1 GB less than with a sixth. A 32 GB PC got through
+/// Setup and the desktop at a 2.9 GiB peak, so 6 GiB, whose Metal device
+/// tells the guest 4.1 GiB, keeps room past that and gives such a guest
+/// about 1.2 to 1.5 GiB back. 16 and 24 GB PCs, whose quarter is below it,
+/// are as they were.
+const GPU_CEILING: u64 = 6 * GIB;
 /// The least share Stela boots an integrated GPU's Metal device with:
 /// twice the 129 MiB of RADV's host heap the desktop above held, for its
 /// command buffers, uploads and mapped buffers. A host that cannot give it

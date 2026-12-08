@@ -448,7 +448,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     == (frame.radio.band, frame.radio.channel)
             })
             .ok_or(Error::WrongProfile)?;
-        Self::observe_link_beacon(s, frame)?;
+        if let Some(ignored) = Self::observe_link_beacon(s, frame)? {
+            events.push(Event::Unsupported(ignored));
+        }
         if !core::mem::replace(&mut s.links[index].reported[0], true) {
             events.push(Event::Unsupported("MLO link beacon channel switches"));
         }

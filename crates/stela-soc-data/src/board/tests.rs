@@ -731,6 +731,7 @@ fn a_board_places_its_darts_and_the_aes_engine_behind_one() {
             streams: 16,
             irq: 0x301,
             mappers: vec![(0x89, 0), (0x8a, 1)],
+            runtime_mappers: vec![],
             apf: None,
             clock_gates: Vec::new(),
             power_gates: Vec::new(),

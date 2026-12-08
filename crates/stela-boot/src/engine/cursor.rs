@@ -10,12 +10,13 @@
 //! latency is late by one slice at most. A pointer report is a mouse's or
 //! a touchpad's motion, or, with `--trackpad`, a touch frame whose one
 //! finger moved: the guest's trackpad moves its pointer by one finger's
-//! travel.
+//! travel. With the host cursor on, that travel is the host's instead,
+//! given as an absolute move, which is then the report.
 //!
 //! With `--host-cursor on` the report has a `HOST CURSOR` line too: the
 //! host's pointer against the guest's ([`host_cursor`]). A moved present
 //! then counts the pointer shown where the host's is, as the guest's own
-//! placements no longer move it while the hotspot holds.
+//! placements no longer move it once the hotspot is known.
 
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -136,9 +137,20 @@ impl Cursor {
 
 /// With `--host-cursor on`, the host cursor's line over the `wall` TSC
 /// ticks of the window: positions given the guest, presents that moved the
-/// pointer to the host's position with no swap, and the guest's own
-/// placements, each a wall second; how far the guest's pointer stood from
-/// the host's at its placements while the hotspot held; and the hotspot.
+/// pointer to the host's position (with a swap of the guest's or without,
+/// `drawn`; without, `alone`), and the guest's own placements, each a wall
+/// second; how many positions were given before a hotspot was known, which
+/// the display showed only as the guest placed its pointer; how far the
+/// position the guest's pointer showed stood from the host's at the
+/// placements the hotspot explained; the hotspot, the hotspots taken, the
+/// placements away from the edges it did not explain (the pointer stayed at
+/// the host's position with it) and those the guest held whole on the
+/// screen against an edge (over a Dock at the bottom, say); the placements
+/// whose pixels did not tell where the tip is; the presses given, how far
+/// the position of one stood from the pointer last shown at most, and the
+/// jumps of over 50 pixels on screen with no position given. Every rate is
+/// over the whole window, still time included: `drawn` against `given` is
+/// the share of the moves the display showed, at most one a vblank.
 fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
     let shared = &stela_soc::dcp::host_cursor::HOST_CURSOR;
     if !shared.on() {
@@ -150,12 +162,15 @@ fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
         alloc::format!("{}.{}", per_ten / 10, per_ten % 10)
     };
     Some(alloc::format!(
-        "HOST CURSOR given_per_second={} drawn_per_second={} guest_moves_per_second={} \
-         divergence_px={}/{} samples={} locked={} hotspot={},{} locks={} unlocks={} shapes={} \
-         warps={}\n",
+        "HOST CURSOR given_per_second={} drawn_per_second={} alone_per_second={} \
+         guest_moves_per_second={} given_unlocked={} divergence_px={}/{} samples={} locked={} \
+         hotspot={},{} locks={} misses={} edges={} shapes={} warps={} \
+         guessed={} clicks={} click_off_px={} jumps={}\n",
         rate(counts.given),
         rate(counts.drawn),
+        rate(counts.alone),
         rate(counts.guest_moves),
+        counts.given_unlocked,
         counts.diverged_total / counts.diverged_samples.max(1),
         counts.diverged_most,
         counts.diverged_samples,
@@ -163,8 +178,13 @@ fn host_cursor(wall: u64, tsc_hz: u128) -> Option<String> {
         counts.hotspot.0,
         counts.hotspot.1,
         counts.locks,
-        counts.unlocks,
+        counts.misses,
+        counts.edges,
         counts.shapes,
         counts.warps,
+        counts.guessed,
+        counts.clicks,
+        counts.clicked_off,
+        counts.jumps,
     ))
 }

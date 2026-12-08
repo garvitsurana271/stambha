@@ -8,11 +8,12 @@ use crate::metal::{
     },
     error::Error,
     service::{
-        Loss, REOPEN_FAILED, ServiceHost, SharedService,
+        EARLY_LOSS_COMPLETIONS, EARLY_LOSSES, Loss, REOPEN_FAILED, REOPEN_GIVEN_UP, ServiceHost,
+        SharedService,
         wire::{Empty, EventValueRequest, Handle, Operation, Status, Value},
     },
 };
-use alloc::boxed::Box;
+use alloc::{boxed::Box, format};
 use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicUsize, Ordering},
@@ -620,7 +621,8 @@ fn failed_reopens_count_in_a_row_until_one_gives_a_device() {
             lost: true,
             failed_reopens: 1,
             failing_ticks: 0,
-            error: Some("DeviceLost".into())
+            error: Some("DeviceLost".into()),
+            given_up: None,
         }
     );
     assert!(service.connect().is_err());
@@ -686,4 +688,82 @@ fn an_unproven_replaced_device_is_dropped_at_its_step() {
     // The platform's memory line says it was let go with its memory kept.
     let lost = service.memory().lost;
     assert_eq!((lost.retiring, lost.kept), (0, 1));
+}
+
+/// Completes `count` empty command buffers on the service's device.
+fn complete_work(service: &mut super::TestService, count: u64) {
+    let mut serial = 0;
+    for _ in 0..count {
+        let commands = service.device().new_command_buffer();
+        serial = service.device().commit(commands).unwrap();
+    }
+    let backend = service.device().backend();
+    let timeline = *backend.semaphores.keys().next().unwrap();
+    backend.semaphores.insert(timeline, serial);
+    let _ = service.device().poll();
+    assert!(service.device().completed_serial() >= count);
+}
+
+/// Loses the device served now, with a connection open, and closes it.
+fn lose(service: &mut super::TestService) {
+    let connection = connect(service);
+    service.device().mark_lost();
+    service.disconnect(connection).unwrap();
+}
+
+/// Osage-Chan's RTX 4060 faulted on every reopened device's first
+/// WindowServer render, and each lost device kept its memory until the heap
+/// had no 32 MiB left. After [`EARLY_LOSSES`] devices lost in a row before
+/// they completed any real work, the service reopens no more and says why,
+/// so the platform ends the session on the GPU instead of on the heap.
+#[test]
+fn a_device_lost_early_three_times_in_a_row_is_not_reopened_again() {
+    static REOPENED: AtomicUsize = AtomicUsize::new(0);
+    let mut service = service().with_reopen(Box::new(|| {
+        REOPENED.fetch_add(1, Ordering::Relaxed);
+        Ok(device_on(MockBackend::new()))
+    }));
+    for reopened in 1..EARLY_LOSSES {
+        lose(&mut service);
+        assert_eq!(REOPENED.load(Ordering::Relaxed), reopened as usize);
+        assert!(!service.device().is_lost());
+        assert_eq!(service.loss().given_up, None);
+    }
+    service.refused.clear();
+    lose(&mut service);
+    assert_eq!(REOPENED.load(Ordering::Relaxed), EARLY_LOSSES as usize - 1);
+    let loss = service.loss();
+    assert!(loss.lost);
+    let given_up = loss.given_up.expect("given up");
+    assert!(
+        given_up.starts_with("it was lost 3 times in a row before completing 16 command buffers"),
+        "{given_up}"
+    );
+    assert_eq!(service.refused, [format!("{REOPEN_GIVEN_UP}{given_up}")]);
+    // No later client or close reopens it, nor says it again.
+    service.refused.clear();
+    assert!(service.connect().is_err());
+    assert_eq!(REOPENED.load(Ordering::Relaxed), EARLY_LOSSES as usize - 1);
+    assert!(
+        service
+            .refused
+            .iter()
+            .all(|line| !line.starts_with(REOPEN_GIVEN_UP))
+    );
+}
+
+/// A device that did real work before its loss, as a WindowServer that ran
+/// for a while has, starts the count again: an app that loses the device now
+/// and then never ends the session.
+#[test]
+fn a_device_that_worked_before_its_loss_is_reopened_again() {
+    let mut service = service().with_reopen(Box::new(|| Ok(device_on(MockBackend::new()))));
+    for _ in 0..EARLY_LOSSES * 3 {
+        lose(&mut service);
+        lose(&mut service);
+        complete_work(&mut service, EARLY_LOSS_COMPLETIONS);
+        lose(&mut service);
+        assert!(!service.device().is_lost());
+        assert_eq!(service.loss().given_up, None);
+    }
 }

@@ -13,7 +13,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
     pub(super) fn binding(&self) -> &Arc<TaskBinding<N>> {
         // SAFETY: immutable after LIVE publication until real final joins.
         unsafe { (&*self.binding.get().cast::<Option<Arc<TaskBinding<N>>>>()).as_ref() }
-            .unwrap_or_else(|| fatal())
+            .unwrap_or_else(|| fatal("a live request had no task binding"))
     }
     pub(super) fn record(&self) -> *mut CTask {
         self.record.load(Ordering::Acquire)
@@ -31,9 +31,21 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
         let old = unsafe { &mut **self.fault.get() }.replace(error);
         let _old = ManuallyDrop::new(old);
     }
+    /// What a failed check names of `error`: behind a wrong phase, the
+    /// factory's refusal the request recorded.
+    pub(super) fn failure(&self, error: &Error) -> Detail {
+        if matches!(error, Error::WrongPhase) {
+            // SAFETY: one read for the stop that follows it; the request is
+            // retained and its recorded refusal is never dropped.
+            if let Some(fault) = unsafe { &**self.fault.get() } {
+                return fault.detail();
+            }
+        }
+        error.detail()
+    }
     pub(super) fn errno(&self) -> i32 {
         let Ok(_mutation) = self.mutation() else {
-            fatal()
+            fatal("a request's failure was read while it was being changed")
         };
         // Project the recorded failure for the source. Its errno alone gives
         // no publication, cancellation, or lifetime receipt.
@@ -55,8 +67,12 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
         step: impl FnOnce(&mut OwnedChild<K, P, N>) -> Result<(), factory::Error>,
     ) -> Result<(), Error> {
         let mut mutation = self.mutation()?;
-        let Owned::Child(child) = mutation.take() else {
-            fatal()
+        let child = match mutation.take() {
+            Owned::Child(child) => child,
+            state => fatal_with(
+                "a request advanced a child it did not own",
+                Detail::Text("state", state.name()),
+            ),
         };
         // Keep the affine owner in one local through the entire step. Each
         // factory transition restores its lease before returning an error.
@@ -94,7 +110,13 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
             mutation.put(Owned::NoPublication(receipt));
             return Ok(());
         }
-        let Owned::Child(child) = state else { fatal() };
+        let child = match state {
+            Owned::Child(child) => child,
+            state => fatal_with(
+                "a request cancelled a child it did not own",
+                Detail::Text("state", state.name()),
+            ),
+        };
         // Keep the child outside the closure so admission refusal returns the
         // same owner to the request without consuming the cancellation state.
         let mut kept = ManuallyDrop::new(Some(child));
@@ -102,7 +124,9 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
         // bounded metadata work and checks the source unwind receipt itself.
         let result = unsafe {
             self.broker.kernel.platform().with_process(|entered| {
-                let child = kept.take().unwrap_or_else(|| fatal());
+                let child = kept
+                    .take()
+                    .unwrap_or_else(|| fatal("a cancelled child was gone before its cancellation"));
                 match child.cancel_unpublished(entered) {
                     Ok(receipt) => {
                         mutation.put(Owned::NoPublication(receipt));
@@ -119,7 +143,9 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
         match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                let child = kept.take().unwrap_or_else(|| fatal());
+                let child = kept
+                    .take()
+                    .unwrap_or_else(|| fatal("a child whose cancellation never ran was gone"));
                 mutation.put(Owned::Child(child));
                 Err(Error::Work(error))
             }
@@ -179,16 +205,20 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
 
     pub(super) unsafe fn publish(&self, rank: &Rank) {
         if !self.prepared.load(Ordering::Acquire) {
-            fatal();
+            fatal("Linux published a child before its thread was prepared");
         }
-        let Ok(snapshot) = rank.snapshot() else {
-            fatal()
+        let snapshot = match rank.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => fatal_with(
+                "Linux published a child with an unreadable rank",
+                Detail::Work("error", error),
+            ),
         };
         // SAFETY: separate heap Context exists BEFORE any native/C publication,
         // never the address of movable Child; no owning backpointer.
         let context = unsafe { &**self.context.get() }
             .as_deref()
-            .unwrap_or_else(|| fatal());
+            .unwrap_or_else(|| fatal("a published request had no callback context"));
         let pointer = ptr::from_ref(context).cast_mut().cast::<c_void>();
         // SAFETY: the exact callback context is retained and publication performs bounded metadata work.
         let result = unsafe {
@@ -198,8 +228,16 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
                 })
             })
         };
-        if !matches!(result, Ok(Ok(()))) {
-            fatal();
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => fatal_with(
+                "a child Linux published could not be published dormant",
+                self.failure(&error),
+            ),
+            Err(error) => fatal_with(
+                "a child Linux published had no process loan",
+                Detail::Work("error", error),
+            ),
         }
     }
     pub(super) unsafe fn activate(&self) {
@@ -210,8 +248,16 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> R
                 .platform()
                 .with_process(|entered| self.advance(|child| child.activate(entered)))
         };
-        if !matches!(result, Ok(Ok(()))) {
-            fatal();
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => fatal_with(
+                "a child Linux woke could not be activated",
+                self.failure(&error),
+            ),
+            Err(error) => fatal_with(
+                "a child Linux woke had no process loan",
+                Detail::Work("error", error),
+            ),
         }
     }
 }
@@ -232,7 +278,7 @@ unsafe extern "C" fn run<
     context: *mut c_void,
 ) {
     if context.is_null() {
-        fatal();
+        fatal("a child's callback ran with no context");
     }
     // SAFETY: stable Box retained by registry through actual native return and
     // every source/IRQ callback-tail join; no self owning Arc/reference cycle.
@@ -241,12 +287,18 @@ unsafe extern "C" fn run<
             .request
             .as_ref()
     };
-    if request.entered.swap(true, Ordering::AcqRel) || !request.prepared.load(Ordering::Acquire) {
-        fatal();
+    if request.entered.swap(true, Ordering::AcqRel) {
+        fatal("a child's callback entered twice");
+    }
+    if !request.prepared.load(Ordering::Acquire) {
+        fatal("a child's callback entered before its thread was prepared");
     }
     let binding = request.binding();
-    if binding.bind_current(request.broker.runtime).is_err() {
-        fatal();
+    if let Err(error) = binding.bind_current(request.broker.runtime) {
+        fatal_with(
+            "a child could not bind itself as current",
+            Detail::Work("error", error),
+        );
     }
     // No mutation guard, registry reader, RefCell/queue borrow or transient
     // EnteredProcess survives this genuine original possibly-waiting body.
@@ -259,5 +311,6 @@ unsafe extern "C" fn run<
         )
     };
     let _ = result;
-    fatal(); // real do_exit/native terminate must never return.
+    // Real do_exit/native terminate must never return.
+    fatal("a child's original body returned instead of exiting");
 }

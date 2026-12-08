@@ -870,3 +870,75 @@ fn a_discovered_device_lacks_a_required_block_without_published_files() {
         );
     }
 }
+
+/// The Steam Deck's GPU, Van Gogh. amdgpu's `pciidlist` names neither the
+/// LCD model's function (1002:163f) nor the OLED model's (1002:1435), so it
+/// takes both by class and identifies them by their IP discovery tables:
+/// graphics 10.3.1 makes the family `CHIP_VANGOGH` and an APU
+/// (`amdgpu_discovery.c`), whose files carry Van Gogh's name. The LCD
+/// model's table below is Van Gogh's blocks as amdgpu's switches list them
+/// (SDMA 5.2.1, VCN 3.0.2, DCN 3.0.1, MP0 and MP1 11.5.0); the OLED model's
+/// security processor and power management are 11.5.2, which every switch
+/// that takes 11.5.0 takes beside it (`psp_v11_0.c`, `amdgpu_smu.c`,
+/// `amdgpu_ucode_legacy_naming`), its other blocks assumed the same. Neither
+/// was read from a Deck. Each gets exactly the ten files of Van Gogh's
+/// graphics, DMA, security processor and display microcontroller, without
+/// its video engine's `vangogh_vcn.bin`, and lacks no block amdgpu requires.
+#[test]
+fn the_steam_decks_gpu_gets_van_goghs_files_by_its_discovery_table() {
+    for device in [0x163f, 0x1435] {
+        assert_eq!(AmdGpu::of(device), AmdGpu::Discovered, "{device:04x}");
+        assert_eq!(amd_gpu_family(device), None, "{device:04x}");
+    }
+    let van_gogh = [
+        "amdgpu/vangogh_asd.bin",
+        "amdgpu/vangogh_ce.bin",
+        "amdgpu/vangogh_dmcub.bin",
+        "amdgpu/vangogh_me.bin",
+        "amdgpu/vangogh_mec.bin",
+        "amdgpu/vangogh_mec2.bin",
+        "amdgpu/vangogh_pfp.bin",
+        "amdgpu/vangogh_rlc.bin",
+        "amdgpu/vangogh_sdma.bin",
+        "amdgpu/vangogh_toc.bin",
+    ];
+    for (model, ips) in [
+        (
+            "LCD",
+            &[
+                (11, 10, 3, 1),
+                (255, 11, 5, 0),
+                (1, 11, 5, 0),
+                (42, 5, 2, 1),
+                (12, 3, 0, 2),
+                (271, 3, 0, 1),
+            ][..],
+        ),
+        (
+            "OLED",
+            &[
+                (11, 10, 3, 1),
+                (255, 11, 5, 2),
+                (1, 11, 5, 2),
+                (42, 5, 2, 1),
+                (12, 3, 0, 2),
+                (271, 3, 0, 1),
+            ],
+        ),
+    ] {
+        assert_eq!(discovered(ips), van_gogh, "{model}");
+        assert_eq!(discovered_lacks(&table(ips)), None, "{model}");
+        // The boot's own path: the claim requires these files and the
+        // plan selects each from the pin.
+        let mut inventory = Inventory::default();
+        require_amdgpu_discovered(&mut inventory, 0x163f, &table(ips)).unwrap();
+        let plan = Plan::select(&inventory).unwrap();
+        let mut selected: Vec<&str> = plan
+            .selections()
+            .iter()
+            .map(|selection| selection.recipe.image.member)
+            .collect();
+        selected.sort_unstable();
+        assert_eq!(selected, van_gogh, "{model}");
+    }
+}

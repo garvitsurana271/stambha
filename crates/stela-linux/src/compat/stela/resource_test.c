@@ -11,6 +11,7 @@
 #include <linux/sched/exec_state.h>
 #include <linux/sched/user.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/user_namespace.h>
 #include <stela/allocation.h>
 #include <stela/linux.h>
@@ -20,12 +21,23 @@ struct resource_control {
     void *context;
     void (*exhaust)(void *context, bool enabled);
 };
+/* The refused growth of the exec-state cache is reported to the owner; any
+ * other report stops the test. */
+static unsigned int growth_reports;
+static void growth_refused(void *context, const char *operation)
+{
+    (void)context;
+    assert(!strcmp(operation, "growth without backing from cache task_exec_state"));
+    growth_reports++;
+}
+static const struct stela_linux_services resource_services = {.unsupported = growth_refused};
+static const struct stela_linux_owner resource_owner = {.services = &resource_services};
 void stela_linux_resource_fixture(void *context);
 
 void stela_linux_resource_fixture(void *context)
 {
     const struct resource_control *control = context;
-    stela_linux_enter(&stela_linux_bare);
+    stela_linux_enter(&resource_owner);
     struct task_struct *parent = current;
     assert(parent->exec_state == NULL);
     assert(init_task_exec_state.user_ns == &init_user_ns);
@@ -88,7 +100,8 @@ void stela_linux_resource_fixture(void *context)
     mutex_unlock(&mutex);
 
     control->exhaust(control->context, true);
-    assert(!alloc_task_exec_state(&init_user_ns));
+    assert(!growth_reports && !alloc_task_exec_state(&init_user_ns));
+    assert(growth_reports == 1);
     control->exhaust(control->context, false);
     struct task_exec_state *source = alloc_task_exec_state(&init_user_ns);
     assert(source && refcount_read(&source->count) == 1);
@@ -114,11 +127,11 @@ void stela_linux_resource_fixture(void *context)
         if (!held[count])
             break;
     }
-    assert(count < capacity);
+    assert(count < capacity && growth_reports == 2);
     parent->exec_state = source;
     task_exec_state_set_dumpable(TASK_DUMPABLE_OWNER);
     assert(source->dumpable == TASK_DUMPABLE_OWNER);
-    assert(task_exec_state_copy(destination) == -ENOMEM);
+    assert(task_exec_state_copy(destination) == -ENOMEM && growth_reports == 3);
     assert(!destination->exec_state && refcount_read(&source->count) == 1);
     control->exhaust(control->context, false);
     assert(task_exec_state_copy(destination) == 0);

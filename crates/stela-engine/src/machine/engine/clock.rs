@@ -578,6 +578,27 @@ impl SharedClock {
         self.unlock(sequence);
     }
 
+    /// Move a held count on by one, so that reads after this show a later
+    /// count than every read before it ([`Clock::step_held`]). The hold
+    /// stays: a ceiling only rises ([`Self::settle`]).
+    fn step_held(&self, counter: &mut impl Counter) {
+        if self.state.ceiling.load(Ordering::Relaxed) == UNBOUNDED {
+            return;
+        }
+        let (count, _) = self.read(counter);
+        if count < self.state.ceiling.load(Ordering::Relaxed) {
+            return;
+        }
+        let sequence = self.lock();
+        let host = sampled(counter);
+        let free = host.wrapping_add(self.state.offset.load(Ordering::Relaxed));
+        let ceiling = self.state.ceiling.load(Ordering::Relaxed);
+        if ceiling != UNBOUNDED && free >= ceiling {
+            self.state.ceiling.store(ceiling + 1, Ordering::Relaxed);
+        }
+        self.unlock(sequence);
+    }
+
     /// The least host time between two slew steps, at least one count's.
     fn slew_step(&self) -> u64 {
         (self.stall.load(Ordering::Relaxed) / SLEW_STEP_PARTS).max(SLEW_PARTS)
@@ -1352,6 +1373,19 @@ impl Clock {
                 slot.store(IDLE, Ordering::Relaxed);
             }
             attachment.clock.look(&mut counter);
+        }
+    }
+
+    /// The running PE read a device, perhaps the interrupt controller's
+    /// event register: a held count moves on by one. Two interrupts taken
+    /// within one hold would otherwise carry equal timestamps, which no
+    /// Mac's counter gives, and macOS's Wi-Fi driver panics at one not
+    /// above the last (`AppleBCMWLANBusInterfacePCIe::InterruptOccurredHelper`,
+    /// "MSIEpoch %llu greater than interrupt timestamp %llu"). A device read
+    /// takes the host longer than a count, so the hold still holds.
+    pub(super) fn step_held(&self, mut counter: impl Counter) {
+        if let Some(attachment) = &self.shared {
+            attachment.clock.step_held(&mut counter);
         }
     }
 

@@ -90,6 +90,8 @@ pub enum Error {
     DuplicateTlbiKeep,
     ShareAliases,
     DuplicateShareAliases,
+    RefillCap,
+    DuplicateRefillCap,
     DuplicateTlbiVerifyCheck,
     HostCore,
     DuplicateHostCore,
@@ -140,6 +142,9 @@ pub enum Error {
     AmxNative,
     DuplicateAmxNative,
     DuplicateHle,
+    DuplicateAudio,
+    DuplicateNoAudio,
+    DuplicateNoBluetoothLend,
     HleId,
     Constraint(Constraint),
     Target {
@@ -262,6 +267,8 @@ impl Error {
             Self::DuplicateTlbiKeep => "duplicate --tlbi-keep",
             Self::ShareAliases => "--share-aliases takes on or off",
             Self::DuplicateShareAliases => "duplicate --share-aliases",
+            Self::RefillCap => "--refill-cap needs pages from 0 to 8192",
+            Self::DuplicateRefillCap => "duplicate --refill-cap",
             Self::DuplicateTlbiVerifyCheck => "duplicate --tlbi-verify-check",
             Self::HostCore => "--host-core takes on or off",
             Self::DuplicateHostCore => "duplicate --host-core",
@@ -316,6 +323,9 @@ impl Error {
             }
             Self::DuplicateAmxNative => "duplicate --amx-native",
             Self::DuplicateHle => "--hle and --hle-off each occur once",
+            Self::DuplicateAudio => "--audio occurs once",
+            Self::DuplicateNoAudio => "--no-audio occurs once",
+            Self::DuplicateNoBluetoothLend => "--no-bluetooth-lend occurs once",
             Self::HleId => {
                 "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
             }

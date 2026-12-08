@@ -13,6 +13,8 @@ pub(super) struct Native {
     pub(super) revoked: Arc<AtomicBool>,
     /// The firmware leaves its PHYs' receive chains to the host.
     pub(super) host_chains: bool,
+    /// The station takes a ROM boot nothing polled, its ALIVE still to come.
+    pub(super) unpolled: bool,
     /// A complete synthetic firmware image for command/API negotiation fixtures.
     pub(super) firmware: Option<Vec<u8>>,
     /// What firmware reports of each of its transmit FIFOs.
@@ -28,6 +30,7 @@ impl Default for Native {
             os_drops: Arc::new(AtomicUsize::new(0)),
             revoked: Arc::new(AtomicBool::new(false)),
             host_chains: false,
+            unpolled: false,
             firmware: None,
             transmit_fifo: core::sync::atomic::AtomicU32::new(0),
         }

@@ -87,6 +87,31 @@ pub(super) fn bits(words: [u32; 4], start: u32, count: u32) -> u32 {
         };
     (value & ((1u64 << count) - 1)) as u32
 }
+/// The serial number a card is named by (`Identity::serial`), from its
+/// CID: its manufacturer ID and product serial number in hex, `MID-PSN`.
+/// An MMC of CSD SPEC_VERS 1 or earlier (`mmc_version`) has a 24-bit
+/// manufacturer and serial; an SD card (`None`) and a later MMC one byte
+/// and 32 bits. The firmware's SD/MMC disk information gives the same
+/// register before boot, so `stela.efi` names a card as this driver does.
+pub fn card_serial(cid: [u32; 4], mmc_version: Option<u32>) -> alloc::string::String {
+    match mmc_version {
+        Some(version) if version <= 1 => {
+            alloc::format!("{:06x}-{:06x}", bits(cid, 104, 24), bits(cid, 16, 24))
+        }
+        Some(_) => alloc::format!("{:02x}-{:08x}", bits(cid, 120, 8), bits(cid, 16, 32)),
+        None => alloc::format!("{:02x}-{:08x}", bits(cid, 120, 8), bits(cid, 24, 32)),
+    }
+}
+/// A 128-bit card register, bit 0 its least significant, as the words
+/// [`bits`] reads.
+pub fn register_words(register: u128) -> [u32; 4] {
+    [
+        (register >> 96) as u32,
+        (register >> 64) as u32,
+        (register >> 32) as u32,
+        register as u32,
+    ]
+}
 pub(super) fn capacity(kind: Kind, csd: [u32; 4]) -> Result<(u64, u32), BlockError> {
     let structure = bits(csd, 126, 2);
     let block_bits = bits(csd, 80, 4);

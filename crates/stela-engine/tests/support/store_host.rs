@@ -226,10 +226,18 @@ impl Tables {
     }
 }
 
+/// One mapping of installed code, which installs fill in order at
+/// [`INSTALL_ALIGNMENT`] as the boot host's arena does: a mapping per
+/// install put every block at offset 0 of a page of its own, where the
+/// blocks of a loop share the host's op cache sets and run from its
+/// decoders instead.
 struct Executable {
     address: u64,
     bytes: usize,
+    used: usize,
 }
+const EXECUTABLE_BYTES: usize = 1 << 20;
+const INSTALL_ALIGNMENT: usize = 16;
 impl Drop for Executable {
     fn drop(&mut self) {
         assert_eq!(
@@ -268,6 +276,23 @@ impl NativeHost {
             *entry |= 1 << 50;
         }
     }
+
+    /// Make the mapped pages of `[address, address + bytes)` EL1's alone
+    /// (AP[1] clear), which EL1 may execute, before the machine first
+    /// fetches from them.
+    #[allow(dead_code, reason = "not every test that includes this host uses it")]
+    pub fn privileged(&mut self, address: u64, bytes: usize) {
+        for page in (address..address + bytes as u64).step_by(PAGE) {
+            let mut table = self.tables.root;
+            for shift in [39, 30, 21] {
+                table = self.tables.pages[&table].0[((page >> shift) & 511) as usize] & !0xfff;
+            }
+            let entry =
+                &mut self.tables.pages.get_mut(&table).unwrap().0[((page >> 12) & 511) as usize];
+            assert!(*entry & 1 != 0, "privilege a mapped page");
+            *entry &= !(1 << 6);
+        }
+    }
 }
 impl Host for NativeHost {
     fn read_ram(&mut self, address: u64, out: &mut [u8]) -> bool {
@@ -280,43 +305,43 @@ impl Host for NativeHost {
             .any(|region| region.write(address, bytes))
     }
     fn install(&mut self, bytes: &[u8]) -> Result<NativeCode, InstallError> {
-        let length = bytes.len().div_ceil(PAGE) * PAGE;
-        // SAFETY: requests a new private RW mapping for this immutable install.
-        let pointer = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                length,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(InstallError::Full);
+        let room = self.code.last().is_some_and(|last| {
+            last.used.next_multiple_of(INSTALL_ALIGNMENT) + bytes.len() <= last.bytes
+        });
+        if !room {
+            let length = bytes.len().max(EXECUTABLE_BYTES).div_ceil(PAGE) * PAGE;
+            // SAFETY: requests a new private mapping for installs.
+            let pointer = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if pointer == libc::MAP_FAILED || pointer.is_null() {
+                return Err(InstallError::Full);
+            }
+            self.code.push(Executable {
+                address: pointer as u64,
+                bytes: length,
+                used: 0,
+            });
+            self.runner.set_ranges(
+                self.code
+                    .iter()
+                    .map(|code| (code.address, code.address + code.bytes as u64))
+                    .collect(),
+            );
         }
-        let mapping = Executable {
-            address: pointer as u64,
-            bytes: length,
-        };
-        if pointer.is_null() {
-            return Err(InstallError::Full);
-        }
-        // SAFETY: fresh RW mapping is disjoint from compiler output; no entry
-        // escapes before its initialized bytes become RX.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast(), bytes.len()) };
-        // SAFETY: complete kept OS extent, idle and fully initialized.
-        if unsafe { libc::mprotect(pointer, length, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
-            return Err(InstallError::Full);
-        }
-        self.code.push(mapping);
-        self.runner.set_ranges(
-            self.code
-                .iter()
-                .map(|code| (code.address, code.address + code.bytes as u64))
-                .collect(),
-        );
-        Ok(NativeCode(pointer as usize))
+        let last = self.code.last_mut().expect("a mapping with room");
+        let start = last.used.next_multiple_of(INSTALL_ALIGNMENT);
+        last.used = start + bytes.len();
+        let native = NativeCode(last.address as usize + start);
+        self.patch(native, bytes);
+        Ok(native)
     }
     fn read_native(&mut self, native: NativeCode, bytes: &mut [u8]) -> bool {
         let Some(end) = native.0.checked_add(bytes.len()) else {

@@ -84,6 +84,12 @@ pub(super) struct Store {
     pub(super) pipeline_bytes: u64,
 }
 
+fn allocate_to(file: &fs::File, bytes: u64, path: &Path) -> Result<()> {
+    file.set_len(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("cannot allocate {bytes} bytes for {}", path.display()))
+}
+
 fn least_pipeline_bytes() -> u64 {
     PIPELINE_BYTES
 }
@@ -118,6 +124,32 @@ impl Store {
         )
     }
 
+    /// Whether any intact kept pack is smaller than [`Self::pack_bytes`]
+    /// and should be extended in place when `store.cfg` grows.
+    pub(super) fn needs_grow(&self) -> bool {
+        self.packs()
+            .into_iter()
+            .any(|pack| pack.problem.is_none() && pack.bytes < self.pack_bytes)
+    }
+
+    /// Grow intact packs smaller than [`Self::pack_bytes`] in place so an
+    /// enlarged `store.cfg` keeps cached translations writable without
+    /// discarding their existing records.
+    pub(super) fn grow_packs(&self) -> Result<()> {
+        for pack in self.packs() {
+            if pack.problem.is_none() && pack.bytes < self.pack_bytes {
+                let progress = crate::progress::Phase::spinner("Growing the translation cache");
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&pack.path)
+                    .with_context(|| format!("cannot open {}", pack.path.display()))?;
+                allocate_to(&file, self.pack_bytes, &pack.path)?;
+                progress.finish();
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the spare holds the bound's bytes.
     pub(super) fn spare_ready(&self) -> bool {
         fs::metadata(self.directory().join(SPARE))
@@ -132,17 +164,13 @@ impl Store {
         }
         let path = self.directory().join(SPARE);
         let progress = crate::progress::Phase::spinner("Preparing the translation cache");
-        let file =
-            fs::File::create(&path).with_context(|| format!("cannot create {}", path.display()))?;
-        file.set_len(self.pack_bytes)
-            .and_then(|()| file.sync_all())
-            .with_context(|| {
-                format!(
-                    "cannot allocate {} bytes for {}",
-                    self.pack_bytes,
-                    path.display()
-                )
-            })?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        allocate_to(&file, self.pack_bytes, &path)?;
         progress.finish();
         Ok(())
     }
@@ -167,15 +195,7 @@ impl Store {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        file.set_len(self.pipeline_bytes)
-            .and_then(|()| file.sync_all())
-            .with_context(|| {
-                format!(
-                    "cannot allocate {} bytes for {}",
-                    self.pipeline_bytes,
-                    path.display()
-                )
-            })
+        allocate_to(&file, self.pipeline_bytes, &path)
     }
 
     /// Whether `store.cfg` says what the record does.

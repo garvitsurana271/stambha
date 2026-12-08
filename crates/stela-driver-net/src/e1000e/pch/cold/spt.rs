@@ -147,6 +147,16 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone> Controller<R, D> {
         }
         Ok(value)
     }
+    /// A PCI configuration word of the function, for a state line: only
+    /// where the profile reads configuration live (I219 and later), and
+    /// nothing on a failed or all-ones read.
+    pub(super) fn config_word(&mut self, offset: u16) -> Option<u16> {
+        let read = self.config_read?;
+        let io = self.phy.io.as_ref()?;
+        read(&mut *io.0.borrow_mut(), offset)
+            .ok()
+            .filter(|&value| value != u16::MAX)
+    }
     fn inherited_ring_check(&mut self) -> Result<(), Error> {
         let length = self.read(0x3808)?;
         let status = self.spt_config_status()?;

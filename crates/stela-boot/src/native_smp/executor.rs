@@ -508,7 +508,7 @@ pub(crate) unsafe fn park_before_firmware(
         .map_err(|_| "the boot processor's controls could not be read")
         .and_then(|source| {
             let image = super::memory_types::Image::from_snapshot(&source)
-                .map_err(|_| "the boot processor's memory types are not ones Stela copies")?;
+                .map_err(|_| "the boot processor's memory types are not ones Stambha copies")?;
             if image.amd.is_some() {
                 for (physical, bytes) in [
                     (handoff.heap.physical, handoff.heap.bytes),

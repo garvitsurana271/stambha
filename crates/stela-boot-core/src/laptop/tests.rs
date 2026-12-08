@@ -19,6 +19,7 @@ const TUF_A16_FADT: [u8; 48] = [
     0x13, 0x00, 0x01, 0x00, 0x00, 0x40, 0xb2, 0xb6, 0x00, 0x00, 0xb2, 0xb4, 0x00, 0x02, 0x09, 0x00,
 ];
 
+/// A laptop whose ACPI hardware mode runs, as it does by default.
 fn laptop() -> Facts {
     Facts {
         pm_profile: Some(2),
@@ -26,6 +27,15 @@ fn laptop() -> Facts {
         lid: true,
         precision_touchpad: true,
         trackpad_port: true,
+        hardware: Hardware::Running,
+    }
+}
+
+/// The same laptop on a boot whose hardware mode is off.
+fn without_hardware(reason: &'static str) -> Facts {
+    Facts {
+        hardware: Hardware::Off(reason),
+        ..laptop()
     }
 }
 
@@ -135,7 +145,7 @@ fn without_acpi_hardware_a_laptop_takes_only_the_trackpad() {
     // The battery would freeze at its first reading, and the lid and the
     // brightness keys would do nothing, without hardware mode's events.
     let mut options = installed("");
-    let plan = plan(&options, laptop());
+    let plan = plan(&options, without_hardware(NEEDS_HARDWARE));
     assert_eq!(
         [plan.battery, plan.lid, plan.brightness_keys],
         [Choice::Skipped(NEEDS_HARDWARE); 3]
@@ -155,7 +165,7 @@ fn without_acpi_hardware_a_laptop_takes_only_the_trackpad() {
     assert_eq!(plan.line(), TESTER_LINE);
     // The options given still stand.
     let given = installed(" --battery --lid method --brightness-keys");
-    let plan = super::plan(&given, laptop());
+    let plan = super::plan(&given, without_hardware(NEEDS_HARDWARE));
     assert_eq!(plan.battery, Choice::Given("--battery"));
     assert_eq!(plan.lid, Choice::Given("--lid method"));
     assert_eq!(plan.brightness_keys, Choice::Given("--brightness-keys"));
@@ -256,6 +266,7 @@ fn each_feature_without_its_device_is_skipped_with_its_reason() {
     // A mobile profile alone, with no battery, lid or touchpad.
     let bare = Facts {
         pm_profile: Some(2),
+        hardware: Hardware::Running,
         ..Facts::default()
     };
     let mut options = installed(" --acpi-hardware");
@@ -355,7 +366,56 @@ fn the_tuf_a16_is_a_laptop_with_every_feature() {
          trackpad mt2\n"
     );
     // A tester's boot, without hardware mode: the touchpad alone.
-    assert_eq!(plan(&installed(""), facts).line(), TESTER_LINE);
+    let off = Facts {
+        hardware: Hardware::Off(NEEDS_HARDWARE),
+        ..facts
+    };
+    assert_eq!(plan(&installed(""), off).line(), TESTER_LINE);
+    // By default the boot runs hardware mode on it: everything, unasked.
+    assert_eq!(
+        plan(&installed(""), facts).line(),
+        "LAPTOP detected (FADT mobile, battery, lid): battery on, lid method, brightness keys, \
+         trackpad mt2\n"
+    );
+}
+
+/// What the laptop's battery, lid and keys follow is whether hardware mode
+/// runs on this boot, not the line: a laptop takes it by default, and each
+/// way it is not running says why in the laptop line.
+#[test]
+fn the_hardware_mode_a_boot_runs_decides_the_acpi_features() {
+    let on = installed("");
+    let mut on_by_default = on.clone();
+    on_by_default.acpi_hardware = true;
+    assert_eq!(hardware(true, &on_by_default), Hardware::Running);
+    // Asked for, by default or by hand, and it did not start.
+    assert_eq!(
+        hardware(false, &on_by_default),
+        Hardware::Off(HARDWARE_FAILED)
+    );
+    // Turned off.
+    let mut off = installed(" --no-acpi-hardware");
+    off.apply_feature_defaults();
+    assert_eq!(hardware(false, &off), Hardware::Off("--no-acpi-hardware"));
+    // Not a laptop by the FADT, nor asked for.
+    assert_eq!(hardware(false, &on), Hardware::Off(NEEDS_HARDWARE));
+    let plan = plan(
+        &off,
+        Facts {
+            hardware: hardware(false, &off),
+            ..laptop()
+        },
+    );
+    assert_eq!(
+        plan.line(),
+        "LAPTOP detected (FADT mobile, battery, lid): trackpad mt2; skipped: battery \
+         (--no-acpi-hardware), lid (--no-acpi-hardware), brightness keys (--no-acpi-hardware)\n"
+    );
+    let failed = super::plan(&on_by_default, without_hardware(HARDWARE_FAILED));
+    assert!(failed.line().contains(
+        "skipped: battery (ACPI hardware mode did not start), lid (ACPI hardware mode did not \
+         start), brightness keys (ACPI hardware mode did not start)"
+    ));
 }
 
 /// The engine's AML host and boot, whose laptop path these tests follow
@@ -453,8 +513,10 @@ fn the_laptop_path_calls_acpica_only_in_its_continuation() {
         .match_indices("acpi.")
         .map(|(at, _)| &decision[at..])
     {
+        // `hardware_active` reads a flag the activation set, no ACPICA.
         assert!(
-            call.starts_with("acpi.attach_brightness_keys()"),
+            call.starts_with("acpi.attach_brightness_keys()")
+                || call.starts_with("acpi.hardware_active()"),
             "take_laptop_features reaches the AML host unchecked: {}",
             &call[..call.find('\n').unwrap_or(call.len())]
         );

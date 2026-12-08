@@ -1225,8 +1225,12 @@ fn confirm_erase(environment: &Environment<'_>, disk: &host::Disk) -> Result<()>
     }
 }
 
-/// The FAT32 volume setup erases a USB into.
-pub(super) const USB_VOLUME: &str = "STELA";
+/// The FAT32 volume setup erases a USB into. Sticks made before the rename
+/// carry `STELA`: a stick is found by what it holds, never by this name, and
+/// an update leaves an older stick's name as it is.
+pub(super) const USB_VOLUME: &str = "STAMBHA";
+/// The volume as a message names it, where the stick may be an older one.
+pub(super) const USB_VOLUME_NAMED: &str = "STAMBHA (STELA on older sticks)";
 
 /// Directories from `root` down to `path` that do not exist yet, deepest
 /// first.

@@ -62,12 +62,29 @@ static LOW_DMA_END: AtomicU64 = AtomicU64::new(0);
 /// passthrough domain.
 const LOW_DMA_PAGES: [usize; 3] = [4096, 2048, 1024];
 
+/// Larger low DMA pool requested only when the PCI census sees a MediaTek
+/// chip the driver takes (`crate::storage::mt792x_present`), an MT7921 or
+/// MT7922 as an MT7925:
+/// an MT7925 installs 256 WM TX, 128 FWDL TX, 512 event RX and 1536 data RX
+/// buffers as individual 4 KiB page-aligned allocations (~20 MiB in the heap
+/// before in-flight TX buffers and bring-up retries, exceeding 16 MiB), and
+/// an MT7922 the same but for 8 event RX and 512 more on its WA event ring
+/// (Linux's `MT7921_RX_MCU_RING_SIZE` and `MT7921_RX_MCU_WA_RING_SIZE`),
+/// 2056 RX buffers to the MT7925's 2048. Steps down on tighter firmware maps.
+const MT792X_LOW_DMA_PAGES: [usize; 5] = [16384, 8192, 4096, 2048, 1024];
+
 /// Reserve the low DMA pool from the firmware, below 4 GiB, before boot
-/// services end. Without room the pool is absent and a 32-bit request the
-/// heap cannot meet fails as before.
-pub(crate) fn reserve_low_dma() -> crate::handoff::Region {
+/// services end. When `mt792x` is true, requests up to 64 MiB first and
+/// steps down; otherwise keeps the default 16 MiB ceiling. Without room the
+/// pool is absent and a 32-bit request the heap cannot meet fails as before.
+pub(crate) fn reserve_low_dma(mt792x: bool) -> crate::handoff::Region {
     use uefi::boot::{self, AllocateType, MemoryType};
-    for pages in LOW_DMA_PAGES {
+    let sizes: &[usize] = if mt792x {
+        &MT792X_LOW_DMA_PAGES
+    } else {
+        &LOW_DMA_PAGES
+    };
+    for &pages in sizes {
         if let Ok(allocation) = boot::allocate_pages(
             AllocateType::MaxAddress(u32::MAX.into()),
             MemoryType::LOADER_DATA,

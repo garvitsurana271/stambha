@@ -101,7 +101,7 @@ fn device(composite: bool) -> Device {
         language: None,
     }
 }
-fn binding(composite: bool) -> Binding {
+pub(super) fn binding(composite: bool) -> Binding {
     let device = device(composite);
     let interfaces = crate::usb::descriptor::interfaces(&device.configuration);
     Binding::new(

@@ -94,6 +94,8 @@ pub enum Error {
     Readback {
         index: u16,
         word: u8,
+        wrote: u32,
+        read: u32,
     },
     /// A configuration word that did not read back, or read as all ones.
     Control {
@@ -151,8 +153,14 @@ impl<T: TableAccess> Table<T> {
         let offset = u64::from(index) * ENTRY_BYTES + u64::from(word) * 4;
         self.access.write32(offset, value);
         // The read also flushes the posted write.
-        if self.access.read32(offset) != value {
-            return Err(Error::Readback { index, word });
+        let read = self.access.read32(offset);
+        if read != value {
+            return Err(Error::Readback {
+                index,
+                word,
+                wrote: value,
+                read,
+            });
         }
         Ok(())
     }
@@ -427,7 +435,12 @@ mod tests {
         ram.stuck.set(Some(3 * ENTRY_BYTES + 12));
         assert_eq!(
             table.enable(&mut config),
-            Err(Error::Readback { index: 3, word: 3 })
+            Err(Error::Readback {
+                index: 3,
+                word: 3,
+                wrote: VECTOR_MASK,
+                read: 0,
+            })
         );
         assert!(!table.enabled());
         ram.stuck.set(None);
@@ -435,7 +448,12 @@ mod tests {
         ram.stuck.set(Some(4 * ENTRY_BYTES + 8));
         assert_eq!(
             table.program(4, 0xfee0_0000, 7),
-            Err(Error::Readback { index: 4, word: 2 })
+            Err(Error::Readback {
+                index: 4,
+                word: 2,
+                wrote: 7,
+                read: 0,
+            })
         );
     }
 }

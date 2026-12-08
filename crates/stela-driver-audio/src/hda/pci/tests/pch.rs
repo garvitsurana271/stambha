@@ -105,7 +105,7 @@ fn lewisburg_uses_separate_tags() {
 
 #[test]
 fn malformed_snoop_capabilities_rejected() {
-    for variant in 0..11 {
+    for variant in 0..10 {
         let (mut function, timer, bar) = pch_fixture(0x8c20, 2, 9);
         match variant {
             0 => {
@@ -149,13 +149,9 @@ fn malformed_snoop_capabilities_rejected() {
                 // Failed PCIe flags read cannot select a layout.
                 function.config().words[28] = 0xffff_b010;
             }
-            9 => {
-                // Unknown body70 cannot prove ownership of78.
-                function.config().words[28] = 0xb0fe;
-            }
             _ => {
-                // Absent capabilities cannot establish Device Control.
-                function.config().words[1] &= !(u32::from(regs::STATUS_CAP_LIST) << 16);
+                // Unknown body70 may cover 78, and no PCIe capability owns it.
+                function.config().words[28] = 0xb0fe;
             }
         }
         let refused = prepare_model(&mut function, &timer, bar).unwrap_err();
@@ -193,28 +189,142 @@ fn malformed_snoop_capabilities_rejected() {
                 }),
                 4 =>
                     AttachError::InvalidCapabilities(CapabilityRefusal::PcieLayout { offset: 0x70 }),
-                9 => AttachError::InvalidCapabilities(CapabilityRefusal::PcieOwnerMissing {
-                    found: None
+                _ => AttachError::InvalidCapabilities(CapabilityRefusal::UnsizedBeforeControl {
+                    control: 0x78,
+                    offset: 0x70,
+                    id: 0xfe,
                 }),
-                _ => AttachError::InvalidCapabilities(CapabilityRefusal::NoList),
             }
         );
         assert!(function.config().writes.is_empty(), "variant {variant}");
     }
 }
 
+/// Linux azx_init_pci (sound/hda/controllers/intel.c) reads the word at
+/// INTEL_SCH_HDA_DEVC (0x78) and clears No Snoop (bit 11) when it is set, on
+/// every AZX_SNOOP_TYPE_SCH identity, with no capability check: Intel's
+/// 00:1f.3 HD Audio lists only PM and MSI (tester log 8086:a3f0:
+/// `PcieOwnerMissing { found: None }`).
+fn without_pcie(function: &mut Function<Model>) {
+    // PM50 -> MSI60, which ends the list: no PCIe capability at 70.
+    function.config().words[24] = 0x0001_0005;
+    function.config().words[28] = 0;
+    function.config().words[29] = 0;
+}
+
+fn snoop_cleared_like_linux(function: &mut Function<Model>) {
+    let config = function.config();
+    // No Snoop (bit 11) cleared, Device Status W1C byte at 7a untouched.
+    assert_eq!(config.words[30], 0xf91f_7255);
+    assert!(
+        config
+            .writes
+            .iter()
+            .any(|(offset, width, value, _)| *offset == SCH_HDA_DEVC
+                && *width == 2
+                && *value == 0x7255)
+    );
+    assert!(
+        !config
+            .writes
+            .iter()
+            .any(|(offset, _, _, _)| *offset == 0x7a)
+    );
+}
+
+#[test]
+fn snoop_without_pcie_capability_matches_linux() {
+    for device in [0x8c20, 0x9ca0, 0x1c20, 0x2284] {
+        let (mut function, timer, bar) = pch_fixture(device, 2, 9);
+        without_pcie(&mut function);
+        prepare_model(&mut function, &timer, bar).unwrap();
+        snoop_cleared_like_linux(&mut function);
+    }
+}
+
+#[test]
+fn modern_snoop_without_pcie_capability_matches_linux() {
+    // Comet Lake-S (diamond), then other 00:1f.3 PCH identities.
+    for device in [0xa3f0, 0xa170, 0xa2f0, 0x06c8, 0x43c8, 0x7a50] {
+        let (mut function, timer, bar) = modern_pci_model_for(device);
+        without_pcie(&mut function);
+        // SAFETY: The PCI function and mapped byte vector are owned by this test; Rc
+        // aliases are used sequentially. No firmware or background DMA can race them.
+        let adapter = unsafe {
+            prepare_with_registers(
+                &mut function,
+                bar,
+                &timer,
+                Ownership::ExclusiveLegacy,
+                MappedModel::new(),
+            )
+        }
+        .unwrap();
+        assert_eq!(adapter.config().reset_policy, ResetPolicy::IntelClockGate);
+        drop(adapter);
+        snoop_cleared_like_linux(&mut function);
+    }
+}
+
+#[test]
+fn snoop_without_capability_list_matches_linux() {
+    let (mut function, timer, bar) = pch_fixture(0x8c20, 2, 9);
+    function.config().words[1] &= !(u32::from(regs::STATUS_CAP_LIST) << 16);
+    prepare_model(&mut function, &timer, bar).unwrap();
+    snoop_cleared_like_linux(&mut function);
+}
+
+#[test]
+fn coherent_snoop_without_pcie_capability_is_not_rewritten() {
+    // Linux writes 0x78 only when No Snoop is set.
+    let (mut function, timer, bar) = pch_fixture(0x8c20, 2, 9);
+    without_pcie(&mut function);
+    function.config().words[30] = 0xf91f_7255;
+    prepare_model(&mut function, &timer, bar).unwrap();
+    assert!(
+        !function
+            .config()
+            .writes
+            .iter()
+            .any(|(offset, _, _, _)| *offset == SCH_HDA_DEVC)
+    );
+}
+
+#[test]
+fn snoop_without_pcie_still_refuses_bodies_over_it() {
+    // MSI with 64-bit and mask bits at 0x64 ends at 0x7c: its body covers 78.
+    let (mut function, timer, bar) = pch_fixture(0x8c20, 2, 9);
+    function.config().words[20] = 0x0003_6401; // PM50 -> MSI64.
+    function.config().words[25] = 0x0181_0005;
+    function.config().words[28] = 0;
+    function.config().words[29] = 0;
+    assert_eq!(
+        prepare_model(&mut function, &timer, bar).unwrap_err(),
+        AttachError::InvalidCapabilities(CapabilityRefusal::ControlOverlap {
+            control: 0x78,
+            offset: 0x64,
+            id: 5,
+        })
+    );
+    assert!(function.config().writes.is_empty());
+}
+
 #[test]
 fn snoop_failure_stops_at_the_failed_control() {
-    for variant in 0..3 {
+    // A word that keeps No Snoop is kept, not refused (below).
+    for variant in [0, 2] {
         let (mut function, timer, bar) = pch_fixture(0x9ca0, 2, 9);
         match variant {
             0 => function.config().set16(SCH_HDA_DEVC, u16::MAX),
-            1 => function.config().reject_snoop = true,
             _ => function.config().failed_snoop_read = true,
         }
         assert_eq!(
             prepare_model(&mut function, &timer, bar).unwrap_err(),
-            AttachError::ConfigurationRejected
+            match variant {
+                0 => Rejection::read(Site::ControlUnreadable, SCH_HDA_DEVC, u16::MAX),
+                // DEVC 0x7a55 with No Snoop clear is 0x7255.
+                _ => Rejection::wrote(Site::ControlNotAccepted, SCH_HDA_DEVC, 0x7255u16, u16::MAX),
+            }
         );
         let config = function.config();
         assert_eq!(
@@ -277,4 +387,29 @@ fn dsp_and_unknown_profiles_rejected() {
             Err(AttachError::UnsupportedController)
         );
     }
+}
+
+/// Linux reads the SCH snoop word back only to print it: a DEVC that keeps
+/// No Snoop is kept for the log and the function prepared.
+#[test]
+fn snoop_word_that_keeps_no_snoop_is_kept_as_linux_does() {
+    let (mut function, timer, bar) = pch_fixture(0x9ca0, 2, 9);
+    function.config().reject_snoop = true;
+    let prepared = prepare_model(&mut function, &timer, bar).unwrap();
+    assert_eq!(
+        prepared
+            .control_readbacks()
+            .iter()
+            .copied()
+            .collect::<alloc::vec::Vec<_>>(),
+        [ControlReadback {
+            offset: SCH_HDA_DEVC,
+            wrote: 0x7255,
+            read: 0x7a55,
+        }]
+    );
+    assert_ne!(
+        function.config().get16(regs::COMMAND) & regs::COMMAND_MASTER,
+        0
+    );
 }

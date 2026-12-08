@@ -20,9 +20,10 @@ pub const STARTED: &str = "HOST DEVICES STARTED";
 pub const SKIPPED: &str = "HOST DEVICE SKIPPED";
 /// Every skip ends: `stela repair` or `stela update` wrote it.
 pub const CLEARED: &str = "HOST DEVICE SKIPS CLEARED";
-/// What each boot's marker line in the log begins with (`boot_log`): the
-/// boots [`read`] parts the stream into.
-pub const BOOT: &str = "=== STELA BOOT ";
+/// What each boot's marker line in the log begins with (`boot_log`), this
+/// build's and an older build's, whose boots a stick's log keeps too
+/// (`stela_contracts::log_names`): the boots [`read`] parts the stream into.
+pub const BOOTS: [&str; 2] = stela_contracts::log_names::BOOT_MARKERS;
 
 /// The most functions a boot skips; a stall record names at most one
 /// function per boot, so this many takes several boots to reach.
@@ -191,7 +192,7 @@ pub fn retried_line(function: &Function) -> String {
 /// without markers, such as one Stela 0.3.0 wrote, gives none.
 pub fn read(stream: &[u8]) -> Skips {
     let text = String::from_utf8_lossy(stream);
-    let mut boots: alloc::vec::Vec<&str> = text.split(BOOT).collect();
+    let mut boots = stela_contracts::log_names::split_boots(&text);
     while let Some(boot) = boots.pop() {
         if let Some(skips) = boot_skips(boot) {
             return skips;
@@ -204,11 +205,11 @@ pub fn read(stream: &[u8]) -> Skips {
 /// for the whole stream: they hold a whole boot with a device-start marker.
 /// The bytes before their first boot line may be the end of a cut boot, so
 /// older bytes before them change the answer only once they hold another
-/// boot line ([`BOOT`]): a reader asks it only then
+/// boot line ([`BOOTS`]): a reader asks it only then
 /// (`boot_log::read_newest_marked`).
 pub fn settled(newest: &[u8]) -> bool {
-    String::from_utf8_lossy(newest)
-        .split(BOOT)
+    stela_contracts::log_names::split_boots(&String::from_utf8_lossy(newest))
+        .into_iter()
         .skip(1)
         .any(|boot| boot_skips(boot).is_some())
 }
@@ -363,6 +364,34 @@ mod tests {
         older.push_str(&text);
         assert_eq!(read(older.as_bytes()), read(text.as_bytes()));
         assert!(read(text.as_bytes()).holds(&lan));
+    }
+
+    /// A skip an older build's boot recorded is carried into a boot of this
+    /// build, and one this build's boot recorded holds after an older
+    /// build's boot that never reached the device start.
+    #[test]
+    fn a_skip_is_read_across_boots_of_either_name() {
+        let lan = function(7, 0x10ec, 0x8125);
+        let renamed = |lines: &[String]| boot(lines).replace("=== STELA BOOT", "=== STAMBHA BOOT");
+        // An older build stalled in the start; this build skips it.
+        let mut text = boot(&[lan.line(START)]);
+        assert!(read(text.as_bytes()).holds(&lan));
+        text.push_str(&renamed(&[lan.line(SKIPPED), String::from(STARTED)]));
+        assert!(read(text.as_bytes()).holds(&lan));
+        assert!(settled(text.as_bytes()));
+        // An older build's boot that never reached the device start.
+        text.push_str("=== STELA BOOT 9 ===\nSTEP Reading the settings\n");
+        assert!(read(text.as_bytes()).holds(&lan));
+        // This build's boot finishing without it, once the ID changed.
+        text.push_str(&renamed(&[
+            function(7, 0x8086, 0x15f3).line(START),
+            String::from(STARTED),
+        ]));
+        assert!(read(text.as_bytes()).is_empty());
+        // Only the newest boot, this build's, cut before its marker's end.
+        let newest = renamed(&[lan.line(START)]);
+        assert!(settled(newest.as_bytes()));
+        assert!(!settled(&newest.as_bytes()[5..]));
     }
 
     #[test]

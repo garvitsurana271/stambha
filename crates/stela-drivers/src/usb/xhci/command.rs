@@ -8,6 +8,9 @@ use super::*;
 /// The command the ring holds, with its timer.
 pub(super) struct Outstanding {
     address: u64,
+    /// The command TRB's parameter: an input context's address for
+    /// Address Device, Configure Endpoint and Evaluate Context.
+    parameter: u64,
     control: u32,
     phase: Phase,
     deadline: Deadline,
@@ -25,15 +28,16 @@ pub(super) struct Outstanding {
 const RING_RESTARTS: u8 = 1;
 
 impl Outstanding {
-    /// The command's control word, how far its timeout handling went and
-    /// its ring restarts, for the record of a controller's death.
-    pub(super) fn state(&self) -> (u32, &'static str, u8) {
+    /// The command's control word, how far its timeout handling went, its
+    /// ring restarts and its parameter, for the record of a controller's
+    /// death.
+    pub(super) fn state(&self) -> (u32, &'static str, u8, u64) {
         let phase = match self.phase {
             Phase::Running => "running",
             Phase::Aborting => "aborting",
             Phase::Stopping => "stopping",
         };
-        (self.control, phase, self.restarts)
+        (self.control, phase, self.restarts, self.parameter)
     }
 }
 
@@ -68,6 +72,7 @@ impl Controller {
         }
         self.outstanding = Some(Outstanding {
             address,
+            parameter,
             control,
             phase: Phase::Running,
             deadline,

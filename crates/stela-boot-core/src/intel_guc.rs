@@ -29,8 +29,6 @@ use alloc::{format, string::String};
 pub const RECORD: &str = "INTEL GUC RECORD ";
 /// The build whose records this one follows.
 pub const BUILD: &str = "test4";
-/// The marker line each boot's log starts with.
-const BOOT: &str = "=== STELA BOOT ";
 
 /// The hand-written `--i915-guc` setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,7 +199,9 @@ impl Record {
 /// bytes, read before this boot's marker line joins them.
 pub fn earlier(stream: &[u8]) -> Option<Record> {
     let text = String::from_utf8_lossy(stream);
-    let boot = text.rfind(BOOT).map_or(&text[..], |at| &text[at..]);
+    // The marker line each boot's log starts with, of either name.
+    let boot =
+        stela_contracts::log_names::last_boot_marker(&text).map_or(&text[..], |at| &text[at..]);
     boot.lines().rev().find_map(Record::parse)
 }
 

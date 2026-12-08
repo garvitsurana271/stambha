@@ -22,6 +22,20 @@ pub use wmt::{WmtCommandReceipt, WmtEvent};
 
 pub mod media;
 
+/// The EP0 read that carries a WMT answer (btmtk_usb_submit_wmt_recv_urb).
+pub(super) const WMT_EVENT_READ: [u8; 8] = [0xc0, 1, 48, 0, 0, 0, 64, 0];
+
+/// btmtk_usb_shutdown's WMT function control off: `BTMTK_WMT_FUNC_CTRL`,
+/// flag 0, the one parameter byte 0.
+pub(super) fn function_off_command() -> Vec<u8> {
+    wmt::command(wmt::FUNCTION, 0, &[0]).expect("one parameter byte fits a WMT command")
+}
+
+/// Whether `bytes` read on EP0 are the WMT function control answer.
+pub(super) fn function_off_answered(bytes: Vec<u8>) -> bool {
+    WmtEvent::parse(bytes, wmt::FUNCTION).is_ok()
+}
+
 use super::{FirmwareReceipt, Hci, Io};
 use alloc::{boxed::Box, vec::Vec};
 pub type Result<T> = core::result::Result<T, Error>;

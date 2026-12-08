@@ -707,8 +707,10 @@ fn setup_station<'n>(
         &native.state,
         &native.drops,
     );
-    event(&native.state, 1);
-    boot.poll().unwrap();
+    if !native.unpolled {
+        event(&native.state, 1);
+        boot.poll().unwrap();
+    }
     let mut alive = rx_packet(1, 0xcafe, 0);
     set_sku(&mut alive, [0; 3]);
     let mut device = Device {
@@ -737,7 +739,9 @@ fn setup_station<'n>(
         holds_link_scan: false,
         notify_country_on_scan: false,
     };
-    device.inject(&boot, &alive);
+    if !native.unpolled {
+        device.inject(&boot, &alive);
+    }
     let inputs = Inputs {
         firmware: catalog,
         observations: Observations::default(),
@@ -3250,4 +3254,105 @@ fn reset_access_refusal_retains_stopped_owner_and_never_boots_or_retries() {
     drop(wifi);
     assert!(Arc::strong_count(&native.drops) < retained_owners);
     assert!(native.drops.load(Ordering::Relaxed) > drops);
+}
+
+/// A station attach handed over 11 s before its first poll, as lecionder's
+/// AX201 was, with the ALIVE interrupt waiting or not.
+fn late_station<'n>(
+    native: &'n Native,
+    interrupt: bool,
+) -> (Station<Model, ClockBios>, Device<'n>) {
+    let secret = Secret::Psk(Zeroizing::new([0; 32]));
+    let (wifi, device) = setup_station(
+        native,
+        Some(*b"US"),
+        vec![b"test"],
+        0,
+        OPEN,
+        false,
+        &[],
+        None,
+        &RSN,
+        None,
+        secret,
+        false,
+    );
+    crate::test_clock::advance(MODEL_CLOCK, 11_000_000);
+    if interrupt {
+        event(&native.state, 1);
+    }
+    (wifi, device)
+}
+
+/// [`setup_station`]'s clock.
+const MODEL_CLOCK: Clock = Clock {
+    ticks_per_microsecond: 1_000_000,
+};
+
+#[test]
+fn a_first_poll_long_after_attach_still_waits_for_alive() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let _clock = crate::test_clock::virtualize();
+    let native = Native {
+        unpolled: true,
+        ..Native::default()
+    };
+    let (mut wifi, mut device) = late_station(&native, true);
+    wifi.carrier();
+    assert_eq!(wifi.radio().error(), None);
+    assert_eq!(wifi.radio().phase(), Phase::Booting);
+    let stopped = |op: &Op| matches!(op, Op::Write(0x20, _));
+    assert!(!native.state.lock().unwrap().ops.iter().any(stopped));
+    // The first poll gave firmware its buffers; ALIVE arrives in one.
+    let mut alive = rx_packet(1, 0xcafe, 0);
+    set_sku(&mut alive, [0; 3]);
+    device.inject(wifi.radio().rom().unwrap(), &alive);
+    for _ in 0..600 {
+        wifi.carrier();
+        if wifi.radio().phase() == Phase::AuthenticationRequired {
+            assert_eq!(wifi.radio().address(), Mac(LOCAL));
+            assert!(!native.state.lock().unwrap().ops.iter().any(stopped));
+            return;
+        }
+        device.respond(wifi.radio().rom().unwrap());
+    }
+    panic!("{:?} {:?}", wifi.radio().phase(), wifi.radio().error());
+}
+
+#[test]
+fn a_silent_function_boots_again_and_its_first_failure_stays_named() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let _clock = crate::test_clock::virtualize();
+    let native = Native {
+        unpolled: true,
+        ..Native::default()
+    };
+    let (mut wifi, _device) = late_station(&native, false);
+    wifi.radio_mut().assume_cnvi_bring_up();
+    wifi.carrier();
+    assert!(wifi.diagnostic().unwrap().ends_with("first_failure=none"));
+    crate::test_clock::advance(MODEL_CLOCK, 2_000_000);
+    // The stopped function's HPM_DEBUG does not read.
+    native
+        .state
+        .lock()
+        .unwrap()
+        .registers
+        .insert(0x450, 0xa5a5_a5a0);
+    wifi.carrier();
+    assert_eq!(wifi.radio().error(), None);
+    assert_eq!(wifi.radio().phase(), Phase::Booting);
+    let state = wifi.diagnostic().unwrap();
+    for part in [
+        "restarts=1",
+        "first_poll_ms=11",
+        "first_failure=[stage=rom error=Timeout(\"ALIVE\") register=none gp_cntrl=0x",
+        "hw_rev=0x00000340 rf_id=0x0010a000 alive_interrupt=false vector=false after_ms=13",
+    ] {
+        assert!(state.contains(part), "{part}: {state}");
+    }
 }

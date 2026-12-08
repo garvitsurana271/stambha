@@ -429,6 +429,7 @@ pub(crate) mod tests {
     }
     pub(crate) fn sources(root: &std::path::Path, chip: Chip) -> Vec<Source> {
         let number = match chip {
+            Chip::Mt7902 => 7902,
             Chip::Mt7921 => 7921,
             Chip::Mt7922 => 7922,
             Chip::Mt7925 => 7925,

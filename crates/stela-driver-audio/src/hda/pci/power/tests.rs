@@ -727,7 +727,8 @@ fn failed_power_write_keeps_snapshot() {
 
 #[test]
 fn failed_resume_keeps_owner() {
-    for fault in 0..6 {
+    // A snoop word that keeps No Snoop (3) is kept, not refused (below).
+    for fault in [0, 1, 2, 4, 5] {
         let (mut function, mmio, clock, state, mut ram) = fixture(0x7728);
         let mut c = controller(&mut function, mmio, clock, &mut ram);
         c.suspend_pci_d3hot().unwrap();
@@ -772,4 +773,24 @@ unsafe impl crate::bus::pci::power::Timer for Clock {
         self.0.fetch_add(us, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// Linux reads the SCH snoop word back only to print it: a resume whose
+/// DEVC keeps No Snoop completes and keeps the read-back for the log.
+#[test]
+fn resume_keeps_a_snoop_word_that_keeps_no_snoop() {
+    let (mut function, mmio, clock, state, mut ram) = fixture(0x7728);
+    let mut c = controller(&mut function, mmio, clock, &mut ram);
+    c.suspend_pci_d3hot().unwrap();
+    assert_eq!(c.registers.control_readbacks().iter().count(), 0);
+    state.borrow_mut().reject_snoop = true;
+    c.resume_pci_d0().unwrap();
+    let offsets: alloc::vec::Vec<u16> = c
+        .registers
+        .control_readbacks()
+        .iter()
+        .map(|readback| readback.offset)
+        .collect();
+    assert_eq!(offsets, [super::super::SCH_HDA_DEVC]);
+    c.shutdown().unwrap();
 }

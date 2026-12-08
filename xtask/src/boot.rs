@@ -53,10 +53,17 @@ const VVFAT_BYTES: u64 = 480 * 1024 * 1024;
 const MAX_LONG_TIMEOUT_SECONDS: f64 = 24.0 * 3600.0;
 const FIRMWARE_CODE: &str = "edk2-x86_64-code.fd";
 const FIRMWARE_VARIABLES: &str = "edk2-i386-vars.fd";
-/// The `ovmf` package's code and variables, which need no SMM.
-const PACKAGED_FIRMWARE: [&str; 2] = [
-    "/usr/share/OVMF/OVMF_CODE_4M.fd",
-    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+/// The `ovmf` package's code and variables, which need no SMM: Debian's
+/// and Ubuntu's, then Arch's `edk2-ovmf`.
+const PACKAGED_FIRMWARE: [[&str; 2]; 2] = [
+    [
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    ],
+    [
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    ],
 ];
 
 /// Small slices, so the synthetic members span several.
@@ -622,8 +629,8 @@ struct Firmware {
     variables: PathBuf,
 }
 
-/// QEMU's bundled firmware, from `qemu -L help`, else the OVMF that Debian
-/// and Ubuntu package apart from their QEMU.
+/// QEMU's bundled firmware, from `qemu -L help`, else the OVMF that Debian,
+/// Ubuntu and Arch package apart from their QEMU.
 fn firmware(qemu: &Path) -> Result<Firmware> {
     let output = Process::new(qemu).args(["-L", "help"]).output()?;
     String::from_utf8(output.stdout)?
@@ -635,8 +642,10 @@ fn firmware(qemu: &Path) -> Result<Firmware> {
             variables: directory.join(FIRMWARE_VARIABLES),
         })
         .or_else(|| {
-            let [code, variables] = PACKAGED_FIRMWARE.map(PathBuf::from);
-            code.exists().then_some(Firmware { code, variables })
+            PACKAGED_FIRMWARE.into_iter().find_map(|pair| {
+                let [code, variables] = pair.map(PathBuf::from);
+                code.exists().then_some(Firmware { code, variables })
+            })
         })
         .with_context(|| format!("QEMU has no {FIRMWARE_CODE}"))
 }

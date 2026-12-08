@@ -310,6 +310,9 @@ enum Operation {
     BacklightInfo(*mut BacklightInfo),
     /// Set the first Linux `BACKLIGHT_RAW` device to a raw brightness level.
     BacklightSet(u32),
+    /// The first Linux `BACKLIGHT_RAW` device's name, owner and level as its
+    /// properties hold them.
+    BacklightProps(*mut stela_drivers::gpu::drm::BacklightProps),
 }
 
 /// Output of [`Operation::BacklightInfo`].
@@ -701,6 +704,13 @@ unsafe fn perform(gpu: &Installed, operation: Operation) -> i64 {
                 Ok(()) => 0,
                 Err(errno) => i64::from(errno),
             },
+            Operation::BacklightProps(out) => match stela_drivers::gpu::drm::backlight_props() {
+                Ok(props) => {
+                    out.write(props);
+                    0
+                }
+                Err(errno) => i64::from(errno),
+            },
         }
     }
 }
@@ -715,6 +725,14 @@ pub(super) fn backlight_info() -> Result<(u32, u32), i64> {
     } else {
         Err(rc)
     }
+}
+
+/// The first registered Linux `BACKLIGHT_RAW` device as its properties hold
+/// it, running on a Linux task: no GPU register is read.
+pub(super) fn backlight_props() -> Result<stela_drivers::gpu::drm::BacklightProps, i64> {
+    let mut props = stela_drivers::gpu::drm::BacklightProps::default();
+    let rc = submit(Operation::BacklightProps(&mut props));
+    if rc == 0 { Ok(props) } else { Err(rc) }
 }
 
 /// Sets the first registered Linux `BACKLIGHT_RAW` device to `level`.
@@ -1106,7 +1124,7 @@ fn request_code(operation: &Operation) -> u32 {
         Operation::Export(..) => HostCall::Export,
         Operation::Shutdown => HostCall::Shutdown,
         Operation::Seek(..) => HostCall::Seek,
-        Operation::BacklightInfo(_) => HostCall::BacklightInfo,
+        Operation::BacklightInfo(_) | Operation::BacklightProps(_) => HostCall::BacklightInfo,
         Operation::BacklightSet(_) => HostCall::BacklightSet,
     };
     call.code()
@@ -2148,6 +2166,8 @@ extern "C" fn stela_libc_now_ns() -> u64 {
 static INTEL_CCS: AtomicBool = AtomicBool::new(false);
 
 /// Keeps Intel's CCS compression on for the Vulkan devices opened after it.
+/// Only a build with Intel's driver (feature `intel`) sets it.
+#[cfg(feature = "intel")]
 pub(in crate::engine) fn keep_intel_ccs(on: bool) {
     INTEL_CCS.store(on, Ordering::Relaxed);
 }

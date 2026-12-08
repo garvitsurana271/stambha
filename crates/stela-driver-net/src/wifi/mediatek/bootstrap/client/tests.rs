@@ -1283,3 +1283,47 @@ fn uncertain_ptk_publication_never_authenticates_management_or_releases_owner() 
         assert!(!model.memory.lock().unwrap().mappings.is_empty());
     }
 }
+#[test]
+fn mt7925_group_data_arrives_under_the_broadcast_wcid() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    // As a laptop's MT7925 logged it on a WPA2-CCMP network: a DHCP offer
+    // to the broadcast address, fc 4208, decrypted in hardware with the GTK
+    // (index 2) and reported under WCID 19, the BSS's broadcast slot that
+    // holds the GTK, not the AP's WCID 1; unicast_to_me clear, IV stripped,
+    // PN 0x36. It was refused as WrongProfile and DHCP never finished.
+    let (mut driver, model) = setup();
+    associated(&mut driver, &model, 10);
+    let epoch = driver.station().association_epoch().unwrap();
+    driver
+        .install_key(true, 0, &[1; 16], ReplaySeed::ZERO)
+        .unwrap();
+    driver
+        .install_key(false, 2, &[2; 16], ReplaySeed::ZERO)
+        .unwrap();
+    driver.authorize_port(epoch).unwrap();
+    incoming(&model, &data(true), Some((19, 2, 0x36)), false);
+    assert!(matches!(
+        driver
+            .poll(frontend_tick(20), &Source, &mut Policy(true))
+            .unwrap()
+            .as_slice(),
+        [Event::Ingress(station::data::Ingress::Data(_))]
+    ));
+    // The AP's WCID stays accepted for a group frame, as before.
+    incoming(&model, &data(true), Some((1, 2, 0x37)), false);
+    assert!(matches!(
+        driver
+            .poll(frontend_tick(21), &Source, &mut Policy(true))
+            .unwrap()
+            .as_slice(),
+        [Event::Ingress(station::data::Ingress::Data(_))]
+    ));
+    // The broadcast WCID never carries a unicast frame.
+    incoming(&model, &data(false), Some((19, 0, 1)), false);
+    assert!(matches!(
+        driver.poll(frontend_tick(22), &Source, &mut Policy(true)),
+        Err(ClientError::WrongProfile)
+    ));
+}

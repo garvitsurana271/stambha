@@ -105,7 +105,7 @@ impl<I: BarIo> Control<I> {
         Ok(())
     }
     fn prefetch(&mut self) -> Result<(), Error> {
-        // Exact normal MT7925 versus MT7921/22 mt792x_dma_prefetch settings.
+        // Exact normal MT7925, MT7902 and MT7921/22 mt792x_dma_prefetch settings.
         if self.registers.chip() == Chip::Mt7925 {
             for (queue, base) in [(0, 0x0000), (1, 0x0040), (2, 0x0080), (3, 0x00c0)] {
                 self.registers
@@ -121,6 +121,27 @@ impl<I: BarIo> Control<I> {
             ] {
                 self.registers
                     .write32(MT_WFDMA0_TX_RING0_EXT_CTRL + 4 * queue, base << 16 | depth)?;
+            }
+        } else if self.registers.chip() == Chip::Mt7902 {
+            // mt792x_dma_prefetch's MT7902 case: four receive rings and the
+            // MCU's WM queue at 15.
+            for (queue, base) in [(0, 0x0000), (1, 0x0040), (2, 0x0080), (3, 0x00c0)] {
+                self.registers
+                    .write32(MT_WFDMA0_RX_RING0_EXT_CTRL + 4 * queue, base << 16 | 4)?;
+            }
+            for (queue, base) in [
+                (0, 0x0100),
+                (1, 0x0140),
+                (2, 0x0180),
+                (3, 0x01c0),
+                (4, 0x0200),
+                (5, 0x0240),
+                (6, 0x0280),
+                (15, 0x02c0),
+                (16, 0x0300),
+            ] {
+                self.registers
+                    .write32(MT_WFDMA0_TX_RING0_EXT_CTRL + 4 * queue, base << 16 | 4)?;
             }
         } else {
             for (queue, base) in [(0, 0), (2, 0x40), (3, 0x80), (4, 0xc0), (5, 0x100)] {

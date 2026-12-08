@@ -41,6 +41,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.devices.read(self.current, physical, bytes, now)
             }
         };
+        self.clock.step_held(|| self.host.counter());
         self.watch(physical, bytes, result.as_ref().ok().copied(), false);
         result
     }

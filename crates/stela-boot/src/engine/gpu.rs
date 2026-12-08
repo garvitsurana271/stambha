@@ -655,27 +655,33 @@ struct MsiSource {
     line: u32,
 }
 
+impl MsiSource {
+    /// Say what the registers read when `step` did not take, and the error
+    /// it is.
+    fn refused(&self, step: &str, readback: function::MsiReadback) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: {readback}\n",
+            self.line
+        ));
+        if readback.failed() {
+            IrqError::FailedRead
+        } else {
+            IrqError::Mask
+        }
+    }
+}
+
 // SAFETY: the function was stopped when claimed, with no route of its own.
 // Nothing here frees: config/capability stay with the registration. A close
 // turns the message off and reads it back before the registry drains the
 // vector, and joins Linux's work for the line (`quiesce`, `synchronize`).
 unsafe impl Source for MsiSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        let command = self.config.read16(4)?;
-        if command == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.mask(&mut self.config)?;
+        if readback.masked() {
+            return Ok(());
         }
-        self.config.write16(4, command | 1 << 10)?;
-        self.msi.disable(&mut self.config)?;
-        let actual = self.config.read16(4)?;
-        let control = self.msi.control(&self.config)?;
-        if actual == u16::MAX || control == u16::MAX {
-            return Err(IrqError::FailedRead);
-        }
-        if actual & (1 << 10) == 0 || control & 1 != 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("mask", readback))
     }
     /// The function sends no message after this: `mask` turns MSI off and
     /// reads the capability back. That read's completion cannot pass a
@@ -713,14 +719,11 @@ unsafe impl Source for MsiSource {
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
         self.msi.enable(&mut self.config)?;
-        let control = self.msi.control(&self.config)?;
-        if control == u16::MAX {
-            return Err(IrqError::FailedRead);
+        let readback = self.msi.readback(&self.config)?;
+        if readback.enabled() {
+            return Ok(());
         }
-        if control & 1 == 0 {
-            return Err(IrqError::Mask);
-        }
-        Ok(())
+        Err(self.refused("unmask", readback))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
@@ -810,13 +813,29 @@ struct MsixSource {
     line: u32,
 }
 
+impl MsixSource {
+    /// Say which table word did not take at `step`, and the error it is.
+    fn refused(&self, step: &str, error: msix::Error) -> IrqError {
+        output::arguments(format_args!(
+            "GPU interrupt {}: {step} refused: MSI-X vector {}: {error:x?}; {:x?}, MSI-X on {}\n",
+            self.line,
+            self.index,
+            self.table.layout(),
+            self.table.enabled()
+        ));
+        vector_error(error)
+    }
+}
+
 // SAFETY: as MsiSource's: the vector had no route of its own when its line
 // was given. A close masks the vector's entry and reads it back before the
 // registry drains the vector, and joins Linux's work for the line
 // (`quiesce`, `synchronize`).
 unsafe impl Source for MsixSource {
     fn mask(&mut self) -> Result<(), IrqError> {
-        self.table.mask(self.index).map_err(vector_error)
+        self.table
+            .mask(self.index)
+            .map_err(|error| self.refused("mask", error))
     }
     /// The vector sends no message after this: `mask` sets the entry's mask
     /// bit and reads it back (`msix::Table::mask`). That read's completion
@@ -846,10 +865,12 @@ unsafe impl Source for MsixSource {
         };
         self.table
             .program(self.index, message.address, message.data)
-            .map_err(vector_error)
+            .map_err(|error| self.refused("program", error))
     }
     unsafe fn unmask(&mut self) -> Result<(), IrqError> {
-        self.table.unmask(self.index).map_err(vector_error)
+        self.table
+            .unmask(self.index)
+            .map_err(|error| self.refused("unmask", error))
     }
     unsafe fn synchronize(&mut self) -> Result<(), IrqError> {
         unsafe extern "C" {
@@ -951,7 +972,7 @@ impl function::Host for Device {
                     // A driver that needs every vector (xe asks for exactly
                     // the table's entries) then fails with -ENOSPC.
                     output::arguments(format_args!(
-                        "GPU MSI-X: {wanted} vectors asked, {free} of Stela's {} interrupt lines \
+                        "GPU MSI-X: {wanted} vectors asked, {free} of Stambha's {} interrupt lines \
                          for Linux left, so {count} given\n",
                         stela_linux::service::LINES
                     ));
@@ -1016,8 +1037,8 @@ struct Host {
     image: Arc<kernel_work::ReadOnlyImage>,
     random: RefCell<Seeded>,
     environment: Cell<*const Environment>,
-    /// The memory BARs Stela claimed and the graphics stolen memory the
-    /// firmware reserved for a claimed GPU: all the device memory Linux may
+    /// The memory BARs Stela claimed and the graphics memory the firmware
+    /// reserved for a claimed GPU: all the device memory Linux may
     /// map. A GPU claimed after a failed start adds its own ([`start_more`]).
     bars: RefCell<Vec<Range<u64>>>,
     /// Device mappings' sizes in pages, by address.
@@ -1268,13 +1289,10 @@ impl Platform for Host {
     }
 
     fn map_device(&self, physical: u64, size: usize, write_combining: bool) -> Option<*mut c_void> {
-        let end = physical.checked_add(size as u64)?;
-        if !self
-            .bars
-            .borrow()
-            .iter()
-            .any(|bar| bar.start <= physical && end <= bar.end)
-        {
+        let admitted =
+            stela_boot_core::device_memory::admit(&self.bars.borrow(), physical, size as u64);
+        if let Err(refusal) = admitted {
+            self.report(format_args!("{refusal}"));
             return None;
         }
         let pages = size / PAGE as usize;
@@ -1283,7 +1301,14 @@ impl Platform for Host {
         } else {
             Cache::Uncached
         };
-        let address = self.map(pages, |page| physical + page * PAGE, cache)?;
+        let Some(address) = self.map(pages, |page| physical + page * PAGE, cache) else {
+            self.report(format_args!(
+                "ioremap of {physical:#x}..{:#x} refused: no room in Linux's mapping window or \
+                 its page tables",
+                physical + size as u64
+            ));
+            return None;
+        };
         self.devices.borrow_mut().insert(address as u64, pages);
         Some(address)
     }
@@ -1853,7 +1878,9 @@ fn claim(
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
     let function_bars = function.bars().map_err(ServiceError::Config)?;
     let register_bar = (stack.kernel.registers)(adapter);
-    if let Err(why) = gpu::cold::register_bar(function_bars[register_bar], PAGE) {
+    if let Err(why) =
+        gpu::cold::register_bar(function_bars[register_bar], PAGE, stack.vendor.pci_id())
+    {
         output::arguments(format_args!(
             "GPU {address} register BAR refused: {why:?} BAR{register_bar}={:?}\n",
             function_bars[register_bar]
@@ -2068,6 +2095,8 @@ fn claim(
         bars.push(region.start..region.start + region.size.max(PAGE));
         resources.push(resource);
     }
+    // No BAR, but device memory Linux may map all the same.
+    bars.extend(identified.direct.iter().cloned());
     let mut views = ManuallyDrop::new(views);
     views
         .check(&mut function)
@@ -3649,6 +3678,11 @@ pub(super) fn serve(
             (Some(_), Some(function)) => display::Shown::By(function),
         };
         let wanted = screen.unwrap_or((0, 0));
+        // The level the GPU driver's own backlight holds as it started,
+        // before the display is taken, for [`panel_brightness`]'s line.
+        if let Ok(props) = client::backlight_props() {
+            BACKLIGHT_STARTED.store(u64::from(props.level) + 1, Ordering::Relaxed);
+        }
         display::take(wanted, shown, size);
         let failed = gate::open_service();
         // A stop in a fallback's start stores the USB's log, as one in the
@@ -3914,13 +3948,44 @@ fn report_drawer(errors: &[(usize, String)]) {
     ));
 }
 
-/// When a GPU's display shows on a laptop's built-in panel, set the panel's
-/// brightness through ACPI video, as Linux's ACPI video driver does when it
-/// registers the panel's backlight, which nouveau asks of it where it has
-/// none of its own: the level read back where it is listed and not zero,
-/// else the highest (`stela_drivers::probe::backlight`). The GPU's reset
-/// may have left the backlight at zero, a picture with no light. One line
-/// for each output device, or one saying none was found.
+/// The level the GPU driver's own `BACKLIGHT_RAW` device held before the
+/// display was taken, plus one; zero where none was read ([`serve`]).
+#[cfg(feature = "nvk")]
+static BACKLIGHT_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// One line of the built-in panel's backlight as the GPU driver brought it
+/// up: the driver that owns it, its level before the display was taken and
+/// after, and its maximum, read from the device's properties alone. Fennec's
+/// laptops went to the lowest brightness as the GPU started, and no line
+/// said which driver set what.
+#[cfg(feature = "nvk")]
+fn report_backlight() {
+    let started = BACKLIGHT_STARTED.load(Ordering::Relaxed).checked_sub(1);
+    let line = match client::backlight_props() {
+        Ok(props) => stela_boot_core::panel_backlight::report(
+            Some(stela_boot_core::panel_backlight::Raw {
+                name: props.name(),
+                owner: props.owner(),
+                max: props.max,
+            }),
+            started.map(|level| level as u32),
+            props.level,
+        ),
+        Err(_) => stela_boot_core::panel_backlight::report(None, None, 0),
+    };
+    output::arguments(format_args!("{line}\n"));
+}
+
+/// When a GPU's display shows on a laptop's built-in panel, choose what
+/// takes its brightness keys as Linux's `acpi_video_get_backlight_type` does
+/// ([`stela_boot_core::panel_backlight::choose`]), one `BACKLIGHT keys` line
+/// saying which and why: the GPU driver's own backlight
+/// ([`native_backlight`]), or ACPI video, whose registration sets the
+/// panel's brightness, which nouveau asks of it where it has none of its
+/// own: the level read back where it is listed and not zero, else the
+/// highest (`stela_drivers::probe::backlight`). The GPU's reset may have
+/// left the backlight at zero, a picture with no light. One line for each
+/// output device, or one saying none was found.
 pub(super) fn panel_brightness(
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] acpi: Option<
         &'static super::aml::HostAcpi,
@@ -3928,36 +3993,27 @@ pub(super) fn panel_brightness(
 ) {
     #[cfg(feature = "nvk")]
     {
+        use stela_boot_core::panel_backlight::{self, Control};
         use stela_drivers::probe::backlight::{self, Brightness};
         if !display::panel_shown() {
             return;
         }
-        // With `--panel-backlight`, prefer the GPU driver's own `BACKLIGHT_RAW`
-        // device (e.g. `amdgpu_bl0` for eDP DPCD AUX OLED panels where ACPI
-        // `_BCM` is a no-op). Without it nothing here reads or raises it.
-        if stela_boot_core::panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed)
-            && let Ok((current, max)) = client::backlight_info()
-            && max > 0
-        {
-            display::set_drm_backlight(true);
-            if current == 0 {
-                match client::backlight_set(max) {
-                    Ok(()) => output::arguments(format_args!(
-                        "DISPLAY panel backlight (DRM): raised 0 -> {max} of {max}; brightness \
-                         keys drive it directly\n"
-                    )),
-                    Err(error) => output::arguments(format_args!(
-                        "DISPLAY panel backlight (DRM): current 0 of {max}, raise refused \
-                         ({error})\n"
-                    )),
-                }
-            } else {
-                output::arguments(format_args!(
-                    "DISPLAY panel backlight (DRM): current {current} of {max}; brightness keys \
-                     drive it directly\n"
-                ));
+        report_backlight();
+        let props = client::backlight_props().ok();
+        let raw = props.as_ref().map(|props| panel_backlight::Raw {
+            name: props.name(),
+            owner: props.owner(),
+            max: props.max,
+        });
+        let osi_windows = acpi.map_or(0, |acpi| acpi.osi_windows());
+        let asked = panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed);
+        // ACPI video is taken to have a `_BCM` until its search finds none.
+        let choice = panel_backlight::choose(raw, osi_windows, acpi.is_some(), asked);
+        if choice.control == Control::Native {
+            output::arguments(format_args!("{}\n", choice.line));
+            if native_backlight() {
+                return;
             }
-            return;
         }
         let Some(acpi) = acpi else {
             output::arguments(format_args!(
@@ -3985,10 +4041,23 @@ pub(super) fn panel_brightness(
             }
         };
         if outcomes.is_empty() {
+            // Linux's native fallback where ACPI video has no backlight; a
+            // native pick that could not read its level was tried above.
+            if choice.control == Control::AcpiVideo {
+                let fallback = panel_backlight::choose(raw, osi_windows, false, asked);
+                if fallback.control == Control::Native {
+                    output::arguments(format_args!("{}\n", fallback.line));
+                    if native_backlight() {
+                        return;
+                    }
+                }
+            }
             output::arguments(format_args!(
                 "DISPLAY built-in panel: ACPI has no display output with _BCL and _BCM, so \
                  only the GPU driver sets its brightness\n"
             ));
+        } else if choice.control == Control::AcpiVideo {
+            output::arguments(format_args!("{}\n", choice.line));
         }
         for outcome in outcomes {
             let path = outcome.path;
@@ -4012,6 +4081,54 @@ pub(super) fn panel_brightness(
             }
         }
     }
+}
+
+/// The GPU driver's own `BACKLIGHT_RAW` device takes the brightness keys
+/// ([`display::set_drm_backlight`]), its level kept as the firmware or the
+/// user had it unless the panel is dark or near it, which is raised
+/// ([`stela_boot_core::panel_backlight::raised`]). False, with a line, where
+/// its level cannot be read, so ACPI video keeps them.
+#[cfg(feature = "nvk")]
+fn native_backlight() -> bool {
+    let (current, max) = match client::backlight_info() {
+        Ok((current, max)) if max > 0 => (current, max),
+        Ok(_) => {
+            output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): no levels (max 0), so ACPI video keeps the \
+                 brightness keys\n"
+            ));
+            return false;
+        }
+        Err(error) => {
+            output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): level unreadable ({error}), so ACPI video keeps \
+                 the brightness keys\n"
+            ));
+            return false;
+        }
+    };
+    display::set_drm_backlight(true);
+    let started = BACKLIGHT_STARTED
+        .load(Ordering::Relaxed)
+        .checked_sub(1)
+        .map(|level| level as u32);
+    match stela_boot_core::panel_backlight::raised(started, current, max) {
+        Some(level) => match client::backlight_set(level) {
+            Ok(()) => output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): raised {current} -> {level} of {max}; brightness \
+                 keys drive it directly\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "DISPLAY panel backlight (DRM): current {current} of {max}, raise to {level} \
+                 refused ({error}); brightness keys drive it directly\n"
+            )),
+        },
+        None => output::arguments(format_args!(
+            "DISPLAY panel backlight (DRM): current {current} of {max}; brightness keys drive it \
+             directly\n"
+        )),
+    }
+    true
 }
 
 /// The adapters among `adapters` that `claimed` holds, which the screen

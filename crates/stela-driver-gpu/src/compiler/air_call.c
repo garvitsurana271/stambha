@@ -95,6 +95,24 @@ stela_air_float_to_bfloat(nir_builder *b, nir_def *value)
    return nir_u2u16(b, nir_ushr_imm(b, bits, 16));
 }
 
+/* Single precision flushes a result under 2^-126, but a bfloat's subnormal
+ * step is 2^-133, so from 255/256 * 2^-126 (a tie, to the even 2^-126) up a
+ * result rounds to the normal 2^-126, which only a subnormal result's flush
+ * would lose. At 2^64 times the scale it is 255/256 * 2^-62 or more, which
+ * an exact product reaches exactly when the result does, as does a correctly
+ * rounded quotient: two bfloats' quotient is either that value or 2^-16 of
+ * itself away from it, past a float's rounding. */
+nir_def *
+stela_air_bfloat_unflushed(nir_builder *b, nir_def *value, nir_def *scaled)
+{
+   uint32_t control = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *up = nir_iand(b, nir_feq_imm(b, value, 0.0), nir_fge_imm(b, nir_fabs(b, scaled), 0x1.fep-63));
+   nir_def *least = nir_ior_imm(b, nir_iand_imm(b, scaled, 0x80000000), 0x00800000);
+   b->fp_math_ctrl = control;
+   return nir_bcsel(b, up, least, value);
+}
+
 /* A float's 24-bit significand holds an integer of up to 16 bits exactly,
  * which one rounding then takes to a bfloat. A wider one is first rounded to
  * odd at 24 bits: kept to its top 24, the last of them set when any bit

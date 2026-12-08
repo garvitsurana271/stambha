@@ -7581,6 +7581,49 @@ freeze(struct translator *t, LLVMValueRef inst)
    return put_value(t, inst, frozen_lanes(t, v), 0);
 }
 
+/* The product of two bfloats widened to single precision, exact where it is
+ * normal. Under denorms_disable, a product under 2^-126 that a bfloat rounds
+ * up to 2^-126 is taken again with its smaller factor scaled by 2^64, as
+ * the bfloat FMA's is (air_math.c), so that both round alike; the FMA's
+ * other paths, for an addend, would only cost more. */
+static nir_def *
+bfloat_product(struct translator *t, nir_def *x, nir_def *y)
+{
+   nir_builder *b = &t->b;
+   nir_def *product = nir_fmul(b, x, y);
+   if (!t->denorms_disable)
+      return product;
+   uint32_t control = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *smaller = nir_fge(b, nir_fabs(b, y), nir_fabs(b, x));
+   nir_def *scaled = nir_fmul(b, nir_fmul_imm(b, nir_bcsel(b, smaller, x, y), 0x1p64),
+                              nir_bcsel(b, smaller, y, x));
+   b->fp_math_ctrl = control;
+   return stela_air_bfloat_unflushed(b, product, scaled);
+}
+
+/* The quotient of two bfloats widened to single precision, at Metal's
+ * precise accuracy. Under denorms_disable, a dividend under 2^-64 of the
+ * divisor (compared as bits) is first scaled by 2^64, which keeps a
+ * quotient near 2^-126 normal for stela_air_bfloat_unflushed, and the
+ * quotient scaled back: exactly, or flushed as it would have been. */
+static nir_def *
+bfloat_quotient(struct translator *t, nir_def *x, nir_def *y)
+{
+   nir_builder *b = &t->b;
+   if (!t->denorms_disable)
+      return stela_air_precise(b, stela_air_precise_divide, x, y);
+   uint32_t control = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *tiny = nir_ult(b, nir_iadd_imm(b, nir_iand_imm(b, x, 0x7fffffff), 64 << 23),
+                           nir_iand_imm(b, y, 0x7fffffff));
+   nir_def *scaled = stela_air_precise(b, stela_air_precise_divide,
+                                       nir_bcsel(b, tiny, nir_fmul_imm(b, x, 0x1p64), x), y);
+   nir_def *quotient = nir_bcsel(b, tiny, nir_fmul_imm(b, scaled, 0x1p-64), scaled);
+   b->fp_math_ctrl = control;
+   return stela_air_bfloat_unflushed(b, quotient, scaled);
+}
+
 /* An FDiv or FRem at Metal's precise accuracy. */
 static bool
 precise_division(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
@@ -7589,12 +7632,14 @@ precise_division(struct translator *t, LLVMValueRef inst, LLVMOpcode op)
    if (!a || !c || !fp_environment(t))
       return false;
    /* A bfloat quotient or remainder is single precision's, rounded once
-    * more: correctly, as a float has more than twice a bfloat's 8 bits. */
+    * more: correctly with gradual underflow, as a float has more than twice
+    * a bfloat's 8 bits, and 16 bits more among subnormals. A remainder is
+    * exact; a quotient under denorms_disable is bfloat_quotient's. */
    unsigned components, bits;
    if (bfloat_arithmetic_shape(LLVMTypeOf(LLVMGetOperand(inst, 0)), &components, &bits)) {
-      nir_def *value = stela_air_precise(&t->b, op == LLVMFDiv ? stela_air_precise_divide : stela_air_precise_fmod,
-                                         stela_air_bfloat_to_float(&t->b, a),
-                                         stela_air_bfloat_to_float(&t->b, c));
+      nir_def *x = stela_air_bfloat_to_float(&t->b, a), *y = stela_air_bfloat_to_float(&t->b, c);
+      nir_def *value = op == LLVMFDiv ? bfloat_quotient(t, x, y) :
+                                        stela_air_precise(&t->b, stela_air_precise_fmod, x, y);
       return put_value(t, inst, stela_air_float_to_bfloat(&t->b, value), 0);
    }
    bool narrow = a->bit_size == 16;
@@ -8108,8 +8153,11 @@ instruction(struct translator *t, LLVMValueRef inst)
       if (!b || (!bfloat && !float_shape(operand, &components, &bits)))
          return fail(t, STELA_AIR_TYPE, "only half, float and bfloat arithmetic/comparison supported");
       /* A bfloat's sum, difference and product are single precision's
-       * rounded once more, which is correct, as a float has more than twice
-       * a bfloat's 8 bits; its comparisons are single precision's. */
+       * rounded once more, which is correct with gradual underflow, as a
+       * float has more than twice a bfloat's 8 bits, and 16 bits more among
+       * subnormals. Under denorms_disable, a sum or difference under 2^-126
+       * is exact, so subnormal as a bfloat too, but a product is
+       * bfloat_product's. Its comparisons are single precision's. */
       if (bfloat) {
          a = stela_air_bfloat_to_float(&t->b, a);
          b = stela_air_bfloat_to_float(&t->b, b);
@@ -8119,6 +8167,8 @@ instruction(struct translator *t, LLVMValueRef inst)
          value = nir_fadd(&t->b, a, b);
       else if (op == LLVMFSub)
          value = nir_fsub(&t->b, a, b);
+      else if (op == LLVMFMul && bfloat)
+         value = bfloat_product(t, a, b);
       else if (op == LLVMFMul)
          value = nir_fmul(&t->b, a, b);
       /* Metal bounds even a fast half quotient to 1 ulp, which a half

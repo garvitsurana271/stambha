@@ -240,7 +240,11 @@ typed(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
    }
    struct group g = group(c->b, quad);
    /* bfloats move as their bits, and combine in single precision, rounded
-    * once at the end. */
+    * once at the end. Under denorms_disable a product single precision
+    * flushes stays flushed, even one a bfloat would round up to 2^-126: a
+    * reduction's product is rounded at each lane already, not exact as one
+    * product is (stela_air_bfloat_unflushed), and taking it again scaled
+    * would cost a second reduction. */
    bool bfloat = floating && operation >= SUM && stela_air_call_bfloat(type);
    *result = filled ? fill(c->b, operation, v[0], v[1], v[2], v[3], &g) :
              operation < SUM ? move(c->b, operation, v[0], lane ? v[1] : NULL, &g) :

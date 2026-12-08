@@ -865,6 +865,19 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
     * to: a bfloat's is 1 - 2^-8. */
    if (bfloat && operation == FRACT)
       *result = nir_fmin(b, *result, nir_imm_float(b, 0x1.fep-1));
+   /* x * 2^e is exact where it is normal, but NIR's ldexp flushes a
+    * subnormal result in either mode. Taken 2^64 larger, x * 2^(e + 64) is
+    * normal wherever the bfloat result is not zero, and a multiply scales
+    * it back, kept with gradual underflow; under denorms_disable, one that
+    * rounds up to 2^-126 is kept too (stela_air_bfloat_unflushed). */
+   if (bfloat && operation == LDEXP) {
+      uint32_t control = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *scaled = nir_ldexp(b, s[0], nir_iadd_imm(b, s[1], 64));
+      nir_def *small = nir_bcsel(b, nir_feq_imm(b, *result, 0.0), nir_fmul_imm(b, scaled, 0x1p-64), *result);
+      b->fp_math_ctrl = control;
+      *result = stela_air_bfloat_unflushed(b, small, scaled);
+   }
    /* ilogb's result and frexp's exponents are integers. */
    if (bfloat && stela_air_call_bfloat(type))
       *result = stela_air_float_to_bfloat(b, *result);

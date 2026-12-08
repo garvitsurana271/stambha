@@ -69,6 +69,12 @@ nir_def *stela_air_bfloat_to_float(nir_builder *b, nir_def *bits);
  * bits; a NaN stays a quiet NaN. */
 nir_def *stela_air_float_to_bfloat(nir_builder *b, nir_def *value);
 
+/* `value`, a single-precision result of bfloat operands, unless it was
+ * flushed to zero (as denorms_disable flushes) where a bfloat rounds up to
+ * 2^-126: then 2^-126 of its sign. `scaled` is the same result 2^64 times
+ * larger, computed where that keeps it normal. */
+nir_def *stela_air_bfloat_unflushed(nir_builder *b, nir_def *value, nir_def *scaled);
+
 /* Integers, or bools as 0 and 1 (-1 when `is_signed`), rounded once to the
  * nearest even bfloat, as their 16 bits. */
 nir_def *stela_air_int_to_bfloat(nir_builder *b, nir_def *value, bool is_signed);

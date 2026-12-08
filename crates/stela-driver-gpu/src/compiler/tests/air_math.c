@@ -854,6 +854,58 @@ bfloat_functions_round_at_a_bfloats_own_precision(void)
    check_bfloat_call("air.sqrt.bf16", 1, 0x4000, 0, 0x3fb5, 0x3fb5);
 }
 
+/* The same expression folded under denorms_disable and with gradual
+ * underflow. */
+#define CHECK_FOLD_MODES(declaration, type, expression, flushed, gradual)                          \
+   do {                                                                                            \
+      CHECK_FOLD(declaration, type, expression, flushed);                                          \
+      CHECK_FOLD_DENORMALS(declaration, type, expression, gradual);                                \
+   } while (0)
+
+/* Under denorms_disable a bfloat product, quotient or ldexp that rounds up
+ * to 2^-126 is not flushed, as an FMA's is not: 255/256 * 2^-126 ties to
+ * it. One under that is subnormal, flushed to a zero of its sign, or kept
+ * with gradual underflow. */
+static void
+bfloat_results_that_round_up_to_the_least_normal_are_not_flushed(void)
+{
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xR3F7F, 0xR0080", 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "bfloat", "fmul fast bfloat 0xR3F7F, 0xR0080", 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xRBF7F, 0xR0080", 0x8080, 0x8080);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xR0080, 0xRBF7F", 0x8080, 0x8080);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xR3F7E, 0xR0080", 0x0000, 0x007f);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xRBF7E, 0xR0080", 0x8000, 0x807f);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xR0080, 0xR8080", 0x8000, 0x8000);
+   CHECK_FOLD_MODES("", "bfloat", "fmul bfloat 0xR8000, 0xR3F80", 0x8000, 0x8000);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR00FF, 0xR4000", 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR3FFF, 0xR7F00", 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xRBFFF, 0xR7F00", 0x8080, 0x8080);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR3FFE, 0xR7F00", 0x0000, 0x007f);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR3F80, 0xR4040", 0x3eab, 0x3eab);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR0080, 0xR7F80", 0x0000, 0x0000);
+   CHECK_FOLD_MODES("", "bfloat", "fdiv bfloat 0xR7F7F, 0xR0080", 0x7f80, 0x7f80);
+   const char *ldexp_declaration = "declare bfloat @air.ldexp.bf16(bfloat, i32)\n";
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xR3F7F, i32 -126)",
+                    0x0080, 0x0080);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xRBF7E, i32 -126)",
+                    0x8000, 0x807f);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xR3F80, i32 3)",
+                    0x4100, 0x4100);
+   /* NIR's ldexp flushes subnormals in either mode, but a bfloat's keeps
+    * them with gradual underflow: 2^-133, 2^-134 tying to 0, 1.5 * 2^-134
+    * rounding up to 2^-133, and a zero of x's sign far below. */
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xR3F80, i32 -133)",
+                    0x0000, 0x0001);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xRBF80, i32 -134)",
+                    0x8000, 0x8000);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xR3FC0, i32 -134)",
+                    0x0000, 0x0001);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xRBF80, i32 -300)",
+                    0x8000, 0x8000);
+   CHECK_FOLD_MODES(ldexp_declaration, "bfloat", "call bfloat @air.ldexp.bf16(bfloat 0xR3F80, i32 127)",
+                    0x7f00, 0x7f00);
+}
+
 /* A bfloat's value as an integer times a power of two: sign, significand
  * and exponent. Infinities and NaNs are not decoded. */
 struct exact_bfloat {
@@ -989,6 +1041,30 @@ random_below(uint64_t *state, int bound)
    return (int)((*state >> 11) % (uint64_t)bound);
 }
 
+/* The bfloat a copy of `shader` stores, folded, once its 64-bit load of
+ * %out reads `operands`. */
+static uint16_t
+folded_with_operands(nir_shader *shader, uint64_t operands)
+{
+   nir_shader *copy = nir_shader_clone(NULL, shader);
+   nir_intrinsic_instr *load = NULL;
+   nir_foreach_block(block, nir_shader_get_entrypoint(copy)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+            load = nir_instr_as_intrinsic(instr);
+      }
+   }
+   assert(load);
+   nir_builder b = nir_builder_at(nir_after_instr(&load->instr));
+   nir_def *value = load->def.bit_size == 64
+                       ? nir_imm_int64(&b, (int64_t)operands)
+                       : nir_imm_ivec2(&b, (int)(uint32_t)operands, (int)(uint32_t)(operands >> 32));
+   assert(load->def.num_components == value->num_components && load->def.bit_size == value->bit_size);
+   nir_def_rewrite_uses(&load->def, value);
+   return (uint16_t)stored(copy, nir_intrinsic_store_global);
+}
+
 /* A bfloat FMA over random operands, folded, against the exact sum rounded
  * once: products and sums around 2^-126 and below, where single precision
  * rounds or flushes, addends that cancel the product to near 2^-126 or less, zero addends of either sign, and
@@ -1050,24 +1126,7 @@ bfloat_fmas_round_as_the_exact_sum_does(bool gradual, unsigned count)
          if (!(z & 0x7f80)) z &= 0x8000;
       }
       uint16_t expected = exact_bfloat_fma(x, y, z, !gradual);
-      nir_shader *copy = nir_shader_clone(NULL, shader);
-      nir_intrinsic_instr *load = NULL;
-      nir_foreach_block(block, nir_shader_get_entrypoint(copy)) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
-               load = nir_instr_as_intrinsic(instr);
-         }
-      }
-      assert(load);
-      uint64_t operands = x | (uint64_t)y << 16 | (uint64_t)z << 32;
-      nir_builder b = nir_builder_at(nir_after_instr(&load->instr));
-      nir_def *value = load->def.bit_size == 64
-                          ? nir_imm_int64(&b, (int64_t)operands)
-                          : nir_imm_ivec2(&b, (int)(uint32_t)operands, (int)(uint32_t)(operands >> 32));
-      assert(load->def.num_components == value->num_components && load->def.bit_size == value->bit_size);
-      nir_def_rewrite_uses(&load->def, value);
-      uint16_t got = (uint16_t)stored(copy, nir_intrinsic_store_global);
+      uint16_t got = folded_with_operands(shader, x | (uint64_t)y << 16 | (uint64_t)z << 32);
       bool nans = (expected & 0x7fff) > 0x7f80 && (got & 0x7fff) > 0x7f80;
       if (!nans && got != expected) {
          if (wrong++ < 12)
@@ -1077,6 +1136,85 @@ bfloat_fmas_round_as_the_exact_sum_does(bool gradual, unsigned count)
    }
    printf("bfloat fma (%s underflow): %u of %u rounded as the exact sum\n",
           gradual ? "gradual" : "flushed", count - wrong, count);
+   ralloc_free(shader);
+   assert(!wrong);
+}
+
+/* x * y, or x / y, rounded once to a bfloat from the exact result: a
+ * quotient's bits past its 72 are a sticky bit. */
+static uint16_t
+exact_bfloat_product(uint16_t x, uint16_t y, bool quotient, bool flush)
+{
+   float fx = _mesa_bfloat16_bits_to_float(x), fy = _mesa_bfloat16_bits_to_float(y);
+   bool special = (x & 0x7f80) == 0x7f80 || (y & 0x7f80) == 0x7f80 || (quotient && !(y & 0x7fff));
+   if (special) {
+      float result = quotient ? fx / fy : fx * fy;
+      if (isnan(result))
+         return 0x7fc0;
+      return (signbit(result) ? 0x8000 : 0) | (isinf(result) ? 0x7f80 : 0);
+   }
+   struct exact_bfloat a = exact_bfloat(x), b = exact_bfloat(y);
+   bool negative = a.negative != b.negative;
+   if (!quotient)
+      return round_exact_bfloat(negative, a.significand * b.significand, a.exponent + b.exponent, flush);
+   unsigned __int128 dividend = (unsigned __int128)a.significand << 64;
+   unsigned __int128 magnitude = dividend / b.significand * 2 + (dividend % b.significand != 0);
+   return round_exact_bfloat(negative, magnitude, a.exponent - b.exponent - 65, flush);
+}
+
+/* bfloat products, or precise quotients, of random operands, folded,
+ * against the exact result rounded once: mostly results around 2^-126,
+ * where single precision rounds or (under denorms_disable) flushes, a
+ * significand of 255/128 for the tie at 255/256 * 2^-126 among them, and
+ * operands across the whole range, zeros, infinities and NaNs among them.
+ * Under denorms_disable the operands are normal or zero, as Metal flushes
+ * subnormal ones. */
+static void
+bfloat_products_and_quotients_round_as_the_exact_ones_do(bool gradual, bool quotient, unsigned count)
+{
+   char body[512];
+   snprintf(body, sizeof(body),
+            "%%w = load i64, ptr addrspace(1) %%out, align 8\n"
+            "%%xa = trunc i64 %%w to i16\n%%ys = lshr i64 %%w, 16\n%%ya = trunc i64 %%ys to i16\n"
+            "%%x = bitcast i16 %%xa to bfloat\n%%y = bitcast i16 %%ya to bfloat\n"
+            "%%r = %s bfloat %%x, %%y\n"
+            "store bfloat %%r, ptr addrspace(1) %%out, align 2\nret void\n",
+            quotient ? "fdiv" : "fmul");
+   keep_denormals = gradual;
+   nir_shader *shader = translated("", body);
+   keep_denormals = false;
+   uint64_t state = (gradual ? 0x2545f4914f6cdd1dull : 0x6a09e667f3bcc909ull) ^ quotient;
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < count; i++) {
+      /* The result's exponent field, mostly near 2^-126's. */
+      int field = random_below(&state, 4) ? random_below(&state, 8) - 3 : random_below(&state, 510) - 127;
+      int xf = random_below(&state, 256);
+      int yf = quotient ? xf + 127 - field : field + 127 - xf;
+      yf = yf < 0 ? 0 : yf > 255 ? 255 : yf;
+      uint16_t x = random_bfloat(&state, xf), y = random_bfloat(&state, yf);
+      if (!random_below(&state, 8)) {
+         x |= 0x7f;
+         y &= 0xff80;
+      }
+      if (!random_below(&state, 32))
+         x &= 0x8000;
+      if (!random_below(&state, 32))
+         y &= 0x8000;
+      if (!gradual) {
+         if (!(x & 0x7f80)) x &= 0x8000;
+         if (!(y & 0x7f80)) y &= 0x8000;
+      }
+      uint16_t expected = exact_bfloat_product(x, y, quotient, !gradual);
+      uint16_t got = folded_with_operands(shader, x | (uint64_t)y << 16);
+      bool nans = (expected & 0x7fff) > 0x7f80 && (got & 0x7fff) > 0x7f80;
+      if (!nans && got != expected) {
+         if (wrong++ < 12)
+            fprintf(stderr, "%s %s(0x%04x, 0x%04x) = 0x%04x, expected 0x%04x\n",
+                    gradual ? "gradual" : "flush", quotient ? "fdiv" : "fmul", x, y, got, expected);
+      }
+   }
+   printf("bfloat %s (%s underflow): %u of %u rounded as the exact result\n",
+          quotient ? "fdiv" : "fmul", gradual ? "gradual" : "flushed", count - wrong, count);
    ralloc_free(shader);
    assert(!wrong);
 }
@@ -1716,7 +1854,12 @@ main(void)
    bfloats_compute_in_single_precision();
    bfloat_fmas_round_as_the_exact_sum_does(false, 50000);
    bfloat_fmas_round_as_the_exact_sum_does(true, 50000);
+   bfloat_products_and_quotients_round_as_the_exact_ones_do(false, false, 20000);
+   bfloat_products_and_quotients_round_as_the_exact_ones_do(true, false, 20000);
+   bfloat_products_and_quotients_round_as_the_exact_ones_do(false, true, 20000);
+   bfloat_products_and_quotients_round_as_the_exact_ones_do(true, true, 20000);
    bfloat_functions_round_at_a_bfloats_own_precision();
+   bfloat_results_that_round_up_to_the_least_normal_are_not_flushed();
    fast_functions_meet_their_bounds();
    fast_inverse_trigonometry_stays_single();
    half_functions_stay_single();

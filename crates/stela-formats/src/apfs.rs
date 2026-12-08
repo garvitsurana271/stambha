@@ -338,7 +338,7 @@ pub(crate) mod tests {
     }
 
     /// [`on_gpt`] with the partition type `type_guid`.
-    fn on_typed_gpt(container: &[u8], unique: gpt::Guid, type_guid: &str) -> Memory {
+    pub(crate) fn on_typed_gpt(container: &[u8], unique: gpt::Guid, type_guid: &str) -> Memory {
         const BLOCK: u64 = 512;
         const FIRST: u64 = 2048;
         let blocks = FIRST + (container.len() as u64).div_ceil(BLOCK) + FIRST;

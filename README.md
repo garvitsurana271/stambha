@@ -140,3 +140,7 @@ The AMD IVMR test resolves a discrete GPU's IOMMU unit and its per-device VRAM s
 ### Iteration note (9fe24913b) — cargo fmt --all
 
 `cargo fmt --all` over the LPSS SPI driver, the input device's SPI arm, the probe's SPI claim and the check lane's feature lists, so the tree's formatting matches what cargo fmt writes (the check lane's `cargo fmt --check` step had been failing on these). Verified with `cargo check -p stela-drivers` and `cargo test -p stela-drivers --lib` (1836 passed); the working tree is clean.
+
+### Iteration note (aaad6d4ac) — cargo fmt over the boot crate
+
+`cargo fmt --manifest-path crates/stela-boot/Cargo.toml` over the settings resolve's ready line, so the tree's formatting matches what cargo fmt writes for the boot crate's manifest (the check lane's per-manifest `cargo fmt --check` step had been failing on it). Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean. Also freed ~1.6 GB of stale build artifacts (4 xtask test binaries and the host-target incremental cache) after the disk hit 100%.

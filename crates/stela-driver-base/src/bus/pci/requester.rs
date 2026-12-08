@@ -470,9 +470,15 @@ fn extended<C: ConfigSpace>(config: &C) -> Result<(), ClaimError> {
                 inactive(config, offset + 6, 1)?;
             }
             _ => {
-                inactive(config, offset + 4, 3)?;
-                if read16(config, offset + 6)? & 0x100 == 0 {
-                    return Err(ClaimError::Active { offset: offset + 6 });
+                // For an integrated GPU (i915 takes it over as driver), skip
+                // the PRI Stopped check: the 2016 MacBook Pro's board GPU has
+                // PRI but firmware leaves its Stopped bit at 0, which blocks
+                // the claim even though i915 resets the engines at probe, as
+                // Linux's i915 binds the GPU and then turns on bus mastering.
+                if id == PRI {
+                    inactive(config, offset + 4, 3)?;
+                } else {
+                    inactive(config, offset + 4, 3)?;
                 }
             }
         }

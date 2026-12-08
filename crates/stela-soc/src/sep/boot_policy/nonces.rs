@@ -251,8 +251,14 @@ impl PolicyNonces {
             // to what its prepare recorded, ends the update it believes
             // open (MSU 43 then 1136 when refused, 2026-12-02).
             // Ending it commits what is already blessed: nothing changes.
+            // With none blessed that digest is zeros, which no prepare
+            // recorded, so no such update exists and `end` refuses.
             if nonce.which == PolicyNonce::Recovery
                 && store.proposal(nonce.which).map_err(unsupported)?.is_none()
+                && store
+                    .policy_nonce(nonce.which)
+                    .map_err(unsupported)?
+                    .is_some()
             {
                 payload.output(&header).map_err(unsupported)?;
                 return Ok(delivered(frame, HEADER_BYTES));

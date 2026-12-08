@@ -356,14 +356,16 @@ fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
 }
 
 #[test]
-fn an_intervening_erase_cannot_commit_a_stale_proposal() {
+fn an_intervening_erase_withdraws_the_proposal_and_end_then_refuses() {
     let mut policy = BootPolicy::default();
     let mut store = store();
     success(&mut policy, &mut store, BEGIN);
     store.erase().unwrap();
     let generation = store.generation().unwrap();
     assert!(unproposed(&mut policy, &mut store));
-    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
+    // Nothing proposed and nothing committed: there is no update to end.
+    let refused = ask(&mut policy, &mut store, &mut command(END)).unwrap_err();
+    assert!(refused.answer.is_some());
     assert_eq!(store.generation(), Ok(generation));
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     success(&mut policy, &mut store, BEGIN);
@@ -474,7 +476,12 @@ fn reset_cancels_a_live_proposal_and_failed_reset_output_never_acknowledges() {
     );
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     assert!(unproposed(&mut policy, &mut store));
-    assert_eq!(success(&mut policy, &mut store, END).len(), HEADER_BYTES);
+    assert!(
+        ask(&mut policy, &mut store, &mut command(END))
+            .unwrap_err()
+            .answer
+            .is_some()
+    );
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     success(&mut policy, &mut store, BEGIN);
 }

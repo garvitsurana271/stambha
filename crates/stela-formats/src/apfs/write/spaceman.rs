@@ -228,6 +228,14 @@ fn in_ip<D>(txn: &Txn<D>, paddr: u64) -> bool {
     paddr >= txn.sm.ip_base && paddr < txn.sm.ip_base + txn.sm.ip_blocks
 }
 
+/// Whether the blocks `paddr..end` lie all before, all inside or all after
+/// the internal pool. Comparing only the first and last block would pass a
+/// range that starts before the pool and ends after it.
+fn one_side_of_ip<D>(txn: &Txn<D>, paddr: u64, end: u64) -> bool {
+    let (base, limit) = (txn.sm.ip_base, txn.sm.ip_base + txn.sm.ip_blocks);
+    end <= base || paddr >= limit || (paddr >= base && end <= limit)
+}
+
 /// Take a free block of the internal pool (`apfs_ip_find_free` and
 /// `apfs_ip_mark_used`).
 fn ip_take<D>(txn: &mut Txn<D>) -> Result<u64> {
@@ -508,7 +516,7 @@ fn checked_range<D>(txn: &Txn<D>, paddr: u64, count: u64) -> Result<u64> {
     else {
         return malformed("a block range outside the container");
     };
-    if in_ip(txn, paddr) != in_ip(txn, end - 1) {
+    if !one_side_of_ip(txn, paddr, end) {
         return malformed("a block range crosses the internal pool's boundary");
     }
     Ok(end)
@@ -586,7 +594,7 @@ pub(super) fn queue_freed<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
 /// Add a range to its free queue (`apfs_free_queue_try_insert`).
 fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
     let ip = in_ip(txn, paddr);
-    if ip != in_ip(txn, paddr + count - 1) {
+    if !one_side_of_ip(txn, paddr, paddr + count) {
         return malformed("a freed range crosses the internal pool's boundary");
     }
     let queue = if ip { SFQ_IP } else { SFQ_MAIN };
@@ -674,4 +682,37 @@ pub(super) fn add_reserved<D>(txn: &mut Txn<D>, delta: i64) -> Result<()> {
 pub(super) fn reserves<D>(txn: &mut Txn<D>) -> &mut [u8] {
     &mut sm_mut(txn).expect("the space manager")
         [SM_FS_RESERVE_ALLOC_COUNT - 8..SM_FS_RESERVE_ALLOC_COUNT + 8]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        WriteError,
+        tests::{Memory, fixture_txn},
+    };
+    use super::*;
+    use crate::apfs::tests::fixture;
+
+    #[test]
+    fn a_block_range_over_the_whole_internal_pool_crosses_its_boundary() {
+        let mut device = Memory(fixture());
+        let txn = fixture_txn(&mut device);
+        let (base, blocks) = (txn.sm.ip_base, txn.sm.ip_blocks);
+        assert!(base > 2 && base + blocks + 2 <= txn.block_count);
+        for (paddr, count) in [
+            (base - 1, blocks + 2),
+            (base - 1, 2),
+            (base + blocks - 1, 2),
+        ] {
+            let result = checked_range(&txn, paddr, count);
+            assert!(
+                matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
+                "{paddr:#x}+{count}: {result:?}"
+            );
+        }
+        // Before, inside and after the pool.
+        for (paddr, count) in [(base - 2, 2), (base, blocks), (base + blocks, 2)] {
+            assert_eq!(checked_range(&txn, paddr, count), Ok(paddr + count));
+        }
+    }
 }

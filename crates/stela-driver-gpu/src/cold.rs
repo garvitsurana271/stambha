@@ -263,7 +263,45 @@ fn preflight<C: ConfigSpace>(
     if function.class[0] != DISPLAY {
         return Err(Error::Identity);
     }
-    requester::validate_stopped(function).map_err(Error::Claim)?;
+    // An integrated GPU i915 takes over as driver (the MacBookPro13,3's
+    // board GPU) is checked for its identity, header and bus mastering only:
+    // firmware leaves its PRI Stopped bit at 0, and i915 resets the engines
+    // at probe before it turns on bus mastering, as Linux binds it.
+    if matches!(takeover, Takeover::Driver) {
+        let identity = function
+            .config()
+            .read32(0)
+            .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 0 }))?;
+        if identity == u32::MAX || identity != u32::from(function.vendor) | u32::from(function.device) << 16 {
+            return Err(Error::Claim(requester::ClaimError::IdentityChanged));
+        }
+        let actual_class = function
+            .config()
+            .read32(8)
+            .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 8 }))?;
+        if actual_class == u32::MAX
+            || [(actual_class >> 24) as u8, (actual_class >> 16) as u8, (actual_class >> 8) as u8]
+                != function.class
+        {
+            return Err(Error::Claim(requester::ClaimError::IdentityChanged));
+        }
+        let header = function
+            .config()
+            .read8(0x0e)
+            .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 0x0e }))?;
+        if header == u8::MAX || header & 0x7f != 0 {
+            return Err(Error::Claim(requester::ClaimError::UnsupportedHeader(header & 0x7f)));
+        }
+        let command = function
+            .config()
+            .read16(0x04)
+            .map_err(|_| Error::Claim(requester::ClaimError::ReadFailed { offset: 0x04 }))?;
+        if command & (1 << 2) != 0 {
+            return Err(Error::Claim(requester::ClaimError::Active { offset: 0x04 }));
+        }
+    } else {
+        requester::validate_stopped(function).map_err(Error::Claim)?;
+    }
     let mut express = None;
     for entry in capability::capabilities(function.config()) {
         let entry = entry.map_err(Error::Capability)?;
@@ -393,7 +431,23 @@ impl<P: Preparation, V: Views<P::Config>> Cold<P, V> {
                 // the driver resets the GPU before it turns it on.
                 Some(Reset::Driver) | None => {}
             }
-            requester::validate_stopped(requester.function_mut()).map_err(Error::Claim)?;
+            if matches!(attempt.takeover, Takeover::Driver) {
+                // An integrated GPU its driver takes over keeps what firmware
+                // left, including a PRI whose Stopped bit reads 0; only bus
+                // mastering must stay off here.
+                let command = requester
+                    .function_mut()
+                    .config()
+                    .read16(0x04)
+                    .map_err(|_| {
+                        Error::Claim(requester::ClaimError::ReadFailed { offset: 0x04 })
+                    })?;
+                if command & (1 << 2) != 0 {
+                    return Err(Error::Claim(requester::ClaimError::Active { offset: 0x04 }));
+                }
+            } else {
+                requester::validate_stopped(requester.function_mut()).map_err(Error::Claim)?;
+            }
             Ok(reset)
         })();
         let reset = match result {

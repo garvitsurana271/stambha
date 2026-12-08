@@ -1086,6 +1086,24 @@ fn removes_what_apple_wrote() {
     assert_cryptex(&mut image, GROUP, "current", "proposed");
 }
 
+#[test]
+fn files_created_and_removed_in_one_transaction_leave_nothing_behind() {
+    let mut image = fixture();
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir("/", "brief", NOW).unwrap();
+    writer
+        .create_file("brief", "data", &[5; 3 * 4096 + 1], NOW)
+        .unwrap();
+    writer.create_file("/", "kept", b"kept", NOW).unwrap();
+    writer.remove_tree("/", "brief", NOW).unwrap();
+    writer.commit(NOW).unwrap();
+    apfsck(&image, "created-and-removed.img", "-cw");
+    let names = names(&mut image, "/");
+    assert!(!names.iter().any(|name| name == "brief"), "{names:?}");
+    assert_eq!(read_file(&mut image, "kept"), b"kept");
+}
+
 /// The newest checkpoint's superblock in the descriptor area and the
 /// address of its first checkpoint-map block, as the reader finds them.
 fn newest_checkpoint(image: &mut Memory) -> (u64, u64) {

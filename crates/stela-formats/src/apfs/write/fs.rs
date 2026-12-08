@@ -378,6 +378,7 @@ pub(super) fn create<D: WriteAt>(
                     object: false,
                 },
             );
+            txn.file_data.insert(paddr);
             match extents.last_mut() {
                 Some((_, start, count)) if *start + *count == paddr => *count += 1,
                 _ => extents.push(((index * bs) as u64, paddr, 1)),

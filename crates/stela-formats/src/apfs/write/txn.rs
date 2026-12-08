@@ -13,7 +13,11 @@ use crate::apfs::{
     object::{self, OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJECT_TYPE_MASK},
 };
 use crate::payload::WriteAt;
-use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format, vec,
+    vec::Vec,
+};
 
 const NX_MAGIC: &[u8; 4] = b"NXSB";
 const APFS_MAGIC: &[u8; 4] = b"APSB";
@@ -141,6 +145,11 @@ pub(super) struct Txn<D> {
     pub(super) ephemeral: Vec<Ephemeral>,
     /// Every block this transaction allocated and will write.
     pub(super) dirty: BTreeMap<u64, Block>,
+    /// The blocks of `dirty` that hold file data of a file this transaction
+    /// created (test-support `create_file`): removing that file frees them
+    /// (`spaceman::free_blocks`). Every other block of `dirty` stays out of
+    /// a freed range.
+    pub(super) file_data: BTreeSet<u64>,
     pub(super) sm: spaceman::State,
     pub(super) vol_oid: u64,
     /// Where the volume superblock now is: a block of `dirty`.
@@ -174,6 +183,7 @@ impl<D: WriteAt> Txn<D> {
             nx: Vec::new(),
             ephemeral: Vec::new(),
             dirty: BTreeMap::new(),
+            file_data: BTreeSet::new(),
             sm: spaceman::State::default(),
             vol_oid: 0,
             vsb_paddr: 0,

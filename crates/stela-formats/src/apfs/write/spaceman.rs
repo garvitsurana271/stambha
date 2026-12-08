@@ -534,10 +534,24 @@ fn checked_range<D>(txn: &Txn<D>, paddr: u64, count: u64) -> Result<u64> {
 /// superblock copy, a copied node or a bitmap the commit must write; the
 /// range is refused as malformed instead. B-tree nodes this transaction
 /// copied and then deletes go through [`free_node`].
+///
+/// The one exception is file data this transaction staged
+/// ([`Txn::file_data`], only the test-support `create_file` stages any)
+/// and now frees with its file: those blocks are dropped unwritten and
+/// still join the free queue, as a deleted node's copy does.
 pub(super) fn free_blocks<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<()> {
     let end = checked_range(txn, paddr, count)?;
-    if txn.dirty.range(paddr..end).next().is_some() {
+    if txn
+        .dirty
+        .range(paddr..end)
+        .any(|(block, _)| !txn.file_data.contains(block))
+    {
         return malformed("a freed range covers blocks this transaction writes");
+    }
+    let staged: Vec<u64> = txn.file_data.range(paddr..end).copied().collect();
+    for block in staged {
+        txn.dirty.remove(&block);
+        txn.file_data.remove(&block);
     }
     txn.sm.freed.push((paddr, count));
     Ok(())

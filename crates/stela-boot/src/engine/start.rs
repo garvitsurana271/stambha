@@ -1695,6 +1695,53 @@ type FoundGpus = (
     stela_drivers::probe::GpuPorts,
 );
 
+/// The GPUs to claim on a laptop whose adapters carry both an Intel GPU and
+/// an AMD GPU: the AMD GPU stays unclaimed and disabled, and the Intel GPU
+/// claims the machine on its own. Any other mix claims what it found.
+fn gpu_choice(
+    gpus: Vec<stela_drivers::gpu::Adapter>,
+    force_intel: bool,
+) -> Vec<stela_drivers::gpu::Adapter> {
+    use stela_drivers::gpu::Vendor;
+    for gpu in &gpus {
+        output::arguments(format_args!(
+            "GPU CHOICE sees {} {:04x}:{:04x} class={:02x}{:02x}{:02x} rev={:02x} vendor={:?}\n",
+            gpu.address,
+            gpu.vendor.pci_id(),
+            gpu.device,
+            gpu.class[0],
+            gpu.class[1],
+            gpu.class[2],
+            gpu.revision,
+            gpu.vendor,
+        ));
+    }
+    let amd = |gpu: &stela_drivers::gpu::Adapter| gpu.vendor == Vendor::Amd;
+    let has_intel = gpus.iter().any(|gpu| gpu.vendor == Vendor::Intel);
+    output::arguments(format_args!(
+        "GPU CHOICE has_intel={} amd={} of {} force_intel={}\n",
+        has_intel,
+        gpus.iter().any(amd),
+        gpus.len(),
+        force_intel,
+    ));
+    if has_intel && (force_intel || gpus.iter().any(amd)) {
+        if gpus.iter().any(amd) {
+            output::arguments(format_args!(
+                "GPU CHOICE\n\
+                 the AMD GPU is disabled\n"
+            ));
+        } else {
+            output::arguments(format_args!("GPU CHOICE\n"));
+        }
+        return gpus.into_iter().filter(|gpu| !amd(gpu)).collect();
+    }
+    // No Intel GPU in the probe: claim what there is, and let the start
+    // report, with its reasons, why nothing starts.
+    output::arguments(format_args!("GPU CHOICE\n"));
+    gpus
+}
+
 /// Claim the GPUs from probe and start them in the host's Linux environment.
 /// A GPU that cannot start is reported, and the Mac boots without it; where a
 /// GPU chosen to draw does not start, the GPUs that draw in its place are
@@ -3870,7 +3917,12 @@ fn start_devices(
                     host_acpi,
                     handoff,
                     host_firmware,
-                    (gpus, chipset, gpu_companions, gpu_ports),
+                    (
+                        gpu_choice(gpus, options.gpu_intel),
+                        chipset,
+                        gpu_companions,
+                        gpu_ports,
+                    ),
                 )
             {
                 let firmware = handoff

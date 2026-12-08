@@ -5609,14 +5609,7 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
                 break;
             }
         }
-        let next = match gpu.domain.next_deadline()? {
-            Some(next) => {
-                let left = next.saturating_sub(gpu.time.now_ns()?);
-                host::rdtsc().saturating_add(gpu.tsc_after(left))
-            }
-            None => u64::MAX,
-        };
-        gpu.next.store(next, Ordering::Relaxed);
+        update_next_deadline(gpu)?;
         Ok(())
     };
     // A waiting PE waits briefly for the lock: a poster running Linux for
@@ -5635,6 +5628,9 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
             // The host drivers' lock was taken: whoever holds it runs Linux
             // or a driver, and the work stays pending for the next pump.
             PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
+            if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
+                call_for_work();
+            }
             return;
         }
     }
@@ -5677,44 +5673,174 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     PUMPS.longest.fetch_max(took, Ordering::Relaxed);
 }
 
+/// Refresh Linux's next timer deadline on `gpu` before leaving a dispatch.
+fn update_next_deadline(gpu: &Installed) -> Result<(), WorkError> {
+    let next = match gpu.domain.next_deadline()? {
+        Some(next) => {
+            let left = next.saturating_sub(gpu.time.now_ns()?);
+            host::rdtsc().saturating_add(gpu.tsc_after(left))
+        }
+        None => u64::MAX,
+    };
+    gpu.next.store(next, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Run Linux on this processor, not the boot CPU, for a call it posted and
 /// waits for (`client::spin`), while `waiting`: in the boot CPU's place, as
 /// the boot CPU would in its run loop, for [`POSTER_PUMP_NS`] at most or
-/// until nothing runs. `None` when it did not enter: with the host drivers'
-/// lock taken, or where it does not serve its own calls
+/// until nothing runs. `None` when it did not enter: with the turn or host
+/// drivers' lock taken, or where it does not serve its own calls
 /// ([`serves_own_posts`]), the caller spins. Otherwise whether a step ran:
 /// with none, the caller waits for an event or a due timer
 /// ([`posted_work_ready`]) before it enters again.
 #[cfg(feature = "nvk")]
 fn serve_posted(gpu: &Installed, waiting: &dyn Fn() -> bool) -> Option<bool> {
-    if !serves_own_posts() {
+    if !serves_own_posts() || TURN.holder().is_some() {
         return None;
     }
+    let turn = TURN.try_take(this_processor())?;
     let started = host::rdtsc();
     let budget = gpu.tsc_after(POSTER_PUMP_NS);
     let mut stepped = false;
     let ran = gpu.work.dispatch_linux_moved(0, |runtime| {
         PUMPS.by_taker[Taker::Poster as usize].fetch_add(1, Ordering::Relaxed);
+        let mut drained = false;
+        let mut cleared_pending = false;
         while waiting() {
+            // Clear pending work as this processor drains it so PE 0 does not
+            // observe stale pending age and fire forced pumps while an AP is
+            // already advancing Linux.
+            PENDING_SINCE.store(0, Ordering::Release);
+            cleared_pending |= gpu.events.pending.swap(false, Ordering::AcqRel);
             gpu.advance_children();
             client::start(gpu)?;
-            if !waiting() || !runtime.step()? {
+            if !waiting() {
+                break;
+            }
+            if !runtime.step()? {
+                drained = true;
                 break;
             }
             stepped = true;
             client::children_stale();
-            if host::rdtsc().wrapping_sub(started) >= budget
+            if super::service::shutdown_pending()
+                || host::rdtsc().wrapping_sub(started) >= budget
                 || super::storage::host_drivers_wanted()
             {
                 break;
             }
         }
+        // Only a step that found nothing left to run proves the Linux queue
+        // is empty; on any earlier exit, or if a look/loss check became due
+        // after we cleared `events.pending` without running the look, re-arm
+        // pending with a fresh timestamp so the next pump serves it.
+        let look_needed = (cleared_pending || stepped) && look_pending(host::rdtsc());
+        if ((!drained && (cleared_pending || stepped)) || look_needed)
+            && !gpu.events.pending.swap(true, Ordering::AcqRel)
+        {
+            PENDING_SINCE.store(host::rdtsc(), Ordering::Release);
+        }
+        update_next_deadline(gpu)?;
         Ok(())
-    })?;
+    });
+    if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
+        call_for_work();
+    }
+    let ran = ran?;
     if let Err(error) = ran {
         output::fatal(format_args!("the host's Linux environment failed: {error}"));
     }
     Some(stepped)
+}
+
+/// Run Linux on the boot CPU for a call it posted and waits for
+/// (`client::spin`), in bounded slices coordinated with [`TURN`] and
+/// `host_drivers_wanted` so slow calls (`fault`, `AMDGPU_GEM_VA`, etc.) do not
+/// monopolize `host_drivers` or starve `host_core` / APs.
+#[cfg(feature = "nvk")]
+fn serve_posted_boot(gpu: &Installed, waiting: &dyn Fn() -> bool) {
+    let me = this_processor();
+    let budget = gpu.tsc_after(POSTER_PUMP_NS);
+    while waiting() {
+        native_irq::interrupt_window();
+        let turn = match TURN.holder() {
+            Some(holder) if holder == me => None,
+            Some(_) => {
+                crate::native_mmio::shootdown::service();
+                core::hint::spin_loop();
+                continue;
+            }
+            None => match TURN.try_take(me) {
+                Some(held) => Some(held),
+                None => {
+                    crate::native_mmio::shootdown::service();
+                    core::hint::spin_loop();
+                    continue;
+                }
+            },
+        };
+        let started = host::rdtsc();
+        let ran = gpu.work.dispatch_linux(|runtime| {
+            let mut drained = false;
+            let mut cleared_pending = false;
+            let mut stepped = false;
+            while waiting() {
+                PENDING_SINCE.store(0, Ordering::Release);
+                cleared_pending |= gpu.events.pending.swap(false, Ordering::AcqRel);
+                gpu.advance_children();
+                client::start(gpu)?;
+                if !waiting() {
+                    break;
+                }
+                if runtime.step()? {
+                    stepped = true;
+                    client::children_stale();
+                    if host::rdtsc().wrapping_sub(started) >= budget
+                        || super::storage::host_drivers_wanted()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                // Nothing runnable right now; yield `host_drivers` if another
+                // core is waiting for it instead of idling while holding it.
+                if super::storage::host_drivers_wanted() {
+                    drained = true;
+                    break;
+                }
+                if runtime.step_or_idle()? {
+                    stepped = true;
+                    client::children_stale();
+                    if host::rdtsc().wrapping_sub(started) >= budget
+                        || super::storage::host_drivers_wanted()
+                    {
+                        break;
+                    }
+                } else {
+                    drained = true;
+                    break;
+                }
+            }
+            let look_needed = (cleared_pending || stepped) && look_pending(host::rdtsc());
+            if ((!drained && (cleared_pending || stepped)) || look_needed)
+                && !gpu.events.pending.swap(true, Ordering::AcqRel)
+            {
+                PENDING_SINCE.store(host::rdtsc(), Ordering::Release);
+            }
+            update_next_deadline(gpu)?;
+            Ok(())
+        });
+        if let Some(turn) = turn
+            && turn.release(|| gpu.events.pending.load(Ordering::Acquire))
+        {
+            call_for_work();
+        }
+        if let Err(error) = ran {
+            output::fatal(format_args!("the host's Linux environment failed: {error}"));
+        }
+        crate::native_mmio::shootdown::service();
+    }
 }
 
 /// How long a poster that found nothing to run ([`serve_posted`]) spins
@@ -5762,12 +5888,20 @@ pub(super) fn pump_posted() {
 }
 
 /// A pump from a wait for the service's turn on the boot CPU, which runs no
-/// guest code meanwhile.
+/// guest code meanwhile. Avoids hammering `TURN`'s atomic CAS on every spin
+/// iteration of `gate::relax` while another core already holds the turn or no
+/// Linux work is ready, while still opening the boot CPU's interrupt window so
+/// GPU MSIs are delivered promptly.
 #[cfg(feature = "nvk")]
 fn pump_waiting() {
-    if installed().is_some_and(|gpu| ready_since(gpu, host::rdtsc()).is_some()) {
-        PUMPS.relaxed.fetch_add(1, Ordering::Relaxed);
+    let Some(gpu) = installed() else {
+        return;
+    };
+    native_irq::interrupt_window();
+    if TURN.holder().is_some() || ready_since(gpu, host::rdtsc()).is_none() {
+        return;
     }
+    PUMPS.relaxed.fetch_add(1, Ordering::Relaxed);
     pump();
 }
 
@@ -6145,6 +6279,15 @@ fn look_due(gpu: &Installed) -> Look {
     } else {
         Look::Device
     }
+}
+
+#[cfg(feature = "nvk")]
+/// Whether a device/waiter look or loss check is pending without consuming its flags.
+fn look_pending(now: u64) -> bool {
+    LOOKED.load(Ordering::Relaxed) != FIRED.load(Ordering::Acquire)
+        || LOOK.load(Ordering::Acquire)
+        || gate::loss_due()
+        || now >= NEXT_LOOK.load(Ordering::Relaxed)
 }
 
 #[cfg(feature = "nvk")]

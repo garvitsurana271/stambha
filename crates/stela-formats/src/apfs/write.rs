@@ -212,7 +212,8 @@ impl<D: WriteAt> Writer<D> {
     /// extended attributes and data streams, whose blocks go to the free
     /// queue once no physical extent record references them. The whole
     /// tree is checked before anything changes; hard links, clones sharing
-    /// a data stream, encrypted extents, directory statistics and document
+    /// a data stream, encrypted extents, directory statistics (kept by the
+    /// tree, the directory or any of its ancestors) and document
     /// identifiers are refused. The directory's change and modification
     /// times become `now_ns`.
     pub fn remove_tree(&mut self, dir_path: &str, name: &str, now_ns: u64) -> Result<()> {
@@ -583,5 +584,43 @@ mod tests {
         );
         // And the transaction, half done, cannot be committed.
         assert!(matches!(writer.commit(1), Err(WriteError::Refused(_))));
+    }
+
+    #[test]
+    fn removals_under_a_directory_that_keeps_statistics_are_refused() {
+        const INO_INTERNAL_FLAGS: usize = 48;
+        const INODE_MAINTAIN_DIR_STATS: u64 = 0x02;
+        let mut device = Memory(fixture());
+        let volume = Container::open(&mut device, 0)
+            .unwrap()
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .unwrap();
+        let mut writer = Writer::open(&mut device, 0, &volume).unwrap();
+        let stats = writer.create_dir("/", "stats", 1).unwrap();
+        writer.create_dir("stats", "sub", 1).unwrap();
+        writer.create_file("stats/sub", "f", b"f", 1).unwrap();
+        writer.create_file("stats", "g", b"g", 1).unwrap();
+        writer.commit(1).unwrap();
+        // Only `stats` keeps them, as if its subdirectory had not inherited
+        // the flag.
+        let mut txn = fixture_txn(&mut device);
+        let txn = &mut txn;
+        let mut inode = fs::read_inode(txn, stats).unwrap();
+        let flags = le64(&inode, INO_INTERNAL_FLAGS).unwrap();
+        put64(
+            &mut inode,
+            INO_INTERNAL_FLAGS,
+            flags | INODE_MAINTAIN_DIR_STATS,
+        );
+        fs::write_inode(txn, stats, inode).unwrap();
+        for (dir, name) in [("stats", "g"), ("stats/sub", "f"), ("/", "stats")] {
+            let result = remove::remove_tree(txn, dir, name, 2);
+            assert!(
+                matches!(&result, Err(WriteError::Refused(why)) if why.contains("statistics")),
+                "{dir}/{name}: {result:?}"
+            );
+        }
+        // Elsewhere, removal goes on.
+        remove::remove_tree(txn, "/", "pattern.bin", 2).unwrap();
     }
 }

@@ -28,6 +28,7 @@ use super::{
     le16, le32, le64, malformed, put32, put64, refused, spaceman,
     txn::{Txn, vsb},
 };
+use crate::apfs::volume::ROOT_DIR_INO_NUM;
 use crate::payload::WriteAt;
 use alloc::{format, vec::Vec};
 use core::cmp::Ordering;
@@ -51,6 +52,8 @@ const PEXT_KIND_SHIFT: u32 = 60;
 const KIND_NEW: u64 = 1;
 /// Deeper trees are refused rather than followed.
 const MAX_DEPTH: usize = 64;
+/// Deeper directories are refused rather than walked up from.
+const MAX_ANCESTORS: usize = 1024;
 const NUM_SYMLINKS: usize = 0xc8;
 const NUM_OTHER_FSOBJECTS: usize = 0xd0;
 
@@ -137,6 +140,45 @@ fn xattr_stream(value: &[u8]) -> Result<Option<u64>> {
     Ok(None)
 }
 
+/// Refuse an inode that maintains directory statistics: the flag, or the
+/// extended field naming its `APFS_TYPE_DIR_STATS` record.
+fn refuse_dir_stats(inode: &[u8]) -> Result<()> {
+    let flagged = le64(inode, INO_INTERNAL_FLAGS)? & INODE_MAINTAIN_DIR_STATS != 0;
+    let keyed = fs::xfields(inode)?
+        .unwrap_or_default()
+        .iter()
+        .any(|(kind, _, _)| *kind == INO_EXT_TYPE_DIR_STATS_KEY);
+    if flagged || keyed {
+        return refused("directories that maintain statistics");
+    }
+    Ok(())
+}
+
+/// Check that neither the directory `dir` nor any ancestor up to the root
+/// maintains directory statistics. Each statistics record sums the
+/// directory's whole subtree, so a removal anywhere under it changes the
+/// record, and this writer does not update one. linux-apfs-rw (commit
+/// e9bd164b) has no directory-statistics code at all: its unlink neither
+/// updates an ancestor's record nor refuses, leaving it stale. The flag is
+/// inherited by subdirectories (`APFS_INODE_INHERITED_INTERNAL_FLAGS`), but
+/// the whole chain is checked rather than trusting that.
+fn check_ancestors<D: WriteAt>(txn: &mut Txn<D>, dir: u64) -> Result<()> {
+    let mut ino = dir;
+    for _ in 0..MAX_ANCESTORS {
+        let inode = fs::read_inode(txn, ino)?;
+        refuse_dir_stats(&inode)?;
+        if ino == ROOT_DIR_INO_NUM {
+            return Ok(());
+        }
+        let parent = le64(&inode, 0)?;
+        if parent < ROOT_DIR_INO_NUM || parent == ino {
+            return malformed("a directory outside the volume's root tree");
+        }
+        ino = parent;
+    }
+    refused("directories nested deeper than 1024 levels")
+}
+
 /// Find and check `entry` of directory `parent` and, for a directory,
 /// everything under it; children come before their directory.
 fn plan<D: WriteAt>(
@@ -162,14 +204,10 @@ fn plan<D: WriteAt>(
     if !directory && le32(&inode, INO_NLINK)? != 1 {
         return refused("hard-linked files");
     }
-    if le64(&inode, INO_INTERNAL_FLAGS)? & INODE_MAINTAIN_DIR_STATS != 0 {
-        return refused("directories that maintain statistics");
-    }
+    refuse_dir_stats(&inode)?;
     for (kind, _, _) in fs::xfields(&inode)?.unwrap_or_default() {
-        match kind {
-            INO_EXT_TYPE_DOCUMENT_ID => return refused("inodes with a document identifier"),
-            INO_EXT_TYPE_DIR_STATS_KEY => return refused("directories that maintain statistics"),
-            _ => {}
+        if kind == INO_EXT_TYPE_DOCUMENT_ID {
+            return refused("inodes with a document identifier");
         }
     }
     let private_id = le64(&inode, INO_PRIVATE_ID)?;
@@ -368,6 +406,7 @@ pub(super) fn remove_tree<D: WriteAt>(
 ) -> Result<()> {
     fs::check_name(name)?;
     let dir = fs::resolve_dir(txn, dir_path)?;
+    check_ancestors(txn, dir)?;
     let Some(entry) = fs::find(txn, dir, name)? else {
         return Err(super::WriteError::NotFound(format!("{dir_path}/{name}")));
     };

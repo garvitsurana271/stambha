@@ -292,6 +292,23 @@ floating_functions_follow_metal(void)
               "call float @air.nextafter.f32(float -0.0, float 1.0)", 1);
    CHECK_FOLD("declare float @air.nextafter.f32(float, float)\n", "float",
               "call float @air.nextafter.f32(float 2.0, float 2.0)", f32(2.0f));
+   /* Subnormals step by their bits in either mode: from zero toward the
+    * largest subnormal to the least, and from 5 * 2^-149 toward 1 to
+    * 6 * 2^-149, where denorms_disable's comparisons read both as zeros. */
+   static const struct {
+      const char *call;
+      uint32_t next;
+   } subnormal_steps[] = {
+      {"call float @air.nextafter.f32(float 0.0, float 0x380FFFFFC0000000)", 1},
+      {"call float @air.nextafter.f32(float 0x36C4000000000000, float 1.0)", 6},
+      {"call float @air.nextafter.f32(float 0x36C4000000000000, float 0x36C4000000000000)", 5},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(subnormal_steps); i++) {
+      CHECK_FOLD("declare float @air.nextafter.f32(float, float)\n", "float", subnormal_steps[i].call,
+                 subnormal_steps[i].next);
+      CHECK_FOLD_DENORMALS("declare float @air.nextafter.f32(float, float)\n", "float",
+                           subnormal_steps[i].call, subnormal_steps[i].next);
+   }
    CHECK_FOLD("declare float @air.ldexp.f32(float, i32)\n", "float",
               "call float @air.ldexp.f32(float 1.5, i32 3)", f32(12.0f));
    CHECK_FOLD("declare float @air.fast_ldexp.f32(float, i32)\n", "float",
@@ -820,9 +837,20 @@ bfloat_functions_round_at_a_bfloats_own_precision(void)
    check_bfloat_call(next, 2, 0x7fc0, 0x3f80, 0x7fc0, 0x7fc0);
    check_bfloat_call(next, 2, 0x3f80, 0x7fc0, 0x7fc0, 0x7fc0);
    check_bfloat_call(next, 2, 0x0001, 0x0000, 0x0000, 0x0000);
-   /* A subnormal steps as one with gradual underflow. */
-   CHECK_FOLD_DENORMALS("declare bfloat @air.nextafter.bf16(bfloat, bfloat)\n", "bfloat",
-                        "call bfloat @air.nextafter.bf16(bfloat 0xR007F, bfloat 0xR3F80)", 0x0080);
+   check_bfloat_call(next, 2, 0x8000, 0x0000, 0x0000, 0x0000);
+   /* Subnormals step by their bits in either mode, as denorms_disable's
+    * flushing comparisons would read them as zeros: from zero toward
+    * 0x007f to the least subnormal, not to 0x007f; between subnormals one
+    * step; across zero to a zero of x's sign. */
+   check_bfloat_call(next, 2, 0x007f, 0x3f80, 0x0080, 0x0080);
+   check_bfloat_call(next, 2, 0x0000, 0x007f, 0x0001, 0x0001);
+   check_bfloat_call(next, 2, 0x8000, 0x807f, 0x8001, 0x8001);
+   check_bfloat_call(next, 2, 0x0001, 0x0005, 0x0002, 0x0002);
+   check_bfloat_call(next, 2, 0x0005, 0x0001, 0x0004, 0x0004);
+   check_bfloat_call(next, 2, 0x8001, 0x8005, 0x8002, 0x8002);
+   check_bfloat_call(next, 2, 0x0001, 0x8001, 0x0000, 0x0000);
+   check_bfloat_call(next, 2, 0x8001, 0x0001, 0x8000, 0x8000);
+   check_bfloat_call(next, 2, 0x0005, 0x0005, 0x0005, 0x0005);
    assert(fold_lane("declare <2 x bfloat> @air.nextafter.v2bf16(<2 x bfloat>, <2 x bfloat>)\n",
                     "<2 x bfloat>", "bfloat",
                     "call <2 x bfloat> @air.nextafter.v2bf16(<2 x bfloat> <bfloat 0xR3F80, bfloat 0xR3F80>, "

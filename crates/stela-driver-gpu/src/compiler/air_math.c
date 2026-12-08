@@ -263,21 +263,31 @@ exponent(nir_builder *b, nir_def *x, nir_def **significand)
 }
 
 /* The value after x toward y, stepping x's bits; zero steps to the least
- * subnormal of y's sign, as C's nextafter does. x and y are the operands'
- * bits, compared as the values `xv` and `yv`: a bfloat's are its 16 bits and
- * the float it widens to, as a step of the float's bits is 2^-16 of a
- * bfloat's, which rounding back would undo. The least subnormal is built
- * from bits, so denorms_disable does not flush it, for a float or a bfloat
- * alike; a NaN operand gives NaN. */
+ * subnormal of y's sign, and toward a zero of either sign gives y, as C's
+ * nextafter does. x and y are the operands' bits, ordered as sign and
+ * magnitude integers: a bfloat's are its 16 bits, as a step of the float it
+ * widens to is 2^-16 of a bfloat's, which rounding back would undo. Float
+ * comparisons would not do, as denorms_disable's read subnormals as zeros:
+ * nextafter(0, 0x007f) would give 0x007f, and a subnormal x toward 1 would
+ * step back to the least subnormal. So in either mode a subnormal operand
+ * counts as its own bits, as the least subnormal result, built from bits,
+ * already does, for a float or a bfloat alike; libm's nextafter, too, is
+ * integer arithmetic on the encodings. `xv` and `yv` are the operands'
+ * values, which find NaNs: a NaN operand gives NaN. */
 static nir_def *
 next_after(nir_builder *b, nir_def *x, nir_def *y, nir_def *xv, nir_def *yv)
 {
    unsigned bits = x->bit_size;
-   nir_def *toward_zero = nir_ieq(b, nir_flt(b, xv, yv), nir_flt_imm(b, xv, 0.0));
-   nir_def *stepped = nir_bcsel(b, toward_zero, nir_iadd_imm(b, x, -1), nir_iadd_imm(b, x, 1));
-   nir_def *least = nir_ior_imm(b, nir_iand_imm(b, y, 1ull << (bits - 1)), 1);
-   nir_def *next = nir_bcsel(b, nir_feq(b, xv, yv), y,
-                             nir_bcsel(b, nir_feq_imm(b, xv, 0.0), least, stepped));
+   uint64_t sign = 1ull << (bits - 1);
+   nir_def *x_magnitude = nir_iand_imm(b, x, sign - 1), *y_magnitude = nir_iand_imm(b, y, sign - 1);
+   /* x moves away from zero only toward a y of its sign and larger magnitude. */
+   nir_def *same_sign = nir_ieq_imm(b, nir_iand_imm(b, nir_ixor(b, x, y), sign), 0);
+   nir_def *away = nir_iand(b, same_sign, nir_ult(b, x_magnitude, y_magnitude));
+   nir_def *stepped = nir_bcsel(b, away, nir_iadd_imm(b, x, 1), nir_iadd_imm(b, x, -1));
+   nir_def *least = nir_ior_imm(b, nir_iand_imm(b, y, sign), 1);
+   nir_def *x_zero = nir_ieq_imm(b, x_magnitude, 0);
+   nir_def *equal = nir_ior(b, nir_ieq(b, x, y), nir_iand(b, x_zero, nir_ieq_imm(b, y_magnitude, 0)));
+   nir_def *next = nir_bcsel(b, equal, y, nir_bcsel(b, x_zero, least, stepped));
    nir_def *nan = nir_fadd(b, xv, yv);
    if (bits != xv->bit_size)
       nan = stela_air_float_to_bfloat(b, nan);

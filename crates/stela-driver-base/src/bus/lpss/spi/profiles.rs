@@ -33,6 +33,9 @@ impl Profile {
             0x9d29 | 0x9d2a | 0xa129 | 0xa12a | 0xa2a9 | 0xa2aa | 0xa3a9 | 0xa3aa => {
                 (120_000_000, pxa2xx::Profile::Sunrisepoint)
             }
+            // Sunrisepoint-patch SPI on a 100-series PCH: the touchpad and
+            // keyboard of a 2016-2017 MacBook Pro sit here.
+            0xa160 | 0xa166 => (120_000_000, pxa2xx::Profile::Sunrisepoint),
             _ => return Err(Error::Configuration),
         };
         Ok(Self {

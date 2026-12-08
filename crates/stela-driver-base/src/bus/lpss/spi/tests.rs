@@ -194,6 +194,23 @@ fn spi_ids_select_source_clock_and_not_i2c_profiles() {
     );
 }
 
+/// The SPI functions of a 100-series PCH carry the touchpad and keyboard of
+/// a 2016-2017 MacBook Pro; both take the Sunrisepoint source clock.
+#[test]
+fn the_spi_functions_of_a_100_series_pch_take_the_sunrisepoint_clock() {
+    for device in [0xa160, 0xa166] {
+        let profile = Profile::select(Identity {
+            vendor: 0x8086,
+            device,
+            subsystem_vendor: 0x8086,
+            subsystem_device: 0x7270,
+        })
+        .unwrap();
+        assert_eq!(profile.family(), pxa2xx::Profile::Sunrisepoint);
+        assert_eq!(profile.root_clock_hz(), 120_000_000);
+    }
+}
+
 #[test]
 fn kept_private_reset_remap_fractional_clock_and_real_pio_compose_before_retirement() {
     for (device, root) in [

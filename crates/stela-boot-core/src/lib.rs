@@ -151,6 +151,7 @@ pub mod reset_reason;
 pub mod resident_image;
 pub mod root_transition;
 pub mod running_record;
+pub mod scanout_wait;
 pub mod screen;
 pub mod service_watch;
 pub mod shadow_fills;

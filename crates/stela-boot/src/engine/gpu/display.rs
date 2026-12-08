@@ -292,6 +292,10 @@ impl Scanout for KmsScanout {
                 .is_some_and(|(_, display)| display.queued() || self.composition.pending())
     }
 
+    fn accepts_present(&self) -> bool {
+        self.composition.accepts_present()
+    }
+
     fn flush(&mut self) -> Result<()> {
         if let Some((name, display)) = &mut self.display {
             self.composition.flush(name, display, self.tsc_hz);

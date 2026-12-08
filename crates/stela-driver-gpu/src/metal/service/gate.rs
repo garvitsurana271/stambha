@@ -57,7 +57,10 @@ impl GuestMemory for Caller<'_> {
 /// An empty vector with room for `length` bytes, as `reserve` makes it,
 /// or `None`. A span of [`RECLAIMING_SPAN_BYTES`] or more `reserve` finds no
 /// room for asks `reclaim` to let go of memory and tries again, up to
-/// [`RECLAIM_ROUNDS`] times while it lets go of some.
+/// [`RECLAIM_ROUNDS`] times while it lets go of some. One longer than any
+/// allocation can be (`isize::MAX` bytes, past which `Vec` refuses with a
+/// capacity overflow without asking the heap) asks nothing: letting go of
+/// other calls' libraries would only make them read again.
 pub(super) fn room_for(
     length: usize,
     mut reclaim: impl FnMut(usize) -> usize,
@@ -67,7 +70,7 @@ pub(super) fn room_for(
     if reserve(&mut bytes, length) {
         return Some(bytes);
     }
-    if length < RECLAIMING_SPAN_BYTES {
+    if !(RECLAIMING_SPAN_BYTES..=isize::MAX as usize).contains(&length) {
         return None;
     }
     for _ in 0..RECLAIM_ROUNDS {

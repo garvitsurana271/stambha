@@ -1428,12 +1428,44 @@ fn a_span_past_the_largest_free_extent_asks_the_caller_to_let_go_and_tries_again
         |_, _| false,
     );
     assert!(room.is_none() && !asked.get());
+
+    // Nor is a span longer than any allocation can be: no reclaim makes
+    // room for it.
+    for length in [isize::MAX as usize + 1, usize::MAX] {
+        let room = room_for(
+            length,
+            |_| {
+                asked.set(true);
+                1
+            },
+            |vec, length| vec.try_reserve_exact(length).is_ok(),
+        );
+        assert!(room.is_none() && !asked.get());
+    }
+}
+
+/// The caller's memory, counting the times it was asked to let go.
+struct Reclaims<'a>(&'a mut Memory, usize);
+
+impl CallerMemory for Reclaims<'_> {
+    fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<(), CallerFault> {
+        CallerMemory::read(self.0, address, buffer)
+    }
+
+    fn write(&mut self, address: u64, data: &[u8]) -> Result<(), CallerFault> {
+        CallerMemory::write(self.0, address, data)
+    }
+
+    fn reclaim(&mut self, _: usize) -> usize {
+        self.1 += 1;
+        0
+    }
 }
 
 #[test]
 fn a_span_with_no_room_is_refused_as_out_of_memory() {
-    // A length no heap holds: the caller lets go of nothing. A report's
-    // text is read whole (a library's is read a piece at a time).
+    // A length no heap holds: nothing is let go of for it. A report's text
+    // is read whole (a library's is read a piece at a time).
     let mut memory = Memory::default();
     let shared = SharedService::new(service(), HOST);
     let connection = connect(&mut shared.try_turn().unwrap());
@@ -1444,7 +1476,9 @@ fn a_span_with_no_room_is_refused_as_out_of_memory() {
         },
     };
     let record = gate_call(&mut memory, Operation::Report, wire::bytes(&request), 0);
-    GateService::serve(&shared, connection, record, &mut memory).unwrap();
+    let mut caller = Reclaims(&mut memory, 0);
+    GateService::serve(&shared, connection, record, &mut caller).unwrap();
+    assert_eq!(caller.1, 0, "no reclaim for a span no heap can hold");
     assert_eq!(
         completed(&mut memory, record).status,
         Status::OutOfMemory.raw()

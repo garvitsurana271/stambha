@@ -822,8 +822,19 @@ impl<D: WriteAt> Txn<D> {
         Ok(self.device)
     }
 
+    /// Write one block and read it back before the next write, as every
+    /// Stambha disk write is: a device that drops or garbles a write fails
+    /// the commit at that block instead of leaving it for the next open.
     fn write_block(&mut self, paddr: u64, data: &[u8]) -> Result<()> {
         let offset = self.base + paddr * self.block_size as u64;
-        self.device.write_at(offset, data).map_err(io)
+        self.device.write_at(offset, data).map_err(io)?;
+        let mut written = vec![0; data.len()];
+        self.device.read_at(offset, &mut written).map_err(io)?;
+        if written != data {
+            return Err(WriteError::Io(format!(
+                "block {paddr:#x} reads back different from what was written"
+            )));
+        }
+        Ok(())
     }
 }

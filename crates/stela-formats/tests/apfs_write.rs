@@ -76,6 +76,40 @@ impl WriteAt for Failing {
     }
 }
 
+/// A device that flips one bit of its `at`-th write and of no other, as a
+/// device that silently garbles a write would.
+struct Garbling {
+    inner: Memory,
+    at: usize,
+    writes: usize,
+}
+
+impl ReadAt for Garbling {
+    type Error = &'static str;
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        self.inner.read_at(offset, buffer)
+    }
+}
+
+impl WriteAt for Garbling {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        let index = self.writes;
+        self.writes += 1;
+        if index != self.at {
+            return self.inner.write_at(offset, bytes);
+        }
+        let mut garbled = bytes.to_vec();
+        garbled[bytes.len() / 2] ^= 0x40;
+        self.inner.write_at(offset, &garbled)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
 fn gunzip(data: &[u8]) -> Vec<u8> {
     assert_eq!(&data[..3], &[0x1f, 0x8b, 8]);
     let mut start = 10;
@@ -452,6 +486,57 @@ fn an_interrupted_commit_keeps_the_previous_checkpoint() {
         assert_cryptex(&mut after, GROUP, proposed, current);
         if swapped {
             apfsck(&after, &format!("interrupted-{budget}-next.img"), "-cw");
+        }
+    }
+}
+
+/// Every block a commit writes is read back before the next write: a write
+/// the device garbles fails the commit at that block, and until block zero
+/// the checkpoint from before the commit is still the current one.
+#[test]
+fn a_write_that_reads_back_different_fails_the_commit_there() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    let mut counting = Failing {
+        inner: image.clone(),
+        budget: usize::MAX,
+    };
+    write::swap_entries(
+        &mut counting,
+        0,
+        &volume,
+        &cryptex,
+        "current",
+        "proposed",
+        NOW,
+    )
+    .unwrap();
+    let writes = usize::MAX - counting.budget;
+    for at in 0..writes {
+        let mut garbling = Garbling {
+            inner: image.clone(),
+            at,
+            writes: 0,
+        };
+        let result = write::swap_entries(
+            &mut garbling,
+            0,
+            &volume,
+            &cryptex,
+            "current",
+            "proposed",
+            NOW,
+        );
+        assert!(
+            matches!(&result, Err(WriteError::Io(what)) if what.contains("reads back different")),
+            "{at}: {result:?}"
+        );
+        assert_eq!(garbling.writes, at + 1, "no write after the garbled one");
+        if at + 1 < writes {
+            let mut after = garbling.inner;
+            assert_cryptex(&mut after, GROUP, "current", "proposed");
         }
     }
 }

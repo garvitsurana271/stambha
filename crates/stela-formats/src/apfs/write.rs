@@ -52,8 +52,9 @@ pub use hash::name_hash;
 pub enum WriteError {
     /// The container could not be read or is malformed.
     Apfs(ApfsError),
-    /// The device failed a write or a flush. The checkpoint that was
-    /// current before the commit is intact.
+    /// The device failed a write or a flush, or a block read back different
+    /// from what was written. The checkpoint that was current before the
+    /// commit is intact.
     Io(String),
     /// The container, volume or request is outside what this writer
     /// implements, or its state makes writing unsafe. Nothing was written.

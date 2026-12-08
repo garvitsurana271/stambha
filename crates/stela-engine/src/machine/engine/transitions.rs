@@ -658,17 +658,22 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     /// Install the thunk completing the GENTER, GEXIT, SVC or ERET `word` that ends
     /// block `code` (its bytes `native`, its `ending` instructions, which
-    /// the thunk logs with the run's) at `pc`; the address of its exit to
-    /// the target, which may be linked.
+    /// the thunk logs with the run's) at `pc`, after the instruction
+    /// `before`; the address of its exit to the target, which may be linked.
+    /// The system calls that end a process keep the engine path, where
+    /// `user_faults` sees them.
     pub(super) fn complete_transition_natively(
         &mut self,
         code: NativeCode,
         native: &[u8],
         pc: u64,
-        word: u32,
+        [before, word]: [u32; 2],
         ending: u32,
     ) -> Option<u64> {
         let (kind, immediate) = transition_word(word)?;
+        if kind == SUPERVISOR_CALL && user_faults::aborts(before) {
+            return None;
+        }
         let site = native.len().checked_sub(chain::DIRECT_EXIT_BYTES)?;
         if !chain::is_direct_exit(&native[site..], GuestAddress(pc), ExitKind::System) {
             return None;

@@ -307,3 +307,49 @@ fn an_out_of_order_completion_seen_once_moves_nothing() {
     assert_eq!((net.receive.resyncs, net.receive.skipped), (0, 0));
     assert_eq!(net.receive.next(), 2);
 }
+
+/// Pajerito79's RTL8168H (XID 541) on test 4 of 0.6.5: 17 slots taken,
+/// six of them complete and error-free with their buffers never written
+/// and one with the error summary. Each is offered back to the chip at the
+/// driver's first look, and Linux's fetch mode is left at the first
+/// unwritten one, as on test 3, where the same board received: no slot
+/// the chip has handed back and the driver has looked at is kept from it.
+/// Test 4 kept each unwritten slot from the chip for 2 ms (`late=0` on
+/// every one of them: no data ever landed) and left the fetch mode only
+/// after.
+#[test]
+fn an_unwritten_slot_goes_back_to_the_chip_at_the_first_look() {
+    let mut registers = vec![0u32; 64];
+    let mut memory = vec![0u64; (DESCRIPTORS * (RECEIVE_BUFFER + BUFFER) + (1 << 16)) / 8];
+    let linux = receive_config(46) | RX_ACCEPT;
+    registers[RX_CONFIG / 4] = linux;
+    let mut net = modelled_as(0x5410_0000, true, &mut registers, &mut memory, false);
+    net.receive.initialize(true);
+    let unwritten = [1, 3, 4, 8, 11, 15];
+    let mut frames = Vec::new();
+    for index in 0..17usize {
+        assert_eq!(net.receive.next(), index);
+        if unwritten.contains(&index) || index == 16 {
+            let error = if index == 16 { RX_RES } else { 0 };
+            net.receive
+                .descriptors
+                .write(index * DESCRIPTOR, error | FIRST | LAST | 346);
+            assert_eq!(net.receive(), Ok(None), "{index}");
+            assert_eq!(net.receive.device_owned(), DESCRIPTORS, "{index}");
+            assert_eq!(registers[RX_CONFIG / 4], linux & !RX_MULTI_EN, "{index}");
+        } else {
+            net.receive.deliver(&[index as u8; 60]);
+            frames.push(net.receive().unwrap().unwrap());
+        }
+    }
+    assert_eq!(frames.len(), 10);
+    assert!(frames.iter().all(|frame| frame.len() == 60));
+    let line = net.diagnostic().unwrap();
+    assert!(
+        line.contains(
+            "rx buffers=16384 next=17 own=dddd taken=17 dropped=7 misplaced=6 resyncs=0 \
+             skipped=0 device_owned=256"
+        ),
+        "{line}"
+    );
+}

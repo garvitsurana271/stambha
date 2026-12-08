@@ -87,7 +87,7 @@ impl<C: Command> Pending<C> {
             crate::native_mmio::shootdown::service();
             if apic::rdtsc().wrapping_sub(self.started) >= self.timeout {
                 crate::output::arguments(format_args!(
-                    "STELA FATAL native worker {} missed actual frame return; retaining all borrowed resources\n",
+                    "STAMBHA FATAL native worker {} missed actual frame return; retaining all borrowed resources\n",
                     self.slot
                 ));
                 // A timeout is not quiescence. Never unwind/free guest frames,

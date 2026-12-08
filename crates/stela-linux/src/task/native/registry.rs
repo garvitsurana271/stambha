@@ -13,7 +13,10 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> D
         };
         let before = slot.readers.fetch_sub(1, Ordering::SeqCst);
         if before == 0 {
-            fatal();
+            fatal_with(
+                "a task row's reader count went below zero",
+                Detail::Value("phase", u64::from(slot.phase.load(Ordering::SeqCst))),
+            );
         }
         // Even a reader that found a null pointer can delay the join.
         if before == 1 && slot.phase.load(Ordering::SeqCst) == RETIRING {
@@ -35,7 +38,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> S
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |v| v.checked_add(1))
             .is_err()
         {
-            fatal();
+            fatal("a task row's reader count overflowed");
         }
         // Order the reader pin and pointer load with unpublish and its join.
         // A reader that observes the old pointer must be counted by the join.
@@ -52,8 +55,14 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
         owner: *const RawOwner,
         generation: Option<u64>,
     ) -> Read<'_, K, P, N> {
-        if task.is_null() || owner != self.kernel.raw() {
-            fatal();
+        if task.is_null() {
+            fatal("Linux named a child with no task");
+        }
+        if owner != self.kernel.raw() {
+            fatal_with(
+                "Linux named a child of another kernel",
+                Detail::Value("task", task.addr() as u64),
+            );
         }
         for slot in &self.slots {
             let read = slot.read();
@@ -66,7 +75,16 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
                 }
             }
         }
-        fatal()
+        match generation {
+            Some(generation) => fatal_with(
+                "Linux named a child generation the task broker does not hold",
+                Detail::Value("generation", generation),
+            ),
+            None => fatal_with(
+                "Linux named a child the task broker does not hold",
+                Detail::Value("task", task.addr() as u64),
+            ),
+        }
     }
     pub(super) unsafe fn allocate(
         &'static self,
@@ -75,7 +93,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
         unexposed: *mut bool,
     ) -> i32 {
         if unexposed.is_null() || birth.is_null() {
-            fatal();
+            fatal("Linux allocated a child stack with no birth or no result");
         }
         // SAFETY: C lends writable output storage for the allocation call.
         unsafe {
@@ -105,21 +123,25 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
         // for the original allocation transaction.
         let begin = unsafe {
             self.factory
-                .begin(NonNull::new(birth).unwrap_or_else(|| fatal()))
+                .begin(NonNull::new(birth).unwrap_or_else(|| fatal("a child's birth was null")))
         };
-        let (state, binding, record, generation) = match begin {
+        let (state, binding, record, generation, refused) = match begin {
             Ok(child) => {
                 let binding = child.binding().clone();
                 let record = binding.task.as_ptr();
                 let generation = child.generation();
-                (Owned::Child(child), Some(binding), record, generation)
+                (Owned::Child(child), Some(binding), record, generation, None)
             }
-            Err(failure) => (
-                Owned::BeginFailure { _failure: failure },
-                None,
-                ptr::null_mut(),
-                0,
-            ),
+            Err(failure) => {
+                let refused = failure.account();
+                (
+                    Owned::BeginFailure { _failure: failure },
+                    None,
+                    ptr::null_mut(),
+                    0,
+                    Some(refused),
+                )
+            }
         };
         let request = Arc::new(Request {
             broker: self,
@@ -152,22 +174,31 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
         slot.phase.store(LIVE, Ordering::Release);
         // SAFETY: exact actual registry strong ref was published above.
         let request = unsafe { &*raw };
+        // A retained BeginFailure, never a false errno: Linux has consumed
+        // the birth and cannot unwind it as a refused allocation.
+        if let Some((reason, detail)) = refused {
+            fatal_with(reason, detail);
+        }
         if record.is_null() || generation == 0 {
-            fatal();
-        } // retained BeginFailure, never false errno.
+            fatal_with(
+                "the factory gave a new child no task or generation",
+                Detail::Value("generation", generation),
+            );
+        }
         // SAME actual constructor ancestry captured by original create_info
         // through private kthreadd source scope, never PID/taskptr/name magic.
         // No source body/wait or new current is executed in this observation.
         // SAFETY: this metadata-only association uses the current segment
         // without borrowing it across a source operation.
-        if unsafe {
+        if let Err(error) = unsafe {
             self.kernel
                 .platform()
                 .with_process(|_entered| self.managed.associate(record, generation))
-        }
-        .is_err()
-        {
-            fatal();
+        } {
+            fatal_with(
+                "a new child's managed job could not be looked up",
+                Detail::Work("process loan", error),
+            );
         }
 
         // SAFETY: the registry retains the newly published request throughout
@@ -179,8 +210,11 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> B
             }
             Err(_) => {
                 // SAFETY: C still retains the birth and prefix failed before publication.
-                if unsafe { request.cancel() }.is_err() {
-                    fatal();
+                if let Err(error) = unsafe { request.cancel() } {
+                    fatal_with(
+                        "a new child whose stack preparation failed could not be cancelled",
+                        request.failure(&error),
+                    );
                 }
                 request.notify(ABORT_RECORDED);
                 // Actual affine NoPublication is held in stable request; keep
@@ -286,7 +320,7 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
             return Err(self);
         }
         if slot.request.swap(ptr::null_mut(), Ordering::SeqCst) != pointer {
-            fatal();
+            fatal("a retiring task row held another request");
         }
         // SAFETY: the swap transfers the slot's Arc. The retiring handle
         // retains it until the independent registry readers are joined.
@@ -334,12 +368,16 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
                 (receipt.into_metadata(), generation)
             }
             state => {
+                let name = state.name();
                 // SAFETY: the unwrapped request is exclusive. Restore its
                 // owned state before taking the fatal path.
                 unsafe {
                     *request.state.get() = ManuallyDrop::new(state);
                 };
-                fatal()
+                fatal_with(
+                    "a finished request still owned its child",
+                    Detail::Text("state", name),
+                )
             }
         };
         // SAFETY: the request is exclusive and the affine receipt retains

@@ -40,6 +40,7 @@ fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
         .map(|step| match step {
             Step::Guest(event) => event,
             Step::Chip(command) => panic!("{:#06x} went to the chip", command.opcode()),
+            Step::ChipAcl(data) => panic!("{data:02x?} went to the chip"),
         })
         .collect()
 }
@@ -95,9 +96,9 @@ fn vendor_and_unlisted_commands_are_the_shadows() {
             }
         }
     }
-    // A standard command not on the list.
-    let scan = events(bridge.command(&packet(0x0c1a, &[3]), 0));
-    assert_eq!(scan, [complete(0x0c1a, 1, 0, &[])]);
+    // A standard command not on the list: host flow control.
+    let flow = events(bridge.command(&packet(0x0c31, &[0]), 0));
+    assert_eq!(flow, [complete(0x0c31, 1, 0, &[])]);
     assert_eq!(bridge.counters().forwarded, 0);
     assert_eq!(bridge.fallen(), None);
 }
@@ -347,9 +348,19 @@ fn exchange(bridge: &mut Bridge, chip: &mut Chip, command: &[u8]) -> Vec<Vec<u8>
                     steps.extend(bridge.chip_event(&event, 0));
                 }
             }
+            Step::ChipAcl(data) => panic!("{data:02x?} went to the chip"),
         }
     }
     events
+}
+
+/// The Supported Commands bits of the commands milestone 3 lends.
+fn lent_mask() -> [u8; 64] {
+    let mut mask = [0; 64];
+    for &(_, octet, bit, _, _) in policy::LENT {
+        mask[usize::from(octet)] |= 1 << bit;
+    }
+    mask
 }
 
 /// The return parameters of the one successful Command Complete of `events`.
@@ -364,7 +375,8 @@ fn returns(events: &[Vec<u8>]) -> Vec<u8> {
 /// and a controller that has everything the model lists gets, at every
 /// step, the pure model's event, status and return length, and the same
 /// returns but for the controller's own address and ACL buffers. Only the
-/// listed standard commands reach the controller, in order.
+/// listed standard commands reach the controller, in order, and the first
+/// LE scan's start and stop as the standard scan commands.
 #[test]
 fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     let mut model = Model::new(ADDRESS);
@@ -388,9 +400,33 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
                 "{op:#06x}"
             );
             assert_eq!(got[2 + usize::from(g.code == COMMAND_STATUS)], 1);
+            let model = e.returns;
             match op {
                 0x1009 => assert_eq!(g.returns, chip::ADDRESS),
                 0x1005 => assert_eq!(g.returns, [0xfd, 0x03, 0, 6, 0, 0, 0]),
+                // Milestone 3's commands and features, which this
+                // controller has: the lent commands' bits, encryption and
+                // LE encryption.
+                0x1002 => {
+                    let lent = lent_mask();
+                    let expected: Vec<u8> = model.iter().zip(lent).map(|(m, l)| m | l).collect();
+                    assert_eq!(g.returns, expected);
+                }
+                // The model's features and those the bridge shows of the
+                // controller's: encryption, and an audio link's packets,
+                // sniff and role switch.
+                0x1003 => {
+                    let shown: Vec<u8> = model
+                        .iter()
+                        .zip(policy::LMP_FEATURES)
+                        .zip(chip::FEATURES)
+                        .map(|((m, a), c)| (m | a) & c)
+                        .collect();
+                    assert_eq!(g.returns, shown);
+                }
+                0x2003 => assert_eq!(g.returns, [1, 0, 0, 0, 0, 0, 0, 0]),
+                // The controller's accept list size.
+                0x200f => assert_eq!(g.returns, [8]),
                 _ => assert_eq!(got, expected, "{op:#06x}"),
             }
         }
@@ -399,8 +435,19 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     assert_eq!(
         chip.opcodes(),
         [
-            0x0c03, 0x1002, 0x1009, 0x1003, 0x2003, 0x0c01, 0x2001, 0x0c56, 0x0c6d, 0x1005, 0x0c5b,
-            0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c45, 0x0c52,
+            0x0c03, 0x1002, 0x1009, 0x1003, 0x2003, 0x0c01, 0x2001, 0x0c56, 0x0c6d, 0x2002, 0x200f,
+            0x1005, 0x0c5b, 0x0c24, 0x0c23, 0x0c13, 0x0c14, 0x0c18, 0x0c1a, 0x0c45, 0x0c52, 0x200b,
+            0x200c, 0x200c,
+        ]
+    );
+    // The main core's parameters, passive, 300 ms every 30 ms; started with
+    // the duplicate filter, then stopped.
+    assert_eq!(
+        chip.received[21..],
+        [
+            packet(0x200b, &[0, 0xe0, 0x01, 0x30, 0x00, 0, 0]),
+            packet(0x200c, &[1, 1]),
+            packet(0x200c, &[0, 0]),
         ]
     );
     // The module's identity stays: Core 4.0 Broadcom, chip id 73, its IDs.
@@ -410,7 +457,7 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
     assert_eq!(verbose[0], 73);
     let product = returns(&exchange(&mut bridge, &mut chip, &packet(0xfc5a, &[])));
     assert_eq!(product, [0xac, 0x05, 0x8f, 0x82]);
-    assert_eq!(chip.opcodes().len(), 18);
+    assert_eq!(chip.opcodes().len(), 24);
 }
 
 /// The capabilities the guest reads are the model's, less what the
@@ -418,9 +465,9 @@ fn bluetoothds_start_up_through_the_bridge_answers_as_the_model_does() {
 #[test]
 fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     let mut chip = Chip::new();
-    // No Write Default Erroneous Data Reporting (octet 18 bit 3) or Write
-    // Inquiry Mode (12, 7), both forwarded; no Write Scan Enable (7, 7) or
-    // Host Number Of Completed Packets (10, 7), both the shadow's.
+    // No Write Default Erroneous Data Reporting (octet 18 bit 3), Write
+    // Inquiry Mode (12, 7) or Write Scan Enable (7, 7), all forwarded; no
+    // Host Number Of Completed Packets (10, 7), the shadow's.
     for (octet, bit) in [(18, 3), (12, 7), (7, 7), (10, 7)] {
         chip.commands[octet] &= !(1 << bit);
     }
@@ -434,18 +481,25 @@ fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     for octet in 0..64 {
         let lacking = match octet {
             18 => 1 << 3,
-            12 => 1 << 7,
+            12 | 7 => 1 << 7,
             _ => 0,
         };
-        assert_eq!(bitmap[octet], model[octet] & !lacking, "octet {octet}");
+        let shown = model[octet] | lent_mask()[octet];
+        assert_eq!(bitmap[octet], shown & !lacking, "octet {octet}");
     }
     // Features: the model's, less what the controller lacks.
     let features = returns(&exchange(&mut bridge, &mut chip, &packet(0x1003, &[])));
     let expected = returns(&Model::new(ADDRESS).command(&packet(0x1003, &[]), 0));
     assert_ne!(expected[6] & 1, 0, "the model has it");
     assert_eq!(features[6], expected[6] & !1);
-    for ((feature, model), chip) in features.iter().zip(&expected).zip(chip.features) {
-        assert_eq!(*feature, model & chip);
+    let allowed = policy::LMP_FEATURES;
+    for (((feature, model), chip), allow) in features
+        .iter()
+        .zip(&expected)
+        .zip(chip.features)
+        .zip(allowed)
+    {
+        assert_eq!(*feature, (model | allow) & chip);
     }
     // Extended features: the model's page numbers, maximum 1; page 1 as
     // both have it; page 2 the module's, empty, whatever the controller has.
@@ -465,9 +519,19 @@ fn the_merge_keeps_the_modules_capabilities_less_what_the_controller_lacks() {
     // carries at most; no synchronous ones.
     let buffers = returns(&exchange(&mut bridge, &mut chip, &packet(0x1005, &[])));
     assert_eq!(buffers, [0x00, 0x10, 0, 6, 0, 0, 0]);
-    // LE features: none in milestone 1, whatever the controller has.
+    // LE features: LE encryption alone, whatever else the controller has.
     let le = returns(&exchange(&mut bridge, &mut chip, &packet(0x2003, &[])));
-    assert_eq!(le, [0; 8]);
+    assert_eq!(le, [1, 0, 0, 0, 0, 0, 0, 0]);
+    // A controller without a lent command, or encryption, shows neither.
+    let mut bare = Chip::new();
+    bare.commands[1] &= !(1 << 7);
+    bare.features[0] &= !0x04;
+    let mut bridge = Bridge::new(ADDRESS);
+    let bitmap = returns(&exchange(&mut bridge, &mut bare, &packet(0x1002, &[])));
+    assert_eq!(bitmap[1] & 1 << 7, 0, "no Authentication Requested");
+    assert_ne!(bitmap[1] & 1, 0, "Accept Connection Request");
+    let features = returns(&exchange(&mut bridge, &mut bare, &packet(0x1003, &[])));
+    assert_eq!(features[0] & 0x04, 0);
     assert_eq!(bridge.fallen(), None);
 }
 
@@ -489,8 +553,7 @@ fn vendor_events_are_dropped_and_the_radios_events_pass_as_they_are() {
         [&[0x22, 15, 1][..], &[7; 14]].concat(),
         [&[0x2f, 255, 1][..], &[7; 254]].concat(),
         vec![0x01, 1, 0],
-        // Number Of Completed Packets, an LE meta event.
-        vec![0x13, 5, 1, 0x40, 0, 1, 0],
+        // An LE meta event.
         vec![0x3e, 3, 0x0c, 0, 0],
     ];
     for event in &passed {
@@ -499,7 +562,14 @@ fn vendor_events_are_dropped_and_the_radios_events_pass_as_they_are() {
             core::slice::from_ref(event)
         );
     }
-    assert_eq!(bridge.counters().dropped, 2);
+    // Number Of Completed Packets for no connection of the controller's:
+    // the guest's flow control is its own.
+    assert!(
+        bridge
+            .chip_event(&[0x13, 5, 1, 0x40, 0, 1, 0], 0)
+            .is_empty()
+    );
+    assert_eq!(bridge.counters().dropped, 3);
     assert_eq!(bridge.counters().passed, passed.len() as u64);
 }
 
@@ -592,26 +662,26 @@ fn the_shadow_follows_the_controllers_procedures_and_address() {
     assert!(!bridge.address_differs(), "the guest wrote none");
 }
 
-/// In milestone 1 every connection is the shadow's, so ACL data from the
-/// guest names none of the controller's: the shadow returns its buffer.
-/// The controller's ACL data names none the guest knows, so it is dropped,
-/// whether the bridge forwards, keeps the controller out or fell back.
+/// ACL data from the guest for a handle none of the controller's
+/// connections has is the shadow's: it returns the buffer. The controller's
+/// for a connection the guest was never told of is dropped, whether the
+/// bridge forwards, keeps the controller out or fell back.
 #[test]
-fn acl_from_the_guest_is_the_shadows_and_the_controllers_is_dropped() {
+fn acl_for_no_connection_of_the_controllers_is_the_shadows_or_dropped() {
     let mut bridge = Bridge::new(ADDRESS);
-    assert_eq!(
-        events(bridge.acl(&[0x40, 0x20, 2, 0, 9, 9])),
-        [vec![0x13, 5, 1, 0x40, 0, 1, 0]]
-    );
-    assert!(!bridge.chip_acl());
+    let (steps, local) = bridge.acl(&[0x40, 0x20, 2, 0, 9, 9]);
+    assert!(local);
+    assert_eq!(events(steps), [vec![0x13, 5, 1, 0x40, 0, 1, 0]]);
+    let data = [0x40, 0x20, 1, 0, 7];
+    assert!(!bridge.chip_acl(&data));
     bridge.resync();
-    assert!(!bridge.chip_acl());
+    assert!(!bridge.chip_acl(&data));
     let mut bridge = Bridge::new(ADDRESS);
     chip(bridge.command(&packet(0x0c03, &[]), 0));
     events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
-    assert!(!bridge.chip_acl(), "after the reset is answered too");
+    assert!(!bridge.chip_acl(&data), "after the reset is answered too");
     events(bridge.chip_failed(0));
-    assert!(!bridge.chip_acl());
+    assert!(!bridge.chip_acl(&data));
     assert_eq!(bridge.counters().dropped, 2);
     assert_eq!(bridge.counters().passed, 1, "the reset's answer alone");
 }
@@ -663,7 +733,7 @@ fn the_causes_name_the_deadline_and_restarts_the_bridge_uses() {
     assert!(
         Cause::Restarted
             .to_string()
-            .contains(&alloc::format!("controller {RESTARTS} times after"))
+            .contains(&alloc::format!("bring-up again {RESTARTS} times after"))
     );
 }
 
@@ -720,36 +790,50 @@ fn a_fallback_ends_the_procedures_the_controller_was_running() {
     assert!(events(bridge.advance(u64::MAX)).is_empty());
 }
 
-/// bluetoothd restarts, and resets its controller, when it rejects even a
-/// well-formed answer (reason 108), and Setup's first screen waits for it:
-/// a second restart after the start-up falls back, so the model answers it.
+/// bluetoothd restarts, and its next instance resets its controller, when
+/// it rejects even a well-formed answer (reason 108), and Setup's first
+/// screen waits for it: the first command of a second restarted bring-up
+/// after the start-up falls back, so the model answers it.
 #[test]
 fn bluetoothd_restarting_twice_after_its_start_up_falls_back() {
     let mut bridge = Bridge::new(ADDRESS);
     let reset = packet(0x0c03, &[]);
-    // The start-up's reset, then one restart: both the controller's.
+    let mask = packet(0x0c01, &[0xff; 8]);
+    // The start-up, then one restart: each a reset and the session's first
+    // command, all the controller's.
     for _ in 0..2 {
         chip(bridge.command(&reset, 0));
         events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
+        chip(bridge.command(&mask, 0));
+        events(bridge.chip_event(&complete(0x0c01, 1, 0, &[]), 0));
     }
     assert_eq!((bridge.fallen(), bridge.counters().restarts), (None, 1));
-    // The second restart: the model answers it and everything after.
+    // The second restart's reset still reaches the controller; the command
+    // after it is the model's, as is everything after.
+    chip(bridge.command(&reset, 0));
+    events(bridge.chip_event(&complete(0x0c03, 1, 0, &[]), 0));
+    assert_eq!(bridge.fallen(), None);
     assert_eq!(
-        events(bridge.command(&reset, 0)),
-        [complete(0x0c03, 1, 0, &[])]
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
     );
     let fallback = bridge.fallen().expect("fell back");
     assert_eq!(
         (fallback.opcode, fallback.cause),
-        (Some(0x0c03), Cause::Restarted)
+        (Some(0x0c01), Cause::Restarted)
     );
     assert_eq!(
         fallback.to_string(),
-        "0x0c03 bluetoothd reset the controller 2 times after its start-up, \
-         as it does when it rejects the bring-up"
+        "0x0c01 bluetoothd began its bring-up again 2 times after its start-up, \
+         each after a session it left with no reset, as it does when it rejects \
+         the bring-up"
     );
-    assert_eq!(bridge.counters().restarts, 2);
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (2, 0)
+    );
     events(bridge.command(&packet(0x1009, &[]), 0));
+    events(bridge.command(&reset, 0));
     // Resets before the controller answered one are the start-up's own.
     let mut bridge = Bridge::new(ADDRESS);
     for _ in 0..3 {
@@ -763,6 +847,117 @@ fn bluetoothd_restarting_twice_after_its_start_up_falls_back() {
         );
     }
     assert_eq!((bridge.fallen(), bridge.counters().restarts), (None, 0));
+}
+
+/// bluetoothd powering the controller off is an HCI Reset that ends its
+/// session, and powering it on the next session's reset: neither is a
+/// restart, however often the user turns Bluetooth off and on, and the
+/// controller stays lent. A restart among them still counts.
+#[test]
+fn bluetoothd_powering_the_controller_off_and_on_is_no_restart() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let reset = packet(0x0c03, &[]);
+    let mask = packet(0x0c01, &[0xff; 8]);
+    let send = |bridge: &mut Bridge, command: &[u8]| {
+        let sent = chip(bridge.command(command, 0));
+        let answer = events(bridge.chip_event(&complete(opcode(&sent), 1, 0, &[]), 0));
+        assert_eq!(answer, [complete(opcode(&sent), 1, 0, &[])]);
+    };
+    // The start-up, then three power cycles: off, then on with a session.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    for _ in 0..3 {
+        send(&mut bridge, &reset);
+        send(&mut bridge, &reset);
+        send(&mut bridge, &mask);
+    }
+    assert_eq!(bridge.fallen(), None);
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (0, 3)
+    );
+    // A restart (a session left with no reset), a power cycle, and a
+    // second restart: the model answers the command after its reset.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.counters().restarts, 1);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.fallen(), None);
+    send(&mut bridge, &reset);
+    assert_eq!(
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
+    );
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Restarted));
+    assert_eq!(
+        (bridge.counters().restarts, bridge.counters().power_cycles),
+        (2, 4)
+    );
+}
+
+/// bluetoothd leaving a session that came up, a connection having opened
+/// on the controller for it, with no reset ended while it ran, as a crash
+/// ends it: its next instance's bring-up is a late restart, however often,
+/// and the controller stays lent. A session that never came up still
+/// counts, and the second such restart is the model's.
+#[test]
+fn bluetoothd_leaving_a_session_that_came_up_is_no_restart() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let reset = packet(0x0c03, &[]);
+    let mask = packet(0x0c01, &[0xff; 8]);
+    let send = |bridge: &mut Bridge, command: &[u8]| {
+        let sent = chip(bridge.command(command, 0));
+        let answer = events(bridge.chip_event(&complete(opcode(&sent), 1, 0, &[]), 0));
+        assert_eq!(answer, [complete(opcode(&sent), 1, 0, &[])]);
+    };
+    // A connection the controller opened for the session.
+    let connected = [0x03, 11, 0, 0x0b, 0, 1, 2, 3, 4, 5, 6, 1, 0];
+    // The start-up, left before it came up: one restart.
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    send(&mut bridge, &reset);
+    send(&mut bridge, &mask);
+    assert_eq!(bridge.counters().restarts, 1);
+    // Three sessions that came up, each left with no reset.
+    for _ in 0..3 {
+        assert_eq!(events(bridge.chip_event(&connected, 0)), [connected]);
+        send(&mut bridge, &reset);
+        send(&mut bridge, &mask);
+    }
+    assert_eq!(bridge.fallen(), None);
+    let counters = bridge.counters();
+    assert_eq!(
+        (
+            counters.restarts,
+            counters.late_restarts,
+            counters.power_cycles
+        ),
+        (1, 3, 0)
+    );
+    let notes: Vec<_> = bridge
+        .take_notes()
+        .iter()
+        .map(|note| alloc::format!("{note}"))
+        .collect();
+    assert_eq!(
+        notes.last().map(|note| note.as_str()),
+        Some(
+            "session: bluetoothd began the controller's bring-up again after a session \
+             that came up (its LE scan or a connection ran) and ended with no reset (3 \
+             this boot): it ended while it ran, which is no rejection of the bring-up, \
+             so the controller stays lent"
+        )
+    );
+    // A session that never came up: the second restart is the model's.
+    send(&mut bridge, &reset);
+    assert_eq!(
+        events(bridge.command(&mask, 0)),
+        [complete(0x0c01, 1, 0, &[])]
+    );
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Restarted));
+    assert_eq!(bridge.counters().restarts, 2);
 }
 
 /// The controller's own command credits: a forwarded command waits until
@@ -793,4 +988,388 @@ fn a_command_waits_for_the_controllers_credit() {
     let answer = events(bridge.advance(10 + DEADLINE));
     assert_eq!(answer[0][3..6], [0x14, 0x0c, 0]);
     assert_eq!(bridge.fallen().unwrap().cause, Cause::Timeout);
+}
+
+/// A command the model lacks goes to the controller and never to the
+/// shadow, so the log names no unknown command for it; its answer must
+/// have the specification's shape, or the bridge falls back with the
+/// refusal in that shape.
+#[test]
+fn a_lent_command_answered_out_of_shape_falls_back_with_its_refusal() {
+    let peer = [0x10, 0xa7, 0xb8, 0x30, 0x31, 0x32];
+    let confirm = packet(0x042c, &peer);
+    let mut bridge = Bridge::new(ADDRESS);
+    assert_eq!(chip(bridge.command(&confirm, 0)), confirm);
+    let answer = events(bridge.chip_event(&complete(0x042c, 1, 0, &peer), 0));
+    assert_eq!(answer, [complete(0x042c, 1, 0, &peer)]);
+    // A controller's own error passes, in shape.
+    chip(bridge.command(&confirm, 0));
+    let answer = events(bridge.chip_event(&complete(0x042c, 1, 0x02, &peer), 0));
+    assert_eq!(answer, [complete(0x042c, 1, 0x02, &peer)]);
+    assert!(bridge.take_unknown().is_empty(), "the shadow never saw it");
+    assert_eq!(bridge.fallen(), None);
+    // Out of shape: five address bytes, or a Command Status.
+    for wrong in [complete(0x042c, 1, 0, &peer[..5]), status(0x042c, 1, 0)] {
+        let mut bridge = Bridge::new(ADDRESS);
+        chip(bridge.command(&confirm, 0));
+        let answer = events(bridge.chip_event(&wrong, 0));
+        assert_eq!(answer, [complete(0x042c, 1, 0x02, &peer)]);
+        assert_eq!(bridge.fallen().unwrap().cause, Cause::Malformed);
+    }
+    // Every lent command's refusal has its shape, and none is the model's.
+    for &(opcode, _, _, length, shape) in policy::LENT {
+        assert!(!model::implements(opcode), "{opcode:#06x}");
+        let command = packet(opcode, &vec![0x42; usize::from(length)]);
+        let refusal = policy::refusal(&command, shape);
+        let completion = Completion::of(&refusal).expect("a completion");
+        assert_eq!((completion.opcode, completion.status), (opcode, 0x02));
+        match shape {
+            policy::Shape::Status => assert_eq!(completion.code, COMMAND_STATUS),
+            policy::Shape::Complete { echo, more } => {
+                let echo = usize::from(echo);
+                assert_eq!(completion.returns.len(), echo + usize::from(more));
+                assert!(completion.returns[..echo].iter().all(|&b| b == 0x42));
+            }
+        }
+    }
+}
+
+/// The controller's address, once Read BD_ADDR gave it, is the guest's
+/// after a bus reset too, and after a fallback that follows one.
+#[test]
+fn the_controllers_address_stays_the_guests_over_a_bus_reset() {
+    let mut bridge = Bridge::new(ADDRESS);
+    chip(bridge.command(&packet(0x1009, &[]), 0));
+    events(bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 0));
+    bridge.reset();
+    assert_eq!(bridge.address(), CHIP_ADDRESS);
+    events(bridge.chip_failed(0));
+    let address = events(bridge.command(&packet(0x1009, &[]), 0));
+    assert_eq!(address, [complete(0x1009, 1, 0, &CHIP_ADDRESS)]);
+    // Built with the controller's address, the bridge has it from the
+    // start, even when it falls back before the guest reads it.
+    let mut bridge = Bridge::new(CHIP_ADDRESS);
+    events(bridge.chip_failed(0));
+    let address = events(bridge.command(&packet(0x1009, &[]), 0));
+    assert_eq!(address, [complete(0x1009, 1, 0, &CHIP_ADDRESS)]);
+}
+
+/// The guest's random address reaches the controller when the shadow takes
+/// it; a scan change cut short stops the controller's scan first; one the
+/// shadow refuses (the guest scans) stays the shadow's.
+#[test]
+fn the_random_address_reaches_the_controller_its_scan_stopped_first() {
+    let random = [1, 2, 3, 4, 5, 0xc6];
+    let set = packet(0x2005, &random);
+    let mut bridge = Bridge::new(ADDRESS);
+    assert_eq!(chip(bridge.command(&set, 0)), set);
+    let answer = events(bridge.chip_event(&complete(0x2005, 1, 0, &[]), 0));
+    assert_eq!(answer, [complete(0x2005, 1, 0, &[])]);
+    // The guest's scan runs on the controller.
+    let mut bridge = Bridge::new(ADDRESS);
+    let parameters = chip(bridge.command(&packet(0x200c, &[1, 0]), 0));
+    assert_eq!(opcode(&parameters), 0x200b);
+    let enable = chip(bridge.chip_event(&complete(0x200b, 1, 0, &[]), 0));
+    assert_eq!(enable, packet(0x200c, &[1, 0]));
+    events(bridge.chip_event(&complete(0x200c, 1, 0, &[]), 0));
+    // While it scans the shadow refuses the address: the controller is
+    // not asked.
+    let refused = events(bridge.command(&set, 0));
+    assert_eq!(refused, [complete(0x2005, 1, 0x0c, &[])]);
+    // A stop cut short leaves the controller's scan unknown: the address
+    // stops it first.
+    assert_eq!(
+        chip(bridge.command(&packet(0x200c, &[0, 0]), 0)),
+        packet(0x200c, &[0, 0])
+    );
+    bridge.resync();
+    assert_eq!(chip(bridge.command(&set, 0)), packet(0x200c, &[0, 0]));
+    let next = chip(bridge.chip_event(&complete(0x200c, 1, 0, &[]), 0));
+    assert_eq!(next, set);
+    let answer = events(bridge.chip_event(&complete(0x2005, 1, 0, &[]), 0));
+    assert_eq!(answer, [complete(0x2005, 1, 0, &[])]);
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// No lent command is a vendor one or one the model lists, and its bit is
+/// on no other command.
+#[test]
+fn the_lent_commands_are_standard_ones_the_model_lacks() {
+    let bitmap = model::supported_commands();
+    for (index, &(opcode, octet, bit, _, _)) in policy::LENT.iter().enumerate() {
+        assert!(!policy::vendor(opcode));
+        assert!(!model::implements(opcode), "{opcode:#06x}");
+        assert_eq!(bitmap[usize::from(octet)] & 1 << bit, 0, "{opcode:#06x}");
+        for &(other, other_octet, other_bit, _, _) in &policy::LENT[index + 1..] {
+            assert_ne!(other, opcode);
+            assert_ne!((other_octet, other_bit), (octet, bit), "{opcode:#06x}");
+        }
+        for &(other, other_octet, other_bit, _, _) in policy::FORWARDED {
+            assert_ne!(
+                (other_octet, other_bit),
+                (octet, bit),
+                "{opcode:#06x} {other:#06x}"
+            );
+        }
+    }
+}
+
+/// Whatever the controller sends, cut short, padded or garbled, the bridge
+/// never panics: a lent boot is every boot with input.
+#[test]
+fn malformed_events_and_data_from_the_controller_never_panic() {
+    let codes = [
+        0x03, 0x04, 0x05, 0x06, 0x08, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x2c, 0x30, 0x31, 0x32,
+        0x33, 0x34, 0x36, 0x3b, 0x3e,
+    ];
+    for code in codes {
+        for length in 0..=24u8 {
+            for actual in [0, 1, 3, usize::from(length), usize::from(length) + 2] {
+                let mut bridge = Bridge::new(ADDRESS);
+                let mut event = vec![code, length];
+                event.extend((0..actual).map(|n| n as u8));
+                bridge.chip_event(&event, 0);
+                // LE subevents too.
+                if code == 0x3e && actual > 0 {
+                    for subevent in 0..=0x0d {
+                        event[2] = subevent;
+                        bridge.chip_event(&event, 0);
+                    }
+                }
+                bridge.take_notes();
+            }
+        }
+    }
+    let mut bridge = Bridge::new(ADDRESS);
+    let complete = [0x03, 11, 0, 0x0b, 0, 1, 2, 3, 4, 5, 6, 1, 0];
+    events(bridge.chip_event(&complete, 0));
+    for data in [
+        &[][..],
+        &[0x0b],
+        &[0x0b, 0x20],
+        &[0x0b, 0x20, 9, 0, 1],
+        &[0x0b, 0x20, 5, 0, 1, 0, 6, 0, 1],
+    ] {
+        bridge.chip_acl(data);
+    }
+    for data in [
+        &[0x0b, 0x20, 0, 0][..],
+        &[0x0b, 0x10, 1, 0, 6],
+        &[0x0b, 0x20, 5, 0, 1, 0, 6, 0, 5],
+    ] {
+        bridge.acl(data);
+    }
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// Music to headphones needs the controller's multi-slot and EDR packets: a
+/// link of one-slot basic-rate packets carries about 170 kbit/s, below an
+/// SBC stream's 328, and bluetoothd asks only for the packet types it reads
+/// the controller has. It manages sniff and role switch on every audio
+/// link. So the guest is shown each of these the controller has, and still
+/// no voice feature (SCO, eSCO, their codecs): the function carries no
+/// synchronous data.
+#[test]
+fn the_guest_is_shown_the_controllers_audio_link_features_and_no_voice() {
+    for mut chip in [Chip::new(), Chip::intel()] {
+        let mut bridge = Bridge::new(ADDRESS);
+        let f = returns(&exchange(&mut bridge, &mut chip, &packet(0x1003, &[])));
+        // 3- and 5-slot packets, encryption, role switch, sniff; EDR ACL
+        // at 2 and 3 Mb/s: both controllers have them.
+        assert_eq!(f[0] & 0xa7, 0xa7, "{f:02x?}");
+        assert_eq!(f[3] & 0x06, 0x06, "{f:02x?}");
+        // And the 3- and 5-slot EDR packets, sniff subrating and pause
+        // encryption, as far as the controller has them.
+        for (octet, shown) in [(0, 0xa7), (3, 0x06), (4, 0x80), (5, 0x07)] {
+            assert_eq!(f[octet] & shown, chip.features[octet] & shown, "{f:02x?}");
+        }
+        // No voice: SCO, HV2, HV3, u-law, A-law (11-15), CVSD and
+        // transparent SCO (16, 19), EV3-EV5 (31-33), EDR eSCO (45-47).
+        assert_eq!(f[1] & 0xf8, 0, "{f:02x?}");
+        assert_eq!(f[2] & 0x09, 0, "{f:02x?}");
+        assert_eq!(f[3] & 0x80, 0, "{f:02x?}");
+        assert_eq!(f[4] & 0x03, 0, "{f:02x?}");
+        assert_eq!(f[5] & 0xe0, 0, "{f:02x?}");
+        // Page 0 of the extended features says the same.
+        let page = returns(&exchange(&mut bridge, &mut chip, &packet(0x1004, &[0])));
+        assert_eq!(page[2..], f[..]);
+    }
+    // A basic-rate controller without them shows none.
+    let mut bare = Chip::new();
+    bare.features[0] &= !0xa3;
+    bare.features[3] &= !0x06;
+    bare.features[4] &= !0x80;
+    bare.features[5] &= !0x07;
+    let mut bridge = Bridge::new(ADDRESS);
+    let f = returns(&exchange(&mut bridge, &mut bare, &packet(0x1003, &[])));
+    assert_eq!(
+        (f[0] & 0xa3, f[3] & 0x06, f[4] & 0x80, f[5] & 0x07),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// The commands macOS sends on an audio link and on a phone's are lent:
+/// sniff and its subrating, role switch, the link's flush timeout, flush,
+/// flow specification and QoS, its power, quality, failed contacts and
+/// channel map; a link key change, an encryption refresh, a refused OOB
+/// request and keypress notifications. Each goes to the controller with
+/// its specification's parameter length and comes back in its shape.
+#[test]
+fn audio_and_phone_link_commands_are_lent_in_their_shapes() {
+    use policy::Shape::{Complete, Status};
+    let lent = [
+        (0x0803, 10, Status),
+        (0x0804, 2, Status),
+        (0x0807, 20, Status),
+        (0x080b, 7, Status),
+        (0x0810, 21, Status),
+        (0x0811, 8, Complete { echo: 2, more: 0 }),
+        (0x0c08, 2, Complete { echo: 2, more: 0 }),
+        (0x0c27, 2, Complete { echo: 2, more: 2 }),
+        (0x0c28, 4, Complete { echo: 2, more: 0 }),
+        (0x0c2d, 3, Complete { echo: 2, more: 1 }),
+        (0x1401, 2, Complete { echo: 2, more: 2 }),
+        (0x1403, 2, Complete { echo: 2, more: 1 }),
+        (0x1406, 2, Complete { echo: 2, more: 11 }),
+        (0x0415, 2, Status),
+        (0x0c53, 2, Status),
+        (0x0433, 6, Complete { echo: 6, more: 0 }),
+        (0x0c60, 7, Complete { echo: 6, more: 0 }),
+    ];
+    for (opcode, length, shape) in lent {
+        let command = packet(opcode, &vec![0; length]);
+        let (to_chip, kind) = policy::forward(&command).unwrap_or_else(|| panic!("{opcode:#06x}"));
+        assert_eq!(to_chip.bytes(), command, "{opcode:#06x}");
+        assert_eq!(kind, policy::Forward::Lent(shape), "{opcode:#06x}");
+        assert!(policy::forward(&packet(opcode, &vec![0; length + 1])).is_none());
+    }
+}
+
+/// A peer's voice link, SCO or eSCO (a headset's call audio and
+/// microphone): the function carries no synchronous data, so the bridge
+/// rejects the request on the controller at once, Connection Rejected due
+/// to Limited Resources, and the guest sees neither the request nor the
+/// link's end. macOS keeps the device for music, and nothing waits for the
+/// Connection Accept Timeout. A request that arrives while a command of the
+/// guest's is in flight waits its turn; the guest's next command waits for
+/// the reject; an ACL request reaches the guest as before.
+#[test]
+fn a_peers_voice_link_is_refused_on_the_controller_and_never_reaches_the_guest() {
+    let peer = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    let request = |link: u8| {
+        let mut event = vec![0x04, 10];
+        event.extend_from_slice(&peer);
+        event.extend_from_slice(&[0x04, 0x04, 0x24, link]);
+        event
+    };
+    let mut reason = peer.to_vec();
+    reason.push(0x0d);
+    let reject = packet(0x042a, &reason);
+    let mut bridge = Bridge::new(ADDRESS);
+    bridge.take_notes();
+    assert_eq!(chip(bridge.chip_event(&request(2), 0)), reject);
+    // The guest's command waits behind the bridge's own.
+    let read = packet(0x1009, &[]);
+    assert!(bridge.command(&read, 1).is_empty());
+    assert_eq!(chip(bridge.chip_event(&status(0x042a, 1, 0), 2)), read);
+    let mut ended = vec![0x2c, 17, 0x0d, 0, 0];
+    ended.extend_from_slice(&peer);
+    ended.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 3]);
+    assert!(events(bridge.chip_event(&ended, 3)).is_empty());
+    assert_eq!(
+        events(bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 4)),
+        [complete(0x1009, 1, 0, &CHIP_ADDRESS)]
+    );
+    // An SCO request while a command is in flight: rejected after it.
+    let read = packet(0x1009, &[]);
+    assert_eq!(chip(bridge.command(&read, 5)), read);
+    assert!(bridge.chip_event(&request(0), 6).is_empty());
+    let steps = bridge.chip_event(&complete(0x1009, 1, 0, &CHIP_ADDRESS), 7);
+    assert!(
+        matches!(&steps[..], [Step::Guest(answer), Step::Chip(command)]
+            if *answer == complete(0x1009, 1, 0, &CHIP_ADDRESS) && command.bytes() == reject),
+        "{steps:02x?}"
+    );
+    assert!(events(bridge.chip_event(&status(0x042a, 1, 0), 8)).is_empty());
+    // Its end as a Connection Complete of an SCO link.
+    let mut ended = vec![0x03, 11, 0x0d, 0, 0];
+    ended.extend_from_slice(&peer);
+    ended.extend_from_slice(&[0, 0]);
+    assert!(events(bridge.chip_event(&ended, 9)).is_empty());
+    // An ACL request is the guest's.
+    assert_eq!(events(bridge.chip_event(&request(1), 10)), [request(1)]);
+    assert_eq!(bridge.counters().voice_refused, 2);
+    assert_eq!(bridge.fallen(), None);
+    let notes: Vec<_> = bridge
+        .take_notes()
+        .iter()
+        .map(alloc::string::ToString::to_string)
+        .collect();
+    let voice: Vec<_> = notes.iter().filter(|n| n.starts_with("voice: ")).collect();
+    assert_eq!(voice.len(), 2, "{notes:?}");
+    assert!(voice[0].contains("peer=60:50:40:..:..:10"), "{}", voice[0]);
+    assert!(
+        voice[0].contains("(eSCO)") && voice[1].contains("(SCO)"),
+        "{voice:?}"
+    );
+}
+
+/// A fallback while the bridge's own reject is in flight gives the guest
+/// nothing for it: the guest never asked.
+#[test]
+fn a_fallback_during_a_voice_reject_gives_the_guest_nothing_for_it() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let mut request = vec![0x04, 10, 1, 2, 3, 4, 5, 6, 0x04, 0x04, 0x24, 2];
+    assert_eq!(opcode(&chip(bridge.chip_event(&request, 0))), 0x042a);
+    assert!(events(bridge.advance(DEADLINE)).is_empty());
+    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Timeout));
+    // Afterwards nothing goes to the controller.
+    request[11] = 0;
+    assert!(bridge.chip_event(&request, DEADLINE + 1).is_empty());
+}
+
+/// Headphones' profiles show in the log: a classic connection's L2CAP
+/// signalling both ways, and once macOS's AVDTP channel is open, its
+/// signals; after the disconnection the channel is gone.
+#[test]
+fn a_connections_l2cap_signalling_and_avdtp_signals_are_logged() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let mut connected = vec![0x03, 11, 0, 0x33, 0x00];
+    connected.extend_from_slice(&[1, 2, 3, 4, 5, 6, ACL_LINK, 0]);
+    bridge.chip_event(&connected, 0);
+    bridge.take_notes();
+    // The guest asks for AVDTP on its channel 0x0040; the peer accepts
+    // with its 0x0041 and discovers the guest's endpoints.
+    let request = [
+        0x33, 0x20, 12, 0, 8, 0, 1, 0, 0x02, 1, 4, 0, 0x19, 0, 0x40, 0,
+    ];
+    let (steps, local) = bridge.acl(&request);
+    assert!(!local);
+    assert_eq!(steps, [Step::ChipAcl(request.to_vec())]);
+    let response = [
+        0x33, 0x20, 16, 0, 12, 0, 1, 0, 0x03, 1, 8, 0, 0x41, 0, 0x40, 0, 0, 0, 0, 0,
+    ];
+    assert!(bridge.chip_acl(&response));
+    assert!(bridge.chip_acl(&[0x33, 0x20, 6, 0, 2, 0, 0x40, 0, 0x10, 0x01]));
+    let lines: Vec<alloc::string::String> = bridge
+        .take_notes()
+        .iter()
+        .map(alloc::string::ToString::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "l2cap: from the guest handle=0x0033 connection request psm=0x0019 (AVDTP) \
+             source=0x0040",
+            "l2cap: from the peer handle=0x0033 connection response destination=0x0041 \
+             source=0x0040 result=0x0000 (success) status=0x0000",
+            "avdtp: from the peer handle=0x0033 discover command",
+        ]
+    );
+    bridge.chip_event(&[0x05, 4, 0, 0x33, 0x00, 0x13], 0);
+    bridge.take_notes();
+    bridge.chip_event(&connected, 0);
+    assert!(bridge.chip_acl(&[0x33, 0x20, 6, 0, 2, 0, 0x40, 0, 0x10, 0x01]));
+    assert_eq!(bridge.take_notes().len(), 1, "the connection's line alone");
 }

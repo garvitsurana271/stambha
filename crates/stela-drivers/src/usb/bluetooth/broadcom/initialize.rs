@@ -278,7 +278,6 @@ impl<B: Io> Engine<'_, B> {
         let revision = before.revision_label();
         let target = before.target(&hardware, &revision);
         let mut firmware = None;
-        let mut missing = None;
         for name in before.firmware_names() {
             match provider.load(Requirement {
                 name: &name,
@@ -289,31 +288,44 @@ impl<B: Io> Engine<'_, B> {
                     firmware = Some(image);
                     break;
                 }
-                Err(error) if error.kind == ResourceKind::Missing => missing = Some(error),
+                Err(error) if error.kind == ResourceKind::Missing => {}
                 Err(error) => return Err(Error::Resource(error)),
             }
         }
-        let firmware = firmware.ok_or_else(|| Error::Resource(missing.unwrap()))?;
-        self.attempt.firmware = Some(FirmwareReceipt::from(firmware));
-        let patch = Hcd::parse(firmware.bytes())?;
-        let p = self.command(DOWNLOAD_MINIDRIVER, &[])?;
-        if p != [0] {
-            return Err(Error::protocol("Download Minidriver response length", &p));
-        }
-        self.attempt.download_mode_entered = true;
-        self.delay(50_000)?;
-        for record in patch.records() {
-            self.command(record.opcode, record.parameters)?;
-            self.attempt.patch_commands += 1;
-        }
-        self.delay(250_000)?;
-        self.reset()?;
-        let after = LocalVersion::parse(&self.command(READ_VERSION, &[])?)?;
-        self.attempt.after = Some(after.clone());
-        let after_features = self.exact(READ_FEATURES)?;
-        self.attempt.after_features = Some(after_features);
-        let after_local_name = self.name()?;
-        self.attempt.after_local_name = Some(after_local_name.clone());
+        let (after, after_features, after_local_name) = match firmware {
+            Some(firmware) => {
+                self.attempt.firmware = Some(FirmwareReceipt::from(firmware));
+                let patch = Hcd::parse(firmware.bytes())?;
+                let p = self.command(DOWNLOAD_MINIDRIVER, &[])?;
+                if p != [0] {
+                    return Err(Error::protocol("Download Minidriver response length", &p));
+                }
+                self.attempt.download_mode_entered = true;
+                self.delay(50_000)?;
+                for record in patch.records() {
+                    self.command(record.opcode, record.parameters)?;
+                    self.attempt.patch_commands += 1;
+                }
+                self.delay(250_000)?;
+                self.reset()?;
+                let after = LocalVersion::parse(&self.command(READ_VERSION, &[])?)?;
+                self.attempt.after = Some(after.clone());
+                let after_features = self.exact(READ_FEATURES)?;
+                self.attempt.after_features = Some(after_features);
+                let after_local_name = self.name()?;
+                self.attempt.after_local_name = Some(after_local_name.clone());
+                (after, after_features, after_local_name)
+            }
+            // No patch file under any name: btbcm_initialize logs "BCM:
+            // firmware Patch file not found" and succeeds, and
+            // btbcm_finalize, with no patch loaded, initializes nothing
+            // again, so the controller runs its ROM firmware.
+            None => (
+                before.version.clone(),
+                before.features,
+                before.local_name.clone(),
+            ),
+        };
         let mut address = self.address()?;
         self.attempt.address = Some(address);
         if invalid_address(address) {
@@ -335,7 +347,7 @@ impl<B: Io> Engine<'_, B> {
             before,
             after,
             address,
-            firmware: Box::new(firmware.into()),
+            firmware: firmware.map(|firmware| Box::new(firmware.into())),
             patch_commands: self.attempt.patch_commands,
             command_credits: self.credits,
             asynchronous: core::mem::take(&mut self.attempt.asynchronous),

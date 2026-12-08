@@ -234,6 +234,7 @@ pub(in crate::hda) fn modern_prepared_model(address: Address) -> Prepared {
         address,
         base: 0xfebf_0000,
         bytes: 0x4000,
+        readbacks: Default::default(),
     }
 }
 
@@ -332,6 +333,8 @@ mod amd;
 mod owned_models;
 
 mod access_failures;
+
+mod rejections;
 
 // SAFETY: this private synchronous peripheral model measures virtual microseconds;
 // no physical timer, CPU or native hardware permission follows from it.

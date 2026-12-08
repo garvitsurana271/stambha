@@ -245,6 +245,9 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         )?;
     }
     add_soc_banks(&mut devices, board)?;
+    // After the SoC's banks: the PMGR's fabric bridge for the root complex
+    // lies in one of its register windows, which owns what the bridge leaves.
+    add_pcie(&mut devices, board, &darts, log)?;
     add_memory_controllers(&mut devices, board, programmed, native_memory, log)?;
     log(format_args!(
         "DEVICES uart={:#x}+{:#x} irq={} wdt={:#x}+{:#x} irq={} aic={:#x} nr_irq={} \
@@ -277,6 +280,50 @@ pub fn devices_with_memory<C: ConsoleSink + 'static>(
         return Err(refuse!("restore study requires a DT-placed USB device"));
     }
     Ok((devices, restore_usb))
+}
+
+/// Whether `board`'s PCIe root complex places among the devices it shares
+/// the bus with: on a scratch machine, the board's DARTs, its PMGR power
+/// states, the SoC's register banks and the root complex with each port's
+/// DART route, in [`devices_with_memory`]'s order. A boot checks the
+/// native Wi-Fi tree with this before taking it, so a window of the root
+/// complex another bank claims turns the path off instead of stopping
+/// "Setting up the Mac's hardware".
+pub fn pcie_placement(board: &Board) -> Result<()> {
+    let boot = board.boot_processor.as_ref().map_or(0, |boot| boot.cpu);
+    let mut devices = AppleDevices::for_boot_processor(boot);
+    let darts = Darts::place(&mut devices, board)?;
+    add_power_states(&mut devices, board, &mut |_| {})?;
+    add_soc_banks(&mut devices, board)?;
+    add_pcie(&mut devices, board, &darts, &mut |_| {})
+}
+
+/// The PCIe root complex, each port's function reaching RAM through its
+/// DART group's first instance.
+fn add_pcie(
+    devices: &mut AppleDevices,
+    board: &Board,
+    darts: &Darts<'_>,
+    log: &mut dyn FnMut(fmt::Arguments<'_>),
+) -> Result<()> {
+    let Some(pcie) = board.pcie.as_ref() else {
+        return Ok(());
+    };
+    let routes = pcie
+        .ports
+        .iter()
+        .filter_map(|port| Some((port.index, port.endpoint?.iommu)))
+        .map(|(port, group)| Ok((port, darts.native(group, 0)?)))
+        .collect::<Result<Vec<_>>>()?;
+    devices.add_pcie(pcie, &routes)?;
+    log(format_args!(
+        "DEVICES apcie config={:#x}+{:#x} ports={} msi-offset={:#x}\n",
+        pcie.config.0,
+        pcie.config.1,
+        pcie.ports.len(),
+        pcie.msi_offset
+    ));
+    Ok(())
 }
 
 /// Check the native memory owners against the board before anything is
@@ -755,9 +802,24 @@ fn add_usbs(
         let id = devices.add_usb(controller, darts.native(controller.iommu, 0)?)?;
         // The native keyboard and pointer plug into the last connector
         // (J473AP usb-drd1), the Mac being the downstream-facing port.
-        let hub = input || !usb.disks.is_empty() || usb.network.is_some();
+        let hub = input || !usb.disks.is_empty() || usb.network.is_some() || usb.audio;
         if hub && index + 1 == usbs && index != 0 {
             let disks = usb.disks.len();
+            // The speaker never costs the boot: with the hub's ports taken
+            // it stays off the hub, said once.
+            let others = 1
+                + usize::from(usb.network.is_some_and(|mac| mac.is_valid()))
+                + usize::from(usb.bluetooth.is_some())
+                + usize::from(usb.trackpad.is_some())
+                + disks;
+            if usb.audio && others >= stela_soc::usb::hub::MAX_PORTS {
+                usb.audio = false;
+                log(format_args!(
+                    "AUDIO guest USB speaker not attached: the native hub's {} ports are taken\n",
+                    stela_soc::usb::hub::MAX_PORTS
+                ));
+            }
+            let audio = usb.audio;
             // Whether a network adapter is attached, never its station
             // address: logs are shared, and an address printed as decimal
             // bytes escapes the usual masking.
@@ -777,6 +839,15 @@ fn add_usbs(
                  network={network}{trackpad}\n",
                 controller.port
             ));
+            if audio {
+                // `--audio`: the hub's last port.
+                log(format_args!(
+                    "AUDIO guest USB speaker attached to USB-C port {}: USB Audio Class 2.0, \
+                     {} Hz stereo, 16 or 24-bit\n",
+                    controller.port,
+                    stela_soc::usb::audio::RATE
+                ));
+            }
         }
         // The first controller (J473AP usb-drd0, the back-left connector) is
         // the one a restore host or the native client uses; the others are

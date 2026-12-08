@@ -33,5 +33,5 @@ tempfile = "3"
 stela-driver-base = { path = "../stela-driver-base", features = ["test-support"] }
 
 [build-dependencies]
-cc = { version = "1", optional = true }
+cc = { version = "1", optional = true, features = ["parallel"] }
 stela-c-build = { path = "../stela-c-build", optional = true }

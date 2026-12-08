@@ -29,6 +29,7 @@ use crate::metal::{
         ResourceId, SequenceVertexBuffer, TessellationArguments, TexelArguments,
     },
     capabilities::MAX_BUFFER_BINDINGS,
+    deferred::COMPILING,
     error::{Error, Result, ensure},
     hazard::{RENDER_PASS, Use},
     pass::{AttachmentSlot, ExtendedPlanes, FollowedStencil, RenderPassPlan, RenderingAttachment},
@@ -367,6 +368,17 @@ const ATTACHMENT_PATHS: Barrier = Barrier {
 
 /// The most bytes of imageblock data a pass allocates.
 const MAX_IMAGEBLOCK_MEMORY: u64 = 1 << 30;
+
+/// Whether a draw whose preparation answered `prepared` draws: one whose
+/// pipeline, or the variant it binds, a job still makes in the background
+/// draws nothing ([`COMPILING`]), and the command buffer goes on.
+fn draws(prepared: Result<()>) -> Result<bool> {
+    match prepared {
+        Ok(()) => Ok(true),
+        Err(COMPILING) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 impl CommandBuffer {
     /// A pass's imageblock data, when it has an `imageblockSampleLength`:
@@ -2003,7 +2015,9 @@ impl CommandBuffer {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<()> {
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         if vertex_count == 0 || instance_count == 0 {
             return Ok(());
         }
@@ -2034,7 +2048,9 @@ impl CommandBuffer {
             index_buffer_offset,
             u64::from(index_count) * index_type.bytes(),
         )?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.bind_index_buffer(index_type, index_buffer, index_buffer_offset)?;
         if index_count == 0 || instance_count == 0 {
             return Ok(());
@@ -2063,7 +2079,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 16)?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.amplified(
             resolver,
             Command::DrawIndirect {
@@ -2091,7 +2109,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 20)?;
-        self.prepare_draw(resolver, primitive)?;
+        if !draws(self.prepare_draw(resolver, primitive))? {
+            return Ok(());
+        }
         self.bind_index_buffer(index_type, index_buffer, index_buffer_offset)?;
         self.amplified(
             resolver,
@@ -2144,7 +2164,9 @@ impl CommandBuffer {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<()> {
-        self.prepare_patches(resolver, source)?;
+        if !draws(self.prepare_patches(resolver, source))? {
+            return Ok(());
+        }
         if patch_count == 0 || instance_count == 0 {
             return Ok(());
         }
@@ -2172,7 +2194,9 @@ impl CommandBuffer {
             "indirect arguments are 4-byte aligned",
         )?;
         let offset = indirect.at(offset, 16)?;
-        self.prepare_patches(resolver, source)?;
+        if !draws(self.prepare_patches(resolver, source))? {
+            return Ok(());
+        }
         self.patch_draw(
             resolver,
             Command::DrawIndirect {

@@ -72,7 +72,13 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize>
         let request = &self.request;
         let mut mutation = request.mutation()?;
         let state = mutation.take();
-        let Owned::Child(child) = state else { fatal() };
+        let child = match state {
+            Owned::Child(child) => child,
+            state => fatal_with(
+                "the dispatcher released a request that owned no child",
+                Detail::Text("state", state.name()),
+            ),
+        };
         let Some(assigned) = child.assigned() else {
             mutation.put(Owned::Child(child));
             return Err(Error::WrongPhase);

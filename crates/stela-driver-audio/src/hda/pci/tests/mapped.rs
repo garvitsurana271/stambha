@@ -167,12 +167,25 @@ fn invalid_link_state_precedes_pci_writes() {
     }
 }
 
+/// Linux's `snd_intel_dsp_driver_probe` runs these controllers as plain HD
+/// Audio in DSP class (04/01/00, or 04/03/80 "DSP or legacy") whenever no
+/// SoundWire link or DMIC asks for the DSP, and with `dsp_driver=1` always:
+/// the codec on the HD Audio link plays, and only the DSP's microphones are
+/// lost. So the listed Intel IDs are admitted in either DSP class, keeping
+/// the class they were found in, and any other class stays refused before
+/// MMIO. Comet Lake's 02c8 in 04/03/80 is the ThinkPad P14s whose log said
+/// "outside the supported identities".
 #[test]
-fn dsp_profiles_rejected_before_mmio() {
+fn dsp_profiles_of_listed_intel_ids_are_admitted_as_plain_hd_audio() {
     for device in [
-        0x34c8, 0x3dc8, 0xa0c8, 0x43c8, 0x7ad0, 0x51c8, 0x51c9, 0x51cd, 0x51cc, 0x54c8, 0x7e28,
+        0x02c8, 0x9dc8, 0x34c8, 0xa0c8, 0x43c8, 0x7ad0, 0x51c8, 0x51c9, 0x51ca, 0x51cd, 0x51cc,
+        0x54c8, 0x7e28,
     ] {
-        for class in [[4, 1, 0], [4, 3, 0x80], [4, 3, 1]] {
+        for class in [[4, 1, 0], [4, 3, 0x80]] {
+            let selected = identity(INTEL, device, class).unwrap();
+            assert!(selected.dsp_class(), "{device:04x} {class:02x?}");
+            assert_eq!(selected.class, class);
+            assert_eq!(selected.reset_policy, ResetPolicy::IntelClockGate);
             for stale_enumeration in [true, false] {
                 let (mut function, timer, bar) = modern_pci_model_for(device);
                 if !stale_enumeration {
@@ -193,12 +206,112 @@ fn dsp_profiles_rejected_before_mmio() {
                         registers.clone(),
                     )
                 };
-                assert!(matches!(result, Err(AttachError::UnsupportedController)));
-                drop(result);
-                assert_eq!(registers.reads.get(), 0);
-                assert!(function.config().writes.is_empty());
+                if stale_enumeration {
+                    // Found as 04/03/00, read now in a DSP class.
+                    assert!(matches!(result, Err(AttachError::IdentityChanged)));
+                    drop(result);
+                    assert_eq!(registers.reads.get(), 0);
+                    assert!(function.config().writes.is_empty());
+                } else {
+                    let adapter = result.unwrap();
+                    assert_eq!(adapter.config().reset_policy, ResetPolicy::IntelClockGate);
+                }
             }
         }
+        // A class that is neither HD Audio nor a DSP one stays refused.
+        let (mut function, timer, bar) = modern_pci_model_for(device);
+        function.class = [4, 3, 1];
+        function.config().words[2] = 0x0403_0100;
+        let registers = MappedModel::new();
+        // SAFETY: as above.
+        let result = unsafe {
+            prepare_with_registers(
+                &mut function,
+                bar,
+                &timer,
+                Ownership::ExclusiveLegacy,
+                registers.clone(),
+            )
+        };
+        assert!(matches!(result, Err(AttachError::UnsupportedController)));
+        drop(result);
+        assert_eq!(registers.reads.get(), 0);
+        assert!(function.config().writes.is_empty());
+    }
+    // Only the listed Intel IDs: Lunar and Panther Lake (a828, e428) have no
+    // conventional profile here, nor do pre-Skylake PCHs or other vendors.
+    for (vendor, device) in [
+        (INTEL, 0xa828),
+        (INTEL, 0xe428),
+        (INTEL, 0x8c20),
+        (INTEL, 0x2668),
+        (INTEL, 0xa1f0),
+        (AMD, 0x15e3),
+        (NVIDIA, 0x10f0),
+    ] {
+        for class in [[4, 1, 0], [4, 3, 0x80]] {
+            assert_eq!(
+                identity(vendor, device, class),
+                Err(AttachError::UnsupportedController),
+                "{vendor:04x}:{device:04x} {class:02x?}"
+            );
+        }
+    }
+    // The plain class is no DSP one.
+    assert!(!identity(INTEL, 0x51ca, CLASS).unwrap().dsp_class());
+}
+
+/// dev64's Dell (8086:51ca in 04/01/00): the firmware leaves the processing
+/// pipe's global and interrupt enables set in PPCTL with no engine decoupled,
+/// which Linux's snd_hda_intel drives as plain HD Audio without touching
+/// PPCTL. A decoupled engine still belongs to the DSP.
+#[test]
+fn firmware_processing_enable_without_decoupled_engines_is_admitted() {
+    for (ppctl, admitted) in [
+        (0xc000_0000u32, true),
+        (1 << 30, true),
+        (1 << 31, true),
+        ((1 << 30) | (1 << 4), false),
+        (1, false),
+    ] {
+        let (mut function, timer, bar) = modern_pci_model_for(0x51ca);
+        function.class = [4, 1, 0];
+        function.config().words[2] = 0x0401_0000;
+        let registers = MappedModel::new();
+        registers.set(0x14, 0x500);
+        registers.set(0x500, 0x1003_0000);
+        registers.set(0x504, ppctl);
+        // SAFETY: The PCI function and mapped byte vector are owned by this test; Rc
+        // aliases are used sequentially. No firmware or background DMA can race them.
+        let result = unsafe {
+            prepare_with_registers(
+                &mut function,
+                bar,
+                &timer,
+                Ownership::ExclusiveLegacy,
+                registers.clone(),
+            )
+        };
+        if admitted {
+            assert!(result.is_ok(), "PPCTL {ppctl:#x}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(AttachError::MmioPreflight(crate::Error::ProcessingOwned {
+                        offset: 0x504,
+                        value,
+                    })) if value == ppctl
+                ),
+                "PPCTL {ppctl:#x}"
+            );
+        }
+        drop(result);
+        // Preflight never writes PPCTL.
+        assert_eq!(
+            u32::from_le_bytes(registers.bytes.borrow()[0x504..0x508].try_into().unwrap()),
+            ppctl
+        );
     }
 }
 
@@ -226,7 +339,7 @@ fn failed_interrupt_reads_rejected() {
             assert_eq!(
                 result.as_ref().err().copied(),
                 Some(if after_preflight {
-                    AttachError::ConfigurationRejected
+                    Rejection::read(Site::InterruptUnreadable, offset + 2, u16::MAX)
                 } else if offset == 0x60 {
                     AttachError::PciCapability(crate::bus::pci::CapabilityError::FailedRead {
                         offset: 0x62,
@@ -271,8 +384,11 @@ fn active_dma_blocks_preparation() {
         ),
         (
             0x504,
-            1 << 30,
-            AttachError::MmioPreflight(crate::Error::ProcessingOwned { offset: 0x504 }),
+            (1 << 30) | 1,
+            AttachError::MmioPreflight(crate::Error::ProcessingOwned {
+                offset: 0x504,
+                value: (1 << 30) | 1,
+            }),
         ),
         (
             0x500,

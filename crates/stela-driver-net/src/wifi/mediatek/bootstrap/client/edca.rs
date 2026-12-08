@@ -49,7 +49,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         Self::pending_edca_observation(self.state()).map(|observed| observed.profile.channel)
     }
 
-    pub(super) fn observe_edca(s: &mut Owned<I, Q, C>, frame: Mpdu) -> Result<(), Error> {
+    /// Observe a beacon or probe response of the associated AP: what of its
+    /// EDCA elements was left out, for a one-time notice.
+    pub(super) fn observe_edca(
+        s: &mut Owned<I, Q, C>,
+        frame: Mpdu,
+    ) -> Result<Option<&'static str>, Error> {
         let p = s.profile.ok_or(Error::WrongProfile)?;
         let modern = s.modern.as_ref().ok_or(Error::WrongPhase)?;
         s.station
@@ -64,7 +69,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         );
         // A frame received before a channel switch is no longer the AP's.
         if Self::switched_from(s, channel) {
-            return Ok(());
+            return Ok(None);
         }
         let joined = modern.context().clone();
         let sent_by = |address: crate::Mac| {
@@ -136,13 +141,13 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             Ok(definition) if definition.within(&operating) => Some(Some(definition)),
             _ => Some(None),
         };
-        let Some((count, parameters)) = parameters(
+        let beacon = parameters(
             elements,
             modern.context().negotiated(),
             modern.applied_edca.as_ref().ok_or(Error::WrongPhase)?,
-        )?
-        else {
-            return Ok(());
+        )?;
+        let Some((count, parameters)) = beacon.update else {
+            return Ok(beacon.ignored);
         };
         s.edca = Some(Observed {
             resource: s.controller.state().resource.clone(),
@@ -157,10 +162,14 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             parameters,
             _frame: frame,
         });
-        Ok(())
+        Ok(beacon.ignored)
     }
 
-    pub(super) fn observe_link_beacon(s: &mut Owned<I, Q, C>, frame: Mpdu) -> Result<(), Error> {
+    /// As [`Self::observe_edca`] for another link of a multi-link association.
+    pub(super) fn observe_link_beacon(
+        s: &mut Owned<I, Q, C>,
+        frame: Mpdu,
+    ) -> Result<Option<&'static str>, Error> {
         let link = s
             .links
             .iter_mut()
@@ -204,13 +213,13 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             Ok(definition) if definition.within(&operating) => Some(Some(definition)),
             _ => Some(None),
         };
-        let Some((count, parameters)) = parameters(
+        let beacon = parameters(
             elements,
             link.context.negotiated(),
             link.applied_edca.as_ref().ok_or(Error::WrongPhase)?,
-        )?
-        else {
-            return Ok(());
+        )?;
+        let Some((count, parameters)) = beacon.update else {
+            return Ok(beacon.ignored);
         };
         link.edca = Some(Observed {
             resource: s.controller.state().resource.clone(),
@@ -225,7 +234,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             parameters,
             _frame: frame,
         });
-        Ok(())
+        Ok(beacon.ignored)
     }
 
     /// Whether a beacon changed the channel: `Some(false)` when the change
@@ -663,48 +672,88 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     }
 }
 
+/// What a beacon's EDCA elements came to: the parameters to apply, if they
+/// changed, and what in them was left out, for a one-time notice.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BeaconEdca {
+    pub update: Option<(u8, [AccessCategory; 4])>,
+    pub ignored: Option<&'static str>,
+}
+
+/// The beacon's MU EDCA Parameter Set, which every Wi-Fi 6 AP offering UL
+/// OFDMA sends: the firmware keeps its own MU EDCA defaults.
+pub(super) const MU_EDCA_IGNORED: &str =
+    "the AP's MU EDCA parameter set (the firmware keeps its defaults)";
+
+/// mac80211 `ieee80211_sta_wmm_params` for one beacon. Like mac80211, a WMM
+/// element this cannot use only skips that update, and the MU EDCA element
+/// is left to the firmware: none of them ends the association.
 fn parameters(
     mut elements: &[u8],
     negotiated: &station::phy::Negotiated,
     applied: &AppliedEdca,
-) -> Result<Option<(u8, [AccessCategory; 4])>, Error> {
+) -> Result<BeaconEdca, Error> {
     if elements.len() > 2300 {
         return Err(Error::WrongProfile);
     }
     let mut observed = None;
+    let mut mu_edca = false;
     while !elements.is_empty() {
         let n = usize::from(*elements.get(1).ok_or(Error::WrongProfile)?);
         let data = elements.get(2..2 + n).ok_or(Error::WrongProfile)?;
-        // MU-EDCA requires its own current count and firmware semantics.
         if elements[0] == 255 && data.first() == Some(&38) {
-            return Err(Error::Unsupported);
+            mu_edca = true;
         }
         if elements[0] == 221 && data.get(..4) == Some(&[0, 0x50, 0xf2, 2]) {
             if observed.is_some() {
                 return Err(Error::WrongProfile);
             }
-            observed = Some(Wmm::parse(data, Role::AccessPoint).map_err(|_| Error::WrongProfile)?);
+            observed = Some(Wmm::parse(data, Role::AccessPoint));
         }
         elements = &elements[2 + n..];
     }
-    let Some(observed) = observed else {
-        return Ok(None);
+    let ignore = |reason| {
+        Ok(BeaconEdca {
+            update: None,
+            ignored: Some(reason),
+        })
     };
-    let parameters = observed.parameters.ok_or(Error::Unsupported)?;
-    negotiated.wmm.as_ref().ok_or(Error::Unsupported)?;
-    let original_ap = negotiated.peer().wmm().ok_or(Error::Unsupported)?;
+    let unchanged = BeaconEdca {
+        update: None,
+        ignored: mu_edca.then_some(MU_EDCA_IGNORED),
+    };
+    let Some(observed) = observed else {
+        return Ok(unchanged);
+    };
+    let Ok(observed) = observed else {
+        return ignore("a beacon's malformed WMM parameter element (EDCA kept)");
+    };
+    let Some(parameters) = observed.parameters else {
+        return ignore("a beacon's WMM information element without parameters (EDCA kept)");
+    };
+    if negotiated.wmm.is_none() {
+        return ignore("a beacon's WMM parameters on an association without WMM");
+    }
+    let Some(original_ap) = negotiated.peer().wmm() else {
+        return ignore("a beacon's WMM parameters from an AP that associated without WMM");
+    };
     // U-APSD continues to use the immutable association. Admission
     // control is host-side: data TIDs follow the applied flags, as
     // `ieee80211_sta_wmm_params` updates `wmm_acm`.
-    if observed.qos_info & 0x80 != original_ap.qos_info & 0x80
-        || parameters.iter().any(|ac| ac.ecw_min == 0)
-    {
-        return Err(Error::Unsupported);
+    if observed.qos_info & 0x80 != original_ap.qos_info & 0x80 {
+        return ignore("a beacon's WMM parameters whose U-APSD bit differs from the association");
+    }
+    // mac80211: "AP has invalid WMM params", and the update is skipped.
+    if parameters.iter().any(|ac| ac.ecw_min == 0) {
+        return ignore("a beacon's WMM parameters with a zero CWmin (EDCA kept)");
     }
     let count = observed.qos_info & 15;
     // Pinned source uses equality, not ordering:15 ->0 is a real update.
     if count == applied.parameter_set_count {
-        return Ok(None);
+        return Ok(unchanged);
     }
-    Ok(Some((count, parameters)))
+    Ok(BeaconEdca {
+        update: Some((count, parameters)),
+        ..unchanged
+    })
 }

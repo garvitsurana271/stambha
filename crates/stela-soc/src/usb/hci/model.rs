@@ -470,6 +470,42 @@ pub struct Air {
     pub initiating: bool,
 }
 
+/// The module's vendor commands whose first parameter byte is a sub-command
+/// (bluetoothd's `_BCM_Olympic*` and `_BCM_LEMeta*`): a number, never data.
+const SUBCOMMANDED: [u16; 2] = [0xfce2, 0xfce9];
+
+/// A command the model does not know: its opcode, and the sub-command of
+/// one of [`SUBCOMMANDED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unknown {
+    pub opcode: u16,
+    pub subcommand: Option<u8>,
+}
+
+impl Unknown {
+    fn of(opcode: u16, parameters: &[u8]) -> Self {
+        Self {
+            opcode,
+            subcommand: parameters
+                .first()
+                .copied()
+                .filter(|_| SUBCOMMANDED.contains(&opcode)),
+        }
+    }
+}
+
+impl core::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let opcode = self.opcode;
+        let (group, command) = (opcode >> 10, opcode & 0x3ff);
+        write!(f, "{opcode:#06x} (OGF {group:#04x} OCF {command:#05x})")?;
+        match self.subcommand {
+            Some(subcommand) => write!(f, " sub-command {subcommand:#04x}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The controller.
 #[derive(Debug, Clone)]
 pub struct Model {
@@ -477,9 +513,9 @@ pub struct Model {
     default_address: [u8; 6],
     address: [u8; 6],
     settings: Box<Settings>,
-    /// Every unknown opcode seen, and those the owner has not taken.
-    unknown: Vec<u16>,
-    fresh: Vec<u16>,
+    /// Every unknown command seen, and those the owner has not taken.
+    unknown: Vec<Unknown>,
+    fresh: Vec<Unknown>,
     /// ACL packets that named no connection.
     pub discarded_acl: u64,
 }
@@ -535,8 +571,9 @@ impl Model {
         self.address = self.default_address;
     }
 
-    /// Unknown opcodes not yet taken, each once per power of the board.
-    pub fn take_unknown(&mut self) -> Vec<u16> {
+    /// Unknown commands not yet taken, each opcode and sub-command once per
+    /// power of the board.
+    pub fn take_unknown(&mut self) -> Vec<Unknown> {
         core::mem::take(&mut self.fresh)
     }
 
@@ -613,9 +650,10 @@ impl Model {
         let mut later = Vec::new();
         let answer = match COMMANDS.iter().find(|c| c.opcode == opcode) {
             None => {
-                if !self.unknown.contains(&opcode) {
-                    self.unknown.push(opcode);
-                    self.fresh.push(opcode);
+                let unknown = Unknown::of(opcode, p);
+                if !self.unknown.contains(&unknown) {
+                    self.unknown.push(unknown);
+                    self.fresh.push(unknown);
                 }
                 Answer::Complete(vec![UNKNOWN_COMMAND])
             }

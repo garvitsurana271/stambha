@@ -188,6 +188,9 @@ pub(crate) struct MockBackend {
     /// While a call may defer, the next compute pipeline creation defers
     /// to a job that runs until this opens.
     pub(crate) pipeline_gate: Option<Arc<AtomicBool>>,
+    /// Or to one that runs this many steps, calling the function after
+    /// each, as a long compile its platform suspends at each.
+    pub(crate) pipeline_steps: Option<(u32, fn())>,
     /// While a call may defer, the next image creation leaves its memory to
     /// a job that runs until this opens, as the driver's kernel allocation
     /// waits for Linux.
@@ -214,6 +217,18 @@ pub(crate) struct MockBackend {
     /// While a call may defer, this many more archive lookups each leave a
     /// job of its own, which answers nothing back.
     pub(crate) deferred_lookups: u8,
+    /// While set and a call may defer, a graphics pipeline creation defers
+    /// to a job that runs until this opens, as the native backend's do:
+    /// until that job is adopted, the creation defers again with a job of
+    /// the same key; then it takes the pipeline.
+    pub(crate) graphics_gate: Option<Arc<AtomicBool>>,
+    /// This many gated graphics creations whose job was adopted fail, as
+    /// one whose compile failed.
+    pub(crate) failing_graphics: u8,
+    /// Graphics creations' keys whose jobs were left and not yet adopted,
+    /// and those adopted.
+    graphics_waiting: Vec<[u8; 32]>,
+    graphics_made: Vec<[u8; 32]>,
     deferring: Option<JobLock>,
     jobs: Vec<Job>,
     /// Pipeline jobs adopted.
@@ -486,11 +501,29 @@ impl Backend for MockBackend {
     fn deferred(&self) -> bool {
         !self.jobs.is_empty()
     }
+    fn may_defer(&self) -> bool {
+        self.deferring.is_some()
+    }
+    fn clear_deferred(&mut self) {
+        if let Some(lock) = &self.deferring
+            && self.jobs.is_empty()
+        {
+            lock.lock.set_deferred(false);
+        }
+    }
     fn take_job(&mut self) -> Option<Job> {
         (!self.jobs.is_empty()).then(|| self.jobs.remove(0))
     }
-    fn adopt_job(&mut self, _: Done) {
+    fn adopt_job(&mut self, done: Done) {
         self.adopted += 1;
+        if let Some(at) = self
+            .graphics_waiting
+            .iter()
+            .position(|&key| key == done.key)
+        {
+            self.graphics_waiting.remove(at);
+            self.graphics_made.push(done.key);
+        }
     }
     fn create_pipeline_cache(&mut self, data: &[u8]) -> Result<PipelineCache> {
         let id = self.id();
@@ -505,6 +538,33 @@ impl Backend for MockBackend {
         Ok(data)
     }
     fn create_graphics_pipeline(&mut self, info: &GraphicsPipelineInfo) -> Result<Pipeline> {
+        if let Some(gate) = &self.graphics_gate
+            && let Some(lock) = &self.deferring
+        {
+            // One key for every creation while gated: the mock compiler's
+            // shaders are new at each compile, where the AIR compiler's
+            // cache lends the same, so the native key would not hold.
+            let key = [0x70; 32];
+            if !self.graphics_made.contains(&key) {
+                lock.lock.set_deferred(true);
+                let gate = gate.clone();
+                self.jobs.push(Job::new(key, Owner::Backend, move || {
+                    while !gate.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                    Box::new(()) as Made
+                }));
+                if !self.graphics_waiting.contains(&key) {
+                    self.graphics_waiting.push(key);
+                }
+                return Err(crate::metal::compiler::DEFERRED);
+            }
+            if self.failing_graphics > 0 {
+                self.failing_graphics -= 1;
+                self.graphics_made.clear();
+                return Err(crate::metal::deferred::FAILED_IN_BACKGROUND);
+            }
+        }
         self.source(info.source)?;
         self.graphics.push(info.clone());
         Ok(Pipeline(self.id()))
@@ -519,6 +579,17 @@ impl Backend for MockBackend {
         {
             lock.lock.set_deferred(true);
             self.jobs.push(gated_job(2, Owner::Backend, gate));
+            return Err(crate::metal::compiler::DEFERRED);
+        }
+        if let Some(lock) = &self.deferring
+            && info.source == PipelineSource::Compiled
+            && let Some((steps, pause)) = self.pipeline_steps.take()
+        {
+            lock.lock.set_deferred(true);
+            // Longer ones have keys of their own, to wait side by side.
+            let key = if steps > 40 { steps as u8 } else { 2 };
+            self.jobs
+                .push(stepped_job(key, Owner::Backend, steps, pause));
             return Err(crate::metal::compiler::DEFERRED);
         }
         if let Some(lock) = &self.deferring

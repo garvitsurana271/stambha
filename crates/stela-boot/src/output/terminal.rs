@@ -62,7 +62,7 @@ fn print_stack() {
 /// `stack`'s page reads from `stack` on.
 pub(crate) unsafe fn print_stack_at(stack: *const u64) {
     const SHOWN: usize = 32;
-    let _ = write!(Serial, "STELA STACK");
+    let _ = write!(Serial, "STAMBHA STACK");
     // SAFETY: the caller's.
     for offset in unsafe { image_offsets(stack) }.take(SHOWN) {
         let _ = write!(Serial, " {offset:#x}");
@@ -233,13 +233,13 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
             Some(at) => {
                 let _ = writeln!(
                     Serial,
-                    "\nSTELA PANIC at {}:{}: {message}",
+                    "\nSTAMBHA PANIC at {}:{}: {message}",
                     at.file(),
                     at.line()
                 );
             }
             None => {
-                let _ = writeln!(Serial, "\nSTELA PANIC: {message}");
+                let _ = writeln!(Serial, "\nSTAMBHA PANIC: {message}");
             }
         }
         print_stack();
@@ -249,7 +249,7 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
         // and takes the output's locks: where the panic was inside them it
         // panics again or never returns, so the port gets its stop line
         // first and its report stands.
-        let _ = writeln!(Serial, "STELA STOPPED code=0x11; power off to continue");
+        let _ = writeln!(Serial, "STAMBHA STOPPED code=0x11; power off to continue");
         SHOWING.store(true, Ordering::Release);
         let stack: *const u64;
         // SAFETY: reads the stack pointer.

@@ -160,6 +160,25 @@ impl Request {
             false,
         ))
     }
+    /// `mt76_connac_mcu_set_deep_sleep(dev, false)`, "KeepFullPwr 1": what
+    /// mt7921_init_work sends an MT7902, the one chip of its family whose
+    /// `pm.ds_enable` stays off. CE CHIP_CONFIG with mt76_connac_config's
+    /// 8-byte head zero, unacknowledged. `None` for another chip.
+    pub fn keep_full_power(chip: Chip) -> Option<Self> {
+        if chip != Chip::Mt7902 {
+            return None;
+        }
+        let text = b"KeepFullPwr 1";
+        let mut body = vec![0; 328];
+        body[8..8 + text.len()].copy_from_slice(text);
+        Some(Self::new(
+            chip,
+            Kind::ChipConfig,
+            (1 << 18) | 0xca,
+            body,
+            false,
+        ))
+    }
     /// `mt7925_mcu_set_thermal_protect`'s two settings, 2.4 GHz then 5 GHz.
     pub fn thermal_protection(chip: Chip) -> Option<[Self; 2]> {
         Some([
@@ -638,6 +657,21 @@ mod chip_config_tests {
         // MCU_CMD_UNI | MCU_CMD_SET, without MCU_CMD_ACK.
         assert_eq!(bytes[43], 6);
         assert!(Request::thermal_protection(Chip::Mt7921).is_none());
+        for chip in [Chip::Mt7921, Chip::Mt7922, Chip::Mt7925] {
+            assert!(Request::keep_full_power(chip).is_none());
+        }
+        let request = Request::keep_full_power(Chip::Mt7902).unwrap();
+        let packet = Encoder::default().encode_bootstrap(&request);
+        let bytes = packet.bytes();
+        assert_eq!(bytes.len(), 64 + 328);
+        // cid, MCU_Q_SET, no ext cid and no ext ack.
+        assert_eq!(
+            (bytes[36], bytes[38], bytes[41], bytes[43]),
+            (0xca, 1, 0, 0)
+        );
+        assert_eq!(bytes[64..72], [0; 8]);
+        assert_eq!(&bytes[72..86], b"KeepFullPwr 1 ");
+        assert!(!packet.expects_response());
         assert!(Request::chip_config(Chip::Mt7925, &"x".repeat(320)).is_none());
     }
 }

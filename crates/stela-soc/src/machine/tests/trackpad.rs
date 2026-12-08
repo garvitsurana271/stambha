@@ -33,6 +33,7 @@ fn attachments(trackpad: bool, network: bool, bluetooth: bool) -> Attachments {
         }),
         bluetooth: bluetooth.then(Hci::new),
         disks: Vec::new(),
+        audio: None,
         touch_dropped: 0,
     }
 }
@@ -63,11 +64,11 @@ fn trackpad_cabled_on_full_speed_port() {
     assert_eq!((alone.count(), alone.speed(1)), (2, Speed::Full));
     assert_eq!(vendor(alone.function(1)), 0x05ac);
     assert_eq!(
-        UsbCables::disk_ports(true, true, true),
-        UsbCables::disk_ports(true, true, false) - 1
+        UsbCables::disk_ports(true, true, true, false),
+        UsbCables::disk_ports(true, true, false, false) - 1
     );
     assert_eq!(
-        UsbCables::disk_ports(false, false, true),
+        UsbCables::disk_ports(false, false, true, false),
         hub::MAX_PORTS - 2
     );
 }
@@ -83,15 +84,18 @@ fn no_flag_no_port() {
     assert_eq!(vendor(ports.function(0)), 0x1209);
     assert_ne!(vendor(ports.function(1)), 0x05ac);
     assert_eq!(
-        UsbCables::disk_ports(false, false, false),
+        UsbCables::disk_ports(false, false, false, false),
         hub::MAX_PORTS - 1
     );
-    assert_eq!(UsbCables::disk_ports(true, true, false), hub::MAX_PORTS - 3);
+    assert_eq!(
+        UsbCables::disk_ports(true, true, false, false),
+        hub::MAX_PORTS - 3
+    );
 }
 
 /// A board with a USB controller on connector 1 and the native hub cabled
 /// to it with `cables`.
-fn cabled(cables: UsbCables) -> AppleDevices {
+pub(super) fn cabled(cables: UsbCables) -> AppleDevices {
     let mut d = AppleDevices::new();
     let dart = d
         .add_dart(

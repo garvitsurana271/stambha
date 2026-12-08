@@ -1151,14 +1151,30 @@ impl Controller {
     /// Linux xhci_halt and xhci_hc_died: no further command or transfer.
     fn died(&mut self) {
         if self.death.is_none() {
-            let (command, phase, restarts) = self
+            let (command, phase, restarts, parameter) = self
                 .outstanding
                 .as_ref()
-                .map_or((0, "none", 0), command::Outstanding::state);
+                .map_or((0, "none", 0, 0), command::Outstanding::state);
+            // The command's slot: its output context and its root port.
+            let slot = self
+                .slots
+                .get(usize::try_from(command >> 24).unwrap_or(usize::MAX))
+                .and_then(Option::as_ref);
+            let output = slot.map_or(0, |slot| slot._output.device_address());
+            let port = slot.map_or(0, |slot| slot.attachment.root_port);
+            let portsc = match port {
+                0 => 0,
+                port => self.registers.read32(self.port_offset(port)),
+            };
             self.death = Some(Death {
                 command,
                 phase,
                 restarts,
+                parameter,
+                output,
+                context_bytes: self.context_bytes as u8,
+                port,
+                portsc,
                 usbcmd: self.registers.read32(self.operational + USBCMD),
                 usbsts: self.registers.read32(self.operational + USBSTS),
                 crcr: self.registers.read32(self.operational + CRCR),
@@ -1281,6 +1297,15 @@ pub struct Death {
     pub phase: &'static str,
     /// Times the stopped command ring was restarted for it.
     pub restarts: u8,
+    /// The command's parameter (an input context's address for Address
+    /// Device), its slot's output context, the controller's context size,
+    /// and the slot's root port with its PORTSC as the controller died;
+    /// zero for none.
+    pub parameter: u64,
+    pub output: u64,
+    pub context_bytes: u8,
+    pub port: u8,
+    pub portsc: u32,
     pub usbcmd: u32,
     pub usbsts: u32,
     /// CRCR's low half, of which only Command Ring Running reads back.
@@ -1292,7 +1317,8 @@ impl core::fmt::Display for Death {
         write!(
             f,
             "unanswered command type {} slot {} endpoint {} ({}, {} ring restarts), \
-             USBCMD {:#x} USBSTS {:#x} CRCR {:#x}",
+             USBCMD {:#x} USBSTS {:#x} CRCR {:#x}; parameter {:#x}, output context {:#x}, \
+             {}-byte contexts, root port {} PORTSC {:#010x}",
             self.command >> 10 & 0x3f,
             self.command >> 24,
             self.command >> 16 & 0x1f,
@@ -1300,7 +1326,12 @@ impl core::fmt::Display for Death {
             self.restarts,
             self.usbcmd,
             self.usbsts,
-            self.crcr
+            self.crcr,
+            self.parameter,
+            self.output,
+            self.context_bytes,
+            self.port,
+            self.portsc,
         )
     }
 }
@@ -1837,7 +1868,7 @@ mod tests {
                 model.abort_reply = reply;
                 model.seen.clear();
             }
-            let result = c.command(0, 0, EVALUATE_CONTEXT << 10 | 1 << 24);
+            let result = c.command(0x4_0000, 0, EVALUATE_CONTEXT << 10 | 1 << 24);
             model.borrow_mut().silence = None;
             result.map(|_| ())
         };
@@ -1876,6 +1907,21 @@ mod tests {
         assert!(alloc::format!("{death}").starts_with(&alloc::format!(
             "unanswered command type {EVALUATE_CONTEXT} slot 1 endpoint 0 (aborting, "
         )));
+        // With the command's input context, which the controller reads for
+        // it, and the context size.
+        assert_eq!(death.parameter, 0x4_0000);
+        let said = alloc::format!("{death}");
+        assert!(
+            said.contains("; parameter 0x40000, output context "),
+            "{said}"
+        );
+        assert!(
+            said.contains(&alloc::format!(
+                "{}-byte contexts, root port ",
+                c.context_bytes
+            )),
+            "{said}"
+        );
         assert!(c.command(0, 0, EVALUATE_CONTEXT << 10 | 1 << 24).is_err());
         assert_eq!(c.death, Some(death));
     }

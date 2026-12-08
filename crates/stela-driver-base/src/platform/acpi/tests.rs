@@ -207,6 +207,33 @@ fn device_initialization_runs_ini_once_and_crs_then_holds_the_i2c_connection() {
     session.shutdown().unwrap();
 }
 
+/// The firmware's `_INI` asking `_OSI ("Windows 2012")` is what Linux's
+/// `acpi_osi_is_win8` reads to prefer a GPU's own backlight over ACPI
+/// video; a later session starts from none asked.
+#[test]
+fn the_latest_windows_osi_asked_is_kept_per_session() {
+    let _serial = TEST_SERIAL.lock().unwrap();
+    let mut dsdt = include_bytes!("fixtures/namespace.aml").to_vec();
+    dsdt.extend_from_slice(&touchpad_aml());
+    let length = dsdt.len() as u32;
+    dsdt[4..8].copy_from_slice(&length.to_le_bytes());
+    checksum(&mut dsdt, 9);
+    let (provider, _) = fixture_dsdt(dsdt);
+    // SAFETY: test provider owns all services; singleton serialized.
+    let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+    assert_eq!(session.osi_windows(), 0);
+    session.initialize_devices().unwrap();
+    // ACPI_OSI_WIN_8.
+    assert_eq!(session.osi_windows(), 0x0c);
+    session.shutdown().unwrap();
+    let (provider, _) = fixture();
+    // SAFETY: as above.
+    let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+    session.initialize_devices().unwrap();
+    assert_eq!(session.osi_windows(), 0);
+    session.shutdown().unwrap();
+}
+
 #[test]
 fn a_status_is_named_as_acpica_names_it() {
     assert_eq!(Error(5).name(), Some("AE_NOT_FOUND"));

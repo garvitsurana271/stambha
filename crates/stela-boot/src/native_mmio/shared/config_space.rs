@@ -359,7 +359,7 @@ impl Source {
             report_ecam_conflict(format_args!(
                 "HOST PCI configuration space of bus {:04x}:{:02x} at {:#x}, in the MCFG \
                  window {:04x}:{:02x}-{:02x} at {:#x}, lies in the firmware memory map's {} at \
-                 {start:#x}-{end:#x}; Stela maps ECAM only where the map reserves it, marks it \
+                 {start:#x}-{end:#x}; Stambha maps ECAM only where the map reserves it, marks it \
                  MMIO or lists nothing, so PCI containment is off\n",
                 granted.segment,
                 conflict.bus,

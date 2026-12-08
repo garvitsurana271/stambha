@@ -272,7 +272,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     }
 
     /// Execute this same private current association's complete source command
-    /// chain under the canonical hardware/OS guards, then acknowledge it to
+    /// chain, in slices of [`CONFIGURE_SLICE_US`]: a call that returns with the
+    /// phase still `AwaitingModernAdmission` goes on at the next call, under a
+    /// new admission. It runs under the canonical hardware/OS guards, then acknowledge it to
     /// Station only after real matching firmware and DMA completions.
     ///
     /// # Safety
@@ -303,9 +305,6 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         s.station
             .validate_association_context(&m.context)
             .map_err(Error::Station)?;
-        if m.completed != 0 {
-            return Err(Error::WrongPhase);
-        }
         s.replies
             .try_reserve(m.commands.len())
             .map_err(|_| Error::NoMemory)?;
@@ -343,7 +342,8 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                     |_, _| {
                         started = true;
                         *format = None;
-                        for (index, outgoing) in m.commands.iter().enumerate() {
+                        let last = m.commands.len();
+                        for (index, outgoing) in m.commands.iter().enumerate().skip(m.completed) {
                             // The admission counters clear after the BSS's
                             // requests (mt7921_mac_sta_assoc).
                             if index == m.bss_commands {
@@ -375,16 +375,21 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                             }
                             Self::deliver(roc.controller, replies, roc.transport_facts, outgoing)?;
                             m.completed += 1;
+                            if m.completed < last
+                                && clock.now_us().saturating_sub(began) >= CONFIGURE_SLICE_US
+                            {
+                                return Ok(false);
+                            }
                         }
                         for link in links.iter_mut() {
                             Self::activate_link(&mut roc, replies, p, link)?;
                         }
-                        Ok::<(), Error>(())
+                        Ok::<bool, Error>(true)
                     },
                 )
             }
         };
-        match outcome {
+        let complete = match outcome {
             Err(error) => {
                 if !started {
                     s.phase = Phase::AwaitingModernAdmission;
@@ -392,6 +397,10 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 return Err(Error::Regulatory(error));
             }
             Ok(result) => result?,
+        };
+        if !complete {
+            s.phase = Phase::AwaitingModernAdmission;
+            return Ok(());
         }
         // The plain source STA_REC command/ACK, not WMWA or an opaque generic
         // response, establishes this peer's raw-header generation.
@@ -553,6 +562,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         Ok(())
     }
 }
+
+/// How long one call runs an association's commands before it leaves the
+/// rest to the next. A poll runs from a guest exit, which must end within
+/// about 0.5 s (`keeper::RUNTIME_COMMAND_TIMEOUT_US`), and an MT7902, whose
+/// commands take up to 300 ms each, needs about 2 s for them all.
+const CONFIGURE_SLICE_US: u64 = 100_000;
 
 /// The firmware cipher code of `cipher`.
 pub(super) fn cipher_code(cipher: Cipher) -> u8 {

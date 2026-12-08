@@ -254,3 +254,39 @@ fn the_gpu_composes_into_the_shared_hidden_buffer_and_its_frame_flips() {
     display.flush().unwrap();
     assert_eq!(display.drm.flips.len(), flips);
 }
+
+/// A write the buffers' rows do not record, such as a GPU composition the
+/// CPU drew over that ends after the CPU's frame flipped: each buffer is
+/// drawn whole the next time it is the hidden one, by the GPU or the CPU,
+/// and only damage after that.
+#[test]
+fn an_invalidated_display_draws_each_buffer_whole_once() {
+    let mut card = Card::new(vec![mode(2, 4, PREFERRED)]);
+    let mut display = Display::take(&mut card, (2, 4)).unwrap();
+    display.share_buffers().unwrap().unwrap();
+    // Each buffer is drawn whole once, then only damage.
+    for _ in 0..3 {
+        assert_eq!(display.draw_rows(Some(1..2)).1, 0..4);
+        display.present_drawn().unwrap();
+    }
+    assert_eq!(display.draw_rows(Some(1..2)).1, 1..2);
+    display.present_drawn().unwrap();
+    display.invalidate();
+    for _ in 0..3 {
+        assert_eq!(display.draw_rows(Some(1..2)).1, 0..4);
+        display.present_drawn().unwrap();
+    }
+    assert_eq!(display.draw_rows(Some(1..2)).1, 1..2);
+    display.present_drawn().unwrap();
+    // The CPU fills every row too.
+    display.invalidate();
+    let mut filled = Vec::new();
+    let prepared = display
+        .prepare_rows(Some(1..2), |y, _| {
+            filled.push(y);
+            Ok(())
+        })
+        .unwrap();
+    prepared.present().unwrap();
+    assert_eq!(filled, [0, 1, 2, 3]);
+}

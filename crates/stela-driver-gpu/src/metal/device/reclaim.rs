@@ -27,6 +27,15 @@
 //! An allocation the wait saved leaves a note of its own
 //! ([`Device::note_saved`]).
 //!
+//! That wait holds the caller's processor and the service's turn, so it is
+//! short, and a GPU seconds behind outlasts it: an Ice Lake UHD with 38
+//! command buffers of Setup's UI in flight finished two in it, and
+//! WindowServer's texture was refused. A call the service can make again
+//! ([`CompileLock::memory_waits`]) therefore does not wait here: it is
+//! answered `Pending` and made again as command buffers finish, until those
+//! in flight at its first try are done
+//! ([`SharedService::set_memory_wait`](crate::metal::service::SharedService::set_memory_wait)).
+//!
 //! A test build may hold the device to a count of bytes
 //! ([`VRAM_CAP`](crate::metal::vulkan::physical::VRAM_CAP)), at which its
 //! allocations run out of memory as a full driver's would: a GPU with much
@@ -191,7 +200,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // Still short: what the work in flight holds back, once it is done.
         let mut saved = false;
         if matches!(made, Err(Error::OutOfMemory)) && !self.host_call_withdrawn() {
-            let retired = self.retire_in_flight();
+            let retired = match self.memory_waits() {
+                true => self.retire_in_flight(0),
+                false => self.retire_in_flight(RETIRE_WAIT_NS),
+            };
             if retired.retired != 0 {
                 let more = retired.and(self.reclaim()?);
                 reclaimed = reclaimed.and(more);
@@ -200,6 +212,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     saved = made.is_ok();
                 }
             }
+        }
+        if matches!(made, Err(Error::OutOfMemory)) && self.defer_for_memory() {
+            return made;
         }
         let what = what();
         match saved {
@@ -215,14 +230,44 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         !self.over_cap() && !self.share_refuses(bytes)
     }
 
-    /// Waits, at most [`RETIRE_WAIT_NS`], for the GPU to finish the work it
+    /// Whether the call served now is made again when memory is short.
+    fn memory_waits(&self) -> bool {
+        !self.shortage.retiring
+            && self
+                .host_calls
+                .as_ref()
+                .is_some_and(|lock| lock.memory_waits())
+    }
+
+    /// Has the call served now made again as the GPU finishes what it was
+    /// given, when it may be and the GPU has work. Nothing need be released
+    /// yet: the guest releases what a frame used once the frame completes.
+    fn defer_for_memory(&self) -> bool {
+        !self.lost
+            && !self.shortage.retiring
+            && !self.host_call_withdrawn()
+            && self.queue.retiring_serial(true).is_some()
+            && self
+                .host_calls
+                .as_ref()
+                .is_some_and(|lock| lock.defer_for_memory())
+    }
+
+    /// Whether the call served now is made again for want of memory: what
+    /// it would do without the memory is left to that run.
+    pub(super) fn deferred_for_memory(&self) -> bool {
+        self.host_calls.as_ref().is_some_and(|lock| lock.short())
+    }
+
+    /// Waits, at most `wait` nanoseconds, for the GPU to finish the work it
     /// was given whole, when that work holds back released objects or upload
     /// chunks ([`super::queue::Queue::retiring_serial`]), and retires what
     /// finished, a wait that timed out included: the command buffers retired
     /// and the bytes of released objects their retirement destroyed. Nothing
     /// when no such work runs, the device is lost or the wait fails, or
-    /// within an allocation the retirement itself made.
-    fn retire_in_flight(&mut self) -> Reclaimed {
+    /// within an allocation the retirement itself made. With no `wait`, only
+    /// retires what finished.
+    fn retire_in_flight(&mut self, wait: u64) -> Reclaimed {
         if self.lost || self.shortage.retiring {
             return Reclaimed::default();
         }
@@ -230,9 +275,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return Reclaimed::default();
         };
         let (flights, allocated) = (self.queue.in_flight_count(), self.allocated);
-        if let Err(error) = self
-            .backend
-            .wait_semaphore(self.timeline, serial, RETIRE_WAIT_NS)
+        if wait != 0
+            && let Err(error) = self.backend.wait_semaphore(self.timeline, serial, wait)
         {
             if error == Error::DeviceLost {
                 self.mark_lost();
@@ -296,7 +340,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Ties the device to a share with `probe`, as the platform's does.
     #[cfg(test)]
-    pub(super) fn share_memory(&mut self, probe: super::share::Probe) {
+    pub(crate) fn share_memory(&mut self, probe: super::share::Probe) {
         self.share = Some(super::share::Budget { probe, base: None });
     }
 
@@ -513,5 +557,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// The oldest note of the device's memory that no call has reported.
     pub fn take_memory_note(&mut self) -> Option<String> {
         self.shortage.notes.pop_front()
+    }
+
+    /// Queues a note of what the device found in a surface's memory, which
+    /// a later call reports as it reports the memory's notes.
+    pub(super) fn note_memory(&mut self, note: String) {
+        self.shortage.notes.push_back(note);
     }
 }

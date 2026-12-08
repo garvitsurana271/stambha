@@ -166,7 +166,12 @@ fn an_open_network_joins_its_unprotected_ap_and_opens_the_port_at_association() 
     if crate::test_process::isolate_model() {
         return;
     }
-    for chip in CHIPS {
+    // A firmware that answers at once, and one that takes 150 ms for each
+    // of the association's commands, as an MT7902's does.
+    for (chip, slow) in CHIPS
+        .into_iter()
+        .flat_map(|chip| [(chip, false), (chip, true)])
+    {
         let (link, model) = managed_link(chip);
         let (_, bss) = {
             let (client, _model) = setup_on(chip);
@@ -227,13 +232,26 @@ fn an_open_network_joins_its_unprotected_ap_and_opens_the_port_at_association() 
         association.extend_from_slice(&[0, 0, 1, 0xc0]);
         association.extend_from_slice(&open);
         incoming(&model, &response(0x10, &association), None, false);
-        // The association opens the port.
+        // The association opens the port, no poll holding its guest exit for
+        // more than a command past its slice.
         let mut carrier = false;
-        for _ in 0..4 {
+        let mut slices = 0;
+        for _ in 0..if slow { 20 } else { 4 } {
+            if slow && !carrier {
+                model.response.lock().unwrap().pause_next_index_us = 150_000;
+            }
+            let start = crate::Clock::ticks();
             carrier |= station.carrier();
+            let took = crate::Clock::ticks() - start;
+            assert!(took < 250_000, "a poll took {took} us");
+            slices += u32::from(took >= 150_000);
         }
         assert!(carrier);
-        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic()).collect();
+        assert_eq!(slices > 2, slow, "{slices}");
+        // Only the join's stages, no failure.
+        let reported: Vec<_> = core::iter::from_fn(|| station.take_diagnostic())
+            .filter(|notice| !notice.contains("Wi-Fi stage:"))
+            .collect();
         assert!(reported.is_empty(), "{reported:?}");
     }
 }

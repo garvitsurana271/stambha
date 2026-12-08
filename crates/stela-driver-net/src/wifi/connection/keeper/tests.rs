@@ -864,3 +864,5 @@ fn a_join_outcome_is_given_once_per_change() {
     keeper.note_join(missing.clone());
     assert_eq!(keeper.take_join(), Some(missing));
 }
+
+mod guest;

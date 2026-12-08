@@ -11,7 +11,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stela_contracts::bytes::{le16, le32};
+use stela_contracts::{
+    bytes::{le16, le32},
+    log_names,
+};
 use stela_formats::sha256;
 
 const RING_BYTES: usize = 16_384;
@@ -19,6 +22,9 @@ const MIN_WRAPS: u64 = 5;
 const MIN_COMPLETIONS: u64 = 20;
 const MIN_WAV_RINGS: usize = 3;
 pub const WAV: &str = "audio-playback.wav";
+/// What the boot's terminal stop line holds after the program's name, of
+/// either name (`stela_contracts::log_names`).
+const STOPPED: &str = "STOPPED code=";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Mode {
@@ -92,7 +98,7 @@ pub(super) fn wait_for_stop(
         let stopped = fs::read_to_string(serial)
             .unwrap_or_default()
             .lines()
-            .any(|line| line.starts_with("STELA STOPPED code="));
+            .any(|line| log_names::after_own(line, STOPPED).is_some());
         if stopped {
             let stdin = child.stdin.as_mut().context("audio QMP input is missing")?;
             stdin.write_all(b"{\"execute\":\"qmp_capabilities\",\"id\":\"audio-capabilities\"}\n{\"execute\":\"qom-set\",\"arguments\":{\"path\":\"/machine/peripheral/host-codec\",\"property\":\"realized\",\"value\":false},\"id\":\"audio-close\"}\n{\"execute\":\"quit\",\"id\":\"audio-quit\"}\n")?;
@@ -128,9 +134,13 @@ pub(super) fn normal_exit(code: u8, stdout: &str) -> Result<()> {
 /// Preserve isa-debug-exit's guest status independently of QMP's host-process
 /// exit. A successful QMP quit must never turn a guest fatal stop into success.
 pub(super) fn guest_exit(serial: &str) -> Result<u8> {
-    let line = one_line(serial, "STELA STOPPED")?;
-    let hex = line
-        .strip_prefix("STELA STOPPED code=0x")
+    let mut stops = serial
+        .lines()
+        .filter_map(|line| log_names::after_own(line, STOPPED));
+    let stop = stops.next().context("missing STAMBHA STOPPED")?;
+    ensure!(stops.next().is_none(), "duplicate STAMBHA STOPPED");
+    let hex = stop
+        .strip_prefix("0x")
         .and_then(|value| value.strip_suffix("; power off to continue"))
         .context("malformed terminal stop marker")?;
     ensure!(
@@ -471,8 +481,10 @@ mod tests {
         let audio = log(Mode::TransportDuplex);
         serial(Mode::TransportDuplex, &audio).unwrap();
         normal_exit(0, "{\"return\":{},\"id\":\"audio-capabilities\"}\n{\"return\":{},\"id\":\"audio-close\"}\n{\"return\":{},\"id\":\"audio-quit\"}\n").unwrap();
-        let fatal = format!("{audio}STELA STOPPED code=0x11; power off to continue\n");
+        let fatal = format!("{audio}STAMBHA STOPPED code=0x11; power off to continue\n");
         assert_eq!(guest_exit(&fatal).unwrap(), 35);
+        // A build before the rename stops under its own name.
+        assert_eq!(guest_exit(&fatal.replace("STAMBHA", "STELA")).unwrap(), 35);
         assert_eq!(guest_exit(&fatal.replace("0x11", "0x10")).unwrap(), 33);
         for invalid in [
             audio,

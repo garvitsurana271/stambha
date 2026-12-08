@@ -13,31 +13,131 @@
 //! guard ([`SciGovernor`]) and the EC's query budget and failure breaker
 //! ([`EcGovernor`]).
 //!
-//! It is off by default until a laptop has proven it: the option is a
-//! hand-written opt-in setup never writes, so it keeps the options
-//! revision (`stela_loader::mount_interface::OPTIONS_REVISION`), and a
-//! laptop's boot does not take it unasked ([`crate::laptop`]).
+//! A laptop runs it by default ([`decide`]): one whose FADT names a
+//! mobile-class profile, with `--laptop auto`, unless `--no-acpi-hardware`;
+//! any other PC only with `--acpi-hardware`. Neither option is written by
+//! setup, so both keep the options revision
+//! (`stela_loader::mount_interface::OPTIONS_REVISION`). It never stops a
+//! boot: every firmware call is bounded, an activation that fails or does
+//! not finish falls back to the boot without it ([`fallback_line`]), and
+//! deferred work that overruns its bound twice stops it ([`Overruns`]).
+use crate::options::{Laptop, System};
 use alloc::{format, string::String};
 
 /// What stays off while hardware mode does: the list the off lines name.
 pub const WITHOUT: &str = "the embedded controller and what firmware reads through it (battery, \
      AC adapter, lid), ACPI device notifications and USB-C port reports (UCSI)";
 
-/// The line of a boot that leaves hardware mode off because the option is
-/// not given.
-pub fn off_line() -> String {
+/// Off: the FADT names no laptop and `--acpi-hardware` is not given.
+pub const NOT_A_LAPTOP: &str = "not a laptop by its FADT's profile; --acpi-hardware turns it on";
+/// Off: `--no-acpi-hardware`.
+pub const TURNED_OFF: &str = "--no-acpi-hardware";
+/// Off: `--laptop off`, which takes no laptop feature unasked.
+pub const LAPTOP_OFF: &str = "--laptop off; --acpi-hardware turns it on";
+
+/// Whether a boot runs hardware mode, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// `--acpi-hardware` asks for it.
+    Given,
+    /// A laptop by its FADT's profile, by default.
+    Laptop,
+    /// Off, for this reason.
+    Off(&'static str),
+}
+
+/// Whether `options` (after `System::apply_feature_defaults`) run hardware
+/// mode on a PC whose FADT's Preferred_PM_Profile is `pm_profile`: the off
+/// switch first, then the hand-written option, then a laptop's default.
+/// Only the profile can say laptop here: the batteries and the lid are
+/// found after hardware mode starts.
+pub fn decide(options: &System, pm_profile: Option<u8>) -> Decision {
+    if options.no_acpi_hardware {
+        Decision::Off(TURNED_OFF)
+    } else if options.acpi_hardware {
+        Decision::Given
+    } else if options.laptop() == Laptop::Off {
+        Decision::Off(LAPTOP_OFF)
+    } else if pm_profile.is_some_and(crate::laptop::mobile_class) {
+        Decision::Laptop
+    } else {
+        Decision::Off(NOT_A_LAPTOP)
+    }
+}
+
+impl Decision {
+    pub fn on(self) -> bool {
+        !matches!(self, Self::Off(_))
+    }
+
+    /// The boot's FEATURES line for it.
+    pub fn line(self) -> String {
+        match self {
+            Self::Given => String::from("FEATURES ACPI hardware mode on: --acpi-hardware\n"),
+            Self::Laptop => String::from(
+                "FEATURES ACPI hardware mode on: a laptop by its FADT's profile (battery, lid, \
+                 brightness keys); --no-acpi-hardware turns it off\n",
+            ),
+            Self::Off(reason) => format!("FEATURES ACPI hardware mode off: {reason}\n"),
+        }
+    }
+
+    /// Why it starts, for the starting line.
+    fn why(self) -> &'static str {
+        match self {
+            Self::Given => "--acpi-hardware",
+            Self::Laptop => "a laptop, by default",
+            Self::Off(_) => "off",
+        }
+    }
+}
+
+/// The line of a boot that leaves hardware mode off ([`Decision::Off`]).
+pub fn off_line(decision: Decision) -> String {
+    let reason = match decision {
+        Decision::Off(reason) => reason,
+        _ => "not started",
+    };
     format!(
-        "UNSUPPORTED ACPI hardware mode: off unless --acpi-hardware is given, until it is proven \
-         on hardware (no ACPI interrupt, ACPI events or deferred firmware work); off because of \
-         it: {WITHOUT}\n"
+        "UNSUPPORTED ACPI hardware mode: off ({reason}): no ACPI interrupt, ACPI events or \
+         deferred firmware work; off because of it: {WITHOUT}\n"
     )
 }
 
-/// The line of a boot whose `--acpi-hardware` cannot start, for `reason`.
-pub fn refused_line(reason: &str) -> String {
+/// The line of a boot whose hardware mode was asked for, by default or by
+/// hand, and could not start or did not finish, for `reason`: the boot goes
+/// on as one without it.
+pub fn fallback_line(reason: &str) -> String {
     format!(
-        "UNSUPPORTED ACPI hardware mode: --acpi-hardware is given, but {reason}, so it stays off; \
-         off because of it: {WITHOUT}\n"
+        "UNSUPPORTED ACPI hardware mode fell back: {reason}, so the boot goes on without it; off \
+         because of it: {WITHOUT}\n"
+    )
+}
+
+/// Overruns of the firmware's deferred work that stop hardware mode. Each
+/// held the boot processor for the whole bound, which a battery or EC
+/// method that hangs would otherwise cost every poll.
+pub const DEFERRED_OVERRUNS: u32 = 2;
+
+/// The firmware's deferred work's overruns so far ([`DEFERRED_OVERRUNS`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Overruns(u32);
+
+impl Overruns {
+    /// One more overrun: true for the one that stops hardware mode, once.
+    pub fn overran(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 == DEFERRED_OVERRUNS
+    }
+}
+
+/// The line of hardware mode stopped by [`Overruns`], whose bound is
+/// `bound_s` seconds.
+pub fn stopped_line(bound_s: u32) -> String {
+    format!(
+        "UNSUPPORTED ACPI hardware mode stopped: the firmware's deferred work did not finish \
+         within {bound_s} s twice, so ACPI events and the battery's polls stop for the rest of \
+         the boot, as without hardware mode\n"
     )
 }
 
@@ -107,9 +207,15 @@ impl Registers {
 
 /// The line of a boot that starts hardware mode: its SCI's route and what
 /// entering ACPI mode takes.
-pub fn starting_line(registers: &Registers, route: &str, control: Option<u16>) -> String {
+pub fn starting_line(
+    decision: Decision,
+    registers: &Registers,
+    route: &str,
+    control: Option<u16>,
+) -> String {
     format!(
-        "ACPI hardware mode starting (--acpi-hardware): SCI_INT {} on {route}; {}\n",
+        "ACPI hardware mode starting ({}): SCI_INT {} on {route}; {}\n",
+        decision.why(),
         registers.sci_interrupt,
         registers.entry(control)
     )

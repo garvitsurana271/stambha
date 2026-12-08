@@ -1,5 +1,5 @@
 //! Original fork, publication, and reaping on the hosted execution owner.
-use super::{initial::fatal, stack::ModelStackTicket, *};
+use super::{stack::ModelStackTicket, *};
 use crate::{
     owner::RawOwner,
     task::{
@@ -11,6 +11,7 @@ use crate::{
             Dispatch, HostedHooks, SOURCE_FREED, SOURCE_TAIL, SourceEntry, TERMINAL_RETURNED,
         },
     },
+    task_stop::{fatal, fatal_with},
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::ptr;
@@ -160,7 +161,7 @@ impl<const N: usize> Broker<N> {
         generation: Option<u64>,
     ) -> &Slot<N> {
         if owner != self.owner {
-            fatal();
+            fatal("Linux named a hosted child of another kernel");
         }
         self.slots
             .iter()
@@ -170,11 +171,13 @@ impl<const N: usize> Broker<N> {
                         && generation.is_none_or(|v| child.generation == v)
                 })
             })
-            .unwrap_or_else(|| fatal())
+            .unwrap_or_else(|| fatal("Linux named a hosted child the broker does not hold"))
     }
 
     fn raise(&self) {
-        self.raised.raise().unwrap_or_else(|_| fatal());
+        self.raised
+            .raise()
+            .unwrap_or_else(|_| fatal("the hosted broker's wake could not be raised"));
     }
 
     fn pending(&self) -> bool {
@@ -247,7 +250,9 @@ pub fn step_hosted<const N: usize>(
 unsafe fn start<const N: usize>(context: *const c_void) -> i32 {
     // SAFETY: the installed context and exact Initial remain kept.
     let this = unsafe { broker::<N>(context) };
-    let initial = this.initial.unwrap_or_else(|| fatal());
+    let initial = this
+        .initial
+        .unwrap_or_else(|| fatal("the hosted broker has no initial task"));
     // SAFETY: C authenticates the genuine current and entered source owner.
     unsafe { stela_linux_task_start_threads(initial.as_ptr(), this.owner) }
 }
@@ -288,19 +293,28 @@ unsafe fn allocate<const N: usize>(
             unsafe { *unexposed = true };
             return -12;
         }
-        Err(_) => fatal(),
+        Err(error) => fatal_with(
+            "a hosted child's stack could not be reserved",
+            error.detail(),
+        ),
     };
     let mut record = ptr::null_mut();
     // SAFETY: the original allocator lends this one-shot birth to the same creator.
     let error = unsafe { stela_linux_task_child_allocate(this.owner, birth, &mut record) };
     if error != 0 {
         // SAFETY: C refused before consuming birth. No source borrowed the stack.
-        unsafe { stack.cancel() }.unwrap_or_else(|_| fatal());
+        unsafe { stack.cancel() }.unwrap_or_else(|(_, error)| {
+            fatal_with(
+                "a hosted child's refused stack could not be cancelled",
+                error.detail(),
+            )
+        });
         // SAFETY: actual rollback joined both reservations.
         unsafe { *unexposed = true };
         return error;
     }
-    let task = NonNull::new(record).unwrap_or_else(|| fatal());
+    let task = NonNull::new(record)
+        .unwrap_or_else(|| fatal("Linux allocated a hosted child with no task record"));
     let mut original = ptr::null_mut();
     let mut generation = 0;
     let mut data = DataView {
@@ -314,22 +328,27 @@ unsafe fn allocate<const N: usize>(
         // SAFETY: these projections are prepared before either attachment or publication.
         || unsafe { stela_linux_task_data_prepare(record, this.owner, &mut data) } != 0
     {
-        fatal();
+        fatal("a hosted child's identity or task data was refused");
     }
-    let original = NonNull::new(original).unwrap_or_else(|| fatal());
-    let data = NonNull::new(data.lease).unwrap_or_else(|| fatal());
+    let original =
+        NonNull::new(original).unwrap_or_else(|| fatal("a hosted child has no original task"));
+    let data = NonNull::new(data.lease)
+        .unwrap_or_else(|| fatal("a hosted child's task data has no lease"));
     let binding = HostedTaskBinding::new_record(task, this.runtime(), Kind::Child);
     let mapping = stack.stack();
     let expected = mapping
         .cpu_address(0, mapping.bytes())
-        .unwrap_or_else(|_| fatal());
-    let ticket = stack.descriptors.as_ref().unwrap_or_else(|| fatal());
+        .unwrap_or_else(|_| fatal("a hosted child's stack has no CPU address"));
+    let ticket = stack
+        .descriptors
+        .as_ref()
+        .unwrap_or_else(|| fatal("a hosted child's stack has no descriptors"));
     let mut base = ptr::null_mut();
     // SAFETY: actual original birth and its exact reserved page descriptors.
     if unsafe { stela_linux_page_stack_lend(ticket, original.as_ptr(), &mut base) } != 0
         || base != expected.as_ptr().cast()
     {
-        fatal();
+        fatal("a hosted child's stack could not be lent");
     }
     *slot.child.borrow_mut() = Some(Child {
         binding,
@@ -353,8 +372,12 @@ unsafe fn thread<const N: usize>(
     // SAFETY: C authenticates this prepared record and retains the function and argument.
     let slot = unsafe { broker::<N>(context) }.slot(record, owner, None);
     let mut child = slot.child.borrow_mut();
-    let Stage::Reserved(_, prepared) = &mut child.as_mut().unwrap_or_else(|| fatal()).stage else {
-        fatal();
+    let Stage::Reserved(_, prepared) = &mut child
+        .as_mut()
+        .unwrap_or_else(|| fatal("Linux prepared a hosted child that is gone"))
+        .stage
+    else {
+        fatal("Linux prepared a hosted child that is not reserved");
     };
     if *prepared || entry.is_none() {
         return -22;
@@ -379,8 +402,12 @@ unsafe fn reserve_rank<const N: usize>(
         return -95;
     };
     let mut child = slot.child.borrow_mut();
-    let Stage::Reserved(stack, _) = &mut child.as_mut().unwrap_or_else(|| fatal()).stage else {
-        fatal();
+    let Stage::Reserved(stack, _) = &mut child
+        .as_mut()
+        .unwrap_or_else(|| fatal("Linux ranked a hosted child that is gone"))
+        .stage
+    else {
+        fatal("Linux ranked a hosted child that is not reserved");
     };
     match stack.worker.reserve_rank(rank) {
         Ok(()) => 0,
@@ -398,21 +425,26 @@ unsafe fn publish<const N: usize>(
 ) {
     // SAFETY: original C validates the accepted fork rank and permanent source graph.
     if unsafe { reserve_rank::<N>(context, record, owner, rank) } != 0 {
-        fatal();
+        fatal("Linux published a hosted child whose rank was refused");
     }
     // SAFETY: installed context retains the slot through source and dispatcher joins.
     let slot = unsafe { broker::<N>(context) }.slot(record, owner, None);
     let mut kept = slot.child.borrow_mut();
-    let child = kept.as_mut().unwrap_or_else(|| fatal());
+    let child = kept
+        .as_mut()
+        .unwrap_or_else(|| fatal("Linux published a hosted child that is gone"));
     let Stage::Reserved(mut stack, true) = core::mem::replace(&mut child.stage, Stage::Transition)
     else {
-        fatal();
+        fatal("Linux published a hosted child that is not prepared");
     };
-    let descriptors = stack.descriptors.take().unwrap_or_else(|| fatal());
+    let descriptors = stack
+        .descriptors
+        .take()
+        .unwrap_or_else(|| fatal("a published hosted child has no stack descriptors"));
     // SAFETY: exact lent descriptor graph, still before Dormant publication.
     if unsafe { stela_linux_page_stack_prepare_publish(&descriptors, child.original.as_ptr()) } != 0
     {
-        fatal();
+        fatal("a published hosted child's stack could not be prepared");
     }
     // SAFETY: immutable slot and original C callback are kept through every join.
     let worker = unsafe {
@@ -420,7 +452,7 @@ unsafe fn publish<const N: usize>(
             .worker
             .publish(run::<N>, ptr::from_ref(slot).cast_mut().cast())
     }
-    .unwrap_or_else(|_| fatal());
+    .unwrap_or_else(|_| fatal("a hosted child's worker could not be published"));
     // SAFETY: same accepted Dormant worker and validated exact original child.
     unsafe { stela_linux_page_stack_publish(&descriptors, child.original.as_ptr()) };
     child.stage = Stage::Dormant(Published {
@@ -437,13 +469,16 @@ unsafe fn activate<const N: usize>(
     // SAFETY: C has published this exact child and reached wake_up_new_task.
     let slot = unsafe { broker::<N>(context) }.slot(record, owner, None);
     let mut kept = slot.child.borrow_mut();
-    let child = kept.as_mut().unwrap_or_else(|| fatal());
+    let child = kept
+        .as_mut()
+        .unwrap_or_else(|| fatal("Linux woke a hosted child that is gone"));
     let Stage::Dormant(mut published) = core::mem::replace(&mut child.stage, Stage::Transition)
     else {
-        fatal();
+        fatal("Linux woke a hosted child that is not dormant");
     };
     // SAFETY: exact source publication plus the first original runnable wake.
-    unsafe { published.worker.activate() }.unwrap_or_else(|_| fatal());
+    unsafe { published.worker.activate() }
+        .unwrap_or_else(|_| fatal("a hosted child's worker could not be activated"));
     child.stage = Stage::Running(published);
 }
 
@@ -452,8 +487,13 @@ unsafe extern "C" fn run<const N: usize>(context: *mut c_void) {
     let slot = unsafe { &*context.cast::<Slot<N>>() };
     let binding = {
         let kept = slot.child.borrow();
-        let binding = &kept.as_ref().unwrap_or_else(|| fatal()).binding;
-        binding.bind_current().unwrap_or_else(|_| fatal());
+        let binding = &kept
+            .as_ref()
+            .unwrap_or_else(|| fatal("a hosted child's callback found its child gone"))
+            .binding;
+        binding
+            .bind_current()
+            .unwrap_or_else(|_| fatal("a hosted child could not bind itself as current"));
         ptr::from_ref(binding.as_ref())
     };
     // SAFETY: the permanent slot independently retains the binding. No owning
@@ -462,7 +502,7 @@ unsafe extern "C" fn run<const N: usize>(context: *mut c_void) {
     // SAFETY: actual active child on the exact source stack and original callback.
     let _ =
         unsafe { binding.run_scoped(stela_linux_task_run_original, binding.task.as_ptr().cast()) };
-    fatal();
+    fatal("a hosted child's original body returned instead of exiting");
 }
 
 unsafe fn event<const N: usize>(
@@ -492,19 +532,26 @@ unsafe fn abort<const N: usize>(
     let this = unsafe { broker::<N>(context) };
     let slot = this.slot(record, owner, Some(generation));
     let mut kept = slot.child.borrow_mut();
-    let child = kept.as_mut().unwrap_or_else(|| fatal());
+    let child = kept
+        .as_mut()
+        .unwrap_or_else(|| fatal("Linux aborted a hosted child that is gone"));
     let Stage::Reserved(stack, _) = core::mem::replace(&mut child.stage, Stage::Transition) else {
-        fatal();
+        fatal("Linux aborted a hosted child that is not reserved");
     };
     // SAFETY: C authenticates its actual reverse unwind and original object free.
     if unsafe { stela_linux_task_child_source_unwound(record, owner, generation) } != 0 {
-        fatal();
+        fatal("an aborted hosted child's source unwind was refused");
     }
     // SAFETY: same creator and joined unpublished source stack references.
-    unsafe { stack.cancel() }.unwrap_or_else(|_| fatal());
+    unsafe { stack.cancel() }.unwrap_or_else(|(_, error)| {
+        fatal_with(
+            "an aborted hosted child's stack could not be cancelled",
+            error.detail(),
+        )
+    });
     // SAFETY: the source data reference was never claimed and unwind has joined.
     if unsafe { stela_linux_task_data_release(child.data.as_ptr(), owner, ptr::null()) } != 0 {
-        fatal();
+        fatal("an aborted hosted child's task data could not be released");
     }
     child.stage = Stage::Final;
 }
@@ -523,15 +570,17 @@ unsafe fn process<const N: usize>(context: *const c_void) -> i32 {
     let events = slot.events.replace(0);
     let (record, generation, data, identity, reap, join, finalize) = {
         let mut kept = slot.child.borrow_mut();
-        let child = kept.as_mut().unwrap_or_else(|| fatal());
+        let child = kept
+            .as_mut()
+            .unwrap_or_else(|| fatal("a hosted child's events came for a child that is gone"));
         let mut reap = false;
         if events & TERMINAL_RETURNED != 0 {
             let Stage::Running(published) = core::mem::replace(&mut child.stage, Stage::Transition)
             else {
-                fatal();
+                fatal("a hosted child returned that was not running");
             };
             if published.worker.returned_to_peer() != Ok(true) {
-                fatal();
+                fatal("a hosted child returned to another peer");
             }
             child.stage = Stage::Joining(published);
             reap = true;
@@ -550,9 +599,9 @@ unsafe fn process<const N: usize>(context: *const c_void) -> i32 {
         // SAFETY: the same held stack physically returned before this process ran.
         // No slot borrow crosses original reaping or any source callback.
         if unsafe { stela_linux_task_reap_source(record, this.owner, generation) } != 0 {
-            fatal();
+            fatal("a returned hosted child could not be reaped");
         }
-        let view = identity.unwrap_or_else(|| fatal());
+        let view = identity.unwrap_or_else(|| fatal("a returned hosted child has no identity"));
         let identity = DataIdentity {
             queue_id: view.queue_id,
             context_id: view.context_id,
@@ -560,7 +609,7 @@ unsafe fn process<const N: usize>(context: *const c_void) -> i32 {
         };
         // SAFETY: the hosted CPU stopped the sole writer and joined the scheduler refs.
         if unsafe { stela_linux_task_data_release(data.as_ptr(), this.owner, &identity) } != 0 {
-            fatal();
+            fatal("a returned hosted child's task data could not be released");
         }
     }
     if join {
@@ -569,36 +618,42 @@ unsafe fn process<const N: usize>(context: *const c_void) -> i32 {
         match unsafe { stela_linux_task_join_source(record, this.owner, generation) } {
             0 => {}
             -11 => return 1, // kernel_wait4 and later actual source-free delivery
-            _ => fatal(),
+            _ => fatal("a hosted child's source join was refused"),
         }
         let mut kept = slot.child.borrow_mut();
-        let child = kept.as_mut().unwrap_or_else(|| fatal());
+        let child = kept
+            .as_mut()
+            .unwrap_or_else(|| fatal("a joined hosted child is gone"));
         let Stage::Joining(published) = core::mem::replace(&mut child.stage, Stage::Transition)
         else {
-            fatal();
+            fatal("a joined hosted child was not joining");
         };
         // SAFETY: exact actual source and physical return joined. The
         // descriptor owner independently checks page references are zero.
         if unsafe { stela_linux_page_stack_retire(&published.descriptors, child.original.as_ptr()) }
             != 0
         {
-            fatal();
+            fatal("a joined hosted child's stack could not be retired");
         }
         child.stage = Stage::Detach(published.worker);
     }
     if finalize {
         // SAFETY: exact source callback tails and the runtime detach have joined.
         if unsafe { stela_linux_task_child_tails_joined(record, this.owner, generation) } != 0 {
-            fatal();
+            fatal("a finished hosted child's callback tails were not joined");
         }
         // SAFETY: all actual source and hosted owners returned; this is final source release.
         if unsafe { stela_linux_task_release_original(record, this.owner, generation) } != 0 {
-            fatal();
+            fatal("a finished hosted child's original task could not be released");
         }
-        let mut child = slot.child.borrow_mut().take().unwrap_or_else(|| fatal());
+        let mut child = slot
+            .child
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| fatal("a finished hosted child is gone"));
         slot.source_tail.set(false);
         Rc::get_mut(&mut child.binding)
-            .unwrap_or_else(|| fatal())
+            .unwrap_or_else(|| fatal("a released hosted child's binding is still shared"))
             .released = true;
     }
     1
@@ -614,15 +669,19 @@ unsafe fn dispatcher<const N: usize>(context: *const c_void) -> i32 {
             continue;
         }
         let Stage::Detach(worker) = core::mem::replace(&mut child.stage, Stage::Transition) else {
-            fatal();
+            fatal("the hosted dispatcher detached a child that was not detaching");
         };
         let wake = child.binding.wake.borrow();
-        let wake = wake.as_ref().unwrap_or_else(|| fatal());
+        let wake = wake
+            .as_ref()
+            .unwrap_or_else(|| fatal("a detaching hosted child has no wake"));
         // SAFETY: source C tails, page references and exact physical return joined.
-        let binding = unsafe { this.runtime().detach_binding(wake) }.unwrap_or_else(|_| fatal());
+        let binding = unsafe { this.runtime().detach_binding(wake) }
+            .unwrap_or_else(|_| fatal("a hosted child's binding could not be detached"));
         drop(binding);
         // SAFETY: exact source joins and runtime binding detach completed.
-        unsafe { worker.release() }.unwrap_or_else(|_| fatal());
+        unsafe { worker.release() }
+            .unwrap_or_else(|_| fatal("a hosted child's worker could not be released"));
         child.stage = Stage::Final;
         slot.events.set(slot.events.get() | DISPATCH_JOINED);
         this.raise();

@@ -3,6 +3,17 @@
 use super::*;
 
 fn beacon(link: &TestLink, count: u8) -> Vec<u8> {
+    beacon_with(link, count, |_, _| {}, &[])
+}
+
+/// A beacon whose WMM element, at its index in the elements, `edit`
+/// changed, with `extra` elements after the association's own.
+fn beacon_with(
+    link: &TestLink,
+    count: u8,
+    edit: impl FnOnce(&mut Vec<u8>, usize),
+    extra: &[u8],
+) -> Vec<u8> {
     let mut elements = link
         .state()
         .client
@@ -18,10 +29,12 @@ fn beacon(link: &TestLink, count: u8) -> Vec<u8> {
         if elements[at] == 221 && elements[at + 2..at + 6] == [0, 0x50, 0xf2, 2] {
             elements[at + 8] = (elements[at + 8] & 0xf0) | count;
             elements[at + 12..at + 14].copy_from_slice(&100u16.to_le_bytes());
+            edit(&mut elements, at);
             break;
         }
         at += 2 + n;
     }
+    elements.extend_from_slice(extra);
     let mut body = vec![0; 8];
     body.extend_from_slice(&100u16.to_le_bytes());
     body.extend_from_slice(&0x11u16.to_le_bytes());
@@ -62,6 +75,90 @@ fn owning_link_consumes_current_wmm() {
         model.response.lock().unwrap().client_commands.len(),
         before + 1
     );
+    stop(&mut link, &model);
+}
+
+/// An MU EDCA Parameter Set (element 255, extension 38) as Wi-Fi 6 APs
+/// offering UL OFDMA send it in every beacon: QoS info, then ACI/AIFSN,
+/// ECWmin/max and the MU EDCA timer for each access category.
+const MU_EDCA: [u8; 16] = [
+    255, 14, 38, 0x01, 0x08, 0xa4, 0x08, 0x28, 0xa4, 0x08, 0x48, 0x43, 0x08, 0x68, 0x32, 0x08,
+];
+
+fn unsupported(notices: &[LinkNotice<NativeGuard>]) -> Vec<&'static str> {
+    notices
+        .iter()
+        .filter_map(|notice| match notice.event {
+            LinkEvent::Controller(Event::Unsupported(operation)) => Some(operation),
+            _ => None,
+        })
+        .collect()
+}
+
+/// paulstelian97's MT7925 on a Wi-Fi 6 AP: the first beacon after the join
+/// carried an MU EDCA Parameter Set, and its refusal ended the link 94 ms
+/// after configure. mac80211 applies the WMM part and keeps the association.
+#[test]
+fn a_beacon_with_an_mu_edca_parameter_set_keeps_the_link_like_ieee80211_sta_wmm_params() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    associate(&mut link, &model, join, bss);
+    secure(&mut link);
+    drain_notices(&mut link);
+    let epoch = link.station().association_epoch().unwrap();
+    let frame = beacon_with(&link, 1, |_, _| {}, &MU_EDCA);
+    incoming(&model, &frame, None, false);
+    link.service().unwrap();
+    assert_eq!(link.applied_edca().unwrap().parameter_set_count, 1);
+    assert_eq!(link.station().association_epoch(), Some(epoch));
+    assert!(link.carrier());
+    let notices = drain_notices(&mut link);
+    assert_eq!(
+        unsupported(&notices),
+        [crate::wifi::mediatek::bootstrap::client::edca::MU_EDCA_IGNORED]
+    );
+    // The next beacon with the same element keeps the link as well.
+    let frame = beacon_with(&link, 2, |_, _| {}, &MU_EDCA);
+    incoming(&model, &frame, None, false);
+    link.service().unwrap();
+    assert_eq!(link.applied_edca().unwrap().parameter_set_count, 2);
+    assert!(link.carrier());
+    stop(&mut link, &model);
+}
+
+/// A WMM element the update cannot use (another U-APSD bit, the information
+/// form, a zero CWmin) skips that update, as mac80211 does, with a notice.
+#[test]
+fn a_beacons_unusable_wmm_element_skips_the_update_and_keeps_the_link() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    associate(&mut link, &model, join, bss);
+    secure(&mut link);
+    drain_notices(&mut link);
+    let epoch = link.station().association_epoch().unwrap();
+    let edits: [fn(&mut Vec<u8>, usize); 3] = [
+        |elements, at| elements[at + 2 + 6] ^= 0x80,
+        |elements, at| elements[at + 2 + 9] &= 0xf0,
+        // The information form: subtype 0, seven bytes, no parameters.
+        |elements, at| {
+            elements[at + 1] = 7;
+            elements[at + 2 + 4] = 0;
+            elements.drain(at + 2 + 7..at + 2 + 24);
+        },
+    ];
+    for edit in edits {
+        let frame = beacon_with(&link, 1, edit, &[]);
+        incoming(&model, &frame, None, false);
+        link.service().unwrap();
+        assert_eq!(link.applied_edca().unwrap().parameter_set_count, 0);
+        assert_eq!(link.station().association_epoch(), Some(epoch));
+        assert!(link.carrier());
+        assert_eq!(unsupported(&drain_notices(&mut link)).len(), 1);
+    }
     stop(&mut link, &model);
 }
 

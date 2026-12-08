@@ -1640,14 +1640,14 @@ impl<D: Device> Rtl8822c<D> {
         }
     }
 
-    fn hear(&mut self, mut bss: Bss, now: u64) {
+    fn hear(&mut self, bss: Bss, now: u64) {
         let known = self
             .observed
             .iter_mut()
             .find(|heard| heard.observation.bss().bssid == bss.bssid);
         match known {
             Some(heard) => {
-                bss.keep_name_of(heard.observation.bss());
+                let bss = heard.observation.bss().followed_by(bss);
                 heard.observation = Arc::new(NativeBssObservation { bss });
                 heard.at = now;
             }

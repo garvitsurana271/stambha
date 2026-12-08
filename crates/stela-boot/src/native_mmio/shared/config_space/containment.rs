@@ -352,9 +352,9 @@ impl Source {
     /// expansion ROM and bridge window ([`placement::decoded`]) as claims,
     /// except the windows of the bridges above `address`, which come
     /// apart, nearest first, as the windows the BAR must lie in. Refused
-    /// with a sentence when the fabric is not parked, or the census left a
-    /// function out or could not read one: what such a function decodes is
-    /// unknown.
+    /// with a sentence when the fabric is not parked, or the census could
+    /// not read a function or left out one that may decode memory
+    /// ([`census::LeftOut::unknown_memory`]).
     pub(crate) fn fabric_memory(&self, address: Address) -> Result<FabricMemory, String> {
         let cohort = self
             .pci_slots
@@ -364,10 +364,8 @@ impl Source {
         let Cohort::Parked(fabric) = &*cohort else {
             return Err(String::from("no PCI census was kept"));
         };
-        if !fabric.left_out.is_empty() {
-            return Err(String::from(
-                "the PCI census left functions out, and what they decode is unknown",
-            ));
+        if let Some(why) = fabric.left_out.unknown_memory() {
+            return Err(why);
         }
         let find = |address: Address| {
             fabric
@@ -469,7 +467,7 @@ impl fmt::Display for ContainmentError {
                         observed,
                         ..
                     } if (expected ^ observed) & u32::from(COMMAND_MASTER) != 0 => f.write_str(
-                        "; the function keeps bus mastering on, so Stela cannot hold it stopped",
+                        "; the function keeps bus mastering on, so Stambha cannot hold it stopped",
                     ),
                     ConfigFailure::Readback {
                         offset: COMMAND, ..
@@ -499,7 +497,7 @@ impl fmt::Display for ContainmentError {
             Cause::Claim(cause) => {
                 write!(f, "{cause}")?;
                 if let ConfigEffect::WriteMayHaveApplied { offset, .. } = self.effect {
-                    write!(f, " after Stela wrote its register {offset:#x}")?;
+                    write!(f, " after Stambha wrote its register {offset:#x}")?;
                 }
                 Ok(())
             }
@@ -991,13 +989,14 @@ enum Observed {
     /// Nothing answers.
     Absent,
     /// Something answers that the census reads as no function
-    /// (`census::LeftOut`).
-    Skipped,
+    /// (`census::LeftOut`), and the memory it decodes.
+    Skipped(census::LeftMemory),
     Function(Input),
     /// A function the fabric does not drive, left idle with the buses
-    /// behind it, and its layout dword.
+    /// behind it, its layout dword and the memory it decodes.
     Left {
         layout: u32,
+        memory: census::LeftMemory,
         behind: Option<RangeInclusive<u8>>,
     },
 }
@@ -1034,7 +1033,11 @@ impl Input {
             census::Found::Absent => return Ok(Observed::Absent),
             census::Found::Skipped(oddity) => {
                 report_oddity(oddity, address);
-                return Ok(Observed::Skipped);
+                let memory = match oddity {
+                    census::Oddity::NoVendor => census::LeftMemory::of(reader.read32(address, 4)?),
+                    _ => census::LeftMemory::Unread,
+                };
+                return Ok(Observed::Skipped(memory));
             }
             census::Found::ActiveWithoutVendor => {
                 return Err(topology::Error::ActiveWithoutVendor(address).into());
@@ -1045,7 +1048,7 @@ impl Input {
             && repeats(reader, first, address)?
         {
             report_oddity(census::Oddity::Alias, address);
-            return Ok(Observed::Skipped);
+            return Ok(Observed::Skipped(census::LeftMemory::Nothing));
         }
         let class_revision = reader.read32(address, 8)?;
         if class_revision == u32::MAX {
@@ -1068,7 +1071,8 @@ impl Input {
                 // Not driven: there is no CardBus driver, and Linux ignores
                 // an unknown header. Left alone only while it cannot reach
                 // memory or raise INTx.
-                if !census::quiet(reader.read32(address, 4)?) {
+                let command_status = reader.read32(address, 4)?;
+                if !census::quiet(command_status) {
                     return Err(topology::Error::ActiveUnsupportedHeader(address).into());
                 }
                 report_oddity(census::Oddity::UnsupportedHeader, address);
@@ -1081,7 +1085,11 @@ impl Input {
                 } else {
                     None
                 };
-                return Ok(Observed::Left { layout, behind });
+                return Ok(Observed::Left {
+                    layout,
+                    memory: census::LeftMemory::of(command_status),
+                    behind,
+                });
             }
         };
         let unrouted = bridge.is_some_and(|buses| {
@@ -1186,8 +1194,10 @@ fn census(
                         .map_err(|error| error.at(address))?;
                     let layout = match observed {
                         Observed::Absent => continue,
-                        Observed::Skipped => {
-                            left_out.function(address).map_err(|_| Error::Exhausted)?;
+                        Observed::Skipped(memory) => {
+                            left_out
+                                .function(address, memory)
+                                .map_err(|_| Error::Exhausted)?;
                             continue;
                         }
                         Observed::Function(input) => {
@@ -1209,8 +1219,14 @@ fn census(
                             inputs.push(input);
                             layout
                         }
-                        Observed::Left { layout, behind } => {
-                            left_out.function(address).map_err(|_| Error::Exhausted)?;
+                        Observed::Left {
+                            layout,
+                            memory,
+                            behind,
+                        } => {
+                            left_out
+                                .function(address, memory)
+                                .map_err(|_| Error::Exhausted)?;
                             if let Some(buses) = behind {
                                 admitted.try_reserve(1).map_err(|_| Error::Exhausted)?;
                                 admitted.push((address, buses.clone()));

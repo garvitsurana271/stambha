@@ -281,7 +281,14 @@ fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
         ),
         (
             0x7740,
-            &["iwlwifi-bz-b0-fm-c0-c106.ucode", "iwlwifi-bz-b0-fm-c0.pnvm"][..],
+            &[
+                "iwlwifi-bz-b0-fm-c0-c106.ucode",
+                "iwlwifi-bz-b0-fm-c0.pnvm",
+                "iwlwifi-bz-b0-gf-a0-100.ucode",
+                "iwlwifi-bz-b0-gf-a0.pnvm",
+                "iwlwifi-bz-b0-hr-b0-100.ucode",
+                "iwlwifi-bz-b0-hr-b0.pnvm",
+            ][..],
         ),
         (0xe440, &["iwlwifi-sc-a0-fm-c0-c106.ucode"][..]),
     ] {
@@ -403,6 +410,11 @@ fn c852_chip_binding_falls_back() {
 /// at 13d3:3612 of ROM version `rom`, built as its `initialize` builds
 /// them: each image in btrtl's order with the config under its target.
 fn rtl8852cu_requests(rom: u8, security: [u8; 2]) -> Vec<Request> {
+    rtl8852cu_requests_with(rom, security, 0x8852)
+}
+
+/// [`rtl8852cu_requests`] with the RTL_CHIP_SUBVER register reading `register`.
+fn rtl8852cu_requests_with(rom: u8, security: [u8; 2], register: u16) -> Vec<Request> {
     use stela_drivers::usb::bluetooth::realtek::{Identity, LocalVersion, Project, UsbIdentity};
     let identity = Identity {
         usb: UsbIdentity {
@@ -413,7 +425,7 @@ fn rtl8852cu_requests(rom: u8, security: [u8; 2]) -> Vec<Request> {
         version: LocalVersion {
             raw: [0, 0x0c, 0x0c, 0, 0x0c, 0x5d, 0, 0x52, 0x88],
         },
-        register_subversion: 0x8852,
+        register_subversion: register,
         register_revision: None,
         rom_version: rom,
         security,
@@ -519,5 +531,32 @@ fn rtl8852cu_bluetooth_requests_bind_btrtls_two_images_and_the_linked_config() {
     });
     for request in &refused {
         assert!(recipe(request).is_none(), "{request:?}");
+    }
+}
+
+/// An RTL8852CE combo's RTL_CHIP_SUBVER reads 0xbeef (TUF A16 FA608PP,
+/// 0.6.2 boot log); btrtl ignores it unless it reads 0x8822, so the same
+/// images bind as for a register reading 0x8852.
+#[test]
+fn rtl8852cu_bluetooth_binds_whatever_its_register_reads_but_8822() {
+    let names = |requests: &[Request]| {
+        select(requests)
+            .unwrap()
+            .selections()
+            .iter()
+            .map(|selection| {
+                (
+                    selection.request.name.clone(),
+                    selection.recipe.image.member,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let stock = rtl8852cu_requests(1, [0, 0]);
+    let beef = rtl8852cu_requests_with(1, [0, 0], 0xbeef);
+    assert!(beef[0].target.revision.contains(":register-beef-none:"));
+    assert_eq!(names(&beef), names(&stock));
+    for request in rtl8852cu_requests_with(1, [0, 0], 0x8822) {
+        assert!(recipe(&request).is_none(), "{request:?}");
     }
 }

@@ -681,6 +681,7 @@ fn a_translated_function_without_a_function_reset_still_gets_the_bus_reset() {
 
 #[test]
 fn register_bar_names_each_window_nouveau_cannot_map() {
+    const NVIDIA: u16 = 0x10de;
     let memory = |address, size, prefetchable| {
         Some(Bar::Memory {
             address,
@@ -690,30 +691,65 @@ fn register_bar_names_each_window_nouveau_cannot_map() {
         })
     };
     assert_eq!(
-        register_bar(memory(0xfe00_0000, 1 << 24, false), 4096),
+        register_bar(memory(0xfe00_0000, 1 << 24, false), 4096, NVIDIA),
         Ok(())
     );
-    assert_eq!(register_bar(None, 4096), Err(RegisterBar::Absent));
+    assert_eq!(register_bar(None, 4096, NVIDIA), Err(RegisterBar::Absent));
     assert_eq!(
         register_bar(
             Some(Bar::Io {
                 port: 0x1000,
                 size: 128
             }),
-            4096
+            4096,
+            NVIDIA
         ),
         Err(RegisterBar::Io)
     );
     assert_eq!(
-        register_bar(memory(0xfe00_0000, 1 << 24, true), 4096),
+        register_bar(memory(0xfe00_0000, 1 << 24, true), 4096, NVIDIA),
         Err(RegisterBar::Prefetchable)
     );
     assert_eq!(
-        register_bar(memory(0xfe00_0000, 2048, false), 4096),
+        register_bar(memory(0xfe00_0000, 2048, false), 4096, NVIDIA),
         Err(RegisterBar::Small)
     );
     assert_eq!(
-        register_bar(memory(0, 1 << 24, false), 4096),
+        register_bar(memory(0, 1 << 24, false), 4096, NVIDIA),
+        Err(RegisterBar::Unassigned)
+    );
+}
+
+/// The register BARs 0.6.2 refused on Intel Core Ultra laptops: Meteor
+/// Lake's Arc (8086:7d55, Osage-Chan's 155H), Lunar Lake's Arc 140V
+/// (8086:64a0, a 258V) and Panther Lake's (8086:b090, a Core Ultra 5 325),
+/// each a 16 MiB 64-bit prefetchable BAR 0. The last two then stopped with
+/// "macOS cannot run without a GPU".
+#[test]
+fn an_intel_register_window_may_be_prefetchable() {
+    const INTEL: u16 = 0x8086;
+    for address in [284_004_712_448, 240_820_158_464, 1_305_972_047_872] {
+        let bar = Some(Bar::Memory {
+            address,
+            size: 16 << 20,
+            prefetchable: true,
+            wide: true,
+        });
+        assert_eq!(register_bar(bar, 4096, INTEL), Ok(()));
+        assert_eq!(
+            register_bar(bar, 4096, 0x10de),
+            Err(RegisterBar::Prefetchable)
+        );
+    }
+    // The other refusals hold for every vendor.
+    let unassigned = Some(Bar::Memory {
+        address: 0,
+        size: 16 << 20,
+        prefetchable: true,
+        wide: true,
+    });
+    assert_eq!(
+        register_bar(unassigned, 4096, INTEL),
         Err(RegisterBar::Unassigned)
     );
 }

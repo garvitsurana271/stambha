@@ -32,6 +32,18 @@ const PCI_TIMEOUT_US: u64 = 3_000_000;
 /// Once the station runs, a command past the keeper's bound is a command
 /// timeout, as one past [`PCI_TIMEOUT_US`] is during the attach.
 pub use crate::wifi::connection::keeper::RUNTIME_COMMAND_TIMEOUT_US as RUNTIME_TIMEOUT_US;
+/// MT7902's firmware answers a command sent while it finishes a scan only
+/// after the scan's last dwell (boot logs: a timeout at 50 ms right after
+/// each scan, then the radio lost); Linux waits seconds. Its bound stays well
+/// inside a guest exit's.
+const MT7902_RUNTIME_TIMEOUT_US: u64 = 300_000;
+
+fn runtime_timeout_us(chip: crate::wifi::mediatek::identity::Chip) -> u64 {
+    match chip {
+        crate::wifi::mediatek::identity::Chip::Mt7902 => MT7902_RUNTIME_TIMEOUT_US,
+        _ => RUNTIME_TIMEOUT_US,
+    }
+}
 const MAX_EVENTS: usize = 64;
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,7 +353,7 @@ impl<W: QueueIo, F: QueueIo, R: QueueIo> Mailbox<W, F, R> {
         runtime_rx: Option<RxRing<R>>,
         clock: crate::Clock,
     ) -> Result<Self, Cause> {
-        if identity.chip == super::identity::Chip::Mt7925 && runtime_rx.is_some() {
+        if !identity.chip.has_mcu_wa() && runtime_rx.is_some() {
             return Err(Cause::FirmwareTarget);
         }
         // SAFETY: covered by this function's own safety contract.
@@ -639,7 +651,7 @@ impl<W: QueueIo, F: QueueIo, R: QueueIo> Mailbox<W, F, R> {
         };
         submit.map_err(|e| self.failure(command, sequence, false, Cause::Ring(e)))?;
         let timeout_us = if self.runtime {
-            timeout_us.min(RUNTIME_TIMEOUT_US)
+            timeout_us.min(runtime_timeout_us(self.identity.chip))
         } else {
             timeout_us
         };

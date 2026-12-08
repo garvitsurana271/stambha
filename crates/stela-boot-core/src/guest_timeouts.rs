@@ -82,10 +82,13 @@ pub const MAX_PROFILED_LOCK_SCALE: u64 = MAX_LOCK_SCALE * 2;
 
 /// The least scale any boot's lock timeouts get: a host as fast as the
 /// modeled chip still stalls a PE for host work, a cold block's compile or
-/// a translation read, and a warm boot stalled every PE for 104-162 ms,
-/// past `ticket-lock`'s 125 ms. Twice gives 250 ms; a real deadlock still
-/// panics within a second (`lock-panic`'s 0.5 s becomes 1 s).
-pub const LOCK_SCALE_FLOOR: u64 = 2;
+/// a translation read. Warm boots stalled every PE for 104-162 ms, past
+/// `ticket-lock`'s 125 ms, and twice that was not enough either: on a
+/// Ryzen AI 7 350 (Framework 13) whose translation store is read from a
+/// slow stick, macOS panicked "Ticket spinlock ... timeout" twice at
+/// 250 ms. Eight times gives 1 s; a real deadlock still panics
+/// (`lock-panic`'s 0.5 s becomes 4 s).
+pub const LOCK_SCALE_FLOOR: u64 = 8;
 
 /// The scale this boot's lock timeouts get: the host's ([`lock_scale`]),
 /// at least [`LOCK_SCALE_FLOOR`], times [`PROFILE_LOCK_FACTOR`] under
@@ -98,6 +101,35 @@ pub fn boot_lock_scale(core_hz: u64, profile: bool) -> u64 {
             .min(MAX_PROFILED_LOCK_SCALE),
         false => scale,
     }
+}
+
+/// XNU's `kIOWaitQuietPanics` (`iokit/IOKit/IOKitDebug.h`): with this bit
+/// in the IOKit debug flags (the `io` boot-arg), a registry quiesce wait
+/// whose entitled caller asks for `kIOWaitQuietPanicOnFailure` panics when
+/// the registry is still busy at its timeout
+/// (`IOService::waitQuietWithOptions`). A RELEASE kernel's flags are this
+/// bit alone (`DEBUG_INIT_VALUE`).
+pub const IOKIT_WAIT_QUIET_PANICS: u64 = 0x0080_0000;
+
+/// The IOKit debug flags the guest boots with: a RELEASE kernel's default
+/// without [`IOKIT_WAIT_QUIET_PANICS`]. On the first boot after an install,
+/// a 60 s quiesce wait that asks for the panic starts 11-18 s after
+/// Installer Progress starts, while the session has no client (by its
+/// timing, WindowServer's), and the registry stays busy until
+/// kernelmanagerd starts the DriverKit HID and serial drivers the USB
+/// interfaces and IOUserResources wait on. Hosts at 1.5-3 G guest
+/// instructions a second reached that 11-15 s after Installer Progress;
+/// at 140-430 M (a Ryzen 7 4800H held at 0.7-1.7 GHz, a thermally
+/// throttled i5-9300H, a 15 W i5-1035G1 and i5-1235U) it took 57-72 s and
+/// every boot panicked "IOKit Daemon (kernelmanagerd) stall[0]" or "busy
+/// timeout[0]", once 0.3 s before the drivers started. Without the bit
+/// the wait logs the same line, takes a spindump and returns its timeout,
+/// and the boot goes on once the drivers start.
+pub const IOKIT_DEBUG: u64 = 0;
+
+/// The boot-arg that gives the guest [`IOKIT_DEBUG`], with a leading space.
+pub fn iokit_debug_argument() -> String {
+    format!(" io={IOKIT_DEBUG}")
 }
 
 /// The additions one timed run of the reference loop makes, each waiting
@@ -225,7 +257,10 @@ mod tests {
         assert_eq!(lock_scale(5_040_280_837), 1);
         assert!(boot_lock_scale(5_040_280_837, true) >= 4);
         // A slower host's own scale is multiplied too, up to the bound.
-        assert_eq!(boot_lock_scale(3_000_000_000, true), 8);
+        assert_eq!(
+            boot_lock_scale(3_000_000_000, true),
+            MAX_PROFILED_LOCK_SCALE
+        );
         assert_eq!(boot_lock_scale(100_000_000, true), MAX_PROFILED_LOCK_SCALE);
         assert!(boot_lock_scale(0, true) >= PROFILE_LOCK_FACTOR);
     }
@@ -236,13 +271,22 @@ mod tests {
         // stalls of a warm boot: 250 ms.
         assert_eq!(boot_lock_scale(5_040_280_837, false), LOCK_SCALE_FLOOR);
         assert_eq!(boot_lock_scale(0, false), LOCK_SCALE_FLOOR);
-        assert_eq!(boot_lock_scale(1_100_000_000, false), 4);
+        assert_eq!(boot_lock_scale(1_100_000_000, false), LOCK_SCALE_FLOOR);
         assert_eq!(boot_lock_scale(100_000_000, false), MAX_LOCK_SCALE);
         assert_eq!(
             lock_scale_arguments(boot_lock_scale(5_040_280_837, false)),
-            " ml-timeout-ticket-lock-scale=2 ml-timeout-lock-scale=2 \
-             ml-timeout-lock-panic-scale=2"
+            " ml-timeout-ticket-lock-scale=8 ml-timeout-lock-scale=8 \
+             ml-timeout-lock-panic-scale=8"
         );
+    }
+
+    #[test]
+    fn the_guest_keeps_release_s_iokit_flags_but_the_quiesce_panic() {
+        // A RELEASE kernel's default, `DEBUG_INIT_VALUE`.
+        let release = IOKIT_WAIT_QUIET_PANICS;
+        assert_eq!(IOKIT_DEBUG & IOKIT_WAIT_QUIET_PANICS, 0);
+        assert_eq!(IOKIT_DEBUG, release & !IOKIT_WAIT_QUIET_PANICS);
+        assert_eq!(iokit_debug_argument(), " io=0");
     }
 
     #[test]

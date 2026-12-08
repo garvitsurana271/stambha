@@ -5,8 +5,8 @@
 //! Copyright (c) 2004 Takashi Iwai <tiwai@suse.de>
 //!                     PeiSen Hou <pshou@realtek.com.tw>
 use super::{
-    AttachError, CGCTL, CGCTL_MISCBDCGE, CLASS, Config, Identity, MmioRegisters, Prepared,
-    Registers, ResetPolicy, bar_matches,
+    AttachError, CGCTL, CGCTL_MISCBDCGE, Config, Identity, MmioRegisters, Prepared, Registers,
+    Rejection, ResetPolicy, Site, bar_matches,
 };
 use crate::bus::pci::regs;
 use crate::{
@@ -27,6 +27,7 @@ pub struct PciRegisters<R, F> {
     pub(super) base: u64,
     pub(super) bytes: usize,
     pub(super) suspended: Option<super::power::Snapshot>,
+    pub(super) readbacks: super::ControlReadbacks,
 }
 
 pub(super) fn associated<C: ConfigSpace>(
@@ -43,7 +44,7 @@ pub(super) fn associated<C: ConfigSpace>(
     let class = config.read32(regs::CLASS_REVISION)?;
     Ok(
         id == u32::from(identity.vendor) | (u32::from(identity.device) << 16)
-            && [(class >> 24) as u8, (class >> 16) as u8, (class >> 8) as u8] == CLASS
+            && [(class >> 24) as u8, (class >> 16) as u8, (class >> 8) as u8] == identity.class
             && bar_matches(config, base, config.read32(regs::BASE_ADDRESS_0)? & 4 != 0)?,
     )
 }
@@ -77,6 +78,7 @@ impl Prepared {
             base: self.base,
             bytes: self.bytes as usize,
             suspended: None,
+            readbacks: self.readbacks,
         })
     }
 
@@ -158,10 +160,17 @@ impl Prepared {
             base: self.base,
             bytes: self.bytes as usize,
             suspended: None,
+            readbacks: self.readbacks,
         })
     }
 }
 impl<R, F> PciRegisters<R, F> {
+    /// The identity controls that read back other than written, at
+    /// preparation or the last resume.
+    pub fn control_readbacks(&self) -> super::ControlReadbacks {
+        self.readbacks
+    }
+
     /// Return only PCI association metadata and its BAR provider. This grants
     /// no engine/IRQ/root completion; the function owner is returned explicitly.
     pub fn into_parts(self) -> (Prepared, F, R) {
@@ -171,6 +180,7 @@ impl<R, F> PciRegisters<R, F> {
                 address: self.address,
                 base: self.base,
                 bytes: self.bytes as u64,
+                readbacks: self.readbacks,
             },
             self.function,
             self.inner,
@@ -193,11 +203,17 @@ impl<R, C: ConfigSpace, F: DerefMut<Target = Function<C>>> PciRegisters<R, F> {
         }
         let config = self.function.config();
         let old = config.read16(regs::COMMAND)?;
-        if old == u16::MAX
-            || old & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
-                != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+        if old == u16::MAX {
+            return Err(Rejection::read(Site::CommandUnreadable, regs::COMMAND, old));
+        }
+        if old & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
+            != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
         {
-            return Err(AttachError::ConfigurationRejected);
+            return Err(Rejection::read(
+                Site::BusMasterPrecondition,
+                regs::COMMAND,
+                old,
+            ));
         }
         let wanted = if enabled {
             old | regs::COMMAND_MASTER
@@ -205,8 +221,14 @@ impl<R, C: ConfigSpace, F: DerefMut<Target = Function<C>>> PciRegisters<R, F> {
             old & !regs::COMMAND_MASTER
         };
         config.write16(regs::COMMAND, wanted)?;
-        if config.read16(regs::COMMAND)? != wanted {
-            return Err(AttachError::ConfigurationRejected);
+        let observed = config.read16(regs::COMMAND)?;
+        if observed != wanted {
+            return Err(Rejection::wrote(
+                Site::BusMasterNotAccepted,
+                regs::COMMAND,
+                wanted,
+                observed,
+            ));
         }
         Ok(())
     }

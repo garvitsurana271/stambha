@@ -55,6 +55,22 @@ impl fmt::Debug for Alternate {
 }
 
 impl Network {
+    /// No network to join: a station kept with it only scans, for a guest
+    /// whose own Wi-Fi menu joins one ([`crate::Link::join_network`]).
+    pub fn scan_only(country: Option<[u8; 2]>) -> Self {
+        Self {
+            ssid: Vec::new(),
+            secret: Secret::Open,
+            country,
+            alternates: Vec::new(),
+        }
+    }
+
+    /// Whether this is [`Self::scan_only`]'s network: no name, no alternate.
+    pub fn is_scan_only(&self) -> bool {
+        self.ssid.is_empty() && self.alternates.is_empty()
+    }
+
     /// Make the saved alternate named `ssid` the preferred network, the one
     /// preferred until now its first alternate; whether `ssid` names this
     /// network or one of its alternates. A name neither carries changes

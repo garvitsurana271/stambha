@@ -67,5 +67,5 @@ stela-loader = { path = "../stela-loader", features = ["amdgpu-port", "xe-port",
 stela-driver-core = { path = "../stela-driver-core" }
 # GPU composite imports are checked against their actual archive members.
 object = { version = "0.37", default-features = false, features = ["read"] }
-cc = { version = "1", optional = true }
+cc = { version = "1", optional = true, features = ["parallel"] }
 stela-c-build = { path = "../stela-c-build", optional = true }

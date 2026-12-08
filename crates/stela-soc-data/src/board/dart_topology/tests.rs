@@ -314,6 +314,84 @@ fn mapper_sid_and_multi_instance_dma_require_native_routing() {
     );
 }
 
+/// J473AP's `dart-apcie0` as the 26B123 DeviceTree has it: both mappers
+/// carry a phandle and no `reg`, since the root port's RID2SID table gives
+/// each PCIe function its stream. With `--wifi-native` on by default this
+/// DART is visible, and refusing its mappers stopped every such boot at
+/// "Setting up the Mac's hardware".
+#[test]
+fn pcie_mappers_without_a_stream_word_are_runtime_mappers() {
+    let mapper = |name: &[u8], phandle: Option<u32>, reg: Option<&[u8]>| {
+        let handle = phandle.map(u32::to_le_bytes);
+        let mut properties = vec![
+            ("name", name),
+            ("compatible", b"iommu-mapper\0".as_slice()),
+            ("device_type", b"dart-mapper\0".as_slice()),
+        ];
+        if let Some(handle) = &handle {
+            properties.push(("AAPL,phandle", handle.as_slice()));
+        }
+        if let Some(reg) = reg {
+            properties.push(("reg", reg));
+        }
+        encode(&properties, &[])
+    };
+    let dart = |children: &[Vec<u8>]| {
+        encode(
+            &[
+                ("name", b"dart-apcie0\0"),
+                ("compatible", b"dart,t8110\0"),
+                ("page-size", &0x4000u32.to_le_bytes()),
+                ("interrupt-parent", &0x63u32.to_le_bytes()),
+                ("interrupts", &0x30eu32.to_le_bytes()),
+                ("reg", &bytes64(&[0x6_8100_8000, 0x4000])),
+                ("sid-count", &3u32.to_le_bytes()),
+                ("vm-offset", &bytes64(&[0, 0x8_0000_0000])),
+                ("error-reflector", &0x2_3cff_c000u64.to_le_bytes()),
+                ("device_type", b"dart\0"),
+                ("AAPL,phandle", &0x42u32.to_le_bytes()),
+                ("sid", b""),
+                ("dart-options", &0x37u32.to_le_bytes()),
+                ("vm-base", &0x10_0000u64.to_le_bytes()),
+                ("instance", b"TRAD\0\0\0\0DART\0\0\0\0"),
+                ("ignore-secondary", b""),
+                ("protection-granularity", &0x80u32.to_le_bytes()),
+                ("vm-size", &0xbfe0_0000u64.to_le_bytes()),
+            ],
+            children,
+        )
+    };
+    let parse = |children: &[Vec<u8>]| {
+        iommu(
+            &Node::root(&dart(children)).unwrap(),
+            &flat_fixture_extent(&Some),
+        )
+    };
+    let found = parse(&[
+        mapper(b"mapper-apcie0-wlan\0", Some(0x43), None),
+        mapper(b"mapper-apcie0-bt\0", Some(0x44), None),
+    ])
+    .unwrap();
+    assert_eq!(found.runtime_mappers, [0x43, 0x44]);
+    assert!(found.mappers.is_empty(), "no static DMA route");
+    // A stream word still makes a routed mapper.
+    let found = parse(&[mapper(b"m\0", Some(0x43), Some(&1u32.to_le_bytes()))]).unwrap();
+    assert_eq!(found.mappers, [(0x43, 1)]);
+    assert!(found.runtime_mappers.is_empty());
+    // A malformed `reg` or a missing phandle still refuses.
+    for malformed in [
+        mapper(b"m\0", Some(0x43), Some(&[1, 0, 0, 0, 0, 0, 0, 0])),
+        mapper(b"m\0", None, None),
+    ] {
+        assert!(
+            parse(&[malformed])
+                .unwrap_err()
+                .to_string()
+                .contains("mapper requires one native phandle")
+        );
+    }
+}
+
 #[test]
 fn native_family_traversal_keeps_mixed_groups_and_refuses_unknown_generations() {
     let one = b"TRADDART\0\0\0\0";

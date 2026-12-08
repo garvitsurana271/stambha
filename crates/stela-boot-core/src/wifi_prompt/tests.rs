@@ -31,6 +31,7 @@ fn open(earlier: Earlier) -> Facts {
         held: false,
         no_menu: false,
         network: false,
+        native: false,
     }
 }
 
@@ -57,6 +58,38 @@ fn each_record_reads_back_as_written_and_names_no_network() {
         Record::parse("WIFI RECORD failed network=home cause=range"),
         None
     );
+}
+
+/// A boot of this build ends with its lines under the new name, and an
+/// older build's boot before or after it is read by its own marker.
+#[test]
+fn the_earlier_boot_is_read_under_either_name() {
+    let renamed = |lines: &[&str]| {
+        String::from_utf8(boot(lines))
+            .unwrap()
+            .replace("=== STELA BOOT", "=== STAMBHA BOOT")
+            .into_bytes()
+    };
+    assert_eq!(
+        earlier(&renamed(&["GUEST| ...", "STAMBHA RESTART code=0x12"])).ending,
+        Ending::Restart
+    );
+    assert_eq!(
+        earlier(&renamed(&["STAMBHA STOPPED code=0x13; power off"])).ending,
+        Ending::Stopped
+    );
+    assert_eq!(
+        earlier(&renamed(&["STAMBHA POWER-OFF code=0x10"])).ending,
+        Ending::PowerOff
+    );
+    // An older build's power-off, then this build's boot that is running.
+    let mut stream = boot(&["STELA POWER-OFF code=0x10"]);
+    stream.extend_from_slice(b"=== STAMBHA BOOT 13 === version=0.6.5\n[ 1.0] HOST ...\n");
+    assert_eq!(earlier(&stream).ending, Ending::Unfinished);
+    // This build's power-off, then an older build's boot that is running.
+    let mut stream = renamed(&["STAMBHA POWER-OFF code=0x10"]);
+    stream.extend_from_slice(b"=== STELA BOOT 13 === version=0.6.1\n[ 1.0] HOST ...\n");
+    assert_eq!(earlier(&stream).ending, Ending::Unfinished);
 }
 
 #[test]
@@ -153,6 +186,22 @@ fn a_boot_nobody_may_be_at_never_opens_the_page() {
                 ..open(failed)
             },
             Closed::NoMenu,
+        ),
+        // macOS's own menu chooses, after a failed join too.
+        (
+            Facts {
+                native: true,
+                ..open(earlier(b""))
+            },
+            Closed::Native,
+        ),
+        (
+            Facts {
+                native: true,
+                network: true,
+                ..open(failed)
+            },
+            Closed::Native,
         ),
         // A wired network was up: Ethernet does the job.
         (open(after_power_off(&[Record::Wired])), Closed::Wired),

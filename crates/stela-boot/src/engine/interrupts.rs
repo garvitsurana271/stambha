@@ -943,6 +943,22 @@ pub fn fatal(frame: &Frame) -> ! {
     )) {
         output::fatal(reason)
     }
+    // A Linux task check that failed stops on `ud2` after naming itself:
+    // the reason leads the line, which the next start's screen shows the
+    // start of, and the PC's firmware keeps when this is inside the host
+    // drivers and the USB's log is out of reach.
+    if frame.vector == 6
+        && let Some(stop) = stela_linux::task_stop::first()
+    {
+        output::fatal(format_args!(
+            "{stop}; ud2 at rip={:#x} (image+{:#x}) rax={:#x} cr3={:#x} drivers={drivers} \
+             stack={callers}",
+            frame.rip,
+            frame.rip.wrapping_sub(&raw const __ImageBase as u64),
+            frame.rax,
+            cr3()
+        ))
+    }
     output::fatal(format_args!(
         "unexpected x86 exception in the system engine: vector={} error={:#x} rip={:#x} \
          (image+{:#x}) code={} rax={:#x} cr2={:#x} cr3={:#x} drivers={drivers} \

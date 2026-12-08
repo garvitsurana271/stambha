@@ -447,8 +447,17 @@ fn a_probe_response_keeps_the_beacon_and_alone_is_no_join() {
     incoming(&model, &probe, None, false);
     driver.poll(4, &Source).unwrap();
     assert_eq!(kinds(&driver), [(heard, scan::result::Kind::Beacon)]);
-    done(&model);
+    // A probe response with elements of its own, as an AP without a TIM in
+    // it sends, leaves the beacon a PMF join looks up by its elements.
+    let mut other = body.clone();
+    other.extend_from_slice(&[221, 4, 0, 0, 0, 1]);
+    incoming(&model, &response(0x50, &other), None, false);
     driver.poll(5, &Source).unwrap();
+    assert_eq!(kinds(&driver), [(heard, scan::result::Kind::Beacon)]);
+    let observed = driver.observation(heard).unwrap();
+    assert_eq!(observed.bss().kind, scan::result::Kind::Beacon);
+    done(&model);
+    driver.poll(6, &Source).unwrap();
 }
 #[test]
 fn managed_modern_ap_observation_configures_eht_keys_qos_and_revocation() {

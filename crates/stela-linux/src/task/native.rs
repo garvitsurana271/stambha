@@ -8,6 +8,7 @@ use crate::{
     kernel::KernelOwner,
     owner::RawOwner,
     pages::{Catalog, Provider},
+    task_stop::{Detail, fatal, fatal_with},
     threads::KernelThreadPlatform,
 };
 use alloc::{boxed::Box, rc::Rc, sync::Arc, vec::Vec};
@@ -73,11 +74,14 @@ impl Delivery {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
             .is_err()
         {
-            fatal();
+            fatal("the task broker's event count overflowed");
         }
         self.pending.store(true, Ordering::Release);
-        if self.wake.raise().is_err() {
-            fatal();
+        if let Err(error) = self.wake.raise() {
+            fatal_with(
+                "the task broker's wake could not be raised",
+                Detail::Work("error", error),
+            );
         }
     }
 }
@@ -124,6 +128,18 @@ enum Owned<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: us
     Retired(RetiredMetadata<N>),
     BeginFailure { _failure: factory::BeginFailure<N> },
     Transitioning,
+}
+impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> Owned<K, P, N> {
+    /// The state a failed check names.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Child(_) => "child",
+            Self::NoPublication(_) => "no publication",
+            Self::Retired(_) => "retired",
+            Self::BeginFailure { .. } => "begin failure",
+            Self::Transitioning => "transitioning",
+        }
+    }
 }
 enum StoppedDataState {
     Unclaimed,
@@ -172,10 +188,17 @@ pub(crate) enum Error {
     Busy,
     WrongPhase,
 }
-#[inline(never)]
-fn fatal() -> ! {
-    // SAFETY: uncertain publication is terminal before source reclaims owners.
-    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+impl Error {
+    /// What a failed check names of this refusal.
+    fn detail(&self) -> Detail {
+        match self {
+            Self::Work(error) => Detail::Work("error", *error),
+            Self::Native(error) => error.detail(),
+            Self::Source(value) => Detail::Signed("source status", i64::from(*value)),
+            Self::Busy => Detail::Text("error", "busy"),
+            Self::WrongPhase => Detail::Text("error", "wrong phase"),
+        }
+    }
 }
 
 impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> Mounted<K, P, N> {
@@ -279,9 +302,10 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> M
         // SAFETY: fresh bounded actual metadata; no original C body/wait.
         match unsafe {
             self.broker.kernel.platform().with_process(|_entered| {
-                self.broker
-                    .managed
-                    .submit(kept.take().unwrap_or_else(|| fatal()))
+                self.broker.managed.submit(
+                    kept.take()
+                        .unwrap_or_else(|| fatal("a managed job was gone before its submission")),
+                )
             })
         } {
             Ok(result) => result,
@@ -289,7 +313,9 @@ impl<K: KernelThreadPlatform + 'static, P: Provider + 'static, const N: usize> M
                 error: managed::SubmitError::Context(error),
                 // Outer Err means body never ran. If a provider violated that
                 // after acceptance, retain/fatal rather than return false error.
-                job: kept.take().unwrap_or_else(|| fatal()),
+                job: kept
+                    .take()
+                    .unwrap_or_else(|| fatal("a managed job refused without running was gone")),
             }),
         }
     }

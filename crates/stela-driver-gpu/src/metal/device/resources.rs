@@ -265,6 +265,9 @@ pub(super) struct Resources {
     /// Linear textures' planes whose rows the GPU cannot address in place,
     /// by texture: their aligned copies ([`aligned_copies`]).
     aligned_copies: BTreeMap<u32, Vec<aligned_copies::AlignedCopy>>,
+    /// The notes taken of video frames whose chroma read unwritten as a
+    /// command buffer named them ([`aligned_copies`]).
+    unwritten_frames: u32,
     /// Destroyed private textures kept for reuse, oldest first, and their
     /// bytes.
     recycled: VecDeque<Recycled>,

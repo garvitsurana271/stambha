@@ -272,6 +272,14 @@ pub unsafe trait NativeServices {
         bytes: usize,
     ) -> Result<core::ptr::NonNull<u8>, ServiceError>;
 
+    /// Whether the firmware's final memory map keeps the `bytes` at
+    /// `physical` from the host's RAM, as for memory the firmware reserved
+    /// for a device. A mount without that map answers no.
+    fn firmware_reserved(&self, physical: u64, bytes: u64) -> bool {
+        let _ = (physical, bytes);
+        false
+    }
+
     /// Copies firmware memory at `physical` that is no device's BAR, such as
     /// a table in ACPI NVS a device's configuration points at (an Intel
     /// GPU's OpRegion). It is read through the same owner and under the same

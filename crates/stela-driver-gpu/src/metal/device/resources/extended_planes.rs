@@ -452,7 +452,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.allocated += allocation.allocated;
                 Ok(Some((allocation, layouts, size)))
             }
-            Err(Error::OutOfMemory) => {
+            Err(Error::OutOfMemory) if !self.deferred_for_memory() => {
                 self.unsupported(
                     "device copies of rendered two-plane extended-range surfaces, which are \
                      then sampled in guest RAM",

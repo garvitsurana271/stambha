@@ -18,6 +18,68 @@ pub unsafe fn open(minor: u32) -> Errno {
 unsafe extern "C" {
     fn stela_linux_backlight_info(current: *mut u32, max: *mut u32) -> core::ffi::c_int;
     fn stela_linux_backlight_set(level: u32) -> core::ffi::c_int;
+    fn stela_linux_backlight_props(
+        name: *mut u8,
+        name_size: usize,
+        owner: *mut u8,
+        owner_size: usize,
+        level: *mut u32,
+        max: *mut u32,
+    ) -> core::ffi::c_int;
+}
+
+/// The first Linux `BACKLIGHT_RAW` device as its properties hold it
+/// ([`backlight_props`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BacklightProps {
+    name: [u8; 32],
+    owner: [u8; 32],
+    pub level: u32,
+    pub max: u32,
+}
+
+impl BacklightProps {
+    /// Its device's name, such as `intel_backlight` or `amdgpu_bl0`.
+    pub fn name(&self) -> &str {
+        text(&self.name)
+    }
+    /// The driver and device that registered it, such as `i915 0000:00:02.0`.
+    pub fn owner(&self) -> &str {
+        text(&self.owner)
+    }
+}
+
+/// A NUL-terminated C string in `bytes`, up to its first NUL.
+fn text(bytes: &[u8]) -> &str {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..end]).unwrap_or("?")
+}
+
+/// The first registered Linux `BACKLIGHT_RAW` device's name, owner, level
+/// and maximum as its properties hold them, which its driver keeps: no
+/// `get_brightness` call, so no GPU register is read; or a negative errno.
+///
+/// # Safety
+/// Entered in a Linux owner on a task; the device's lock may sleep.
+#[cfg(feature = "linux-drm")]
+pub unsafe fn backlight_props() -> Result<BacklightProps, i32> {
+    let mut props = BacklightProps::default();
+    // SAFETY: the caller supplies the entered owner and task; each buffer is
+    // valid for the size given.
+    let rc = unsafe {
+        stela_linux_backlight_props(
+            props.name.as_mut_ptr(),
+            props.name.len() - 1,
+            props.owner.as_mut_ptr(),
+            props.owner.len() - 1,
+            &mut props.level,
+            &mut props.max,
+        )
+    };
+    if rc == 0 { Ok(props) } else { Err(rc) }
 }
 
 /// Reads `(current, max)` brightness from the first registered Linux

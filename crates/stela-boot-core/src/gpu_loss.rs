@@ -78,13 +78,13 @@ impl core::fmt::Display for Recovery {
             Self::Unknown => f.write_str("unknown: the port above it is not read"),
             Self::PortGone => f.write_str(
                 "none from here: the port above it does not answer either, so the power or the \
-                 platform took the whole link, which no reset Stela can make reaches",
+                 platform took the whole link, which no reset Stambha can make reaches",
             ),
             Self::BusReset { port, link_up } => write!(
                 f,
                 "possible by a secondary bus reset through port {port} ({}) and a new start of \
                  its driver and its GPU firmware, as Linux's AER recovery resets a bus (nouveau \
-                 has no error handler, so Linux does not restart it); Stela does not try it and \
+                 has no error handler, so Linux does not restart it); Stambha does not try it and \
                  the session ends",
                 link(*link_up)
             ),
@@ -113,6 +113,9 @@ pub struct Gpu<'a> {
     pub error: Option<&'a str>,
     /// Its kernel driver's line that it stopped answering, if it gave one.
     pub silent: Option<&'a str>,
+    /// Why its service reopens it no more: it was lost the same early way
+    /// on each reopen.
+    pub given_up: Option<&'a str>,
 }
 
 impl Gpu<'_> {
@@ -125,6 +128,7 @@ impl Gpu<'_> {
     fn gone(&self) -> bool {
         self.lost
             && (self.silent.is_some()
+                || self.given_up.is_some()
                 || (self.failed_reopens >= REOPEN_ATTEMPTS && self.failing_ms >= REOPEN_SPAN_MS))
     }
 }
@@ -147,6 +151,13 @@ pub fn verdict(gpus: &[Gpu<'_>]) -> Option<String> {
                 Some(line) => format!("Its driver said: {line}"),
                 None => String::from("Its driver did not say that it left the bus"),
             };
+            if let Some(given_up) = gpu.given_up {
+                return format!(
+                    "the GPU {} was lost while macOS ran and is not reopened again: {given_up}. \
+                     {said}",
+                    gpu.name
+                );
+            }
             let tries = match gpu.failed_reopens {
                 0 => {
                     return format!(
@@ -269,7 +280,32 @@ mod tests {
             failing_ms: u64::from(failed_reopens.saturating_sub(1)) * REOPEN_SPAN_MS,
             error: (failed_reopens != 0).then_some("DeviceLost"),
             silent,
+            given_up: None,
         }
+    }
+
+    /// Osage-Chan's RTX 4060, lost on each reopened device's first render:
+    /// the session ends on the GPU once its service gives up, where it went
+    /// on until the lost devices' memory filled the heap.
+    #[test]
+    fn a_gpu_whose_service_gave_up_ends_the_session() {
+        let given_up = Gpu {
+            given_up: Some("it was lost 3 times in a row before completing 16 command buffers"),
+            ..gpu(true, 0, None)
+        };
+        let reason = verdict(&[given_up]).expect("stops");
+        assert_eq!(
+            &reason[LOST.len()..],
+            "the GPU 0000:02:00.0 was lost while macOS ran and is not reopened again: it was \
+             lost 3 times in a row before completing 16 command buffers. Its driver did not say \
+             that it left the bus"
+        );
+        // Not while it serves: a reopen that gave a device counts nothing.
+        let serving = Gpu {
+            lost: false,
+            ..given_up
+        };
+        assert_eq!(verdict(&[serving]), None);
     }
 
     /// Both of nouveau's link lines are named for the port's line, and no

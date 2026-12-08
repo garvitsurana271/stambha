@@ -186,6 +186,11 @@ fn catalog(sub: u16, generic: bool, bytes: Vec<u8>) -> Catalog {
     .unwrap()
 }
 fn model(sub: u16) -> (Hci<Model>, Rc<RefCell<Trace>>) {
+    scripted(sub, true)
+}
+/// The controller's script: with `patched`, the patch's download and the
+/// identification after it; without, the address read after the first.
+fn scripted(sub: u16, patched: bool) -> (Hci<Model>, Rc<RefCell<Trace>>) {
     let device = device(0x0a5c, 0x21e8, 0xff);
     let binding = Binding::new(
         &device,
@@ -205,13 +210,15 @@ fn model(sub: u16) -> (Hci<Model>, Rc<RefCell<Trace>>) {
     add(0xfc6e, &[], &identity(sub).features);
     add(0x0c14, &[], &[0; 249]);
     add(0xfc5a, &[], &identity(sub).product);
-    add(0xfc2e, &[], &[0]);
-    add(0xfc4c, &[0, 0x10, 0, 0, 0xaa, 0xbb], &[0]);
-    add(0xfc4e, &[0, 0x10, 0, 0], &[0]);
-    add(0x0c03, &[], &[0]);
-    add(0x1001, &[], &version(sub, 0x1001));
-    add(0xfc6e, &[], &identity(sub).features);
-    add(0x0c14, &[], &[0; 249]);
+    if patched {
+        add(0xfc2e, &[], &[0]);
+        add(0xfc4c, &[0, 0x10, 0, 0, 0xaa, 0xbb], &[0]);
+        add(0xfc4e, &[0, 0x10, 0, 0], &[0]);
+        add(0x0c03, &[], &[0]);
+        add(0x1001, &[], &version(sub, 0x1001));
+        add(0xfc6e, &[], &identity(sub).features);
+        add(0x0c14, &[], &[0; 249]);
+    }
     add(0x1009, &[], &[0, 1, 2, 3, 4, 5, 6]);
     let trace = Rc::new(RefCell::new(Trace::default()));
     (
@@ -296,7 +303,7 @@ fn all_usb_chip_profiles_replay_source_order_and_required_delays() {
         assert_eq!(report.patch_commands, 2);
         assert_eq!(report.command_credits, 1);
         assert_eq!(
-            report.firmware.sha256,
+            report.firmware.as_ref().unwrap().sha256,
             <[u8; 32]>::from(Sha256::digest(image_bytes()))
         );
         assert!(report.strict_duplicate_filter);
@@ -324,7 +331,10 @@ fn fallback_only_permits_missing_and_keeps_exact_runtime_target() {
     };
     let report = initialize(&mut hci, &p).unwrap();
     assert_eq!(p.requests.borrow().len(), 2);
-    assert_eq!(report.firmware.name, "brcm/BCM-0a5c-21e8.hcd");
+    assert_eq!(
+        report.firmware.as_ref().unwrap().name,
+        "brcm/BCM-0a5c-21e8.hcd"
+    );
     assert!(
         p.requests
             .borrow()
@@ -366,6 +376,50 @@ fn fallback_only_permits_missing_and_keeps_exact_runtime_target() {
     assert_eq!(p.requests.borrow().len(), 1);
     assert_eq!(trace.borrow().commands.len(), 6);
     assert_eq!(trace.borrow().closed, 1);
+}
+/// aeosxii's BCM20702A1 (0a5c:21e8, 2026-11-25 to 11-27) asked for both
+/// its patch names and the stick had neither, as Schwarzbardt's ASUS
+/// BCM20702A1 (0b05:17cb, 2026-12-05) and Anto's BCM4350C5 had none, and
+/// each was refused. As btbcm does, the controller runs its ROM firmware:
+/// nothing is downloaded, its identity is the one it gave, and its address
+/// is read.
+#[test]
+fn no_patch_file_leaves_the_controller_on_its_rom_firmware() {
+    let (mut hci, trace) = scripted(0x220e, false);
+    let none = Catalog::from_handoff(Vec::new()).unwrap();
+    let p = Recording {
+        catalog: &none,
+        requests: RefCell::new(Vec::new()),
+    };
+    let report = initialize(&mut hci, &p).unwrap();
+    let names: Vec<_> = p
+        .requests
+        .borrow()
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        ["brcm/BCM20702A1-0a5c-21e8.hcd", "brcm/BCM-0a5c-21e8.hcd"]
+    );
+    assert_eq!(report.firmware, None);
+    assert_eq!(report.patch_commands, 0);
+    assert_eq!(report.before, identity(0x220e));
+    assert_eq!(report.after, report.before.version);
+    assert_eq!(report.after_features, report.before.features);
+    assert_eq!(report.address, [1, 2, 3, 4, 5, 6]);
+    let opcodes: Vec<u16> = trace
+        .borrow()
+        .commands
+        .iter()
+        .map(|(_, command)| u16::from_le_bytes([command[0], command[1]]))
+        .collect();
+    assert_eq!(
+        opcodes,
+        [0x0c03, 0x1001, 0xfc79, 0xfc6e, 0x0c14, 0xfc5a, 0x1009]
+    );
+    assert!(hci.io.steps.is_empty());
+    assert_eq!(hci.state(), State::Open);
 }
 #[test]
 fn malformed_images_are_rejected_before_download_mode() {
@@ -506,10 +560,12 @@ fn kept_native_initialization_and_cleanup_failure_are_explicit() {
             .is_ok()
     );
     assert_eq!(trace.borrow().commands.len(), commands);
+    // A malformed patch fails the attempt, and its close fails too.
     let (mut hci, trace) = model(0x220e);
     hci.io.fail_close = true;
+    let malformed = catalog(0x220e, false, vec![0x4c]);
     let result = hci
-        .initialize_with_provider(&empty, PlatformInputs::default())
+        .initialize_with_provider(&malformed, PlatformInputs::default())
         .unwrap_err();
     assert!(matches!(
         result,

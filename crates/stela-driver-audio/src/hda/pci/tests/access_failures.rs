@@ -177,6 +177,7 @@ fn denied_owned_binding_keeps_both_original_function_and_bar_allocations() {
         identity,
         base: 0x4000,
         bytes: 4096,
+        readbacks: Default::default(),
     };
     let bar = BarOwner {
         _bytes: Box::new([0; 4096]),

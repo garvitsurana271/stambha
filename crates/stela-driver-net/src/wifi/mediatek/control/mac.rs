@@ -231,12 +231,13 @@ impl<I: BarIo> Control<I> {
     pub(in crate::wifi::mediatek) fn clear_unused_queues(&mut self) -> Result<u8, Error> {
         self.guard(true)?;
         let result = (|| {
-            let c3 = self.chip() == Chip::Mt7925;
+            let chip = self.chip();
+            let wm = chip.mcu_wm_queue();
             let tx = (0..=17)
-                .filter(|&qid| qid != 0 && qid != 16 && qid != if c3 { 15 } else { 17 })
+                .filter(|&qid| qid != 0 && qid != 16 && qid != wm)
                 .map(tx_ring);
             let rx = (0..=5)
-                .filter(|&qid| qid != 0 && qid != 2 && (c3 || qid != 4))
+                .filter(|&qid| qid != 0 && qid != 2 && (!chip.has_mcu_wa() || qid != 4))
                 .map(rx_ring);
             let mut cleared = 0;
             for ring in tx.chain(rx) {

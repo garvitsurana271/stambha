@@ -195,6 +195,17 @@ fn the_record_dev64s_boot_22_wrote_is_read_from_its_bytes() {
     // Once boot 23's marker joins them, boot 22's record is not boot 23's.
     let next = alloc::format!("{ours}=== STELA BOOT 23 === version=0.6.1\n");
     assert_eq!(earlier(next.as_bytes()), None);
+    // A build after the rename starts boot 23 after it: the same.
+    let next = alloc::format!("{ours}=== STAMBHA BOOT 23 === version=0.6.5\n");
+    assert_eq!(earlier(next.as_bytes()), None);
+    // Boot 22 of a build after the rename: its record is read as before.
+    let renamed = ours
+        .replace("=== STELA BOOT", "=== STAMBHA BOOT")
+        .replace("STELA ", "STAMBHA ");
+    assert_eq!(
+        earlier(renamed.as_bytes()),
+        Some(failed(0xa7a0, Cause::Metal))
+    );
 }
 
 #[test]

@@ -6,8 +6,9 @@ use crate::{
         dma::{AllocationError, DomainAllocator, mapping::DmaError, memory::PageSource},
         mmio::owned::Error as MappingError,
         pci::{
-            Bar, Function,
+            Bar, ConfigSpace, Function,
             owned::{ConfigRetention, OwnedConfig},
+            regs,
             requester::preparation::{self, Attachment, PreparingRequester},
         },
     },
@@ -27,6 +28,14 @@ pub enum Error {
     Irq(crate::bus::irq::IrqError),
     OriginalUsersUnavailable,
     ForeignOriginalUsers,
+    /// After the cold stage the function could still interrupt: the
+    /// Command register (INTx Disable clear or Bus Master set) or an MSI or
+    /// MSI-X enable, as read back. None means no such capability.
+    InterruptsLive {
+        command: u16,
+        msi: Option<u16>,
+        msix: Option<u16>,
+    },
     SharedRegisters,
     Terminal,
     Clock(crate::ClockError),
@@ -42,13 +51,79 @@ impl From<audio::Error> for Error {
     }
 }
 
-/// No native producer exists yet. A real producer must retire original
-/// firmware IRQ delivery (INTx/MSI), CPU/EOI/service/work and competing users
-/// through the exact original root/configuration/routing epoch. EBS, source
-/// masks, PCI Transactions Pending and polled-driver absence cannot construct
-/// this capability. Only the test module creates diagnostic model inputs.
+/// The original users' retirement: original firmware IRQ delivery
+/// (INTx/MSI), CPU/EOI/service/work and competing users retired through the
+/// exact original root/configuration/routing epoch. EBS, source masks, PCI
+/// Transactions Pending and polled-driver absence cannot construct this
+/// capability. [`Self::from_cold_grant`] is the native producer, from the
+/// mount's cold grant, as every other native PCI driver's quiescence
+/// acknowledgement is; the device's own interrupt paths are read back
+/// before it is spent ([`interrupts_off`]). The test module also creates
+/// diagnostic model inputs.
 pub(super) struct OriginalUsers {
     retained: ConfigRetention,
+}
+
+impl OriginalUsers {
+    /// The original users of the function `requester` keeps, retired by the
+    /// mount's cold grant, and retained for the configuration epoch it
+    /// holds ([`Native::new`] refuses another as `ForeignOriginalUsers`).
+    ///
+    /// # Safety
+    /// `requester` is the one `NativeServices::prepare_requester` returned
+    /// for this attach, under that grant, the one the Wi-Fi, VMD, EHCI and
+    /// Bluetooth attaches acknowledge their quiescence on:
+    /// - Firmware users: ExitBootServices ended the firmware's drivers, and
+    ///   the platform excludes prior firmware and conflicting reset,
+    ///   configuration and routing owners for the attach; only conventional
+    ///   controllers, which no firmware agent drives, reach this attach.
+    /// - Original IRQ delivery: the mount's preparation rechecked, for this
+    ///   requester, that every original IOAPIC route stayed contained (no
+    ///   pin left with Remote IRR, Delivery Status or an old vector
+    ///   pending) and the legacy PIC fully masked, on the original IRQ CPU
+    ///   and root; the function's Bus Master has been clear since the mount
+    ///   parked it, so no MSI write can have left it, and its seal keeps it
+    ///   so until finalization.
+    /// - CPU, EOI, service and work: no Stela handler, EOI or deferred work
+    ///   exists for this function, and the probe runs nothing else on it.
+    pub(super) unsafe fn from_cold_grant(
+        requester: &mut PreparingRequester,
+    ) -> Result<Self, MappingError> {
+        Ok(Self {
+            retained: requester.function_mut().config().retain_epoch()?,
+        })
+    }
+}
+
+/// The function's own interrupt paths are off: INTx Disable set and Bus
+/// Master clear in Command (MSI and MSI-X are memory writes), and MSI and
+/// MSI-X disabled, as the cold stage left them. The capability walk reads
+/// headers only, so a body a quirky list sizes oddly is no refusal.
+pub(super) fn interrupts_off<C: ConfigSpace + ?Sized>(config: &C) -> Result<(), Error> {
+    let config_error = |error| Error::Controller(audio::Error::Config(error));
+    let command = config.read16(regs::COMMAND).map_err(config_error)?;
+    let (mut msi, mut msix) = (None, None);
+    for entry in crate::bus::pci::capability::capability_headers(config) {
+        let entry = entry.map_err(|error| Error::Controller(audio::Error::PciCapability(error)))?;
+        let slot = match entry.id {
+            0x05 => &mut msi,
+            0x11 => &mut msix,
+            _ => continue,
+        };
+        *slot = Some(config.read16(entry.offset + 2).map_err(config_error)?);
+    }
+    let enabled = |control: Option<u16>, enable: u16| {
+        control.is_some_and(|control| control == u16::MAX || control & enable != 0)
+    };
+    if command == u16::MAX
+        || command & regs::COMMAND_INTX_DISABLE == 0
+        || command & regs::COMMAND_MASTER != 0
+        || enabled(msi, 1)
+        || enabled(msix, 1 << 15)
+    {
+        return Err(Error::InterruptsLive { command, msi, msix });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -206,6 +281,8 @@ pub(super) struct Discovery {
     pub codecs: Vec<Codec>,
     pub codec_failures: Vec<hda::CodecFailure>,
     pub discovery_error: Option<audio::Error>,
+    /// The identity controls that read back other than written.
+    pub control_readbacks: hda::pci::ControlReadbacks,
 }
 impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
     pub fn new(inputs: Inputs<R, T>) -> Result<Self, Failure<R, T>> {
@@ -278,11 +355,15 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
         let stopped = hda::cold::stop_inherited(&mut registers, &r.clock, &config)?;
         let (prepared, _, _) = registers.into_parts();
         // Source stop/masks above do not establish original IRQ ingress, EOI,
-        // firmware or deferred-service completion. Native has no producer;
-        // retain the complete original graph and refuse instead of binding.
+        // firmware or deferred-service completion; only OriginalUsers does.
+        // Without it, retain the complete original graph and refuse instead
+        // of binding.
         if r.original_users.is_none() {
             return Err(Error::OriginalUsersUnavailable);
         }
+        // Its device half, read back now the cold stage has run: nothing
+        // this function holds can interrupt.
+        interrupts_off(r.requester.as_mut().unwrap().function_mut().config())?;
         let requester = r.requester.take().unwrap();
         // SAFETY: same-owner full inherited hardware stop just acknowledged;
         // independent OriginalUsers supplies prior IRQ/CPU/EOI/firmware/work
@@ -394,10 +475,18 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
                 }
                 codecs.push(Codec { graph, setup });
             }
+            let control_readbacks = self
+                .owner
+                .resources()
+                .pci
+                .as_ref()
+                .map(|pci| pci.borrow().control_readbacks())
+                .unwrap_or_default();
             Ok(Discovery {
                 codecs,
                 codec_failures,
                 discovery_error,
+                control_readbacks,
             })
         })();
         match result {
@@ -411,6 +500,60 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
                 Err(first)
             }
         }
+    }
+    /// Allocate a playback stream of `format` (`periods` of `period` bytes)
+    /// from this owner's DMA, program `route` to it and start it for live
+    /// writes (`Controller::start_live_playback`).
+    pub fn open_playback(
+        &mut self,
+        graph: &hda::CodecGraph,
+        route: &hda::AnalogRoute,
+        options: hda::PinOptions,
+        format: audio::PcmFormat,
+        period: usize,
+        periods: usize,
+    ) -> Result<hda::StreamId, Error> {
+        self.admit()?;
+        let r = self.owner.resources();
+        let controller = r.controller.as_mut().unwrap();
+        let mut allocator = RecordingAllocator {
+            inner: r.dma.as_mut().unwrap(),
+            failure: None,
+        };
+        let id = controller
+            .allocate_stream(
+                audio::Direction::Playback,
+                format,
+                period,
+                periods,
+                &mut allocator,
+            )
+            .map_err(|error| {
+                allocator
+                    .failure
+                    .map_or(Error::Controller(error), Error::Allocation)
+            })?;
+        controller.configure_analog_route(graph, route, id, 0, options)?;
+        controller.start_live_playback(id)?;
+        Ok(id)
+    }
+    /// A live playback stream's look (`Controller::live_playback_status`).
+    pub fn playback_status(&mut self, id: hda::StreamId) -> Result<hda::LiveStatus, Error> {
+        self.admit()?;
+        let controller = self.owner.resources().controller.as_mut().unwrap();
+        Ok(controller.live_playback_status(id)?)
+    }
+    /// PCM into a live playback stream (`Controller::write_live_playback`).
+    pub fn write_playback(&mut self, id: hda::StreamId, pcm: &[u8]) -> Result<usize, Error> {
+        self.admit()?;
+        let controller = self.owner.resources().controller.as_mut().unwrap();
+        Ok(controller.write_live_playback(id, pcm)?)
+    }
+    /// Whether something is plugged into `pin` (`Controller::poll_pin_sense`).
+    pub fn pin_sense(&mut self, graph: &hda::CodecGraph, pin: u8) -> Result<hda::PinSense, Error> {
+        self.admit()?;
+        let controller = self.owner.resources().controller.as_mut().unwrap();
+        Ok(controller.poll_pin_sense(graph, pin)?)
     }
     pub fn close(&mut self) -> Result<(), Error> {
         self.admit()?;

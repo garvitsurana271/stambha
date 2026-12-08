@@ -574,6 +574,15 @@ constant_data_lowers_to_load_constant(void)
    /* Every global is validated, used or not. */
    for (unsigned i = 0; i < ARRAY_SIZE(invalid); i++)
       refused(invalid[i], "ret void\n", &defaults, STELA_AIR_TARGET);
+   /* The refusal names the global's shape: Discord's WebGPU shader
+    * (Pajerito79) was refused with no word of which global it was. */
+   struct stela_air_error error;
+   nir_shader *named = translate("@table = linkonce_odr hidden addrspace(2) constant [4 x float] "
+                                 "zeroinitializer, align 4\n",
+                                 "ret void\n", &nir_options, stela_metal_bind_buffer, &defaults, &error);
+   assert(!named && error.kind == STELA_AIR_TARGET);
+   assert(!strcmp(error.detail, "unsupported global storage or initializer ABI: @table [4 x float] in "
+                                "address space 2, linkonce_odr constant, initializer zero"));
    refused("@table = internal addrspace(2) constant [4 x ptr] zeroinitializer, align 8\n",
            "ret void\n", &defaults, STELA_AIR_TYPE);
    refused("@x = internal addrspace(2) constant i32 1, align 4\n"

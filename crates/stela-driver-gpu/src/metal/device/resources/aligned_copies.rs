@@ -135,6 +135,10 @@ pub struct SurfaceNote {
 /// place than their copies.
 pub(in crate::metal::device) const DEVICE_COPY_TEXELS: u64 = 1920 * 1080;
 
+/// The most video frames read unwritten that a device notes
+/// ([`Device::note_unwritten_frame`]).
+const UNWRITTEN_NOTES: u32 = 16;
+
 /// A copy between a plane's rows in `buffer` and its aligned copy `image`,
 /// both ways: `region` names the rows by their offset and their pitch in
 /// texels.
@@ -491,6 +495,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .map(|copy| copy.rows.refresh()),
             );
         }
+        // The textures named for a new seed, whose copies refresh now.
+        let mut named_anew: Vec<(TextureId, SurfaceNote)> = Vec::new();
         for (root, note) in &used {
             let Some(copies) = self.resources.aligned_copies.get_mut(&root.0) else {
                 continue;
@@ -504,9 +510,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         if !lead.contains(&copy.rows.refresh()) {
                             lead.push(copy.rows.refresh());
                         }
+                        if surfaces.contains(note) && !named_anew.contains(&(*root, *note)) {
+                            named_anew.push((*root, *note));
+                        }
                     }
                 }
             }
+        }
+        for (root, note) in named_anew {
+            self.note_unwritten_frame(root, note);
         }
         let copies = &self.resources.aligned_copies;
         let mut tail: Vec<Command> = written
@@ -574,6 +586,83 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         (lead, tail)
+    }
+
+    /// Notes, for the boot log, a frame of a two-plane YCbCr surface (a
+    /// video frame) that a command buffer names for a new seed while its
+    /// chroma's middle or last row reads all zero in the rows, guest
+    /// memory: a frame its decoder had not written, which shows those rows
+    /// green. Natural video never holds a whole row of zero chroma. The
+    /// note says how many command buffers were in flight: with none, no GPU
+    /// work could still write the rows before this one copies them, and the
+    /// frame was handed over unwritten; with some, a GPU decoder's may. At
+    /// most [`UNWRITTEN_NOTES`] notes a device.
+    ///
+    /// jon's (0.6.1) and dev64's (0.6.5-test3) lock screens showed the
+    /// aerial video's lower rows as green blocks for about a second, after
+    /// the surfaces were already held in use until their sampling command
+    /// buffers completed: these notes tell a frame unwritten in guest memory
+    /// from a device copy or composition that lost written rows.
+    fn note_unwritten_frame(&mut self, root: TextureId, note: SurfaceNote) {
+        if self.resources.unwritten_frames >= UNWRITTEN_NOTES {
+            return;
+        }
+        let Ok(texture) = self.resources.textures.get(root.0) else {
+            return;
+        };
+        let format = texture.descriptor.pixel_format;
+        let (width, height) = (texture.descriptor.width, texture.descriptor.height);
+        let Some(chroma_image) = texture.second_plane else {
+            return;
+        };
+        if format.planes().is_none() || format.extended_planes().is_some() {
+            return;
+        }
+        let Some(chroma) = self
+            .resources
+            .aligned_copies
+            .get(&root.0)
+            .into_iter()
+            .flatten()
+            .find(|copy| !copy.device && copy.rows.image == chroma_image)
+        else {
+            return;
+        };
+        let [row_texels, rows, _] = chroma.rows.region.extent;
+        let row_bytes = u64::from(row_texels) * chroma.texel_bytes;
+        let (memory, place, bytes_per_row) =
+            (chroma.rows_memory, chroma.place, chroma.bytes_per_row);
+        let Ok(length) = usize::try_from(row_bytes) else {
+            return;
+        };
+        if rows == 0 || length == 0 {
+            return;
+        }
+        let mut row = alloc::vec![0u8; length];
+        let mut zero = |index: u32| -> Option<bool> {
+            row.fill(0);
+            let offset = place.checked_add(u64::from(index).checked_mul(bytes_per_row)?)?;
+            self.backend.read_memory(memory, offset, &mut row).ok()?;
+            Some(row.iter().all(|&byte| byte == 0))
+        };
+        let (Some(middle), Some(last)) = (zero(rows / 2), zero(rows - 1)) else {
+            return;
+        };
+        if !middle && !last {
+            return;
+        }
+        self.resources.unwritten_frames += 1;
+        let said = |zero: bool| if zero { "zero" } else { "written" };
+        let in_flight = self.queue.in_flight_count();
+        self.note_memory(alloc::format!(
+            "VIDEO FRAME UNWRITTEN surface={} seed={} {format:?} {width}x{height}: a command \
+             buffer names it with its chroma's middle row {} and last row {} in guest memory, \
+             {in_flight} command buffers in flight",
+            note.surface,
+            note.seed,
+            said(middle),
+            said(last),
+        ));
     }
 
     /// Whether texture `root`'s aligned copies hold its rows once a command

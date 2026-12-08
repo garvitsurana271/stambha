@@ -412,6 +412,11 @@ pub struct GpuStats {
     /// Layers the GPU composed from a copy of their planes in its own
     /// memory rather than from guest RAM.
     pub copied: u32,
+    /// GPU compositions still running when the CPU drew the next frame
+    /// into the same buffer, past the wait it gives them: their late rows
+    /// are older than the CPU's, so the sink draws each buffer whole again
+    /// once they end.
+    pub overdrawn: u32,
 }
 
 /// One surface plane the model reads pixels from: its format, size and the

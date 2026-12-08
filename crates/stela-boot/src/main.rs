@@ -249,7 +249,7 @@ fn stop_firmware_watchdog() {
     match uefi::boot::set_watchdog_timer(0, 0x10000, None) {
         Ok(()) => output::arguments(format_args!("FIRMWARE watchdog off\n")),
         Err(error) => output::arguments(format_args!(
-            "FIRMWARE watchdog not turned off: {:?}; if the firmware armed it, the machine resets 5 minutes after Stela's start\n",
+            "FIRMWARE watchdog not turned off: {:?}; if the firmware armed it, the machine resets 5 minutes after Stambha's start\n",
             error.status()
         )),
     }
@@ -273,7 +273,7 @@ fn main() -> Status {
     core::hint::black_box(&HOST_FIRMWARE_INTERFACE);
     serial::initialize();
     output::arguments(format_args!(
-        "STELA UEFI MOUNT version={}\n",
+        "STAMBHA UEFI MOUNT version={}\n",
         env!("CARGO_PKG_VERSION")
     ));
     stela_runtime::pc::acpi::on_checksum_fault(acpi_checksum_fault);
@@ -322,7 +322,7 @@ fn main() -> Status {
     status::begin("Connecting the firmware's drivers to the boot's devices");
     let connected = firmware::connect_needed();
     output::arguments(format_args!(
-        "FIRMWARE connected {} of {} handles, left {} network controllers to Stela's drivers, {} slow\n",
+        "FIRMWARE connected {} of {} handles, left {} network controllers to Stambha's drivers, {} slow\n",
         connected.connected, connected.handles, connected.network, connected.slow
     ));
     status::done("");
@@ -364,7 +364,7 @@ fn main() -> Status {
         firmware::take_over(options, host_firmware).unwrap_or_else(|e| output::fatal(e));
     if let Some(screen) = handoff.screen {
         console::install(screen);
-        output::arguments(format_args!("STELA UEFI MOUNT\n"));
+        output::arguments(format_args!("STAMBHA UEFI MOUNT\n"));
     }
     // The storage check's tables do not map the firmware's runtime regions.
     stop_record::disarm();

@@ -20,7 +20,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use stela_contracts::masked::{mask_line, mask_stored_line};
+use stela_contracts::{
+    log_names,
+    masked::{mask_line, mask_stored_line},
+};
 use stela_drivers::block::{BlockDevice, BlockError, Identity, Transport};
 use stela_formats::payload::ReadAt;
 use stela_runtime::pc::{
@@ -281,7 +284,7 @@ fn stamp(line: &[u8]) -> Option<u64> {
 pub(crate) fn covered_seconds(stream: &[u8]) -> u64 {
     let (mut total, mut span) = (0, None::<(u64, u64)>);
     for line in stream.split(|&byte| byte == b'\n') {
-        if line.starts_with(b"=== STELA BOOT ") {
+        if log_names::after_boot_marker_bytes(line).is_some() {
             total += span
                 .take()
                 .map_or(0, |(first, last)| last.saturating_sub(first));
@@ -727,7 +730,7 @@ fn read(file: &mut File, state: u64) -> Result<Log> {
 /// cover where they are stamped, and, once it has overwritten older lines,
 /// the boots whose first lines it kept apart.
 pub(crate) fn summary(log: &Log) -> String {
-    let mut text = format!("Stela boot log: {} boots", log.boots);
+    let mut text = format!("Stambha boot log: {} boots", log.boots);
     let seconds = covered_seconds(&log.stream);
     if seconds != 0 {
         let _ = write!(
@@ -1168,13 +1171,13 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("machine-state.img");
         image(&path, boot_log::PARTITION_BYTES);
-        let expected = "=== STELA BOOT 1 ===\nfirst boot\n=== STELA BOOT 2 ===\nsecond boot\n";
+        let expected = "=== STAMBHA BOOT 1 ===\nfirst boot\n=== STAMBHA BOOT 2 ===\nsecond boot\n";
         let log = command(&path, Some(&GUID.to_lowercase()), None)
             .load(&path)
             .unwrap();
         assert_eq!(log.boots, 2);
         assert_eq!(String::from_utf8(log.stream.clone()).unwrap(), expected);
-        assert_eq!(summary(&log), "Stela boot log: 2 boots\n");
+        assert_eq!(summary(&log), "Stambha boot log: 2 boots\n");
         let raw = command(&path, None, Some(2048 * 512)).load(&path).unwrap();
         assert_eq!(raw, log);
 
@@ -1217,7 +1220,7 @@ pub(crate) mod tests {
         let log = tail_log.load(&path).unwrap();
         assert_eq!(
             String::from_utf8(log.stream).unwrap(),
-            "=== STELA BOOT 1 ===\nin the tail\n"
+            "=== STAMBHA BOOT 1 ===\nin the tail\n"
         );
         // A raw partition ends with the file.
         let raw = dir.path().join("raw.img");
@@ -1423,7 +1426,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             found[0].1.stream,
-            b"=== STELA BOOT 1 ===\nCHOICE 3 (Install macOS)\n"
+            b"=== STAMBHA BOOT 1 ===\nCHOICE 3 (Install macOS)\n"
         );
         // A raw EFI partition, and a stick whose log file was never made.
         let raw = dir.path().join("esp.img");
@@ -1458,7 +1461,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             log.stream,
-            b"=== STELA BOOT 1 ===\nboot one\n=== STELA BOOT 2 ===\nboot two\n"
+            b"=== STAMBHA BOOT 1 ===\nboot one\n=== STAMBHA BOOT 2 ===\nboot two\n"
         );
         let copy = dir.path().join("boot.log");
         std::fs::write(&copy, &long).unwrap();
@@ -1484,12 +1487,15 @@ pub(crate) mod tests {
         file[ring..ring + reached].copy_from_slice(&older[ring..ring + reached]);
         let text = stick_log_text(&file);
         assert!(
-            text.starts_with("=== Stela boot log: 7 boots"),
+            text.starts_with("=== Stambha boot log: 7 boots"),
             "{}",
             &text[..200]
         );
+        // This tree's boots under this build's name, the released loader's
+        // under its own.
         for boot in 1..=7 {
-            let marker = format!("=== STELA BOOT {boot} ===\n");
+            let name = if boot <= 5 { "STAMBHA" } else { "STELA" };
+            let marker = format!("=== {name} BOOT {boot} ===\n");
             assert!(text.contains(&marker), "{marker}");
         }
         // The boots from before keep their first lines; the older loader's
@@ -1502,6 +1508,45 @@ pub(crate) mod tests {
             .unwrap();
         assert!(text.find("boot 5 line 001999\n").unwrap() < six);
         assert!(text.ends_with("boot 101 line 000499\n"));
+    }
+
+    /// A stick an older build, before the rename, booted from twice, then
+    /// this build once: `stambha log` reads one log, the older boots under
+    /// their `STELA` markers and this build's under `STAMBHA`, and counts
+    /// the running time of all three.
+    #[test]
+    fn stambha_log_reads_a_stick_log_of_boots_before_and_after_the_rename() {
+        let mut bytes = released_region(&boot_lines(1, 2, 100));
+        let length = bytes.len() as u64;
+        let mut region = Bytes {
+            bytes: &mut bytes,
+            identity: Identity {
+                transport: Transport::VirtioBlk,
+                location: "test".into(),
+                model: "RAM".into(),
+                serial: String::new(),
+                blocks: length / 512,
+                block_size: 512,
+                read_only: false,
+                features: Default::default(),
+            },
+        };
+        let mut writer = Writer::open(&mut region).unwrap();
+        writer.append(b"[    2.000] boot 3 line 000000\n[   12.000] boot 3 line 000001\n");
+        writer.flush(&mut region).unwrap();
+        let log = boot_log::read(&bytes).unwrap();
+        assert_eq!(log.boots, 3);
+        assert_eq!(covered_seconds(&log.stream), 99 + 99 + 10);
+        let text = stick_log_text(&bytes);
+        assert!(
+            text.starts_with("=== Stambha boot log: 3 boots; its lines cover 3 min of running"),
+            "{}",
+            &text[..200]
+        );
+        let at = |marker: &str| text.find(marker).unwrap_or_else(|| panic!("{marker}"));
+        assert!(at("=== STELA BOOT 1 ===\n") < at("=== STELA BOOT 2 ===\n"));
+        assert!(at("=== STELA BOOT 2 ===\n") < at("=== STAMBHA BOOT 3 ===\n"));
+        assert!(text.ends_with("=== STAMBHA BOOT 3 ===\n[    2.000] boot 3 line 000000\n[   12.000] boot 3 line 000001\n"));
     }
 
     #[test]
@@ -1523,7 +1568,7 @@ pub(crate) mod tests {
         assert_eq!(found[0].0, "the file, EFI/stela/boot.log, raw contents");
         assert_eq!(
             found[0].1.stream,
-            b"=== STELA BOOT 1 ===\nCHOICE 1 (macOS)\n"
+            b"=== STAMBHA BOOT 1 ===\nCHOICE 1 (macOS)\n"
         );
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
@@ -1584,9 +1629,9 @@ pub(crate) mod tests {
         ];
         write_logs(&logs, true, &[String::from("first\nnote")], Some(&output)).unwrap();
         let mut expected =
-            b"=== NOTE: first note ===\n=== USB ===\n=== Stela boot log: 1 boots ===\n".to_vec();
+            b"=== NOTE: first note ===\n=== USB ===\n=== Stambha boot log: 1 boots ===\n".to_vec();
         expected.extend_from_slice(&logs[0].1.stream);
-        expected.extend_from_slice(b"=== disk ===\n=== Stela boot log: 1 boots ===\n");
+        expected.extend_from_slice(b"=== disk ===\n=== Stambha boot log: 1 boots ===\n");
         expected.extend_from_slice(&logs[1].1.stream);
         assert_eq!(std::fs::read(&output).unwrap(), expected);
         let said = saved(2, &output, false);
@@ -1686,7 +1731,7 @@ pub(crate) mod tests {
         assert!((8000..9500).contains(&seconds), "{seconds}");
         let said = summary(&log);
         let expected = format!(
-            "Stela boot log: 2 boots; its lines cover {} of running; older lines were \
+            "Stambha boot log: 2 boots; its lines cover {} of running; older lines were \
              overwritten, the first lines of boot 1 are kept\n",
             duration_text(seconds)
         );
@@ -1698,14 +1743,16 @@ pub(crate) mod tests {
         write_log(&mut written, &log).unwrap();
         let text = String::from_utf8(written).unwrap();
         let first = "=== BOOT 1: its first lines, kept apart; the log has since overwritten \
-                     them ===\n=== STELA BOOT 1 ===\n[    1.000] HOST version=0.5.0 cpu=test\n";
+                     them ===\n=== STAMBHA BOOT 1 ===\n[    1.000] HOST version=0.5.0 cpu=test\n";
         assert!(text.starts_with(first), "{}", &text[..200]);
         let goes_on = "=== BOOT 1: lines were overwritten here; the log below goes on in this \
                        boot ===\n=== THE LOG, every line it still holds, oldest first ===\n";
         let at = text.find(goes_on).unwrap();
         assert!(at >= boot_log::FIRST_BYTES as usize - 100);
         assert_eq!(&text.as_bytes()[at + goes_on.len()..], &log.stream[..]);
-        assert!(text.ends_with("=== STELA BOOT 2 ===\n[    0.500] HOST version=0.5.0 cpu=test\n"));
+        assert!(
+            text.ends_with("=== STAMBHA BOOT 2 ===\n[    0.500] HOST version=0.5.0 cpu=test\n")
+        );
 
         assert_eq!(stamp(b"[12345.678] x"), Some(12_345_678));
         assert_eq!(stamp(b"[    0.007] x"), Some(7));
@@ -1715,6 +1762,12 @@ pub(crate) mod tests {
             covered_seconds(b"[   10.000] a\n[   70.000] b\n=== STELA BOOT 2 ===\nx\n[    5.000] c\n[   35.500] d\n"),
             90
         );
+        // A boot of this build after an older build's, each counted apart.
+        assert_eq!(
+            covered_seconds(b"[   10.000] a\n[   70.000] b\n=== STAMBHA BOOT 2 ===\nx\n[    5.000] c\n[   35.500] d\n"),
+            90
+        );
+        assert_eq!(stamp(b"=== STAMBHA BOOT 3 ==="), None);
         assert_eq!(
             [duration_text(35), duration_text(2940), duration_text(7200)],
             ["35 s", "49 min", "2 h"]

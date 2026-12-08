@@ -775,7 +775,8 @@ fn relative_and_absolute_pointer_reports_preserve_qemu_native_inputs() {
                     x: POINTER_MAX,
                     y: 0,
                 },
-                Input::Buttons(1),
+                // Buttons 1 and 5: the guest's absolute pointer has five.
+                Input::Buttons(0x11),
                 Input::Wheel(1),
                 Input::HWheel(-2),
             ]
@@ -826,6 +827,62 @@ fn boot_fallback_is_explicit_and_uses_standard_boot_bytes() {
         }]
     );
     assert!(matches!(&polled.reports[0], ReceivedReport::Boot(_)));
+}
+
+#[test]
+fn a_boot_protocol_keyboard_takes_its_leds_like_usb_kbd_event() {
+    let descriptor = [0xfe, 0, 0];
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, hardware) = model::cancellation_controller(&mut dma);
+    hardware
+        .borrow_mut()
+        .descriptors
+        .push((REPORT_DESCRIPTOR, 0, descriptor.to_vec()));
+    let shared: Shared = Rc::new(RefCell::new(controller));
+    let interface = interface(&descriptor, BOOT, KEYBOARD);
+    let mut input = UsbInput::new(
+        shared.clone(),
+        &device(&shared),
+        &interface,
+        interface.endpoints[0],
+        &mut dma,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(input.descriptor().is_none());
+    // Caps Lock and Kana; Stand-By (bit 5) has no boot bit.
+    input.set_leds(1 << 1 | 1 << 4 | 1 << 5).unwrap();
+    assert_eq!(
+        hardware.borrow().setup.last().unwrap(),
+        &([0x21, SET_REPORT, 0, 2, 4, 0, 1, 0], vec![0x12])
+    );
+    input.set_leds(0).unwrap();
+    assert_eq!(hardware.borrow().setup.last().unwrap().1, [0]);
+}
+
+#[test]
+fn a_boot_protocol_mouse_has_no_leds() {
+    let descriptor = [0xfe, 0, 0];
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, hardware) = model::cancellation_controller(&mut dma);
+    hardware
+        .borrow_mut()
+        .descriptors
+        .push((REPORT_DESCRIPTOR, 0, descriptor.to_vec()));
+    let shared: Shared = Rc::new(RefCell::new(controller));
+    let interface = interface(&descriptor, BOOT, MOUSE);
+    let mut input = UsbInput::new(
+        shared.clone(),
+        &device(&shared),
+        &interface,
+        interface.endpoints[0],
+        &mut dma,
+    )
+    .unwrap()
+    .unwrap();
+    let requests = hardware.borrow().setup.len();
+    input.set_leds(1 << 1).unwrap();
+    assert_eq!(hardware.borrow().setup.len(), requests);
 }
 
 #[test]

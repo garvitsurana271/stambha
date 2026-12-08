@@ -418,6 +418,21 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     pub fn station(&self) -> &Station {
         &self.state().station
     }
+    /// The data queue's state, for a join that went unanswered: frames the
+    /// DMA has not taken, tokens not freed, TX-free notices seen and skipped.
+    pub fn transmit_detail(&self) -> alloc::string::String {
+        match self.state().controller.state().data_tx.as_ref() {
+            Some(q) => alloc::format!(
+                "tx descriptors={} tokens={} frees={} skipped={} poisoned={}",
+                q.pending_descriptors(),
+                q.outstanding_tokens(),
+                q.seen_frees(),
+                q.ignored_frees(),
+                q.is_poisoned()
+            ),
+            None => "tx none".into(),
+        }
+    }
     pub fn replies(&self) -> &[mailbox::UnifiedReply] {
         &self.state().replies
     }

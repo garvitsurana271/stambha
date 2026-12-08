@@ -104,7 +104,7 @@ pub(super) struct ConverterBinding {
 
 pub(super) struct Stream {
     id: StreamId,
-    direction: Direction,
+    pub(super) direction: Direction,
     pub(super) format: PcmFormat,
     frame_bytes: u32,
     payload_words: u16,
@@ -117,6 +117,8 @@ pub(super) struct Stream {
     pub(super) running: bool,
     pub(super) poisoned: bool,
     fifo_insufficient: bool,
+    /// The live writer of a stream started by `start_live_playback`.
+    pub(super) live: Option<super::live::Live>,
 }
 
 impl<R: Registers, T: Timer> Controller<R, T> {
@@ -348,6 +350,7 @@ impl<R: Registers, T: Timer> Controller<R, T> {
             running: false,
             poisoned: false,
             fifo_insufficient: true,
+            live: None,
         });
         Ok(id)
     }
@@ -382,8 +385,10 @@ impl<R: Registers, T: Timer> Controller<R, T> {
     }
 
     /// Direct PCM access requires a stopped stream. The explicit HDMI owner
-    /// supplies its separate completed-period playback refill API; generic
-    /// live capture consumption remains unsupported. LPIB alone grants no RAM.
+    /// supplies its separate completed-period playback refill API, and
+    /// `start_live_playback` an analog stream's writer that keeps ahead of
+    /// LPIB; generic live capture consumption remains unsupported. LPIB
+    /// alone grants no RAM.
     pub fn write_pcm(&mut self, id: StreamId, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         self.minimum_guard()?;
         let stream = self.stream(id)?;
@@ -498,6 +503,7 @@ impl<R: Registers, T: Timer> Controller<R, T> {
         let result = self.stop_descriptor(id.index);
         let stream = self.streams[usize::from(id.index)].as_mut().unwrap();
         stream.running = false;
+        stream.live = None;
         if result.is_err() {
             stream.poisoned = true;
         }

@@ -25,9 +25,11 @@
 //! The namespace loads before the PCI census, so ports can be powered on
 //! before it, and its devices' `_INI` runs there too, with or without
 //! hardware mode; hardware mode, with its SCI route, follows the census
-//! ([`HostAcpi::activate`]), and only with `--acpi-hardware`
-//! ([`stela_boot_core::acpi_hardware`]): the SCI's storm guard and the EC's
-//! query budget and failure breaker are that module's.
+//! ([`HostAcpi::activate`]), on a laptop by default and elsewhere with
+//! `--acpi-hardware` ([`stela_boot_core::acpi_hardware::decide`]): the
+//! SCI's storm guard, the EC's query budget and failure breaker and the
+//! deferred work's overrun breaker are that module's. An activation that
+//! fails or does not finish falls back to the boot without it.
 pub(super) mod sci;
 use super::{
     host,
@@ -127,6 +129,36 @@ pub(super) fn running_here() -> Option<stela_drivers::platform::acpi::Location> 
     // SAFETY: ACPICA runs only on the boot processor, inside `bounded`; the
     // caller is that processor's NMI handler, which stopped it where it runs.
     unsafe { stela_drivers::platform::acpi::running() }
+}
+
+/// The takeover part a running step's detail names, without the method
+/// shown after it.
+fn takeover_name(detail: &str) -> &str {
+    detail.split(": ").next().unwrap_or(detail)
+}
+
+/// During the firmware takeover, the screen names the method about to write
+/// PCI configuration, before the write: one that never completes stops the
+/// processor where no watchdog's NMI is taken. The name stays until the
+/// next one or the next part, so it is the last such write, not always
+/// what runs. Drawn only when it changes.
+fn show_configuration_write(address: impl core::fmt::Display) {
+    if !super::start::in_takeover() {
+        return;
+    }
+    // SAFETY: inside ACPICA, on its only processor, between its calls.
+    let Some(at) = (unsafe { stela_drivers::platform::acpi::running() }) else {
+        return;
+    };
+    let detail = crate::status::detail();
+    let next = alloc::format!(
+        "{}: last PCI write {} to {address}",
+        takeover_name(&detail),
+        at.method.as_str()
+    );
+    if next != detail {
+        crate::status::progress_shown(&next);
+    }
 }
 
 /// What the provider reports once, as unsupported.
@@ -311,6 +343,7 @@ impl Provider {
             bytes,
             value,
             |address, offset, width, piece| {
+                show_configuration_write(address);
                 pci.write_before_census(address, offset, width, piece)
                     .map_err(|error| (address, offset, error))
             },
@@ -816,9 +849,17 @@ unsafe extern "C" fn write_port(context: *mut c_void, port: u64, value: u32, wid
             |at| alloc::string::String::from(at.method.as_str()),
         );
         let detail = crate::status::detail();
-        crate::status::progress(&alloc::format!(
-            "{detail}: {by} calls the firmware's system management code"
-        ));
+        if super::start::in_takeover() {
+            // Whole before the write, which may never return.
+            crate::status::progress_shown(&alloc::format!(
+                "{}: {by} calls the firmware's system management code ({value:#x})",
+                takeover_name(&detail)
+            ));
+        } else {
+            crate::status::progress(&alloc::format!(
+                "{detail}: {by} calls the firmware's system management code"
+            ));
+        }
         (by, detail, host::rdtsc())
     });
     // SAFETY: as in `read_port`.
@@ -844,7 +885,11 @@ unsafe extern "C" fn write_port(context: *mut c_void, port: u64, value: u32, wid
         if let Some(line) = line {
             output::arguments(format_args!("{line}"));
         }
-        crate::status::progress(&detail);
+        if super::start::in_takeover() {
+            crate::status::progress_shown(&detail);
+        } else {
+            crate::status::progress(&detail);
+        }
     }
     AE_OK
 }
@@ -1051,6 +1096,7 @@ unsafe extern "C" fn write_pci(
         let Some((address, offset)) = native_address(id, register) else {
             return AE_BAD_PARAMETER;
         };
+        show_configuration_write(address);
         return match pci.write_before_census(address, offset, (width / 8) as u16, value as u32) {
             Ok(()) => AE_OK,
             Err(error) => {
@@ -1201,6 +1247,9 @@ pub struct HostAcpi {
     hardware: AtomicBool,
     ec_failed: AtomicBool,
     deferred_failed: AtomicBool,
+    /// The deferred work's overruns while hardware mode runs
+    /// ([`hardware_mode::Overruns`]).
+    deferred_overruns: Cell<hardware_mode::Overruns>,
 }
 static EC_EVENT: AtomicBool = AtomicBool::new(false);
 static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -1223,6 +1272,9 @@ static BRIGHTNESS: [AtomicU32; BACKLIGHTS] = [const { AtomicU32::new(0) }; BACKL
 static BRIGHTNESS_SEEN: AtomicU32 = AtomicU32::new(0);
 /// `--brightness-keys`: the brightness notifications are followed.
 static BRIGHTNESS_KEYS: AtomicBool = AtomicBool::new(false);
+/// The notifications, by device and value, the boot log has named.
+static NOTIFY_NAMED: stela_boot_core::panel_backlight::Named<32> =
+    stela_boot_core::panel_backlight::Named::new();
 
 /// Follow the brightness notifications (`--brightness-keys`).
 pub(super) fn follow_brightness_keys(on: bool) {
@@ -1301,9 +1353,9 @@ impl HostAcpi {
             output::arguments(format_args!("ACPI firmware AML unavailable: no RSDP\n"));
             return None;
         }
-        // An SCI route alone does not check ACPICA hardware mode, which is
-        // off unless `--acpi-hardware` asks for it until a laptop has proven
-        // it. With it, the provider attests its services: the SCI through
+        // An SCI route alone does not check ACPICA hardware mode, which runs
+        // on a laptop by default and elsewhere only when `--acpi-hardware`
+        // asks (`acpi_hardware::decide`). With it, the provider attests its services: the SCI through
         // the owned IOAPIC route (`sci`), deferred work on this continuation
         // (`execute`, `drain_work`), the EC's region handler installed before
         // hardware activation runs `_REG`, and allocations from the heap,
@@ -1423,6 +1475,7 @@ impl HostAcpi {
             hardware: AtomicBool::new(false),
             ec_failed: AtomicBool::new(false),
             deferred_failed: AtomicBool::new(false),
+            deferred_overruns: Cell::new(Default::default()),
         })))
     }
 
@@ -1459,17 +1512,21 @@ impl HostAcpi {
     /// Hardware mode, once the PCI census and containment have taken the
     /// SCI's route: `prepared_sci`, which an interpreter-only namespace
     /// drops. Reported either way.
-    pub(super) fn activate(&'static self, prepared_sci: Option<sci::Prepared>) {
-        if self.capabilities == 0 {
+    pub(super) fn activate(
+        &'static self,
+        prepared_sci: Option<sci::Prepared>,
+        decision: hardware_mode::Decision,
+    ) {
+        if self.capabilities == 0 || !decision.on() {
             // No hardware callback may take the route in namespace mode: it
-            // is dropped here. The line names the option that turns it on.
-            output::arguments(format_args!("{}", hardware_mode::off_line()));
+            // is dropped here. The line names why, and the option to change it.
+            output::arguments(format_args!("{}", hardware_mode::off_line(decision)));
             return;
         }
         let Some(prepared) = prepared_sci else {
             output::arguments(format_args!(
                 "{}",
-                hardware_mode::refused_line(
+                hardware_mode::fallback_line(
                     "the SCI's route was not captured (no contained PCI fabric, no FADT power \
                      registers, or the HOST ACPI SCI unavailable line's cause)"
                 )
@@ -1487,7 +1544,7 @@ impl HostAcpi {
             let control = registers.control_port().map(|port| unsafe { in16(port) });
             output::arguments(format_args!(
                 "{}",
-                hardware_mode::starting_line(&registers, &prepared.route(), control)
+                hardware_mode::starting_line(decision, &registers, &prepared.route(), control)
             ));
         }
         // Bounded as every firmware call is, and given that bound's time:
@@ -1495,21 +1552,33 @@ impl HostAcpi {
         // firmware's to make slow, and a continuation past its deadline
         // closes the work owner's entry for every later firmware call.
         let timeout = u64::from(AML_BOUND_MS) * 1000 + 1_000_000;
-        if let Err(error) = provider.executor.call_owned(timeout, move || {
+        let fell_back = match provider.executor.call_owned(timeout, move || {
             bounded(
                 "hardware activation",
-                "ACPI hardware mode is left as far as it got",
+                "ACPI hardware mode falls back",
                 || self.activate_entered(Some(prepared)),
             )
         }) {
-            output::arguments(format_args!(
-                "UNSUPPORTED ACPI hardware activation: continuation unavailable: {error}\n"
-            ));
+            Ok(((), true)) if self.hardware_active() => None,
+            // The activation's own line said why.
+            Ok(((), true)) => Some(String::from("its activation failed")),
+            Ok(((), false)) => Some(alloc::format!(
+                "its activation did not finish within {} s",
+                AML_BOUND_MS / 1000
+            )),
+            Err(error) => Some(alloc::format!(
+                "its activation's continuation was unavailable ({error})"
+            )),
+        };
+        if let Some(reason) = fell_back {
+            // As without hardware mode: nothing polls the SCI, which its
+            // handler leaves masked, the battery is read once, and the power
+            // button is the fixed one.
+            self.hardware.store(false, Ordering::Release);
+            output::arguments(format_args!("{}", hardware_mode::fallback_line(&reason)));
             return;
         }
-        if self.hardware_active() {
-            self.attach_laptop_controls();
-        }
+        self.attach_laptop_controls();
     }
 
     /// Once the ACPI events are on, the brightness keys' outputs and the
@@ -1531,6 +1600,13 @@ impl HostAcpi {
             false,
             move |_| self.attach_asus_wmi(),
         );
+    }
+    /// The latest Windows the firmware asked `_OSI` about, as ACPICA keeps
+    /// it for Linux's backlight choice
+    /// (`stela_drivers::platform::acpi::Session::osi_windows`).
+    #[cfg(feature = "nvk")]
+    pub(super) fn osi_windows(&self) -> u8 {
+        self.session.osi_windows()
     }
     /// The brightness keys' outputs, for `--brightness-keys` a laptop took
     /// after hardware mode started (`stela_boot_core::laptop`): attached
@@ -1585,10 +1661,19 @@ impl HostAcpi {
                     output::arguments(format_args!("HOST ACPI power button refused: {error:?}\n"));
                 }
                 self.attach_power_buttons();
-                match self.session.notify_all(|_, value| {
+                match self.session.notify_all(|path, value| {
                     POWER_CHANGED.store(true, Ordering::Release);
                     if stela_drivers::probe::backlight::switches(value) {
                         BRIGHTNESS_SEEN.store(value, Ordering::Release);
+                    }
+                    // The source of each brightness key press, and any other
+                    // notification a hotkey could arrive as, named once.
+                    let path = path.as_deref();
+                    if NOTIFY_NAMED.first(path.unwrap_or(""), value) {
+                        output::arguments(format_args!(
+                            "{}\n",
+                            stela_boot_core::panel_backlight::notify_line(path, value)
+                        ));
                     }
                 }) {
                     Ok(notification) => *self.notification.borrow_mut() = Some(notification),
@@ -1846,17 +1931,35 @@ impl HostAcpi {
         }
     }
     fn poll_entered(&self) {
-        bounded(
+        let ((), finished) = bounded(
             "deferred work",
             "the work it left waits for the next poll",
             || self.poll_bounded(),
         );
+        // A method that hangs (a battery's `_BST`, an EC query) holds the
+        // boot processor for the whole bound each poll: the second overrun
+        // stops hardware mode for the rest of the boot.
+        if !finished && self.hardware_active() {
+            let mut overruns = self.deferred_overruns.get();
+            if overruns.overran() {
+                self.hardware.store(false, Ordering::Release);
+                output::arguments(format_args!(
+                    "{}",
+                    hardware_mode::stopped_line(AML_BOUND_MS / 1000)
+                ));
+            }
+            self.deferred_overruns.set(overruns);
+        }
     }
     fn poll_bounded(&self) {
         // SAFETY: the work dispatcher owns the loader root and driver
         // exclusion across this continuation; the Session keeps the provider.
         let provider = unsafe { &*self.provider };
-        provider.dispatch_sci(true);
+        // Only while hardware mode runs: one that fell back or stopped
+        // leaves the SCI masked, as its handler left it.
+        if self.hardware_active() {
+            provider.dispatch_sci(true);
+        }
         if EC_EVENT.swap(false, Ordering::AcqRel) || self.ec_pending.get() {
             let bindings = self.ec.borrow();
             if let Some(binding) = bindings.as_ref() {
@@ -2099,7 +2202,11 @@ impl HostAcpi {
     /// without an ASUS notebook's WMI device. The package power limits the
     /// device names are read alongside, and only read. A failure is
     /// reported and the boot goes on.
-    pub(super) fn set_asus_thermal_policy(&'static self, mode: stela_boot_core::options::AsusMode) {
+    pub(super) fn set_asus_thermal_policy(
+        &'static self,
+        mode: stela_boot_core::options::AsusMode,
+        config_writes: bool,
+    ) {
         use stela_boot_core::options::AsusMode;
         use stela_drivers::platform::asus_wmi::ThermalMode;
         let wanted = match mode {
@@ -2116,7 +2223,7 @@ impl HostAcpi {
         self.firmware(
             "ASUS thermal policy",
             "the policy is left as the firmware has it",
-            false,
+            config_writes,
             move |session| Self::asus_thermal_policy_entered(session, wanted),
         );
     }
@@ -2171,7 +2278,8 @@ impl HostAcpi {
             }
         };
         let was = mode();
-        let line = match wmi.set_thermal_policy(&policy, wanted) {
+        let line = match session.with_interpreter_slack(|| wmi.set_thermal_policy(&policy, wanted))
+        {
             Ok(value) => alloc::format!(
                 "ASUS thermal policy: was {was}, set {} ({:#x} = {value} by DEVS, DSTS {:#x}), \
                  the firmware reads {}\n",
@@ -2250,9 +2358,10 @@ impl HostAcpi {
     /// ([`stela_drivers::probe::backlight::controls`]): its level set as at
     /// registration, the level a press without `_BQC` starts from, and its
     /// brightness notifications, which a laptop's brightness keys send,
-    /// stepping it ([`Self::service_brightness`]). Linux does this only
-    /// where ACPI video owns the backlight, which Stela cannot tell, so it
-    /// is asked for. One line for each device, or one saying none was found.
+    /// stepping it ([`Self::service_brightness`]), unless the GPU driver's
+    /// own backlight takes them once the display is taken, as Linux picks
+    /// (`super::gpu::panel_brightness`). One line for each device, or one
+    /// saying none was found.
     fn attach_backlights(&'static self) {
         use stela_drivers::probe::backlight;
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
@@ -2319,7 +2428,8 @@ impl HostAcpi {
                 Ok(notification) => {
                     output::arguments(format_args!(
                         "HOST ACPI backlight {path}: _BCL lists {} levels up to {}, {set}, and \
-                         the brightness keys step it through _BCM\n",
+                         its brightness notifications are followed (the BACKLIGHT keys line \
+                         says whether they step its _BCM or the GPU's own backlight)\n",
                         control.levels.count(),
                         control.levels.max()
                     ));
@@ -2330,19 +2440,54 @@ impl HostAcpi {
                 )),
             }
         }
+        // Linux's ACPI video driver starts each video bus with `_DOS`; a
+        // Windows 2012 or later firmware not told so may never notify the
+        // outputs followed here on a brightness key (dev64's Dell).
+        let win8 = self.session.osi_windows() >= stela_boot_core::panel_backlight::OSI_WINDOWS_2012;
+        let started = backlight::start_buses(
+            &self.session,
+            kept.iter().map(|(control, _)| control.path.as_str()),
+            win8,
+        );
+        for start in started {
+            let path = &start.path;
+            match (start.argument, start.result) {
+                (Some(argument), Ok(())) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: _DOS({argument}) as Linux's ACPI video driver \
+                     starts it: {}\n",
+                    if argument & 4 != 0 {
+                        "the firmware leaves the panel's brightness to the OS and notifies its \
+                         brightness keys"
+                    } else {
+                        "the firmware, which asked _OSI of no Windows 2012 or later, keeps \
+                         changing the brightness itself on its keys"
+                    }
+                )),
+                (None, Ok(())) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: no _DOS, so the firmware alone decides how its \
+                     brightness keys arrive\n"
+                )),
+                (argument, Err(error)) => output::arguments(format_args!(
+                    "HOST ACPI video bus {path}: _DOS({}) refused (status {:#x}), so the \
+                     firmware may keep its brightness keys\n",
+                    argument.map_or(String::from("-"), |argument| alloc::format!("{argument}")),
+                    error.0
+                )),
+            }
+        }
     }
 
     /// Each followed output's brightness notification since the last poll:
     /// its next level set through its `_BCM`, with a line. A brightness
-    /// notification no followed output took is named too.
+    /// notification no followed output took is named too. Only up, down and
+    /// cycle arrive here ([`stela_drivers::probe::backlight::switches`]):
+    /// ZERO and OFF leave the panel as it is, never at 0 or off.
     fn service_brightness(&self) {
         use stela_drivers::probe::backlight;
         let what = |event| match event {
             backlight::NOTIFY_INC => "up",
             backlight::NOTIFY_DEC => "down",
-            backlight::NOTIFY_CYCLE => "cycled",
-            backlight::NOTIFY_ZERO => "to zero",
-            _ => "off",
+            _ => "cycled",
         };
         let seen = BRIGHTNESS_SEEN.swap(0, Ordering::AcqRel);
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {

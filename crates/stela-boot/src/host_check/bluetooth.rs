@@ -169,7 +169,7 @@ fn usb_interfaces() -> Result<Vec<UsbInterface>, String> {
         .and_then(crate::payload::device_path)
         .ok_or_else(|| {
             String::from(
-                "the device path of the disk Stela started from, without which the boot stick \
+                "the device path of the disk Stambha started from, without which the boot stick \
                  cannot be told from another USB disk",
             )
         })?;

@@ -667,7 +667,10 @@ fn setup_rejects_efi_interface_mismatch() {
     let error = setup(&environment(&f.host), command(&f, &f.esp))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("no Stela mount interface marker"), "{error}");
+    assert!(
+        error.contains("no Stambha mount interface marker"),
+        "{error}"
+    );
     let other = mount_interface::Interface {
         options_revision: mount_interface::OPTIONS_REVISION + 1,
         ..mount_interface::CURRENT
@@ -2325,6 +2328,20 @@ fn status_notes_a_stale_chosen_disk_without_a_problem() {
     let status = rerun(&f, |c| c.action = Action::Status).unwrap();
     assert!(status.contains("that disk is in this computer"), "{status}");
     assert!(!status.contains("will ask for a disk again"), "{status}");
+    // A disk the PC's firmware reported no serial for, named by its GPT's
+    // disk GUID, which the host does not list: the disk holding the
+    // partition is it, and one holding none is not here.
+    const DISK_GUID: &str = "GPT-0EA945E5-819A-47F5-8737-C44453170588";
+    fs::write(&disk_cfg, format!("{DISK_GUID}:{GUID}\n")).unwrap();
+    let status = rerun(&f, |c| c.action = Action::Status).unwrap();
+    assert!(status.contains("that disk is in this computer"), "{status}");
+    fs::write(
+        &disk_cfg,
+        format!("{DISK_GUID}:5E1A0000-0000-4000-8000-0000000000c2\n"),
+    )
+    .unwrap();
+    let status = rerun(&f, |c| c.action = Action::Status).unwrap();
+    assert!(status.contains("will ask for a disk again"), "{status}");
 }
 
 #[test]
@@ -4804,11 +4821,11 @@ fn boot_log_prints_the_install_s_log_and_names_a_missing_one() {
     let state = partition_bytes(&f, NOR);
     let text = rerun(&f, |c| c.action = Action::BootLog).unwrap();
     assert!(
-        text.contains("(disk1s3): Stela boot log: 1 boots\n"),
+        text.contains("(disk1s3): Stambha boot log: 1 boots\n"),
         "{text}"
     );
     assert!(
-        text.ends_with("=== STELA BOOT 1 ===\nNOR persistent fresh=true\n"),
+        text.ends_with("=== STAMBHA BOOT 1 ===\nNOR persistent fresh=true\n"),
         "{text}"
     );
     assert_eq!(partition_bytes(&f, NOR), state);
@@ -4819,7 +4836,7 @@ fn boot_log_prints_the_install_s_log_and_names_a_missing_one() {
     assert!(text.starts_with("Boot log on the stick ("), "{text}");
     assert!(text.contains("CHOICE 3 (Install macOS)\n"), "{text}");
     assert!(
-        text.ends_with("=== STELA BOOT 1 ===\nNOR persistent fresh=true\n"),
+        text.ends_with("=== STAMBHA BOOT 1 ===\nNOR persistent fresh=true\n"),
         "{text}"
     );
     // The log is optional: a smaller partition is noted, not refused,
@@ -5082,13 +5099,13 @@ fn machine_state_tail_stays_outside_guest_region() {
     let text = rerun(&f, |c| c.action = Action::BootLog).unwrap();
     assert!(
         text.contains(&format!(
-            "(disk1s2 from byte {:#x}): Stela boot log: 1 boots",
+            "(disk1s2 from byte {:#x}): Stambha boot log: 1 boots",
             tail()
         )),
         "{text}"
     );
     assert!(
-        text.ends_with("=== STELA BOOT 1 ===\nMACHINE STATE in the target's tail\n"),
+        text.ends_with("=== STAMBHA BOOT 1 ===\nMACHINE STATE in the target's tail\n"),
         "{text}"
     );
     assert!(
@@ -6356,7 +6373,7 @@ fn setup_boot_log_reads_the_usb_raw_when_its_folder_cannot_be_read() {
     );
     assert!(
         text.contains(
-            "partition disk5s1, EFI/stela/boot.log, read directly): Stela boot log: 1 boots"
+            "partition disk5s1, EFI/stela/boot.log, read directly): Stambha boot log: 1 boots"
         ),
         "{text}"
     );
@@ -6370,7 +6387,7 @@ fn setup_boot_log_reads_the_usb_raw_when_its_folder_cannot_be_read() {
         "{text}"
     );
     assert!(
-        text.ends_with("=== STELA BOOT 1 ===\nCHOICE 3 (Install macOS)\n"),
+        text.ends_with("=== STAMBHA BOOT 1 ===\nCHOICE 3 (Install macOS)\n"),
         "{text}"
     );
     // Other actions still need the record.
@@ -7865,7 +7882,8 @@ fn a_data_partition_out_of_reach_is_named_and_never_offered_a_repair() {
         "{shown}"
     );
     assert!(
-        shown.contains("STELA volume") && shown.contains("is not mounted"),
+        shown.contains("STAMBHA (STELA on older sticks) volume")
+            && shown.contains("is not mounted"),
         "{shown}"
     );
     // `stela status` and `stela repair` say the same and write nothing,
@@ -8320,7 +8338,14 @@ fn an_older_stick_s_log_is_made_longer_with_every_boot_it_held() {
         let text = stick_log_text(&old);
         // Every boot the log kept is listed: its marker is in the stream,
         // or its first lines are written apart.
-        let marker = |boot: u64| format!("=== STELA BOOT {boot} ===\n");
+        // A released loader's boots under its name, this tree's under this
+        // build's.
+        let name = if kind == "released" {
+            "STELA"
+        } else {
+            "STAMBHA"
+        };
+        let marker = |boot: u64| format!("=== {name} BOOT {boot} ===\n");
         let kept: Vec<u64> = (1..=before.boots)
             .filter(|&boot| {
                 before.starts.iter().any(|start| start.boot == boot)

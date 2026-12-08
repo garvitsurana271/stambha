@@ -419,9 +419,19 @@ unsafe fn mapped(region: Region, map: &impl Fn(u64) -> u64) -> Result<&'static [
     })
 }
 
+/// The stop for firmware files on the USB that the manifest refuses: a
+/// file whose SHA-256 is not the one listed (#58: a damaged copy), a name
+/// or size out of place. `stambha repair` writes the USB's firmware files
+/// again; the refusal itself goes to the log.
+pub const DAMAGED_FIRMWARE: &str = "A firmware file on this USB is damaged or does not match \
+    this version of Stambha. On a computer with internet, plug in this USB and run \
+    `stambha repair`, then start Stambha again.";
+
+/// Log why the manifest refused the USB's firmware files and return the
+/// boot's stop ([`DAMAGED_FIRMWARE`]).
 pub fn report(error: manifest::Error, log: fn(fmt::Arguments<'_>)) -> &'static str {
     log(format_args!("HOST FIRMWARE refused: {error}\n"));
-    "invalid host firmware resources"
+    DAMAGED_FIRMWARE
 }
 
 /// The first volume's bundle that reads, in the volumes' order: each
@@ -451,6 +461,13 @@ pub fn first_bundle<P, T, E>(
 mod tests {
     use super::*;
     use stela_drivers::net::wifi::intel::platform::Variable;
+
+    #[test]
+    fn a_refused_firmware_file_stops_the_boot_with_the_repair_to_run() {
+        assert!(DAMAGED_FIRMWARE.contains("`stambha repair`"));
+        assert!(DAMAGED_FIRMWARE.contains("damaged"));
+        assert!(!DAMAGED_FIRMWARE.contains("  "), "{DAMAGED_FIRMWARE}");
+    }
 
     #[test]
     fn the_bundle_search_passes_over_an_unreadable_volume() {

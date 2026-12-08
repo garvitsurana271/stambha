@@ -13,6 +13,7 @@ use stela_driver_core::bytes;
 
 pub mod ahci;
 mod mmc;
+pub use mmc::{card_serial, register_words};
 pub mod nvme;
 mod pci;
 mod retention;

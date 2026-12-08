@@ -2213,13 +2213,17 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
             return None;
         }
         Some(format!(
-            "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={}",
+            "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={} \
+             first_poll_ms={} stop_refused=[{}] first_failure={}",
             self.phase(),
             self.stage.name(),
             self.error,
             self.restart.attempts.count,
             self.client.port_open,
             self.client.observed.len(),
+            self.first_poll_ms.unwrap_or(0),
+            self.stop_refused.as_deref().unwrap_or("none"),
+            self.first_failure.as_deref().unwrap_or("none"),
         ))
     }
 }
@@ -2239,6 +2243,11 @@ impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {
     }
 
     fn service(&mut self) -> Result<(), Error> {
+        if self.first_poll_ms.is_none() {
+            let waited = self.clock.now_us().saturating_sub(self.attached_us);
+            self.first_poll_ms = Some(waited / 1000);
+        }
+        let stage = self.stage.name();
         if self.error.is_none() && self.died() {
             let log = self.tables.read(&self.restart.io, self.family);
             self.error = Some(Error::FirmwareDied(log));
@@ -2259,6 +2268,7 @@ impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {
         // A terminal firmware/transport failure revokes the controlled port
         // even when stop or reset refuses and the original owner stays held.
         self.client.port_open = false;
+        self.keep_first_failure(stage, &error);
         let restarted = self.restart();
         if self.reported && !restarted {
             return Ok(());

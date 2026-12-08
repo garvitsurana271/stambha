@@ -8,7 +8,10 @@
 //! lock means one is enough; opening comes before any caller. A second
 //! stack takes the compilations the calls defer, one at a time under the
 //! compiler's own lock ([`run_job`]): a call that needs one is answered
-//! not ready, and its guest thread sleeps and calls again.
+//! not ready, and its guest thread sleeps and calls again. A third takes
+//! the queue while a long pipeline compile is set aside on the second, and
+//! a render pipeline's call whose process waited 15 s for compiles goes on
+//! without its own (`stela_drivers::gpu::metal::deferred`).
 use super::{
     BOOT_CPU, Bound, Installed, PAGE, client, installed, look_again, pump_waiting, slice,
     stack::{self, Stack},
@@ -29,15 +32,17 @@ use stela_contracts::gate::{BundleReport, GateService, MemoryRange, window};
 pub(in crate::engine) use stela_drivers::gpu::metal::deferred::Taker;
 use stela_drivers::gpu::metal::{
     compiler::{self, AirCompiler},
-    deferred::{busy_pause_after_slice, busy_pause_millis},
+    deferred::{
+        ASIDE_AFTER_MILLIS, BACKGROUND_AFTER_MILLIS, busy_pause_after_slice, busy_pause_millis,
+    },
     device::{lifecycle::QuiesceStatus, pass_times},
     error::Error,
     fault_dump,
     native::{self, ExportedMemory, Loader, MemoryExporter, NativeBackend, pipeline_store},
     open::{Attachment, FIRST_SUBMISSION_NS, Gpu, OpenError, PcieLink, open, reopen},
     service::{
-        JobSlice, REOPEN_FAILED, Served, ServiceHost, SharedService, identity::DeviceEpoch,
-        wire::Status,
+        JobSlice, REOPEN_FAILED, REOPEN_GIVEN_UP, Served, ServiceHost, SharedService,
+        identity::DeviceEpoch, wire::Status,
     },
     timing::{ExitWatch, Totals},
     vulkan::physical::PciBusInfo,
@@ -70,7 +75,7 @@ static SERVICE_GPUS: AtomicPtr<Vec<String>> = AtomicPtr::new(ptr::null_mut());
 
 /// The compile stacks ([`open_gpu`]), whose jobs [`run`] runs with the
 /// shootdown vector open; a GPU past these runs its jobs masked.
-static COMPILE_STACKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COMPILE_STACKS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 fn run(stack: u64, body: &mut dyn FnMut()) {
     let job = COMPILE_STACKS
@@ -176,6 +181,16 @@ static NEXT_BUSY_JOB: AtomicU64 = AtomicU64::new(0);
 /// switched off its CPU within half a second.
 const WAIT_BOUND_MILLIS: u64 = 2;
 
+/// A call that finds no memory while the GPU has work in flight is made
+/// again as that work finishes, or after this long
+/// (`SharedService::set_memory_wait`).
+const MEMORY_RETRY_MILLIS: u64 = 16;
+
+/// How long such a call waits with no command buffer finishing before it
+/// fails: four times the slowest one measured, 2 s of Setup's UI on an Ice
+/// Lake UHD, and well under the 40 s WindowServer's watchdog gives it.
+const MEMORY_STUCK_MILLIS: u64 = 8_000;
+
 /// About how long each part of the boot CPU's look at a service takes at
 /// most (`SharedService::set_look_budget`): the destruction of what completed
 /// work released, and the upkeep of the frees and semaphores the turns left,
@@ -244,7 +259,7 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
                 unsafe { with_interrupts(|| service.run_job(older, resume_after)) }
             }
         };
-        if let Some(step) = measured_job(service.job_between_slices(), run) {
+        if let Some(step) = measured_job(service.queued_job_between_slices(), run) {
             note_long_step(step.ticks, millis, taker);
             ran = Some(step);
             break;
@@ -252,10 +267,19 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     }
     if taker == Taker::Busy {
         // After a slice, busy processors leave the next to a waiting one
-        // for as long as it took; with none due, they look again soon, so
-        // that the spacing never adds to a job's wait.
+        // for as long as it took, unless a guest call has waited a second
+        // for a job; with none due, they look again soon, so that the
+        // spacing never adds to a job's wait.
         let pause = match ran {
-            Some(step) => busy_pause_after_slice(step.ticks, millis),
+            Some(step) => {
+                let now = host::rdtsc();
+                let waited = shared()
+                    .iter()
+                    .map(|service| service.longest_parked_wait(now))
+                    .max()
+                    .unwrap_or(0);
+                busy_pause_after_slice(step.ticks, millis, waited)
+            }
             None => millis * busy_pause_millis(false),
         };
         NEXT_BUSY_JOB.store(host::rdtsc().wrapping_add(pause), Ordering::Relaxed);
@@ -335,22 +359,30 @@ static MEASURING: AtomicBool = AtomicBool::new(false);
 static MEASURED_BETWEEN: AtomicBool = AtomicBool::new(false);
 /// The carved bytes the measured job started from.
 static MEASURED_FROM: AtomicU64 = AtomicU64::new(0);
+/// The compile stack the measured job runs on.
+static MEASURED_TOP: AtomicU64 = AtomicU64::new(0);
 
 /// How far the heap's carved bytes rose above where the measured job began,
 /// while one is measured: the heap a compile in that job cost, which the
-/// pipeline store keeps with what it compiled. Zero outside a measured job.
+/// pipeline store keeps with what it compiled. Zero outside a measured job,
+/// and in a job set aside, whose measure ended as it was set aside.
 pub(in crate::engine) fn job_heap_rise() -> u64 {
     if !MEASURING.load(Ordering::Acquire) {
+        return 0;
+    }
+    if slice::running_top().is_some_and(|top| top != MEASURED_TOP.load(Ordering::Relaxed)) {
         return 0;
     }
     (crate::ALLOCATOR.marked_peak() as u64).saturating_sub(MEASURED_FROM.load(Ordering::Relaxed))
 }
 
 /// Runs `run`, and for a job it began, keeps how far the heap's carved
-/// bytes rose above where they were until the job ended: a compile's own
-/// peak, as jobs run one at a time, with what other processors carved
-/// meanwhile. One job is measured at a time, as the heap keeps one mark.
-/// `between`: a job waits between slices, which `run` may resume.
+/// bytes rose above where they were until the job ended or was set aside:
+/// a compile's own peak, with what other processors and the slices of a job
+/// set aside carved meanwhile. One job is measured at a time, as the heap
+/// keeps one mark. `between`: a queued job, not one set aside, waits
+/// between slices, which `run` may resume; a slice of the job set aside
+/// changes no measure.
 fn measured_job(between: bool, run: impl FnOnce() -> Option<JobSlice>) -> Option<JobSlice> {
     let measure = !between
         && MEASURING
@@ -361,7 +393,10 @@ fn measured_job(between: bool, run: impl FnOnce() -> Option<JobSlice>) -> Option
     }
     let step = run();
     let began = measure && step.is_some_and(|step| step.started);
-    let ended = step.is_some_and(|step| step.finished)
+    if began {
+        MEASURED_TOP.store(slice::last_top(), Ordering::Relaxed);
+    }
+    let ended = step.is_some_and(|step| !step.aside && (step.finished || step.set_aside))
         && (began || MEASURED_BETWEEN.swap(false, Ordering::AcqRel));
     if ended {
         let from = MEASURED_FROM.load(Ordering::Relaxed);
@@ -412,7 +447,7 @@ fn report(reason: &str) {
     }
     // A reopen that failed may leave macOS no GPU: the next pump decides,
     // outside the client's call.
-    if reason.starts_with(REOPEN_FAILED) {
+    if reason.starts_with(REOPEN_FAILED) || reason.starts_with(REOPEN_GIVEN_UP) {
         LOSS_DUE.store(true, Ordering::Release);
     }
 }
@@ -490,6 +525,7 @@ pub(super) fn watch_losses() {
             failing_ms: loss.failing_ticks / millis,
             error: loss.error.as_deref(),
             silent: silent.as_deref(),
+            given_up: loss.given_up.as_deref(),
         })
         .collect();
     if let Some(reason) = gpu_loss::verdict(&gpus) {
@@ -1027,13 +1063,24 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
         if let Some(line) = service.compiler_report() {
             output::arguments(format_args!("{line}\n"));
         }
-        // The compilations calls deferred, which ran outside every turn.
+        // Render pipelines answered while their compile went on, and the
+        // draws that drew nothing meanwhile.
+        if let Some(line) = service.background_report() {
+            output::arguments(format_args!("{line}\n"));
+        }
+        // The compilations calls deferred, which ran outside every turn;
+        // while one waits, every beat, so a call stuck behind a long job
+        // shows how long it has waited (`parked_wait_ms`) as it waits.
         let jobs = service.take_job_report();
-        if jobs.ran != 0 || jobs.deferred != 0 {
+        let waiting = service.jobs_waiting();
+        if jobs.ran != 0 || jobs.deferred != 0 || waiting {
+            let parked_wait = service.longest_parked_wait(host::rdtsc());
             output::arguments(format_args!(
                 "GPU JOBS ran={} total_us={} longest_us={} slices={} longest_slice_us={} \
                  longest_queued_us={} deferred={} repeated={} waiting={} heap_rise={}M from={}M \
-                 queued_mean_us={} resumed={} resumed_mean_us={} resumed_longest_us={}\n",
+                 queued_mean_us={} resumed={} resumed_mean_us={} resumed_longest_us={} \
+                 parked_wait_ms={} set_aside={} aside_slices={} backgrounded={} \
+                 background_jobs={}\n",
                 jobs.ran,
                 micros(jobs.ticks),
                 micros(jobs.longest),
@@ -1042,13 +1089,18 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
                 micros(jobs.longest_queued),
                 jobs.deferred,
                 jobs.repeated,
-                service.jobs_waiting(),
+                waiting,
                 JOB_RISE.swap(0, Ordering::Relaxed) >> 20,
                 JOB_RISE_FROM.load(Ordering::Relaxed) >> 20,
                 micros(jobs.queued / jobs.ran.max(1)),
                 jobs.resumed,
                 micros(jobs.resumed_after / jobs.resumed.max(1)),
                 micros(jobs.longest_resumed_after),
+                micros(parked_wait) / 1000,
+                jobs.set_aside,
+                jobs.aside_slices,
+                jobs.backgrounded,
+                jobs.background_jobs,
             ));
         }
     }
@@ -1622,6 +1674,10 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
             }
             // Without a second stack, every compilation stays in its turn.
             service.set_wait_bound(gpu.tsc_hz / 1000 * WAIT_BOUND_MILLIS);
+            service.set_memory_wait(
+                gpu.tsc_hz / 1000 * MEMORY_RETRY_MILLIS,
+                gpu.tsc_hz / 1000 * MEMORY_STUCK_MILLIS,
+            );
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
             service.set_library_budget(gpu.tsc_hz / 1_000_000 * LIBRARY_MICROS);
             if let Some(compiling) = Stack::map(gpu.window, STACK_BYTES) {
@@ -1641,6 +1697,26 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                 service.set_job_slicer(slice::start);
                 stela_boot_core::heap::set_allocation_hook(slice::allocation_point);
                 core::mem::forget(compiling);
+                // A second stack, for the queue while a long compile is set
+                // aside on the first, and a third, for AIR compiles while
+                // two are; each registered for a C library core of its own,
+                // or not used.
+                for _ in 0..2 {
+                    if let Some(aside) = Stack::map(gpu.window, STACK_BYTES)
+                        && let Some(free) = COMPILE_STACKS
+                            .iter()
+                            .find(|compile| compile.load(Ordering::Relaxed) == 0)
+                    {
+                        free.store(aside.top(), Ordering::Relaxed);
+                        let after = gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS;
+                        service.set_aside_stack(aside.top(), after);
+                        core::mem::forget(aside);
+                    }
+                }
+                // A render pipeline's call waits for its compile, and goes
+                // on and draws without it once its process waited well under
+                // what WindowServer's watchdog gives it.
+                service.set_background_after(gpu.tsc_hz / 1000 * BACKGROUND_AFTER_MILLIS);
                 // Imports' exports and driver imports run after their turn
                 // on a stack of their own; without one they stay in it. So
                 // do the frees and semaphores the boot CPU's look keeps up.

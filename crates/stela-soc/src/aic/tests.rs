@@ -1015,3 +1015,32 @@ fn the_event_register_is_plain_while_nothing_is_deliverable() {
         ],
     );
 }
+
+/// A PCIe message is one interrupt: its line's fall before the claim does
+/// not withdraw it, its line held high does not repeat it after the
+/// handler's unmask, and one that comes while masked waits for the unmask.
+#[test]
+fn a_message_input_interrupts_once_for_each_rise() {
+    const MSI: AicInput = AicInput::new(0, 0x319);
+    let mut aic = aic(1);
+    let mut latch = InterruptLatch::new();
+    aic.message_inputs(u32::from(MSI.irq), 8);
+    let (word, bit) = position(usize::from(MSI.irq));
+    let unmask = MASK_CLR + 4 * word as u64;
+    write(&mut aic, &mut latch, CONFIG, CONFIG_ENABLE);
+    write(&mut aic, &mut latch, unmask, bit);
+    let line = |aic: &mut Aic2, latch: &mut InterruptLatch, level| {
+        aic.set_input(MSI, level, &mut Access::new(0, 0, latch))
+            .unwrap()
+    };
+    line(&mut aic, &mut latch, true);
+    line(&mut aic, &mut latch, false);
+    assert!(latch.pins(0).irq);
+    assert_eq!(read(&mut aic, &mut latch, 0, EVENT), EVENT_TYPE_IRQ | 0x319);
+    line(&mut aic, &mut latch, true);
+    write(&mut aic, &mut latch, unmask, bit);
+    assert!(latch.pins(0).irq, "a message while masked waits");
+    assert_eq!(read(&mut aic, &mut latch, 0, EVENT), EVENT_TYPE_IRQ | 0x319);
+    write(&mut aic, &mut latch, unmask, bit);
+    assert!(!latch.pins(0).irq, "the line still high is no new message");
+}

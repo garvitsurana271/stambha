@@ -408,12 +408,13 @@ impl<'a> Firmware<'a> {
     }
 
     pub fn require_family(&self, family: Family) -> Result<(), Error> {
+        self.require_api(family.firmware_api())
+    }
+    /// [`super::identity::Profile::firmware_api`]'s image and no other.
+    pub fn require_api(&self, expected: u32) -> Result<(), Error> {
         let actual = self.api_version();
-        if actual != family.firmware_api() {
-            return Err(Error::FirmwareApi {
-                expected: family.firmware_api(),
-                actual,
-            });
+        if actual != expected {
+            return Err(Error::FirmwareApi { expected, actual });
         }
         Ok(())
     }

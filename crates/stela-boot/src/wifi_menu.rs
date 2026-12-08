@@ -399,8 +399,7 @@ fn colour(tone: Tone) -> u32 {
 
 /// The page's background and header, then `scene`, shown at once.
 fn paint(canvas: &mut Canvas, scene: &Scene) {
-    let (width, height) = canvas.size();
-    canvas.fill(0, 0, width, height, ui::BACKGROUND);
+    canvas.backdrop();
     canvas.header();
     for draw in &scene.draws {
         match draw {

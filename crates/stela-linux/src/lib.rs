@@ -40,6 +40,8 @@ pub mod service;
 pub mod srcu;
 #[cfg(all(feature = "kernel", target_arch = "x86_64"))]
 pub mod task;
+#[cfg(any(feature = "kernel", test))]
+pub mod task_stop;
 #[cfg(all(feature = "hosted-test-support", target_os = "linux"))]
 pub mod test_heap;
 #[cfg(all(feature = "kernel", target_arch = "x86_64"))]

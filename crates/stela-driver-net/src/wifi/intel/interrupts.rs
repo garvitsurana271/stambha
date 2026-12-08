@@ -20,6 +20,7 @@ pub const AUTOMASK: u32 = 0x2810;
 const RX_IVAR: u32 = 0x2880;
 const IVAR: u32 = 0x2890;
 pub const UREG_CHICK: u32 = 0xa05c00;
+pub const MSI_ENABLE: u32 = 1 << 24;
 pub const MSIX_ENABLE: u32 = 1 << 25;
 /// `MSIX_NON_AUTO_CLEAR_CAUSE` on vector 0.
 pub const SHARED: u8 = 1 << 7;

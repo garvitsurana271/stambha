@@ -53,8 +53,23 @@ pub fn check_frame(frame: &[u8]) -> Result<(), LinkError> {
 }
 
 /// An Ethernet MAC address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mac(pub [u8; 6]);
+
+/// The vendor's half and the last byte, as `stela_contracts::masked::Mac`
+/// writes an address: an error's `{:?}` reaches the boot log people post.
+impl core::fmt::Debug for Mac {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [a, b, c, _, _, last] = self.0;
+        write!(f, "Mac({a:02x}:{b:02x}:{c:02x}:..:..:{last:02x})")
+    }
+}
+
+#[test]
+fn a_mac_s_debug_text_is_masked() {
+    let mac = Mac([2, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    assert_eq!(alloc::format!("{mac:?}"), "Mac(02:11:22:..:..:55)");
+}
 
 impl Mac {
     pub const BROADCAST: Self = Self([0xff; 6]);
@@ -133,6 +148,40 @@ pub enum Join {
     NotInRange {
         ssid: alloc::vec::Vec<u8>,
     },
+    /// A join a guest asked for ([`Link::join_network`]) failed in its
+    /// authentication or association, not its key.
+    Failed {
+        ssid: alloc::vec::Vec<u8>,
+    },
+}
+
+impl Join {
+    /// The network the outcome is of.
+    pub fn ssid(&self) -> &[u8] {
+        match self {
+            Self::Joined { ssid }
+            | Self::WrongPassword { ssid }
+            | Self::NotInRange { ssid }
+            | Self::Failed { ssid } => ssid,
+        }
+    }
+}
+
+/// One BSS a Wi-Fi station's scan heard, with what a Broadcom `wl_bss_info`
+/// carries, for a guest's own Wi-Fi menu (`stela_soc::bcm4387`). A BSS that
+/// hides its name is not one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scanned {
+    pub bssid: Mac,
+    /// One to 32 bytes.
+    pub ssid: Vec<u8>,
+    pub band: wifi::Band,
+    pub channel: u16,
+    pub signal_dbm: i8,
+    pub capabilities: u16,
+    pub beacon_interval: u16,
+    /// The beacon's or probe response's elements after its fixed fields.
+    pub elements: Vec<u8>,
 }
 
 /// A raw Ethernet II link: whole frames without the FCS.
@@ -225,6 +274,35 @@ pub trait Link {
     /// another adapter so.
     fn adopt_station(&mut self, _mac: Mac) -> bool {
         false
+    }
+    /// How many scans a Wi-Fi station has completed, so that a reader of
+    /// [`Self::scan_results`] tells newer results from those it has; 0 for
+    /// a wired link.
+    fn scan_generation(&self) -> u64 {
+        0
+    }
+    /// What a Wi-Fi station's latest completed scan heard, one entry per
+    /// BSS; none for a wired link.
+    fn scan_results(&self) -> Vec<Scanned> {
+        Vec::new()
+    }
+    /// Ask a Wi-Fi station for a scan soon, on a guest's behalf: whether
+    /// one runs or will. A station that holds an association, or asked
+    /// again too soon, keeps its latest results.
+    fn request_scan(&mut self) -> bool {
+        false
+    }
+    /// Join `ssid` with `secret` on a guest's behalf, preferred over the
+    /// networks the boot set until it fails: whether the link took the
+    /// request. The outcome comes as [`Self::take_join`] gives it; joining
+    /// the network already joined with the same key is joined at once.
+    fn join_network(&mut self, _ssid: &[u8], _secret: wifi::network::Secret) -> bool {
+        false
+    }
+    /// The BSS a Wi-Fi station is associated with, its port open, as its
+    /// latest scan heard it.
+    fn association(&self) -> Option<Scanned> {
+        None
     }
 }
 

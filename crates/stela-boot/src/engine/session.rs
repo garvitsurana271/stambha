@@ -22,6 +22,8 @@ static NEXT: AtomicU64 = AtomicU64::new(60);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 /// The counter when input last reached the guest; 0 while none did.
 static INPUT: AtomicU64 = AtomicU64::new(0);
+/// The display's closes the console has yet to count.
+static CLOSES: AtomicU64 = AtomicU64::new(0);
 
 /// macOS starts: the minutes count from here.
 pub(super) fn begin() {
@@ -31,6 +33,13 @@ pub(super) fn begin() {
 /// A line of the guest's console.
 pub(super) fn console_line(text: &str) {
     SESSION.try_with(|(console, _)| console.line(text));
+}
+
+/// The display's last client closed it: WindowServer exited. Counted here
+/// and given to the console by the next minute, whichever processor logged
+/// the close.
+pub(super) fn display_closed() {
+    CLOSES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A pacing window's presented frames.
@@ -55,6 +64,9 @@ pub(super) fn minute() {
         return;
     }
     SESSION.try_with(|(console, schedule)| {
+        for _ in 0..CLOSES.swap(0, Ordering::Relaxed) {
+            console.display_closed();
+        }
         let Some(tick) = schedule.tick(seconds, console.changes()) else {
             return;
         };

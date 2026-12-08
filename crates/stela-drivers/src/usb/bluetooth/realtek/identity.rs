@@ -167,12 +167,22 @@ impl Identity {
             || version.lmp_subversion() != lmp
             || version.hci_revision() != hci_rev
             || version.hci_version() != hci_ver
-            || register_subversion != lmp
-            || (project == Project::Rtl8822B
-                && (register_revision.is_none() || register_revision == Some(0x000e)))
         {
             return Err(Error::Unsupported(
                 "USB and observed stock ROM/HCI profile mismatch",
+            ));
+        }
+        // btrtl_initialize (btrtl.c:1089-1108) acts on RTL_CHIP_SUBVER only
+        // when it reads 0x8822: it then reads RTL_CHIP_REV, and revision
+        // 0x000e is an 8822E, identified without Read Local Version. Any other
+        // register value goes unused, and the chip is the one Read Local
+        // Version names (btrtl.c:1110-1133). An RTL8852CE combo reads 0xbeef
+        // there and Linux starts it.
+        if register_subversion == 0x8822
+            && (register_revision.is_none() || register_revision == Some(0x000e))
+        {
+            return Err(Error::Unsupported(
+                "Realtek chip registers name an 8822E, or an 8822 without its revision",
             ));
         }
         if security[0] != 0 {

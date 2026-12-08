@@ -10,7 +10,7 @@ use crate::{
         xhci::{Device, FULL_SPEED},
     },
 };
-use alloc::{collections::VecDeque, rc::Rc, string::String};
+use alloc::{collections::VecDeque, format, rc::Rc, string::String};
 use core::cell::{Cell, RefCell};
 use sha2::{Digest, Sha256};
 /// The RTL8852CU's stock-ROM label for its first image, `_v2.bin`.
@@ -155,6 +155,15 @@ fn v1_image(project: Project) -> Vec<u8> {
     b
 }
 fn fixture(project: Project, config: bool) -> (Hci<Model>, Catalog, Rc<RefCell<Trace>>) {
+    fixture_reading(project, config, None)
+}
+/// [`fixture`] whose RTL_CHIP_SUBVER register reads `register` in place of
+/// the chip's subversion; its images are bound under the label that reading gives.
+fn fixture_reading(
+    project: Project,
+    config: bool,
+    register: Option<u16>,
+) -> (Hci<Model>, Catalog, Rc<RefCell<Trace>>) {
     let (vid, pid, sub, hci) = match project {
         Project::Rtl8761Bu => (0x0bdau16, 0x8771u16, 0x8761u16, 10),
         Project::Rtl8822B => (0x13d3, 0x3526, 0x8822, 7),
@@ -201,6 +210,14 @@ fn fixture(project: Project, config: bool) -> (Hci<Model>, Catalog, Rc<RefCell<T
         }
         Project::Rtl8852Cu => RTL8852CU_V2,
     };
+    let relabeled = register.map(|register| {
+        revision.replacen(
+            &format!(":register-{sub:04x}-"),
+            &format!(":register-{register:04x}-"),
+            1,
+        )
+    });
+    let revision = relabeled.as_deref().unwrap_or(revision);
     let target = Target {
         driver: if v2(project) {
             "realtek-bluetooth-usb-epatch-v2"
@@ -255,11 +272,10 @@ fn fixture(project: Project, config: bool) -> (Hci<Model>, Catalog, Rc<RefCell<T
             response: cc(op, r),
         })
     };
-    add(
-        0xfc61,
-        &[0x10, 0x38, 4, 0x28, 0x80],
-        &[0, sub as u8, (sub >> 8) as u8],
-    );
+    add(0xfc61, &[0x10, 0x38, 4, 0x28, 0x80], &{
+        let read = register.unwrap_or(sub);
+        [0, read as u8, (read >> 8) as u8]
+    });
     if project == Project::Rtl8822B {
         add(0xfc61, &[0x10, 0x3a, 4, 0x28, 0x80], &[0, 11, 0]);
     }
@@ -621,7 +637,9 @@ fn v2_requires_exact_usb_stock_hci_register_rom_and_key_profile() {
                 .is_err()
             );
         }
-        assert!(Identity::select(usb, v.clone(), 0x8851, None, 1, [0, 0]).is_err());
+        // btrtl ignores a register subversion other than 0x8822.
+        assert!(Identity::select(usb, v.clone(), 0x8851, None, 1, [0, 0]).is_ok());
+        assert!(Identity::select(usb, v.clone(), 0x8822, Some(0xe), 1, [0, 0]).is_err());
         assert!(Identity::select(usb, v, 0x8852, None, 1, [1, 0]).is_err());
     }
     // 0cb8:c558 left this list: btusb.c:580 lists it as an 8852CE, which
@@ -741,13 +759,13 @@ fn rtl8852cu_requires_the_btusb_8852ce_group_and_its_usb_stock_profile() {
                 .revision_label()
                 .ends_with(":rom-01:security-00-42")
         );
-        // An 8852B's or 8761B's stock readings, another register
-        // subversion and a nonzero key are refused under an 8852CE ID.
+        // An 8852B's or 8761B's stock readings, registers naming an 8822E
+        // and a nonzero key are refused under an 8852CE ID.
         for wrong in [Project::Rtl8852Bu, Project::Rtl8761Bu] {
             let other = LocalVersion::parse(&version(wrong, false)).unwrap();
             assert!(Identity::select(usb, other, 0x8852, None, 0, [0, 0]).is_err());
         }
-        assert!(Identity::select(usb, stock.clone(), 0x8851, None, 0, [0, 0]).is_err());
+        assert!(Identity::select(usb, stock.clone(), 0x8822, Some(0xe), 0, [0, 0]).is_err());
         assert!(Identity::select(usb, stock, 0x8852, None, 0, [1, 0]).is_err());
     }
     // An 8852C's readings under an 8852BE ID select nothing.
@@ -800,6 +818,38 @@ fn rtl8852cu_names_btrtls_v2_image_then_its_v1_image_and_an_optional_config() {
         let report = initialize(&mut hci, &catalog).unwrap();
         assert_eq!(report.before.firmware_images(), [image]);
     }
+}
+/// Garvit's TUF A16 RTL8852CE combo (0.6.2 boot log): stock 8852C Read
+/// Local Version (no patch dropped) and RTL_CHIP_SUBVER
+/// reading 0xbeef (48879). btrtl_initialize uses that register only when
+/// it reads 0x8822 (btrtl.c:1089-1108) and identifies the chip by Read Local
+/// Version, so the controller boots its v2 image as with 0x8852.
+#[test]
+fn rtl8852ce_whose_register_reads_beef_boots_as_btrtl_does() {
+    let (mut hci, catalog, _) = fixture_reading(Project::Rtl8852Cu, true, Some(0xbeef));
+    let r = initialize(&mut hci, &catalog).unwrap();
+    assert!(hci.io.steps.is_empty(), "every command in order");
+    assert!(r.dropped.is_none());
+    assert_eq!(r.before.project, Project::Rtl8852Cu);
+    assert_eq!(r.before.register_subversion, 0xbeef);
+    assert_eq!(r.before.register_revision, None);
+    assert_eq!(r.firmware.name, "rtl_bt/rtl8852cu_fw_v2.bin");
+    assert!(r.firmware.target_revision.contains(":register-beef-none:"));
+    assert_eq!(r.after.raw, version(Project::Rtl8852Cu, true)[..]);
+}
+#[test]
+fn registers_naming_an_8822e_are_refused_under_an_8852ce_id() {
+    let usb = UsbIdentity {
+        vendor: 0x13d3,
+        product: 0x3612,
+        revision: 0,
+    };
+    let stock = LocalVersion::parse(&version(Project::Rtl8852Cu, false)).unwrap();
+    assert!(Identity::select(usb, stock.clone(), 0xbeef, None, 1, [0, 0]).is_ok());
+    assert!(matches!(
+        Identity::select(usb, stock, 0x8822, Some(0xe), 1, [0, 0]),
+        Err(Error::Unsupported(why)) if why.contains("8822E")
+    ));
 }
 #[test]
 fn rtl8852cu_boots_its_v2_image_with_the_linked_empty_config() {

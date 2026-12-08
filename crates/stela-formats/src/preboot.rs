@@ -650,6 +650,34 @@ mod tests {
     }
 
     #[test]
+    fn the_sfr_files_are_read_from_the_iboot_system_containers_preboot_volume() -> Result<()> {
+        use crate::apfs::tests::{on_gpt, on_typed_gpt};
+        let unique = gpt::Guid::parse("A1B2C3D4-0000-1111-2222-333344445558").unwrap();
+        // The paths on iSCPreboot: libbootpolicy's default SFR manifest
+        // and the SEP firmware iBoot loads.
+        assert_eq!(SFR_MANIFEST, "SFR/current/apticket.der");
+        assert_eq!(SEP_FIRMWARE, "SFR/current/sep-firmware.img4");
+        // The fixture's Preboot volume, as an iSCPreboot, holds neither.
+        let mut isc = on_typed_gpt(&fixture().0, unique, ISC_PARTITION_TYPE);
+        assert_eq!(sfr_manifest(&mut isc)?, None);
+        assert_eq!(sep_firmware(&mut isc)?, None);
+        // A file it holds is read whole, named under its volume ...
+        let (path, bytes) = isc_file(&mut isc, "pattern.bin", SFR_MANIFEST_LIMIT)?.unwrap();
+        assert_eq!(path, "Stela/pattern.bin");
+        assert_eq!(bytes.len(), 300_000);
+        assert_eq!(bytes[..3], [0, 7, 14]);
+        // ... and refused past its limit.
+        assert!(isc_file(&mut isc, "pattern.bin", 1000).is_err());
+        // Only an iBootSystemContainer partition is searched.
+        let mut main = on_gpt(&fixture().0, unique);
+        assert_eq!(
+            isc_file(&mut main, "pattern.bin", SFR_MANIFEST_LIMIT)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn the_root_snapshot_is_named_for_the_root_hash_as_on_an_installed_disk() {
         assert_eq!(
             root_snapshot_name("9a91edbd"),

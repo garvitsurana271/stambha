@@ -478,10 +478,21 @@ mod tests {
         let mut normal = both["sources"][0].clone();
         normal["payload_type"] = json!("dtre");
         both["sources"].as_array_mut().unwrap().push(normal);
-        assert!(intake(&both, &original, &prepared).is_err());
+        let error = intake(&both, &original, &prepared)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("ambiguous DeviceTree source identities"),
+            "{error}"
+        );
         // Any other tag is still no DeviceTree provenance.
         json["sources"][0]["payload_type"] = json!("krnl");
-        assert!(intake(&json, &original, &prepared).is_err());
+        let error = intake(&json, &original, &prepared)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no dtre/rdtr input provenance"), "{error}");
     }
 
     #[test]

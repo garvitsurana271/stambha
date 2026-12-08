@@ -126,15 +126,20 @@ impl Geometry {
         let (Ok(index), Ok(len)) = (u32_at(block, 136), u32_at(block, 140)) else {
             return false;
         };
-        let last = (u64::from(index) + u64::from(len) + u64::from(blocks) - 1)
-            .checked_rem(u64::from(blocks));
-        block_size == self.block_size
-            && block_count == self.block_count
-            && base == self.descriptor_base
-            && blocks == self.descriptor_blocks
-            && index < blocks
-            && (1..=blocks).contains(&len)
-            && last.and_then(|last| base.checked_add(last)) == Some(paddr)
+        // The geometry and the index are checked before the last block is
+        // computed from them: a candidate of zero blocks, index and length
+        // is refused, not an underflow.
+        if block_size != self.block_size
+            || block_count != self.block_count
+            || base != self.descriptor_base
+            || blocks != self.descriptor_blocks
+            || index >= blocks
+            || !(1..=blocks).contains(&len)
+        {
+            return false;
+        }
+        let last = (u64::from(index) + u64::from(len) - 1) % u64::from(blocks);
+        base.checked_add(last) == Some(paddr)
     }
 }
 
@@ -362,6 +367,31 @@ mod tests {
                 ),
                 "{at}"
             );
+        }
+    }
+
+    #[test]
+    fn a_ring_superblock_naming_an_empty_ring_is_refused_without_an_overflow() {
+        // The newest checkpoint's superblock, its ring geometry, index and
+        // length zeroed under a valid checksum, behind a garbled block zero.
+        let mut image = fixture();
+        let base = u64_at(&image.0, 112).unwrap() as usize;
+        let blocks = u32_at(&image.0, 104).unwrap() as usize;
+        let index = u32_at(&image.0, 136).unwrap() as usize;
+        let len = u32_at(&image.0, 140).unwrap() as usize;
+        let slot = base + (index + len - 1) % blocks;
+        let block = &mut image.0[slot * 4096..][..4096];
+        block[104..108].fill(0);
+        block[136..144].fill(0);
+        let checksum = object::fletcher64(block);
+        block[..8].copy_from_slice(&checksum.to_le_bytes());
+        garble_block_zero(&mut image);
+        match Container::open(image, 0) {
+            Ok(container) => assert_ne!(container.superblock.paddr, slot as u64),
+            Err(error) => assert!(
+                matches!(error, ApfsError::Checksum { paddr: 0 }),
+                "{error:?}"
+            ),
         }
     }
 

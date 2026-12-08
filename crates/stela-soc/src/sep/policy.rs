@@ -19,9 +19,9 @@
 //!   with the public key alone, so no other machine's policy passes. Their
 //!   `lpnh` is the SHA-384 of the macOS policy nonce, on the same lifecycle.
 //!
-//! The raw nonces are durable in the anti-replay store ([`super::store`]); the
-//! proposed, not-yet-committed nonce of an in-progress update lives here in
-//! RAM and is discarded by `reset` or a power cycle. These are the recovered
+//! The raw nonces are durable in the anti-replay store ([`super::store`]), and
+//! so is the proposed, not-yet-committed nonce of an in-progress update: a
+//! power cycle keeps it, and `end` commits it or `reset` discards it. These are the recovered
 //! nonce lifecycle used by the native trust policy. The recovered empty-body
 //! local and recoveryOS commands bind it through `boot_policy::nonces`, and
 //! `boot_policy::local_policy` signs on the wire; authenticated owner-bearing
@@ -56,6 +56,12 @@ impl Update {
     pub fn proposed_digest(&self) -> [u8; DIGEST_BYTES] {
         Sha384::digest(*self.proposed).into()
     }
+
+    /// The proposed nonce, which the store keeps durably while the update
+    /// is in progress.
+    pub(crate) fn proposed(&self) -> &[u8; POLICY_NONCE_BYTES] {
+        &self.proposed
+    }
 }
 
 /// `bootpolicy_update_..._nonce_begin`: propose a fresh nonce for `which`. The
@@ -89,6 +95,15 @@ pub fn commit<B: Backend>(store: &mut Nonces<B>, update: Update) -> Result<[u8; 
 /// the durable nonce (the policy it bound to is being withdrawn).
 pub fn reset<B: Backend>(store: &mut Nonces<B>, which: PolicyNonce) -> Result<()> {
     store.commit_policy_nonce(which, None)
+}
+
+/// Commit a nonce drawn by [`begin`] as the first policy nonce of a store
+/// that has none ([`Nonces::bless_policy_nonce`]), answering its digest. The
+/// draw is the caller's, apart from this write, so a failed draw is known to
+/// have written nothing.
+pub fn bless<B: Backend>(store: &mut Nonces<B>, drawn: Update) -> Result<[u8; DIGEST_BYTES]> {
+    store.bless_policy_nonce(drawn.which, *drawn.proposed)?;
+    Ok(drawn.proposed_digest())
 }
 
 /// The committed policy nonce's digest (`ronh`/`lpnh`), if one is committed.

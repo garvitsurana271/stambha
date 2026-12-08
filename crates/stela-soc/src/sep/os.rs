@@ -167,6 +167,14 @@ impl SepOs {
         self
     }
 
+    /// Report `os` as the booted OS ([`BootPolicy::set_current_os`]).
+    pub fn with_current_os(mut self, os: Option<stela_soc_data::sep::CurrentOs>) -> Self {
+        if let Some(services) = self.services.as_mut() {
+            services.boot_policy.set_current_os(os);
+        }
+        self
+    }
+
     /// Record the booted sepOS's manifest hash for xART manifest commits.
     pub fn with_booted_manifest(mut self, manifest: Option<[u8; 48]>) -> Self {
         if let Some(services) = self.services.as_mut() {

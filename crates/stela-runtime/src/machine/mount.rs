@@ -766,6 +766,7 @@ fn add_sep(
             observe: host.observe,
             state,
             recovery_policy_nonce: host.recovery_policy_nonce,
+            current_os: sep.current_os,
         },
     )
 }

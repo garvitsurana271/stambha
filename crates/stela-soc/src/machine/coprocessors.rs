@@ -319,6 +319,7 @@ impl AppleDevices {
             observe,
             state,
             recovery_policy_nonce,
+            current_os,
         } = provisioning;
         if wrapper.bytes < asc::WRAPPER_BYTES || auxiliary.bytes == 0 {
             return Err(refuse!("SEP register apertures are incomplete"));
@@ -337,7 +338,8 @@ impl AppleDevices {
             Sep::new(entropy, lines, security, ecid, observe, state)?
                 .with_inline_engine(self.inline_keys.clone())
                 .with_kexts(kexts)
-                .with_recovery_policy_nonce(recovery_policy_nonce),
+                .with_recovery_policy_nonce(recovery_policy_nonce)
+                .with_current_os(current_os),
         ));
         self.bus
             .map(device, wrapper.physical, wrapper.bytes, 0)

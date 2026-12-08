@@ -6,6 +6,31 @@
 //! [`Backend`] contract an atomic, durable compare-and-replace of the head and
 //! record together, and detects rollback to an older *bank*.
 //!
+//! The head's extension ([`Head::extension`]) follows the record in the same
+//! bank: its magic, its length, the bytes and a checksum over them. A bank
+//! checksum covers the header and the record only, so a Stela that reads
+//! only the record finds the bank valid and ignores what follows; a torn
+//! extension fails the bank here, as a torn record does.
+//!
+//! The extension's checksum also covers the bank header up to the record
+//! (magic, generation, length and the record's checksum), so an extension
+//! belongs to exactly one bank write. A write torn at its record's end
+//! leaves the new record beside the extension an older write left in that
+//! bank; that extension fails, the bank with it, and the other bank, the
+//! last complete write, is the store. Once bound so, an extension the store
+//! then refuses (its MAC) was not torn: the store refuses it as it refuses a
+//! forged record, rather than fall back to the older bank, which would undo
+//! a commit that may have been acknowledged. Extensions of the first
+//! layout, `STXARTE1`, checksummed without the bank header, read as none.
+//!
+//! One tear stays invisible: a write torn before its extension where no
+//! extension magic follows the record (zeroed sectors, or an older record's
+//! bytes). The bank reads as one without an extension, so its proposals are
+//! dropped and the update in progress finds none and begins again, which is
+//! safe: an uncommitted proposal binds nothing that boots. The record
+//! cannot announce an extension, since a Stela that reads only the record
+//! must find it unchanged.
+//!
 //! Limit: a medium that is rolled back as a whole (both banks together)
 //! cannot be distinguished here, exactly as `store`'s HMAC cannot. True
 //! anti-rollback needs a monotonic secret the host does not have; this adapter
@@ -30,6 +55,20 @@ const BANKS: u64 = 2;
 /// block-aligned and torn writes fail the bank checksum.
 use stela_formats::machine_state::SEP_BANK_BYTES as BANK_BYTES;
 const MAX_RECORD: usize = BANK_BYTES - RECORD;
+/// The extension's header: magic and length; its checksum follows its bytes.
+const EXTENSION_MAGIC: &[u8; 8] = b"STXARTE2";
+const EXTENSION_HEADER: usize = 12;
+const EXTENSION_SUM: usize = 32;
+
+/// Over the bank header up to the record, which binds the extension to this
+/// bank's record, then the extension's own header and bytes.
+fn extension_checksum(bank: &[u8], header: &[u8], extension: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(&bank[..RECORD]);
+    hash.update(header);
+    hash.update(extension);
+    hash.finalize().into()
+}
 
 /// The checksum guards a bank against torn writes; the record inside carries
 /// its own HMAC, which `store` verifies and binds to the generation.
@@ -52,14 +91,33 @@ fn parse(bank: &[u8]) -> Option<Head> {
     if bank[CHECKSUM] != checksum(bank, record) {
         return None;
     }
+    let mut extension = Vec::new();
+    let at = RECORD + length;
+    if bank.get(at..at + EXTENSION_MAGIC.len()) == Some(EXTENSION_MAGIC) {
+        let header = bank.get(at..at + EXTENSION_HEADER)?;
+        let bytes = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+        let start = at + EXTENSION_HEADER;
+        let body = bank.get(start..start + bytes)?;
+        let sum = bank.get(start + bytes..start + bytes + EXTENSION_SUM)?;
+        if sum != extension_checksum(bank, header, body) {
+            return None;
+        }
+        extension = body.to_vec();
+    }
     Some(Head {
         generation: u64::from_be_bytes(bank[GENERATION].try_into().unwrap()),
         record: record.to_vec(),
+        extension,
     })
 }
 
 fn build(head: &Head) -> Result<Vec<u8>> {
-    if head.record.len() > MAX_RECORD {
+    let extension = if head.extension.is_empty() {
+        0
+    } else {
+        EXTENSION_HEADER + head.extension.len() + EXTENSION_SUM
+    };
+    if head.record.len() + extension > MAX_RECORD {
         return Err(refuse!("SEP nonce record exceeds the host bank"));
     }
     let mut bank = vec![0u8; BANK_BYTES];
@@ -69,6 +127,19 @@ fn build(head: &Head) -> Result<Vec<u8>> {
     bank[RECORD..RECORD + head.record.len()].copy_from_slice(&head.record);
     let sum = checksum(&bank, &head.record);
     bank[CHECKSUM].copy_from_slice(&sum);
+    if !head.extension.is_empty() {
+        let at = RECORD + head.record.len();
+        let mut header = [0u8; EXTENSION_HEADER];
+        header[..8].copy_from_slice(EXTENSION_MAGIC);
+        header[8..].copy_from_slice(&(head.extension.len() as u32).to_be_bytes());
+        let start = at + EXTENSION_HEADER;
+        let end = start + head.extension.len();
+        bank[at..start].copy_from_slice(&header);
+        bank[start..end].copy_from_slice(&head.extension);
+        // After the bank header is complete: the checksum covers it.
+        let sum = extension_checksum(&bank, &header, &head.extension);
+        bank[end..end + EXTENSION_SUM].copy_from_slice(&sum);
+    }
     Ok(bank)
 }
 
@@ -247,6 +318,99 @@ mod tests {
         let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
         // The surviving bank is the one before slot 2 was added: slot 1 only.
         assert_eq!(reopened.read(1), Ok(first));
+    }
+
+    #[test]
+    fn a_pending_proposal_rides_beside_a_bank_an_older_stela_reads() {
+        use super::super::PolicyNonce;
+        let mut store =
+            Nonces::provision(&roots(), HostStore::new(Box::new(disk())).unwrap()).unwrap();
+        let slot = store.generate(7, &mut entropy).unwrap();
+        store.propose(PolicyNonce::MacOs, Some([9; 32])).unwrap();
+        let mut device = store.into_backend().into_device();
+        let mut both = [vec![0u8; BANK_BYTES], vec![0u8; BANK_BYTES]];
+        device.read(0, &mut both[0]).unwrap();
+        device.read(BANK_BYTES as u64 / 512, &mut both[1]).unwrap();
+        let generation = |bank: &[u8]| u64::from_be_bytes(bank[GENERATION].try_into().unwrap());
+        let newest = usize::from(generation(&both[1]) > generation(&both[0]));
+        let bank = both[newest].clone();
+        // The bank as a Stela that knows no extension reads it: magic, length
+        // and the checksum over header and record, then a version 2 record.
+        let length = u32::from_be_bytes(bank[LENGTH].try_into().unwrap()) as usize;
+        let record = &bank[RECORD..RECORD + length];
+        assert_eq!(&bank[..MAGIC.len()], MAGIC);
+        assert_eq!(bank[CHECKSUM], checksum(&bank, record));
+        assert_eq!(&record[..8], b"STSEPN02");
+        assert_eq!(&bank[RECORD + length..RECORD + length + 8], EXTENSION_MAGIC);
+        let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
+        assert_eq!(reopened.read(7), Ok(slot));
+        assert_eq!(
+            reopened.proposal(PolicyNonce::MacOs),
+            Ok(Some((0, [9; 32])))
+        );
+
+        // A torn extension fails its bank: the older bank, without the
+        // proposal, is the store.
+        let mut device = reopened.into_backend().into_device();
+        let mut torn = bank.clone();
+        torn[RECORD + length + EXTENSION_HEADER] ^= 1;
+        device
+            .write(newest as u64 * (BANK_BYTES as u64 / 512), &torn)
+            .unwrap();
+        let reopened = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
+        assert_eq!(reopened.read(7), Ok(slot));
+        assert_eq!(reopened.proposal(PolicyNonce::MacOs), Ok(None));
+    }
+
+    /// Generation 2 (bank 1) proposes `stale`, generation 3 (bank 0) a
+    /// second nonce, and generation 4 (bank 1) proposes `torn`, its write
+    /// torn at its record's end: bank 1 holds generation 4's header and
+    /// record and generation 2's bytes after them. The store as it reopens.
+    fn torn_over(stale: Option<[u8; 32]>, torn: Option<[u8; 32]>) -> Nonces<HostStore> {
+        use super::super::PolicyNonce::MacOs;
+        let second = BANK_BYTES as u64 / 512;
+        let mut bank = vec![0u8; BANK_BYTES];
+        let mut store =
+            Nonces::provision(&roots(), HostStore::new(Box::new(disk())).unwrap()).unwrap();
+        store.propose(MacOs, stale).unwrap();
+        let mut device = store.into_backend().into_device();
+        device.read(second, &mut bank).unwrap();
+        let old = bank.clone();
+        let mut store = Nonces::open(&roots(), HostStore::new(device).unwrap()).unwrap();
+        store.propose(MacOs, Some([2; 32])).unwrap();
+        store.propose(MacOs, torn).unwrap();
+        let mut device = store.into_backend().into_device();
+        device.read(second, &mut bank).unwrap();
+        assert_eq!(bank[GENERATION], 4u64.to_be_bytes());
+        assert_eq!(bank[LENGTH], old[LENGTH]);
+        let end = RECORD + u32::from_be_bytes(bank[LENGTH].try_into().unwrap()) as usize;
+        bank[end..].copy_from_slice(&old[end..]);
+        device.write(second, &bank).unwrap();
+        Nonces::open(&roots(), HostStore::new(device).unwrap()).expect("the store opens")
+    }
+
+    /// The stale extension belongs to another bank write, whether the torn
+    /// one had an extension of its own or withdrew its proposal: the bank
+    /// fails and the last complete write, generation 3, is the store.
+    #[test]
+    fn a_new_record_beside_a_stale_extension_opens_from_the_other_bank() {
+        use super::super::PolicyNonce::MacOs;
+        for torn in [Some([3; 32]), None] {
+            let store = torn_over(Some([1; 32]), torn);
+            assert_eq!(store.generation(), Ok(3));
+            assert_eq!(store.proposal(MacOs), Ok(Some((0, [2; 32]))));
+        }
+    }
+
+    /// The tear no checksum here sees: the torn write's extension never
+    /// reached the bank and none is there. The new record opens without a
+    /// proposal, and the update in progress begins again.
+    #[test]
+    fn an_extension_the_tear_never_wrote_reads_as_no_proposal() {
+        use super::super::PolicyNonce::MacOs;
+        let store = torn_over(None, Some([3; 32]));
+        assert_eq!(store.generation(), Ok(4));
+        assert_eq!(store.proposal(MacOs), Ok(None));
     }
 
     #[test]

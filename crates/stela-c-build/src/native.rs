@@ -53,7 +53,32 @@ pub fn hosted() -> Option<cc::Build> {
         .flag("-fsanitize=address,undefined")
         .flag("-fno-sanitize-recover=all")
         .flag("-fno-omit-frame-pointer");
+    // A clang built for its distribution's own triple looks for its runtime
+    // libraries under that triple's directory; when Cargo's TARGET differs
+    // (as on Fedora, whose clang ships its runtime under x86_64-redhat-linux-gnu
+    // while TARGET is x86_64-unknown-linux-gnu), the sanitizer's runtime is not
+    // found. Build for the triple the compiler itself reports, so its runtime
+    // is found beside it.
+    if let Some(triple) = compiler_triple() {
+        build.target(&triple);
+    }
     Some(build)
+}
+
+/// The target triple the chosen compiler reports for itself, queried once.
+/// `None` when the compiler cannot be queried, leaving the build to Cargo's
+/// TARGET as before.
+fn compiler_triple() -> Option<String> {
+    let clang = crate::clang();
+    let output = std::process::Command::new(&clang)
+        .arg("-dumpmachine")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let triple = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!triple.is_empty()).then_some(triple)
 }
 
 /// Clang for every target, unless the caller chose a compiler: the

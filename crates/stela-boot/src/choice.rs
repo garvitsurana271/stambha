@@ -218,7 +218,9 @@ fn startup_disk(
         .map(|partition| {
             // The readiness check reads NVRAM and the partition; a stop in
             // it leaves the partition it was last on in the log.
-            output::arguments(format_args!("STAMBHA SETTINGS resolve: ready {partition}\n"));
+            output::arguments(format_args!(
+                "STAMBHA SETTINGS resolve: ready {partition}\n"
+            ));
             output::flush_log();
             starts(Some(partition))
         })

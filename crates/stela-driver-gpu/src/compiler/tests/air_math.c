@@ -947,6 +947,25 @@ bfloat_results_that_round_up_to_the_least_normal_are_not_flushed(void)
                     0x7f00, 0x7f00);
 }
 
+/* A precise remainder whose quotient estimate is one too large stays exact
+ * under denorms_disable, where the overshoot's residual is subnormal and
+ * flushes: 0x1.12p-108 modulo 0x1.02p-126 as bfloats, and (2^-125 +
+ * 2^-148) modulo (2^-126 + 2^-148) as floats, are 2^-126, not -0. */
+static void
+remainders_whose_quotient_overshoots_by_a_subnormal_stay_exact(void)
+{
+   CHECK_FOLD_MODES("", "bfloat", "frem bfloat 0xR0989, 0xR0081", 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "bfloat", "frem bfloat 0xR8989, 0xR0081", 0x8080, 0x8080);
+   check_bfloat_call("air.fmod.bf16", 2, 0x0989, 0x0081, 0x0080, 0x0080);
+   CHECK_FOLD_MODES("", "float", "frem float 0x3820000020000000, 0x3810000040000000", 0x00800000,
+                    0x00800000);
+   CHECK_FOLD_MODES("", "float", "frem float 0xB820000020000000, 0x3810000040000000", 0x80800000,
+                    0x80800000);
+   CHECK_FOLD_MODES("declare float @air.fmod.f32(float, float)\n", "float",
+                    "call float @air.fmod.f32(float 0x3820000020000000, float 0x3810000040000000)",
+                    0x00800000, 0x00800000);
+}
+
 /* A bfloat's value as an integer times a power of two: sign, significand
  * and exponent. Infinities and NaNs are not decoded. */
 struct exact_bfloat {
@@ -1901,6 +1920,7 @@ main(void)
    bfloat_products_and_quotients_round_as_the_exact_ones_do(true, true, 20000);
    bfloat_functions_round_at_a_bfloats_own_precision();
    bfloat_results_that_round_up_to_the_least_normal_are_not_flushed();
+   remainders_whose_quotient_overshoots_by_a_subnormal_stay_exact();
    fast_functions_meet_their_bounds();
    fast_inverse_trigonometry_stays_single();
    half_functions_stay_single();

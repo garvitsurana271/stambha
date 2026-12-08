@@ -1061,10 +1061,12 @@ exact_bfloat_fma(uint16_t x, uint16_t y, uint16_t z, bool flush)
       sum = addend * 8 + (product > 0 ? 1 : -1);
       exponent = c.exponent - 3;
    } else if (product_exponent >= c.exponent) {
-      sum = (product << (product_exponent - c.exponent)) + addend;
+      /* Aligned by multiplying: a negative term shifted left is undefined.
+       * Under 2^16 times 2^100, both terms and their sum fit. */
+      sum = product * ((__int128)1 << (product_exponent - c.exponent)) + addend;
       exponent = c.exponent;
    } else {
-      sum = product + (addend << (c.exponent - product_exponent));
+      sum = product + addend * ((__int128)1 << (c.exponent - product_exponent));
       exponent = product_exponent;
    }
    /* An exact zero sum is +0. */

@@ -20,7 +20,7 @@ use super::{
 use crate::apfs::ApfsError;
 use crate::apfs::object::{OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_MASK};
 use crate::payload::WriteAt;
-use alloc::{format, vec, vec::Vec};
+use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 
 const OBJECT_TYPE_SPACEMAN: u32 = 0x05;
 const OBJECT_TYPE_SPACEMAN_CIB: u32 = 0x07;
@@ -643,6 +643,13 @@ pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     let xid_offset = le32(&raw, SM_IP_BM_XID_OFFSET)? as usize;
     let bitmap_offset = le32(&raw, SM_IP_BITMAP_OFFSET)? as usize;
     let next_offset = le32(&raw, SM_IP_BM_FREE_NEXT_OFFSET)? as usize;
+    // The slots of the bitmaps the previous checkpoint uses, all of them,
+    // taken before any moves: a free list that names one, damaged or once a
+    // moved bitmap's old slot comes round, must not have it overwritten
+    // before the new checkpoint is durable.
+    let live = (0..txn.sm.ip_bitmaps.len())
+        .map(|i| le16(&raw, bitmap_offset + 2 * i))
+        .collect::<Result<BTreeSet<u16>>>()?;
     for i in 0..txn.sm.ip_bitmaps.len() {
         if !txn.sm.ip_dirty[i] {
             continue;
@@ -656,7 +663,7 @@ pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         put16(sm, SM_IP_BM_FREE_TAIL, old);
         let head = le16(sm, SM_IP_BM_FREE_HEAD)?;
         let next = le16(sm, next_offset + 2 * head as usize)?;
-        if head as usize >= ring || next as usize >= ring || head == old {
+        if head as usize >= ring || next as usize >= ring || live.contains(&head) {
             return malformed("the internal pool's free bitmap list is empty or corrupt");
         }
         put16(sm, SM_IP_BM_FREE_HEAD, next);
@@ -727,6 +734,54 @@ mod tests {
         // Before, inside and after the pool.
         for (paddr, count) in [(base - 2, 2), (base, blocks), (base + blocks, 2)] {
             assert_eq!(checked_range(&txn, paddr, count), Ok(paddr + count));
+        }
+    }
+
+    #[test]
+    fn bitmaps_never_move_onto_a_slot_the_previous_checkpoint_uses() {
+        // Two changed bitmaps in slots 0 and 1. The free list names slot 1,
+        // or comes round to slot 0 once bitmap 0 has moved.
+        for list in [&[1u16, 2][..], &[2][..]] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            let raw = sm(&txn).unwrap().to_vec();
+            let ring = le32(&raw, SM_IP_BM_BLOCK_COUNT).unwrap() as usize;
+            assert!(ring >= 4, "{ring}");
+            // Two entries of the transaction and slot arrays, past all
+            // the space manager holds.
+            let count = txn.sm.ip_bitmaps.len();
+            let used = [
+                (SM_IP_BM_XID_OFFSET, 8 * count),
+                (SM_IP_BITMAP_OFFSET, 2 * count),
+                (SM_IP_BM_FREE_NEXT_OFFSET, 2 * ring),
+            ]
+            .into_iter()
+            .map(|(at, bytes)| le32(&raw, at).unwrap() as usize + bytes)
+            .chain([txn.sm.addr_offset + 8 * txn.sm.cib_count])
+            .max()
+            .unwrap();
+            let (xids, slots) = (raw.len() - 24, raw.len() - 8);
+            assert!(used <= xids, "{used:#x} {xids:#x}");
+            let next = le32(&raw, SM_IP_BM_FREE_NEXT_OFFSET).unwrap() as usize;
+            let block_size = txn.block_size;
+            let sm = sm_mut(&mut txn).unwrap();
+            put32(sm, SM_IP_BM_XID_OFFSET, xids as u32);
+            put32(sm, SM_IP_BITMAP_OFFSET, slots as u32);
+            put16(sm, slots, 0);
+            put16(sm, slots + 2, 1);
+            put16(sm, SM_IP_BM_FREE_HEAD, list[0]);
+            put16(sm, SM_IP_BM_FREE_TAIL, list[list.len() - 1]);
+            for (k, &slot) in list.iter().enumerate() {
+                let after = list.get(k + 1).copied().unwrap_or(IP_BM_INDEX_INVALID);
+                put16(sm, next + 2 * slot as usize, after);
+            }
+            txn.sm.ip_bitmaps = vec![vec![0; block_size]; 2];
+            txn.sm.ip_dirty = vec![true; 2];
+            let result = write_ip_bitmaps(&mut txn);
+            assert!(
+                matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
+                "{list:?}: {result:?}"
+            );
         }
     }
 }

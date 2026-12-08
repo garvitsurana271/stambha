@@ -68,8 +68,11 @@ pub(super) const SFQ_MAIN: usize = 1;
 /// The space manager's state beside its ephemeral object.
 #[derive(Default)]
 pub(super) struct State {
-    /// Index of the space manager in the ephemeral objects.
-    index: usize,
+    /// The space manager's ephemeral object identifier. It is looked up by
+    /// identifier each time, not by position: deleting an ephemeral
+    /// free-queue node shifts the objects after it, and the checkpoint map
+    /// may list the space manager after such nodes.
+    oid: u64,
     blocks_per_chunk: u64,
     chunks_per_cib: usize,
     cib_count: usize,
@@ -85,30 +88,33 @@ pub(super) struct State {
     pub(super) queue_nodes: [u64; 2],
 }
 
-fn sm<D>(txn: &Txn<D>) -> &[u8] {
-    &txn.ephemeral[txn.sm.index].data
+fn sm<D>(txn: &Txn<D>) -> Result<&[u8]> {
+    match txn.ephemeral.iter().find(|object| object.oid == txn.sm.oid) {
+        Some(object) => Ok(&object.data),
+        None => malformed("the space manager is missing from the checkpoint"),
+    }
 }
 
-fn sm_mut<D>(txn: &mut Txn<D>) -> &mut Vec<u8> {
-    let index = txn.sm.index;
-    &mut txn.ephemeral[index].data
+fn sm_mut<D>(txn: &mut Txn<D>) -> Result<&mut Vec<u8>> {
+    let oid = txn.sm.oid;
+    match txn.ephemeral.iter_mut().find(|object| object.oid == oid) {
+        Some(object) => Ok(&mut object.data),
+        None => malformed("the space manager is missing from the checkpoint"),
+    }
 }
 
 /// The ephemeral object identifier of a free queue's tree.
 pub(super) fn free_queue_tree<D>(txn: &Txn<D>, queue: usize) -> Result<u64> {
-    le64(sm(txn), SM_FQ + queue * SFQ_BYTES + SFQ_TREE_OID)
+    le64(sm(txn)?, SM_FQ + queue * SFQ_BYTES + SFQ_TREE_OID)
 }
 
 /// Find and check the space manager, and read the internal pool's bitmaps
 /// (`apfs_read_spaceman` and `apfs_allocate_spaceman`).
 pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     let oid = le64(&txn.nx, nx::SPACEMAN_OID)?;
-    let Some(index) = txn.ephemeral.iter().position(|object| object.oid == oid) else {
-        return malformed("the space manager is missing from the checkpoint");
-    };
-    txn.sm.index = index;
+    txn.sm.oid = oid;
     let bs = txn.block_size;
-    let raw = sm(txn).to_vec();
+    let raw = sm(txn)?.to_vec();
     let size = raw.len();
     if le32(&raw, 24)? & 0xffff != OBJECT_TYPE_SPACEMAN {
         return malformed("expected the space manager");
@@ -191,7 +197,7 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         ip_bitmaps.push(txn.read_block(bm_base + u64::from(offset))?);
     }
     txn.sm = State {
-        index,
+        oid,
         blocks_per_chunk,
         chunks_per_cib,
         cib_count,
@@ -234,7 +240,7 @@ fn first_zero(bitmap: &[u8], bits: u64) -> Option<u64> {
 }
 
 fn cib_addr<D>(txn: &Txn<D>, index: usize) -> Result<u64> {
-    le64(sm(txn), txn.sm.addr_offset + index * 8)
+    le64(sm(txn)?, txn.sm.addr_offset + index * 8)
 }
 
 /// One chunk's allocation state, loaded for a change.
@@ -327,7 +333,7 @@ fn store_chunk<D: WriteAt>(txn: &mut Txn<D>, mut chunk: Chunk, free: u32) -> Res
         put64(cib, 8, new);
         put64(cib, 16, txn.xid);
         let at = txn.sm.addr_offset + chunk.cib_index * 8;
-        put64(sm_mut(txn), at, new);
+        put64(sm_mut(txn)?, at, new);
     }
     put64(cib, chunk.at, txn.xid);
     put32(cib, chunk.at + 20, free);
@@ -340,11 +346,11 @@ fn store_chunk<D: WriteAt>(txn: &mut Txn<D>, mut chunk: Chunk, free: u32) -> Res
         },
     );
     let free_at = SM_DEV_MAIN + DEV_FREE_COUNT;
-    let total = le64(sm(txn), free_at)?;
+    let total = le64(sm(txn)?, free_at)?;
     let Some(total) = total.checked_add_signed(i64::from(free) - i64::from(chunk.free)) else {
         return malformed("the space manager's free count");
     };
-    put64(sm_mut(txn), free_at, total);
+    put64(sm_mut(txn)?, free_at, total);
     Ok(())
 }
 
@@ -469,13 +475,13 @@ pub(super) fn flush_queues<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
                 release_main(txn, paddr, count)?;
             }
             txn.tree_remove(tree, &key)?;
-            let raw = sm_mut(txn);
+            let raw = sm_mut(txn)?;
             let Some(queued) = le64(raw, at + SFQ_COUNT)?.checked_sub(count) else {
                 return malformed("a free queue's block count");
             };
             put64(raw, at + SFQ_COUNT, queued);
         }
-        put64(sm_mut(txn), at + SFQ_OLDEST_XID, oldest);
+        put64(sm_mut(txn)?, at + SFQ_OLDEST_XID, oldest);
     }
     Ok(())
 }
@@ -537,7 +543,7 @@ fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<
     txn.tree_insert(TreeId::FreeQueue(queue), key, value)?;
     let at = SM_FQ + queue * SFQ_BYTES;
     let xid = txn.xid;
-    let raw = sm_mut(txn);
+    let raw = sm_mut(txn)?;
     if le64(raw, at + SFQ_OLDEST_XID)? == 0 {
         put64(raw, at + SFQ_OLDEST_XID, xid);
     }
@@ -554,7 +560,7 @@ fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<
 /// block of the bitmap ring (`apfs_write_ip_bitmaps`).
 pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     let xid = txn.xid;
-    let raw = sm(txn).to_vec();
+    let raw = sm(txn)?.to_vec();
     let bm_base = le64(&raw, SM_IP_BM_BASE)?;
     let ring = le32(&raw, SM_IP_BM_BLOCK_COUNT)? as usize;
     let xid_offset = le32(&raw, SM_IP_BM_XID_OFFSET)? as usize;
@@ -564,7 +570,7 @@ pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         if !txn.sm.ip_dirty[i] {
             continue;
         }
-        let sm = sm_mut(txn);
+        let sm = sm_mut(txn)?;
         put64(sm, xid_offset + 8 * i, xid);
         // Free the old block at the tail of the list, then take the head.
         let old = le16(sm, bitmap_offset + 2 * i)?;
@@ -599,7 +605,7 @@ pub(super) fn write_ip_bitmaps<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
 /// Add `delta` to the blocks volumes allocated within their reserves
 /// (`sm_fs_reserve_alloc_count`).
 pub(super) fn add_reserved<D>(txn: &mut Txn<D>, delta: i64) -> Result<()> {
-    let raw = sm_mut(txn);
+    let raw = sm_mut(txn)?;
     let Some(count) = le64(raw, SM_FS_RESERVE_ALLOC_COUNT)?.checked_add_signed(delta) else {
         return malformed("the space manager's reserved allocation count");
     };
@@ -611,5 +617,6 @@ pub(super) fn add_reserved<D>(txn: &mut Txn<D>, delta: i64) -> Result<()> {
 /// reserves; tests set them up.
 #[cfg(test)]
 pub(super) fn reserves<D>(txn: &mut Txn<D>) -> &mut [u8] {
-    &mut sm_mut(txn)[SM_FS_RESERVE_ALLOC_COUNT - 8..SM_FS_RESERVE_ALLOC_COUNT + 8]
+    &mut sm_mut(txn).expect("the space manager")
+        [SM_FS_RESERVE_ALLOC_COUNT - 8..SM_FS_RESERVE_ALLOC_COUNT + 8]
 }

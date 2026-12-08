@@ -885,6 +885,135 @@ fn removes_the_old_cryptex_after_the_swap() {
     assert_eq!(image.0, before.0);
 }
 
+fn u32_at(block: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(block[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(block: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(block[at..at + 8].try_into().unwrap())
+}
+
+/// The ephemeral objects of the newest checkpoint: each mapping of its
+/// (single) checkpoint-map block with the object's blocks, in map order.
+fn checkpoint_objects(image: &mut Memory) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let (paddr, map) = newest_checkpoint(image);
+    let nx = image.0[paddr as usize * 4096..][..4096].to_vec();
+    assert_eq!(u32_at(&nx, 0x8c), 2, "one checkpoint-map block");
+    let (data_base, data_blocks) = (u64_at(&nx, 0x78), u64::from(u32_at(&nx, 0x6c)));
+    let map = &image.0[map as usize * 4096..][..4096];
+    (0..u32_at(map, 36) as usize)
+        .map(|i| {
+            let entry = map[40 + i * 40..][..40].to_vec();
+            let start = u64_at(&entry, 32) - data_base;
+            let data = (0..u64::from(u32_at(&entry, 8)) / 4096)
+                .flat_map(|b| {
+                    let paddr = data_base + (start + b) % data_blocks;
+                    image.0[paddr as usize * 4096..][..4096].to_vec()
+                })
+                .collect();
+            (entry, data)
+        })
+        .collect()
+}
+
+/// Lay `objects` out again in the newest checkpoint, in this order, from
+/// where its first object was: the format leaves the order to the writer.
+fn set_checkpoint_objects(image: &mut Memory, objects: &mut [(Vec<u8>, Vec<u8>)]) {
+    let (paddr, map) = newest_checkpoint(image);
+    let nx = image.0[paddr as usize * 4096..][..4096].to_vec();
+    let (data_base, data_blocks) = (u64_at(&nx, 0x78), u64::from(u32_at(&nx, 0x6c)));
+    let at = map as usize * 4096;
+    let mut next = u64_at(&image.0[at + 40..], 32) - data_base;
+    for (i, (entry, data)) in objects.iter_mut().enumerate() {
+        entry[32..40].copy_from_slice(&(data_base + next % data_blocks).to_le_bytes());
+        image.0[at + 40 + i * 40..][..40].copy_from_slice(entry);
+        for chunk in data.chunks_exact(4096) {
+            let paddr = data_base + next % data_blocks;
+            image.0[paddr as usize * 4096..][..4096].copy_from_slice(chunk);
+            next += 1;
+        }
+    }
+    let block = &mut image.0[at..][..4096];
+    let sum = fletcher64(block);
+    block[..8].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn is_spaceman(entry: &[u8]) -> bool {
+    const OBJECT_TYPE_SPACEMAN: u32 = 0x05;
+    u32_at(entry, 0) & 0xffff == OBJECT_TYPE_SPACEMAN
+}
+
+/// Set the main free queue's node limit (`sfq_tree_node_limit`) of the
+/// newest checkpoint's space manager; returns the old one.
+fn set_main_queue_node_limit(image: &mut Memory, limit: u16) -> u16 {
+    const LIMIT: usize = 0xc8 + 0x28 + 0x18;
+    let mut objects = checkpoint_objects(image);
+    let (_, spaceman) = objects
+        .iter_mut()
+        .find(|(entry, _)| is_spaceman(entry))
+        .unwrap();
+    let old = u16::from_le_bytes(spaceman[LIMIT..LIMIT + 2].try_into().unwrap());
+    spaceman[LIMIT..LIMIT + 2].copy_from_slice(&limit.to_le_bytes());
+    let sum = fletcher64(spaceman);
+    spaceman[..8].copy_from_slice(&sum.to_le_bytes());
+    set_checkpoint_objects(image, &mut objects);
+    old
+}
+
+/// The space manager is looked up by its identifier: a checkpoint map may
+/// list it after free-queue nodes, which a flush deletes, shifting the
+/// ephemeral objects after them.
+#[test]
+fn the_space_manager_is_found_after_queue_nodes_before_it_are_deleted() {
+    const FILES: usize = 600;
+    let mut image = fixture();
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    writer.create_dir("/", "queue", NOW).unwrap();
+    for i in 0..FILES {
+        writer
+            .create_file("queue", &format!("f{i:04}"), b"x", NOW)
+            .unwrap();
+    }
+    writer.commit(NOW).unwrap();
+    // The fixture's main free queue holds a single node; let it grow.
+    let limit = set_main_queue_node_limit(&mut image, 64);
+    // Every other one-block file: the freed blocks are not adjacent, so the
+    // main free queue spans several nodes.
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    for i in (0..FILES).step_by(2) {
+        writer
+            .remove_tree("queue", &format!("f{i:04}"), NOW + 1)
+            .unwrap();
+    }
+    writer.commit(NOW + 1).unwrap();
+    let mut objects = checkpoint_objects(&mut image);
+    let spaceman = objects
+        .iter()
+        .position(|(entry, _)| is_spaceman(entry))
+        .unwrap();
+    assert!(spaceman + 1 < objects.len());
+    objects[spaceman..].rotate_left(1);
+    set_checkpoint_objects(&mut image, &mut objects);
+
+    // Opening flushes the queue, which deletes its emptied nodes: ephemeral
+    // objects now listed before the space manager.
+    let volume = preboot(&mut image);
+    let mut writer = Writer::open(&mut image, 0, &volume).unwrap();
+    assert!(
+        writer.free_queue_nodes()[1] > 1,
+        "{:?}",
+        writer.free_queue_nodes()
+    );
+    writer.create_dir("/", "after", NOW + 2).unwrap();
+    writer.commit(NOW + 2).unwrap();
+    set_main_queue_node_limit(&mut image, limit);
+    apfsck(&image, "spaceman-last-flushed.img", "-cw");
+    assert!(names(&mut image, "/").iter().any(|name| name == "after"));
+    assert_eq!(read_file(&mut image, "queue/f0001"), b"x");
+}
+
 #[test]
 fn removes_what_apple_wrote() {
     // Files hdiutil's APFS wrote: extents and physical extent records of

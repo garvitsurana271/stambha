@@ -88,6 +88,9 @@ struct Reported {
     /// For an i8042: its bytes read and dropped at the last report, and
     /// the standing status and configuration byte last logged.
     ps2: Option<Ps2Seen>,
+    /// Distinct HID reports logged for a silent interface, up to
+    /// [`MAX_SILENT_REPORTS`]: bytes as they arrived, for the log.
+    silent_reports: Vec<alloc::vec::Vec<u8>>,
 }
 
 /// What [`Reported`] keeps of an i8042 between lines.
@@ -119,6 +122,9 @@ struct Times {
 
 /// How often the input devices' poll times are reported.
 const TIMES_SECONDS: u64 = 10;
+/// How many distinct reports a HID interface that gives no input logs: each
+/// one once, so a boot shows what its endpoint actually carries.
+const MAX_SILENT_REPORTS: usize = 4;
 
 pub struct HostInput {
     inputs: Inputs,
@@ -161,6 +167,13 @@ impl HostInput {
     pub fn new(inputs: Inputs) -> Self {
         for device in &inputs.devices {
             output::arguments(format_args!("INPUT host device {}\n", device.name()));
+            if let Some(negotiation) = device.negotiation() {
+                output::arguments(format_args!(
+                    "INPUT {} read: {}\n",
+                    device.name(),
+                    negotiation
+                ));
+            }
         }
         if inputs.devices.is_empty() {
             output::arguments(format_args!(
@@ -257,6 +270,13 @@ impl HostInput {
         }
         for device in devices {
             output::arguments(format_args!("INPUT host device {}\n", device.name()));
+            if let Some(negotiation) = device.negotiation() {
+                output::arguments(format_args!(
+                    "INPUT {} read: {}\n",
+                    device.name(),
+                    negotiation
+                ));
+            }
             self.inputs.devices.push(device);
             self.reported.push(Reported {
                 id: self.next_id,
@@ -463,6 +483,32 @@ impl HostInput {
             for notice in device.take_notices() {
                 output::arguments(format_args!("INPUT {}: {notice}\n", device.name()));
             }
+            // A HID device's reports while it gives no input: its first one
+            // once, and up to four distinct reports, each once.
+            if !delivered && reported.silent_reports.len() < MAX_SILENT_REPORTS {
+                let report = device.last_report();
+                if !report.is_empty() && !reported.silent_reports.iter().any(|seen| seen == report)
+                {
+                    let bytes: alloc::vec::Vec<alloc::string::String> = report
+                        .iter()
+                        .map(|byte| alloc::format!("{byte:02x}"))
+                        .collect();
+                    if reported.silent_reports.is_empty() {
+                        output::arguments(format_args!(
+                            "INPUT {} first report: {} bytes\n",
+                            device.name(),
+                            bytes.join(" ")
+                        ));
+                    } else {
+                        output::arguments(format_args!(
+                            "INPUT {} report: {} bytes\n",
+                            device.name(),
+                            bytes.join(" ")
+                        ));
+                    }
+                    reported.silent_reports.push(report.to_vec());
+                }
+            }
             if let Err(error) = polled {
                 let error = alloc::format!("{error}");
                 if !core::mem::replace(&mut reported.failed, true) {
@@ -502,7 +548,7 @@ impl HostInput {
             let _ = core::fmt::Write::write_fmt(
                 &mut line,
                 format_args!(
-                    " {}:{}/{}/{}/{}/{}/{}/{}/late={}/gap={}",
+                    " {}:{}/{}/{}/{}/{}/{}/{}/{}/{}/late={}/gap={}",
                     device.name().replace(' ', "_"),
                     t.polls,
                     micros(t.waited),
@@ -511,6 +557,8 @@ impl HostInput {
                     micros(t.longest_poll),
                     t.skipped,
                     t.delivered,
+                    device.received(),
+                    device.rejected(),
                     t.late,
                     t.gap,
                 ),

@@ -30,7 +30,7 @@ use super::{
 };
 use crate::apfs::volume::ROOT_DIR_INO_NUM;
 use crate::payload::WriteAt;
-use alloc::{format, vec::Vec};
+use alloc::{collections::BTreeSet, format, vec::Vec};
 use core::cmp::Ordering;
 
 const S_IFMT: u16 = 0o170000;
@@ -412,8 +412,11 @@ pub(super) fn remove_tree<D: WriteAt>(
     };
     let mut doomed = Vec::new();
     plan(txn, dir, entry, &mut doomed, 0)?;
+    // Each object's parent is the directory or a planned one; a set, so
+    // that a large tree is not searched once per object.
+    let planned: BTreeSet<u64> = doomed.iter().map(|object| object.ino).collect();
     for object in &doomed {
-        if object.parent != dir && !doomed.iter().any(|d| d.ino == object.parent) {
+        if object.parent != dir && !planned.contains(&object.parent) {
             return malformed("a planned removal outside its tree");
         }
         delete(txn, object)?;

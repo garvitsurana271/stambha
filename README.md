@@ -116,3 +116,7 @@ The host-firmware read now stores each of its subphases to the USB as it runs (s
 ### Iteration note (0ec956eae) — USB added line names each device by its summary
 
 The USB added line now names each new device by its full summary — location, speed, IDs, product and each interface's class, subclass and protocol — where it named only the location, so a USB device Stela did not take can be told apart on the stick. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.
+
+### Iteration note (42210e145) — input device negotiation and silent HID report logging
+
+Each host input device now logs the negotiation it read at start, and a HID interface that gives no input logs up to four distinct reports as they arrived, each once (a boot shows what its endpoint actually carries where the cursor never moved). Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.

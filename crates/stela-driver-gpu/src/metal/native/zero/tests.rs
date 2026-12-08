@@ -548,6 +548,82 @@ fn only_strips_and_small_subresources_use_the_kept_zeros() {
 }
 
 #[test]
+fn the_kept_zeros_never_grow_past_a_small_subresource() {
+    use super::{
+        HOST_ZERO_MEMCPY_BYTES, HOST_ZERO_STRIP_BYTES, HOST_ZERO_STRIP_ROWS, HostZero, host_zero,
+    };
+    // 16384x16384 RGBA32F, 4 GiB: one strip of 120 rows of 256 KiB, plus
+    // the tallest block's rows, is 33 MiB, which the copy takes on its own
+    // and lets go of after it.
+    let wide = host_zero(16384 * 16 * 16384, [16384, 16384, 1]);
+    assert_eq!(
+        wide,
+        HostZero::Strips {
+            rows: HOST_ZERO_STRIP_ROWS,
+            bytes: 16384 * 16 * 132
+        }
+    );
+    assert!(!wide.kept());
+    // Whatever the width, kept strips stay within a tenth over the strip
+    // budget (the tallest block's rows on 120 or more), and the kept buffer
+    // within a small subresource's whole copy.
+    for texel in [1, 4, 8, 16] {
+        for width in [1000, 4096, 4099, 8192, 16384] {
+            let plan = host_zero(u64::from(width) * texel * 16384, [width, 16384, 1]);
+            let HostZero::Strips { bytes, .. } = plan else {
+                panic!("{width}x16384 of {texel}: {plan:?}");
+            };
+            if plan.kept() {
+                assert!(bytes as u64 <= HOST_ZERO_STRIP_BYTES * 11 / 10, "{plan:?}");
+            }
+            assert_eq!(plan.kept(), bytes as u64 <= HOST_ZERO_MEMCPY_BYTES);
+        }
+    }
+}
+
+#[test]
+fn a_narrow_image_zeroes_in_strips_of_as_many_rows_as_fit_the_budget() {
+    use super::{HostZero, host_zero};
+    // 1024x16384 RGBA8: 4 KiB rows, 480 of them under 2 MiB.
+    let plan = host_zero(64 << 20, [1024, 16384, 1]);
+    assert_eq!(
+        plan,
+        HostZero::Strips {
+            rows: 480,
+            bytes: 4096 * 492
+        }
+    );
+    assert!(plan.kept());
+}
+
+#[test]
+fn a_strip_of_a_3d_image_covers_one_slice_not_its_rows() {
+    use super::{HostZero, host_zero};
+    // 16384x16x16 RGBA32F, 64 MiB: a strip is one 16-row slice, 4 MiB, plus
+    // the tallest block's rows, not 120 rows of 256 KiB.
+    let plan = host_zero(16384 * 16 * 16 * 16, [16384, 16, 16]);
+    assert_eq!(
+        plan,
+        HostZero::Strips {
+            rows: 120,
+            bytes: 16384 * 16 * (16 + 12)
+        }
+    );
+}
+
+#[test]
+fn strips_cover_a_slice_on_their_rows_and_the_last_reaches_its_edge() {
+    use super::strips;
+    assert_eq!(
+        strips(120, 300).collect::<Vec<_>>(),
+        [(0, 120), (120, 120), (240, 60)]
+    );
+    assert_eq!(strips(480, 480).collect::<Vec<_>>(), [(0, 480)]);
+    assert_eq!(strips(120, 7).collect::<Vec<_>>(), [(0, 7)]);
+    assert_eq!(strips(120, 0).count(), 0);
+}
+
+#[test]
 fn a_64_mib_upload_zeroes_in_strips_of_about_2_mib() {
     use super::{HOST_ZERO_STRIP_ROWS, HostZero, host_zero};
     // 4096x4096 RGBA8: Stela's heap failed this as one 64 MiB buffer.
@@ -563,7 +639,7 @@ fn a_64_mib_upload_zeroes_in_strips_of_about_2_mib() {
 
 #[test]
 fn every_strip_fits_the_zero_buffer_for_block_formats() {
-    use super::{HostZero, host_zero};
+    use super::{HostZero, host_zero, strips};
     // (block width, height, bytes): RGBA8, RGBA32F, BC1, BC7, ASTC 5x5,
     // 6x6, 10x10 and 12x12, 2-row and 8-row blocks.
     let blocks = [
@@ -585,6 +661,10 @@ fn every_strip_fits_the_zero_buffer_for_block_formats() {
             (8191, 2053, 1),
             (1027, 1301, 7),
             (16384, 777, 1),
+            (16384, 16, 16),
+            (4099, 37, 9),
+            (1000, 9001, 1),
+            (333, 16384, 1),
         ] {
             // A subresource stored tightly: the smallest memcpy size there is.
             let slice = packed(width, 0, height, block);
@@ -594,16 +674,18 @@ fn every_strip_fits_the_zero_buffer_for_block_formats() {
                 HostZero::Strips { rows, bytes } => {
                     assert_eq!(rows % 120, 0);
                     assert_eq!(rows % block.1, 0, "{block:?}");
-                    let mut y = 0;
-                    while y < height {
-                        let strip = rows.min(height - y);
+                    let mut end = 0;
+                    for (y, strip) in strips(rows, height) {
+                        // Each strip starts on a block row.
+                        assert_eq!((y, y % block.1), (end, 0), "{block:?}");
                         let need = packed(width, y, strip, block);
                         assert!(
                             need <= bytes as u64,
                             "{block:?} {width}x{height}x{depth} at row {y}: {need} > {bytes}"
                         );
-                        y += strip;
+                        end = y + strip;
                     }
+                    assert_eq!(end, height);
                     assert!((bytes as u64) < size);
                 }
             }

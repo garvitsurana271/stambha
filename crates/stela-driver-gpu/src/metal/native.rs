@@ -1913,10 +1913,10 @@ impl NativeBackend {
                     layer_count: 1,
                 };
                 let how = zero::host_zero(bytes.size, extent);
+                let mut own = Vec::new();
+                let zeros = if how.kept() { &mut *zeros } else { &mut own };
                 match how {
                     zero::HostZero::Memcpy { bytes } => {
-                        let mut own = Vec::new();
-                        let zeros = if how.kept() { &mut *zeros } else { &mut own };
                         zero::reserve_zeros(zeros, bytes).map_err(|()| Error::OutOfMemory)?;
                         let regions = [vk::MemoryToImageCopyEXT::default()
                             .host_pointer(zeros.as_ptr().cast())
@@ -1939,9 +1939,7 @@ impl NativeBackend {
                     zero::HostZero::Strips { rows, bytes } => {
                         zero::reserve_zeros(zeros, bytes).map_err(|()| Error::OutOfMemory)?;
                         for z in 0..extent[2].max(1) {
-                            let mut y = 0;
-                            while y < extent[1] {
-                                let height = rows.min(extent[1] - y);
+                            for (y, height) in zero::strips(rows, extent[1]) {
                                 let regions = [vk::MemoryToImageCopyEXT::default()
                                     .host_pointer(zeros.as_ptr().cast())
                                     .image_subresource(layers)
@@ -1965,7 +1963,6 @@ impl NativeBackend {
                                 // `zeros` holds `host_zero`'s bound on its
                                 // packed size.
                                 unsafe { copy.copy_memory_to_image(&info) }.map_err(failure)?;
-                                y += height;
                             }
                         }
                     }

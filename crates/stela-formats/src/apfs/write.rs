@@ -31,11 +31,16 @@
 //! ([`Committed::block_zero_error`]).
 //!
 //! A container that was not cleanly unmounted (block zero older than the
-//! newest valid checkpoint), or whose block zero fails its checksum, is
-//! opened from the newest valid checkpoint of the descriptor ring, as
+//! newest valid checkpoint), or whose block zero fails only its checksum,
+//! is opened from the newest valid checkpoint of the descriptor ring, as
 //! Apple's driver mounts it, once its checkpoint map and ephemeral objects
 //! are verified; the commit writes block zero again
-//! ([`Writer::recovered_from_unclean_unmount`]).
+//! ([`Writer::recovered_from_unclean_unmount`]). Block zero is still where
+//! every reader finds the ring, its block size and its location: one whose
+//! magic or geometry is damaged does not open at all, here or in Apple's
+//! driver, linux-apfs-rw or apfsck. A commit that leaves block zero so says
+//! so ([`Committed::opens`]), and [`restore_block_zero`] puts the new
+//! checkpoint's superblock back there.
 //!
 //! What is outside this writer's scope is refused before anything is
 //! written: Fusion containers, encrypted or sealed volumes, snapshots,
@@ -100,26 +105,76 @@ impl From<ApfsError> for WriteError {
 pub type Result<T> = core::result::Result<T, WriteError>;
 
 /// A commit that took effect: its checkpoint's superblock is durable in the
-/// descriptor ring, which is where a mount looks for the newest checkpoint.
+/// descriptor ring, which is where a mount looks for the newest checkpoint
+/// once block zero has located the ring.
 pub struct Committed<D> {
     /// The device, for the next transaction.
     pub device: D,
     /// Why block zero could not be brought up to date, after retries: a
-    /// write, read-back or flush error. Block zero then still names the
-    /// previous checkpoint, or fails its checksum; the container opens from
-    /// the new checkpoint all the same, as after an unclean unmount, and the
-    /// next commit writes block zero again. `None` when block zero is
-    /// current.
+    /// write, read-back or flush error. `None` when block zero is current.
     pub block_zero_error: Option<String>,
+    /// Whether the container opens from the new checkpoint. Always so when
+    /// block zero is current. When it is not, the reader was run on the
+    /// device after the last attempt: a block zero that still names the
+    /// previous checkpoint, or that fails only its checksum, leads it to
+    /// the new checkpoint as after an unclean unmount, and the next commit
+    /// writes block zero again.
+    ///
+    /// `false` means block zero no longer locates the descriptor ring (its
+    /// magic, block size or ring geometry is damaged), and no reader opens
+    /// the container until it does: not Stela's, Apple's driver,
+    /// linux-apfs-rw or apfsck, which all start from block zero. The
+    /// commit has still taken effect and must not be repeated. The caller
+    /// must restore block zero with [`restore_block_zero`] and
+    /// [`Committed::superblock`] before anything opens the container again,
+    /// or, if the device keeps failing that write, leave the container to
+    /// repair elsewhere.
+    pub opens: bool,
+    /// The new checkpoint's container superblock: what block zero holds
+    /// when it is current.
+    pub superblock: alloc::vec::Vec<u8>,
 }
 
-/// The device is left out: devices need not be `Debug`.
+/// The device and the superblock's bytes are left out: devices need not be
+/// `Debug`.
 impl<D> fmt::Debug for Committed<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Committed")
             .field("block_zero_error", &self.block_zero_error)
+            .field("opens", &self.opens)
             .finish_non_exhaustive()
     }
+}
+
+/// Write `superblock`, the container superblock of a commit
+/// ([`Committed::superblock`]), to block zero of the container that starts
+/// `offset` bytes into `device`, read it back and flush, then check that
+/// the container opens. This is the repair for a commit whose block zero
+/// was left unreadable ([`Committed::opens`] false); writing block zero is
+/// what `apfs_make_super_copy` does on unmount. Anything but a container
+/// superblock of a valid block size that passes its checksum is refused
+/// before anything is written.
+pub fn restore_block_zero<D: WriteAt>(mut device: D, offset: u64, superblock: &[u8]) -> Result<()> {
+    let valid = superblock.len().is_power_of_two()
+        && (4096..=65536).contains(&superblock.len())
+        && superblock.get(32..36) == Some(b"NXSB")
+        && u32_at(superblock, 36).is_ok_and(|size| size as usize == superblock.len())
+        && super::object::checksum_valid(superblock);
+    if !valid {
+        return refused("not a container superblock to restore block zero from");
+    }
+    let io = |error| WriteError::Io(alloc::format!("block zero: {error:?}"));
+    device.write_at(offset, superblock).map_err(io)?;
+    let mut written = alloc::vec![0; superblock.len()];
+    device.read_at(offset, &mut written).map_err(io)?;
+    if written != superblock {
+        return Err(WriteError::Io(String::from(
+            "block zero reads back different from what was written",
+        )));
+    }
+    device.flush().map_err(io)?;
+    Container::open(&mut device, offset)?;
+    Ok(())
 }
 
 fn refused<T>(why: impl Into<String>) -> Result<T> {
@@ -290,7 +345,8 @@ impl<D: WriteAt> Writer<D> {
     /// modification history at `now_ns`, then write the new checkpoint.
     /// [`WriteError::Io`] means it did not take effect and
     /// [`WriteError::Uncertain`] that it may have; `Ok` means it did, even
-    /// when block zero lags ([`Committed::block_zero_error`]).
+    /// when block zero lags ([`Committed::block_zero_error`]) or no longer
+    /// lets the container open ([`Committed::opens`]).
     pub fn commit(self, now_ns: u64) -> Result<Committed<D>> {
         self.check()?;
         self.txn.commit(now_ns)

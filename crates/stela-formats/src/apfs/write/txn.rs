@@ -900,9 +900,17 @@ impl<D: WriteAt> Txn<D> {
             WriteError::Io(what) => what,
             other => format!("{other}"),
         });
+        // A block zero left behind still opens the container from the new
+        // checkpoint as long as it locates the ring; whether it does is
+        // what the reader makes of the device now.
+        let opens = block_zero_error.is_none()
+            || Container::open(&mut self.device, self.base)
+                .is_ok_and(|container| container.superblock.xid == xid);
         Ok(super::Committed {
             device: self.device,
             block_zero_error,
+            opens,
+            superblock: nx,
         })
     }
 

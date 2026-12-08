@@ -86,12 +86,13 @@ impl WriteAt for Failing {
 }
 
 /// A device that flips one bit of its `at`-th write and, with
-/// `block_zero`, of every write to block zero, as a device that silently
-/// garbles a write would.
+/// `block_zero`, of byte `zero_byte` of every write to block zero, as a
+/// device that silently garbles a write would.
 struct Garbling {
     inner: Memory,
     at: usize,
     block_zero: bool,
+    zero_byte: usize,
     writes: usize,
 }
 
@@ -113,7 +114,12 @@ impl WriteAt for Garbling {
             return self.inner.write_at(offset, bytes);
         }
         let mut garbled = bytes.to_vec();
-        garbled[bytes.len() / 2] ^= 0x40;
+        let byte = if index == self.at {
+            bytes.len() / 2
+        } else {
+            self.zero_byte
+        };
+        garbled[byte] ^= 0x40;
         self.inner.write_at(offset, &garbled)
     }
     fn flush(&mut self) -> Result<(), Self::Error> {
@@ -562,6 +568,7 @@ fn a_write_that_reads_back_different_fails_the_commit_there() {
             inner: image.clone(),
             at,
             block_zero: false,
+            zero_byte: 2048,
             writes: 0,
         };
         let result = write::swap_entries(
@@ -614,6 +621,7 @@ fn a_garbled_block_zero_opens_from_the_ring_until_the_next_commit_repairs_it() {
         inner: image,
         at: usize::MAX,
         block_zero: true,
+        zero_byte: 2048,
         writes: 0,
     };
     let result = write::swap_entries(
@@ -625,9 +633,9 @@ fn a_garbled_block_zero_opens_from_the_ring_until_the_next_commit_repairs_it() {
         "proposed",
         NOW,
     )
-    .map(|committed| committed.block_zero_error);
+    .map(|committed| (committed.block_zero_error, committed.opens));
     assert!(
-        matches!(&result, Ok(Some(what)) if what.contains("reads back different")),
+        matches!(&result, Ok((Some(what), true)) if what.contains("reads back different")),
         "{result:?}"
     );
     let mut image = garbling.inner;
@@ -642,10 +650,57 @@ fn a_garbled_block_zero_opens_from_the_ring_until_the_next_commit_repairs_it() {
         .swap_entries(&cryptex, "current", "proposed", NOW + 1)
         .unwrap();
     let committed = writer.commit(NOW + 1).unwrap();
-    assert_eq!(committed.block_zero_error, None);
+    assert_eq!((committed.block_zero_error, committed.opens), (None, true));
     assert!(block_zero_is_current(&mut image));
     apfsck(&image, "garbled-zero-repaired.img", "-cw");
     assert_cryptex(&mut image, GROUP, "current", "proposed");
+}
+
+/// A block zero the device garbles where every reader finds the ring, its
+/// magic here, leaves a committed transaction in a container that does not
+/// open. The commit says so, and block zero restored from the superblock it
+/// returns opens the container from the new checkpoint.
+#[test]
+fn a_block_zero_garbled_past_reading_is_reported_and_restored() {
+    let mut image = fixture();
+    populate_cryptex(&mut image, GROUP);
+    let cryptex = format!("{GROUP}/cryptex1");
+    let volume = preboot(&mut image);
+    let mut garbling = Garbling {
+        inner: image,
+        at: usize::MAX,
+        block_zero: true,
+        zero_byte: 32,
+        writes: 0,
+    };
+    let committed = write::swap_entries(
+        &mut garbling,
+        0,
+        &volume,
+        &cryptex,
+        "current",
+        "proposed",
+        NOW,
+    )
+    .unwrap();
+    assert!(committed.block_zero_error.is_some(), "{committed:?}");
+    assert!(!committed.opens, "{committed:?}");
+    let superblock = committed.superblock;
+    let mut image = garbling.inner;
+    assert!(Container::open(&mut image, 0).is_err());
+
+    // Only a container superblock is written there.
+    let before = image.clone();
+    assert!(matches!(
+        write::restore_block_zero(&mut image, 0, &[0; 4096]),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(image.0, before.0);
+
+    write::restore_block_zero(&mut image, 0, &superblock).unwrap();
+    assert!(block_zero_is_current(&mut image));
+    apfsck(&image, "garbled-zero-restored.img", "-cw");
+    assert_cryptex(&mut image, GROUP, "proposed", "current");
 }
 
 /// A container `mkapfs` makes, with `blocks` blocks of 4 KiB; `None`, said

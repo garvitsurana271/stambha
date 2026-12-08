@@ -108,10 +108,12 @@ pub(super) fn decide(report: Report) -> Decision {
 }
 
 /// The stop's reason for a plugin the kext could not install
-/// (`Decision::StopFailed`), with this boot's record.
+/// (`Decision::StopFailed`), with this boot's record and what the last
+/// repair reported.
 #[cfg(feature = "nvk")]
-pub(super) fn failed(failure: &dyn core::fmt::Display) -> String {
-    bundle_repair::failed_reason(failure, this_record())
+pub(super) fn failed(failure: stela_contracts::gate::BundleFailure) -> String {
+    let reported = REPORTED.0.try_borrow().ok().and_then(|kept| kept.clone());
+    bundle_repair::failed_reason(failure, this_record(), reported.as_deref())
 }
 
 /// The stop's reason for a normal boot that finds the plugin missing

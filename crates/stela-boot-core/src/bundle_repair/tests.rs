@@ -45,15 +45,24 @@ fn a_normal_boot_repairs_once_and_then_stops_with_the_manual_remedy() {
     );
 }
 
+/// A kext failure at `step` with `errno`.
+fn failure(step: BundleStep, errno: u16) -> BundleFailure {
+    BundleFailure { step, errno }
+}
+
 #[test]
 fn a_plugin_the_kext_cannot_write_is_repaired_once_and_then_stops() {
-    let failed = |record, persistent| decide(Report::Failed, Boot::Normal, record, persistent);
+    let eio = failure(BundleStep::Write, 5);
+    let failed = |record, persistent| decide(Report::Failed(eio), Boot::Normal, record, persistent);
     assert_eq!(failed(Record::None, true), Decision::Repair);
     assert_eq!(failed(Record::Other, true), Decision::Repair);
     assert_eq!(failed(Record::Outdated, true), Decision::Repair);
     assert_eq!(failed(Record::Retried, true), Decision::StopFailed);
     assert_eq!(failed(Record::Attempted, true), Decision::StopFailed);
     assert_eq!(failed(Record::Pending, true), Decision::StopFailed);
+    // A request this boot did not take: another would loop.
+    assert_eq!(failed(Record::Installed, true), Decision::StopFailed);
+    assert_eq!(failed(Record::Retry, true), Decision::StopFailed);
     assert_eq!(failed(Record::None, false), Decision::StopFailed);
     // The repair removes the bundle's files once it has made the
     // directories the kext writes them into, so the bundle is there.
@@ -75,9 +84,41 @@ fn a_plugin_the_kext_cannot_write_is_repaired_once_and_then_stops() {
 }
 
 #[test]
+fn only_a_file_the_disk_cannot_read_or_write_takes_the_repair() {
+    let decided = |failure| decide(Report::Failed(failure), Boot::Normal, Record::None, true);
+    for step in [
+        BundleStep::Read,
+        BundleStep::Open,
+        BundleStep::Write,
+        BundleStep::Verify,
+    ] {
+        assert_eq!(decided(failure(step, 5)), Decision::Repair, "{step:?}");
+    }
+    // Removing the files helps none of these: they fail again after it.
+    for failure in [
+        failure(BundleStep::Write, 28),    // ENOSPC
+        failure(BundleStep::Allocate, 12), // ENOMEM
+        failure(BundleStep::Open, 30),     // EROFS
+        failure(BundleStep::Length, 30),   // EROFS
+        failure(BundleStep::Open, 1),      // EPERM
+        failure(BundleStep::Read, 13),     // EACCES
+        failure(BundleStep::Path, 63),     // ENAMETOOLONG
+        failure(BundleStep::Sync, 5),
+        failure(BundleStep::Close, 5),
+        failure(BundleStep::Differs, 0),
+    ] {
+        assert_eq!(decided(failure), Decision::StopFailed, "{failure:?}");
+        assert!(!repairable(failure));
+    }
+}
+
+#[test]
 fn single_user_boots_only_log_and_an_installed_plugin_forgets_the_repair() {
     for boot in [Boot::SingleUser, Boot::Repair] {
-        for report in [Report::Missing, Report::Failed] {
+        for report in [
+            Report::Missing,
+            Report::Failed(failure(BundleStep::Write, 5)),
+        ] {
             assert_eq!(decide(report, boot, Record::Attempted, true), Decision::Log);
         }
     }
@@ -889,7 +930,8 @@ fn the_result_round_trips_through_nvram_as_bounded_text_and_goes_with_the_record
 
 #[test]
 fn a_failed_installation_stops_with_its_failure_and_how_to_repair_again() {
-    let failure = "writing Contents/MacOS/StelaGPU failed with errno 5";
+    let eio = failure(BundleStep::Write, 5);
+    let reported = "step 3 (/sbin/mount -P 2) exited with status 66";
     let all = [
         Record::None,
         Record::Pending,
@@ -901,13 +943,18 @@ fn a_failed_installation_stops_with_its_failure_and_how_to_repair_again() {
         Record::Other,
     ];
     for record in all {
-        let reason = failed_reason(&failure, record);
+        let reason = failed_reason(eio, record, Some(reported));
         assert!(
             reason.contains(
-                "could not install StelaGPU.bundle: writing Contents/MacOS/StelaGPU failed with \
-                 errno 5"
+                "could not install StelaGPU.bundle: writing the file failed with EIO (5)"
             ),
             "{reason}"
+        );
+        // Once the repair ran, what its boot reported.
+        assert_eq!(
+            reason.contains(&format!("its boot reported: {reported}")),
+            matches!(record, Record::Attempted | Record::Retried),
+            "{record:?}: {reason}"
         );
         assert!(reason.contains("stambha log"), "{reason}");
         // As for a missing plugin: no console takes the manual remedy.
@@ -941,7 +988,19 @@ fn a_failed_installation_stops_with_its_failure_and_how_to_repair_again() {
             !advised || again(&mut vars).unwrap(),
             "{record:?}: {reason}"
         );
+        // A failure the repair cannot help says so, and advises no repair.
+        let full = failed_reason(failure(BundleStep::Write, 28), record, Some(reported));
+        assert!(
+            full.contains("writing the file failed with ENOSPC (28)"),
+            "{full}"
+        );
+        assert!(full.contains("cannot help here"), "{full}");
+        assert!(!full.contains("stambha repair"), "{full}");
+        assert!(full.contains("stambha log"), "{full}");
     }
+    // A repair boot that left no result says so.
+    let silent = failed_reason(eio, Record::Attempted, None);
+    assert!(silent.contains("left no result"), "{silent}");
 }
 
 #[test]

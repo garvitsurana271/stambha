@@ -6,10 +6,10 @@ use crate::{
     block::{BlockDevice, BlockError},
     bus::{
         dma::DmaAllocator,
-        pci::{Address, EcamWindow, Function},
+        pci::{Address, EcamWindow, Function, Skip},
     },
     gpu,
-    input::{self, InputDevice, virtio::VirtioInput},
+    input::{self, InputDevice, spi_hid, virtio::VirtioInput},
     net::{
         self, Link, LinkError, Mac,
         alx::Alx,
@@ -257,6 +257,7 @@ pub enum PlatformError {
     I2c(crate::bus::i2c::Error),
     Lpss(crate::bus::lpss::Error),
     LpssAttach(crate::bus::lpss::AttachError),
+    LpssSpi(crate::bus::lpss::spi::Error),
     HidI2c(input::hid_i2c::Error),
     /// The HID report descriptor could not be interpreted as input.
     HidDescriptor(usb::hid::ParseError),
@@ -321,6 +322,7 @@ impl fmt::Display for PlatformError {
             Self::I2c(error) => write!(f, "I2C controller: {error:?}"),
             Self::Lpss(error) => write!(f, "LPSS: {error:?}"),
             Self::LpssAttach(error) => write!(f, "LPSS I2C attach: {error:?}"),
+            Self::LpssSpi(error) => write!(f, "LPSS SPI: {error:?}"),
             Self::HidI2c(error) => error.fmt(f),
             Self::HidDescriptor(error) => error.fmt(f),
             Self::Touchpad(error) => error.fmt(f),
@@ -830,6 +832,15 @@ pub fn plan(
     if display_audio(function, displays) {
         return Cow::Owned(alloc::format!("unsupported: {DISPLAY_AUDIO}"));
     }
+    // The LPSS SPI functions of a 100-series PCH carry the built-in
+    // keyboard and trackpad of a 2016-2017 MacBook Pro; the profile table
+    // takes them, and the census names them where it lists them.
+    if function.vendor == 0x8086
+        && function.class[..2] == [0x11, 0x80]
+        && matches!(function.device, 0xa160 | 0xa166)
+    {
+        return Cow::Borrowed("Intel LPSS SPI (built-in keyboard and trackpad)");
+    }
     #[cfg(feature = "native-acpi")]
     if smbus::matches_identity(function) {
         return Cow::Borrowed("i801 SMBus");
@@ -1133,6 +1144,11 @@ pub struct Devices {
         >,
     >,
     pub failures: Vec<(Address, Error)>,
+    /// Functions the scan observed and left out of its inventory, with the
+    /// raw vendor word each read back. The boot prints these so a display
+    /// controller the probe silently drops (an all-zero identity, a device
+    /// power-gated after firmware) can be told apart from one it never saw.
+    pub skipped: Vec<Skip>,
     /// The PCI class of every function the scan found, which names the
     /// subsystem of a failure whose error kind does not, such as an audio
     /// controller the mount refused.
@@ -2340,6 +2356,109 @@ pub unsafe fn probe_observed(
                     .push((address, function.class, DISPLAY_AUDIO));
                 continue;
             }
+            if function.vendor == 0x8086
+                && function.class[..2] == [0x11, 0x80]
+                && matches!(function.device, 0xa160 | 0xa166)
+            {
+                if let Some(services) = services {
+                    // The BAR the firmware assigned, read before the claim:
+                    // a 0x1000 memory BAR, whose address the mapping needs
+                    // rather than the zero a fixed guess would map.
+                    use crate::bus::pci::ConfigSpace as _;
+                    let word = function
+                        .config()
+                        .read32(crate::bus::pci::regs::BASE_ADDRESS_0);
+                    crate::working(&alloc::format!(
+                        "LPSS SPI {address} BAR0 word={:08x}",
+                        word.unwrap_or(u32::MAX)
+                    ));
+                    let bar0 = word
+                        .ok()
+                        .map(|word| u64::from(word) & !0xf)
+                        .filter(|address| *address != 0);
+                    if bar0.is_none() {
+                        crate::working(&alloc::format!(
+                            "LPSS SPI {address}: BAR0 holds no address the firmware assigned, \
+                             left unattached"
+                        ));
+                        devices.failures.push((
+                            address,
+                            Error::Native(ServiceError::Refused(
+                                "LPSS SPI BAR0 holds no address the firmware assigned",
+                            )),
+                        ));
+                        continue;
+                    }
+                    // Claim the requester and map BAR0 for the SPI controller.
+                    let requester = match services::claim_unmastered(services, address) {
+                        Ok(requester) => requester,
+                        Err(error) => {
+                            crate::working(&alloc::format!(
+                                "LPSS SPI {address} claim refused: {error:?}"
+                            ));
+                            devices.failures.push((address, Error::Native(error)));
+                            continue;
+                        }
+                    };
+                    crate::working(&alloc::format!("LPSS SPI {address} claimed"));
+                    let mapping = match services.map_bar(address, crate::bus::pci::Bar::Memory {
+                        address: bar0.unwrap_or(0),
+                        size: 0x1000,
+                        prefetchable: false,
+                        wide: false,
+                    }) {
+                        Ok(mapping) => mapping,
+                        Err(error) => {
+                            crate::working(&alloc::format!(
+                                "LPSS SPI {address} BAR0 mapping at {:#x} refused: {error:?}",
+                                bar0.unwrap_or(0)
+                            ));
+                            devices.failures.push((address, Error::Native(error)));
+                            continue;
+                        }
+                    };
+                    let mut driver = spi_hid::Driver::new();
+                    // SAFETY: requester is stopped, mapping is exclusive BAR0 UC RW.
+                    if let Err(error) = unsafe {
+                        driver.attach(
+                            requester,
+                            mapping,
+                            handoff.clock,
+                            1,  // chip_selects
+                            10_000_000,  // timeout_us
+                        )
+                    } {
+                        crate::working(&alloc::format!(
+                            "LPSS SPI {address} attach failed: {error:?}"
+                        ));
+                        devices.failures.push((address, Error::Native(ServiceError::Refused("LPSS SPI attach failed"))));
+                        continue;
+                    }
+                    // Query the touchpad model info so touch_surface() works.
+                    if let Err(error) = driver.query_tp_info() {
+                        // If the query fails, the driver still works for keyboard;
+                        // just log the error and continue.
+                        devices.warnings.push((address, crate::probe::Warning::Text(
+                            alloc::format!("SPI touchpad info query failed: {error:?}")
+                        )));
+                    }
+                    // Initialize multitouch mode so the touchpad reports contacts.
+                    if let Err(error) = driver.init_multitouch() {
+                        devices.warnings.push((address, crate::probe::Warning::Text(
+                            alloc::format!("SPI multitouch init failed: {error:?}")
+                        )));
+                    }
+                    devices.inputs.push(InputDevice::SpiHid(Box::new(driver)));
+                    crate::working(&alloc::format!("LPSS SPI {address} attached, built-in input"));
+                } else {
+                    devices.unsupported.push((
+                        address,
+                        function.class,
+                        "LPSS SPI requires native services",
+                    ));
+                }
+                continue;
+            }
             crate::working(&alloc::format!("PCI {address}"));
             if let Start::Skip(why) = observer.starting(&function.identity()) {
                 devices.unsupported.push((address, function.class, why));
@@ -3333,10 +3452,14 @@ fn scan(handoff: &Handoff, devices: &mut Devices) -> (Vec<Vec<Function>>, bool) 
             continue;
         }
         // SAFETY: mapped as checked; the caller owns the machine.
-        match unsafe { Function::enumerate(window) } {
-            Ok(found) => scanned.push(found),
-            Err(failure) => {
+        match unsafe { Function::enumerate_logged(window) } {
+            Ok((found, skipped)) => {
+                scanned.push(found);
+                devices.skipped.extend(skipped);
+            }
+            Err(mut failure) => {
                 pci_scan_complete = false;
+                devices.skipped.append(&mut failure.skipped);
                 devices
                     .failures
                     .push((failure.address(), Error::Enumeration(failure.error)));
@@ -3864,6 +3987,22 @@ mod tests {
         let nvidia = identity(1, 1, 0x10de, 0x22e9, 0x04_03_00);
         assert!(plan(&nvidia, &displays).starts_with("unsupported: HDMI/DP audio"));
         assert_eq!(plan(&nvidia, &[]), "HD Audio");
+    }
+
+    /// The LPSS SPI functions of a 100-series PCH carry the built-in
+    /// keyboard and trackpad of a 2016-2017 MacBook Pro: the census names
+    /// them, so the next boot's `HOST PCI` line says what they are.
+    #[test]
+    fn the_lapss_spi_functions_are_named_for_their_builtin_input() {
+        for device in [0xa160, 0xa166] {
+            let function = identity(0x00, 0, 0x8086, device, 0x11_80_00);
+            assert_eq!(
+                plan(&function, &[]),
+                "Intel LPSS SPI (built-in keyboard and trackpad)",
+                "{:?}",
+                function.address
+            );
+        }
     }
 
     /// The ASUS TUF A16 FA608PP's census (a 2026-11-19 host check): an RTX

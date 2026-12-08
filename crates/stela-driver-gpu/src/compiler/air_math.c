@@ -730,11 +730,15 @@ sum_to_odd(nir_builder *b, nir_def *product, nir_def *z)
  * where it is normal: one factor of such a product is under 2^-63, and it
  * alone is scaled. The scaled sum, rounded to odd, rounds to a bfloat at its
  * own scale, below 2^-126 on the subnormal grid of 2^-133, and scales back
- * exactly; only a subnormal result is then flushed. An addend of 2^-100 or
- * more, or NaN, is the result itself: such a product is under half its least
- * step. A product past single precision's range (two bfloats near the top of
- * their shared exponent range), which the addend may still cancel, takes the
- * fused single-precision FMA instead, as do NaN and infinite factors. */
+ * exactly; only a subnormal result is then flushed. A sum that a normal
+ * product's addend cancels to under 2^-126, which single precision may
+ * flush, is taken scaled too: such a sum is zero unless the addend is under
+ * 2^-100 as well, as a larger addend and the product are both multiples of
+ * 2^-116. An addend of 2^-100 or more, or NaN, is otherwise the result
+ * itself: such a product is under half its least step. A product past
+ * single precision's range (two bfloats near the top of their shared
+ * exponent range), which the addend may still cancel, takes the fused
+ * single-precision FMA instead, as do NaN and infinite factors. */
 static nir_def *
 bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
 {
@@ -743,15 +747,22 @@ bfloat_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    nir_def *product = nir_fmul(b, x, y);
    nir_def *exact = sum_to_odd(b, product, z);
    nir_def *finite = nir_fisfinite(b, product);
-   nir_def *normal = nir_iand(b, finite, nir_fge_imm(b, nir_fabs(b, product), 0x1p-126));
+   nir_def *large = nir_ior(b, nir_fge_imm(b, nir_fabs(b, z), 0x1p-100),
+                            nir_fge_imm(b, nir_fabs(b, exact), 0x1p-126));
+   nir_def *normal = nir_iand(b, nir_iand(b, finite, nir_fge_imm(b, nir_fabs(b, product), 0x1p-126)), large);
    nir_def *smaller = nir_fge(b, nir_fabs(b, y), nir_fabs(b, x));
    nir_def *factor = nir_fmul_imm(b, nir_bcsel(b, smaller, x, y), 0x1p64);
    nir_def *scaled = sum_to_odd(b, nir_fmul(b, factor, nir_bcsel(b, smaller, y, x)),
                                 nir_fmul_imm(b, z, 0x1p64));
    /* Under 2^-62 scaled, to a multiple of 2^-69 (2^-133 scaled back), the
-    * least step of 1.5 * 2^-46; a zero keeps the sum's sign. */
+    * least step of 1.5 * 2^-46. A zero keeps the sum's sign, but with a zero
+    * addend it is the product's: a product under even the scaled range is
+    * zero there, and -0 + 0 would be +0. */
    nir_def *grid = nir_fadd_imm(b, nir_fadd_imm(b, scaled, 0x1.8p-46), -0x1.8p-46);
-   nir_def *subnormal = nir_bcsel(b, nir_feq_imm(b, grid, 0.0), nir_iand_imm(b, scaled, 0x80000000), grid);
+   nir_def *signed_by_product = nir_iand(b, nir_feq_imm(b, z, 0.0),
+                                         nir_iand(b, nir_fneu_imm(b, x, 0.0), nir_fneu_imm(b, y, 0.0)));
+   nir_def *zero = nir_iand_imm(b, nir_bcsel(b, signed_by_product, nir_ixor(b, x, y), scaled), 0x80000000);
+   nir_def *subnormal = nir_bcsel(b, nir_feq_imm(b, grid, 0.0), zero, grid);
    nir_def *rounded = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, scaled), 0x1p-62), subnormal,
                                 stela_air_bfloat_to_float(b, stela_air_float_to_bfloat(b, scaled)));
    nir_def *tiny = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, z), 0x1p-100),

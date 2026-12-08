@@ -393,6 +393,16 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
             class: identity.class,
             revision: 0,
         };
+        output::arguments(format_args!(
+            "PLAN GPU {} {:04x}:{:04x} class={:02x}{:02x}{:02x} vendor={:?}\n",
+            adapter.address,
+            adapter.vendor.pci_id(),
+            adapter.device,
+            adapter.class[0],
+            adapter.class[1],
+            adapter.class[2],
+            adapter.vendor,
+        ));
         let firmware_screen = match screen {
             Ok(Some(address)) => address == adapter.address,
             Ok(None) => false,
@@ -401,7 +411,11 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
         addresses.push(adapter.address);
         let stack = match GpuStack::select(&adapter) {
             Ok(stack) => stack,
-            Err(_) => {
+            Err(why) => {
+                output::arguments(format_args!(
+                    "PLAN GPU {} no stack of this image drives it: {why}\n",
+                    adapter.address
+                ));
                 found.push(Found {
                     stack: Err("no stack of this image drives it"),
                     firmware_screen,

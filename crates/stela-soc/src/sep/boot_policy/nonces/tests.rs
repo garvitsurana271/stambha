@@ -405,6 +405,8 @@ fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
     success(&mut policy, &mut store, LOCAL.begin);
 }
 
+/// An erase withdraws the proposal in its own write: what `end` then finds
+/// is no proposal at all, not a stale one.
 #[test]
 fn an_intervening_erase_withdraws_the_proposal_and_end_then_refuses() {
     let mut policy = BootPolicy::default();
@@ -419,6 +421,36 @@ fn an_intervening_erase_withdraws_the_proposal_and_end_then_refuses() {
     assert_eq!(store.generation(), Ok(generation));
     assert_eq!(store.policy_nonce(PolicyNonce::Recovery), Ok(None));
     success(&mut policy, &mut store, BEGIN);
+}
+
+/// This Stela withdraws a proposal in the same write as any commit, reset
+/// or erase of its nonce, so it never holds a stale one. A store written
+/// under another rule can: its proposal from before the nonce's last commit
+/// answers nothing, and `end` spends it instead of committing it.
+#[test]
+fn a_proposal_from_before_its_nonces_last_commit_is_refused_and_spent() {
+    let mut policy = BootPolicy::default();
+    let mut store = store();
+    success(&mut policy, &mut store, LOCAL.begin);
+    success(&mut policy, &mut store, LOCAL.end);
+    let blessed = success(&mut policy, &mut store, LOCAL.blessed);
+    let epoch = store.policy_epoch(PolicyNonce::MacOs).unwrap();
+    store
+        .propose_made(PolicyNonce::MacOs, epoch - 1, [9; 32])
+        .unwrap();
+    let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+    assert!(policy.nonces.proposed_local(&store).is_err());
+    for op in [LOCAL.proposed, START_INTERRUPTIBLE, STOP_INTERRUPTIBLE] {
+        let refused = ask(&mut policy, &mut store, &mut command(op)).unwrap_err();
+        assert!(refused.answer.is_some());
+    }
+    let generation = store.generation().unwrap();
+    let refused = ask(&mut policy, &mut store, &mut command(LOCAL.end)).unwrap_err();
+    assert!(refused.answer.is_some());
+    assert_eq!(store.generation(), Ok(generation + 1));
+    assert_eq!(store.proposal(PolicyNonce::MacOs), Ok(None));
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), blessed);
+    success(&mut policy, &mut store, LOCAL.begin);
 }
 
 #[test]
@@ -484,7 +516,7 @@ fn the_interruptible_window_needs_a_live_local_proposal_and_an_empty_body() {
         failed.fail_output = true;
         assert!(ask(&mut policy, &mut store, &mut failed).is_err());
         success(&mut policy, &mut store, op);
-        // A stale proposal, after an erase.
+        // A proposal an erase withdrew.
         store.erase().unwrap();
         assert!(ask(&mut policy, &mut store, &mut command(op)).is_err());
         assert!(ask(&mut policy, &mut store, &mut command(LOCAL.end)).is_err());
@@ -702,7 +734,7 @@ fn ending_the_recovery_update_leaves_the_local_proposal_live() {
     assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), proposed);
     success(&mut policy, &mut store, LOCAL.end);
     assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
-    // The other way round too; an erase still stales both.
+    // The other way round too; an erase still withdraws both.
     success(&mut policy, &mut store, RECOVERY.begin);
     success(&mut policy, &mut store, LOCAL.begin);
     success(&mut policy, &mut store, LOCAL.end);

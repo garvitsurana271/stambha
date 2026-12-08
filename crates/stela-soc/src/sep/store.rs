@@ -304,6 +304,24 @@ impl<B: Backend> Nonces<B> {
         self.update(next)
     }
 
+    /// Durably record a proposal `made` in an earlier epoch of its nonce
+    /// (at most the current one, or the store no longer opens). This Stela
+    /// never writes one: every commit, reset or erase of a nonce withdraws
+    /// its proposal in the same write. It stands in for a store written
+    /// under another rule.
+    #[cfg(test)]
+    pub(super) fn propose_made(
+        &mut self,
+        which: PolicyNonce,
+        made: u64,
+        nonce: [u8; POLICY_NONCE_BYTES],
+    ) -> Result<()> {
+        let mut next = self.state()?.clone();
+        assert!(made <= next.policy_epochs[which as usize]);
+        next.proposals[which as usize] = Some((made, nonce));
+        self.update(next)
+    }
+
     fn update(&mut self, mut next: State) -> Result<()> {
         let expected = self.state()?.generation;
         next.generation = expected

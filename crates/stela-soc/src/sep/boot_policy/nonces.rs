@@ -126,7 +126,9 @@ pub(super) fn accepts(command: u32) -> bool {
 }
 
 /// The live proposal of `which` from the store: `None` when there is none,
-/// and a refusal when it is stale.
+/// and a refusal when it is stale. This Stela never leaves a stale one (a
+/// commit, reset or erase withdraws it in the same write); the check guards
+/// a store written under another rule, whose stale proposal must not commit.
 fn stored<B: Backend>(store: &Nonces<B>, which: PolicyNonce) -> crate::Result<Option<Update>> {
     let epoch = store.policy_epoch(which)?;
     match store.proposal(which)? {

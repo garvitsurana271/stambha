@@ -263,17 +263,25 @@ exponent(nir_builder *b, nir_def *x, nir_def **significand)
 }
 
 /* The value after x toward y, stepping x's bits; zero steps to the least
- * subnormal of y's sign. */
+ * subnormal of y's sign, as C's nextafter does. x and y are the operands'
+ * bits, compared as the values `xv` and `yv`: a bfloat's are its 16 bits and
+ * the float it widens to, as a step of the float's bits is 2^-16 of a
+ * bfloat's, which rounding back would undo. The least subnormal is built
+ * from bits, so denorms_disable does not flush it, for a float or a bfloat
+ * alike; a NaN operand gives NaN. */
 static nir_def *
-next_after(nir_builder *b, nir_def *x, nir_def *y)
+next_after(nir_builder *b, nir_def *x, nir_def *y, nir_def *xv, nir_def *yv)
 {
    unsigned bits = x->bit_size;
-   nir_def *toward_zero = nir_ieq(b, nir_flt(b, x, y), nir_flt_imm(b, x, 0.0));
+   nir_def *toward_zero = nir_ieq(b, nir_flt(b, xv, yv), nir_flt_imm(b, xv, 0.0));
    nir_def *stepped = nir_bcsel(b, toward_zero, nir_iadd_imm(b, x, -1), nir_iadd_imm(b, x, 1));
    nir_def *least = nir_ior_imm(b, nir_iand_imm(b, y, 1ull << (bits - 1)), 1);
-   nir_def *next = nir_bcsel(b, nir_feq(b, x, y), y,
-                             nir_bcsel(b, nir_feq_imm(b, x, 0.0), least, stepped));
-   return nir_bcsel(b, nir_ior(b, nir_fisnan(b, x), nir_fisnan(b, y)), nir_fadd(b, x, y), next);
+   nir_def *next = nir_bcsel(b, nir_feq(b, xv, yv), y,
+                             nir_bcsel(b, nir_feq_imm(b, xv, 0.0), least, stepped));
+   nir_def *nan = nir_fadd(b, xv, yv);
+   if (bits != xv->bit_size)
+      nan = stela_air_float_to_bfloat(b, nan);
+   return nir_bcsel(b, nir_ior(b, nir_fisnan(b, xv), nir_fisnan(b, yv)), nan, next);
 }
 
 /* `operation`'s value; `second` receives a second result's. */
@@ -295,11 +303,12 @@ floating_value(nir_builder *b, enum operation operation, nir_def **s, nir_def **
    case CEIL: return nir_fceil(b, x);
    case TRUNC: return nir_ftrunc(b, x);
    case ROUND: {
-      /* Halfway cases round away from zero. */
+      /* Halfway cases round away from zero. One rounded toward zero is
+       * the truncation itself, which keeps a zero's sign, as C's round
+       * does for -0.25; adding 0 would make it +0. */
       nir_def *whole = nir_ftrunc(b, x);
       nir_def *away = nir_fge(b, nir_fabs(b, nir_fsub(b, x, whole)), imm(b, 0.5, bits));
-      return nir_fadd(b, whole, nir_bcsel(b, away, nir_copysign(b, imm(b, 1.0, bits), x),
-                                          imm(b, 0.0, bits)));
+      return nir_bcsel(b, away, nir_fadd(b, whole, nir_copysign(b, imm(b, 1.0, bits), x)), whole);
    }
    case COS: return nir_fcos(b, x);
    case SIN: return nir_fsin(b, x);
@@ -363,7 +372,7 @@ floating_value(nir_builder *b, enum operation operation, nir_def **s, nir_def **
       return nir_bcsel(b, nir_fgt_imm(b, x, 0.0), imm(b, 1.0, bits),
                        nir_bcsel(b, nir_flt_imm(b, x, 0.0), imm(b, -1.0, bits),
                                  nir_bcsel(b, nir_fisnan(b, x), imm(b, 0.0, bits), x)));
-   case NEXTAFTER: return next_after(b, x, s[1]);
+   case NEXTAFTER: return next_after(b, x, s[1], x, s[1]);
    case LDEXP: return nir_ldexp(b, x, s[1]);
    /* Darwin's FP_ILOGB0 and FP_ILOGBNAN are INT_MIN. */
    case ILOGB: {
@@ -807,6 +816,12 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
       *result = operation == FABS ? magnitude : nir_ior(b, magnitude, nir_iand_imm(b, s[1], 0x8000));
       return STELA_AIR_CALL_LOWERED;
    }
+   /* nextafter steps a bfloat's own bits. */
+   if (bfloat && operation == NEXTAFTER) {
+      *result = next_after(b, s[0], s[1], stela_air_bfloat_to_float(b, s[0]),
+                           stela_air_bfloat_to_float(b, s[1]));
+      return STELA_AIR_CALL_LOWERED;
+   }
    for (unsigned i = 0; bfloat && i < count; i++) {
       if (s[i] && stela_air_call_bfloat(LLVMTypeOf(LLVMGetOperand(call, i))))
          s[i] = stela_air_bfloat_to_float(b, s[i]);
@@ -846,6 +861,10 @@ lower(const struct stela_air_call_context *c, LLVMValueRef call, LLVMValueRef ca
       *result = nir_f2f16(b, *result);
       second = second ? nir_f2f16(b, second) : NULL;
    }
+   /* fract stays below 1, which the float bound 1 - 2^-24 would round up
+    * to: a bfloat's is 1 - 2^-8. */
+   if (bfloat && operation == FRACT)
+      *result = nir_fmin(b, *result, nir_imm_float(b, 0x1.fep-1));
    /* ilogb's result and frexp's exponents are integers. */
    if (bfloat && stela_air_call_bfloat(type))
       *result = stela_air_float_to_bfloat(b, *result);

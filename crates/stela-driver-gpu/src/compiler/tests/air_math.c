@@ -228,6 +228,11 @@ floating_functions_follow_metal(void)
               f32(3.0f));
    CHECK_FOLD("declare float @llvm.round.f32(float)\n", "float",
               "call float @llvm.round.f32(float -0.5)", f32(-1.0f));
+   /* A negative value rounded to zero is -0, as C's round gives it. */
+   CHECK_FOLD("declare float @air.round.f32(float)\n", "float", "call float @air.round.f32(float -0.25)",
+              f32(-0.0f));
+   CHECK_FOLD("declare half @air.round.f16(half)\n", "half", "call half @air.round.f16(half 0xHB400)",
+              0x8000);
    CHECK_FOLD("declare float @air.fract.f32(float)\n", "float", "call float @air.fract.f32(float -0.25)",
               f32(0.75f));
    CHECK_FOLD("declare float @air.fast_fmod.f32(float, float)\n", "float",
@@ -761,6 +766,92 @@ bfloats_compute_in_single_precision(void)
    ralloc_free(translated("declare bfloat @air.sqrt.bf16(bfloat)\n",
                           "%r = call bfloat @air.sqrt.bf16(bfloat 0xR4080)\n"
                           "store bfloat %r, ptr addrspace(1) %out, align 2\nret void\n"));
+}
+
+/* `name`, a function of one or two bfloats, of x (and y), folded under
+ * denorms_disable to `flushed` and with gradual underflow to `gradual`. */
+static void
+check_bfloat_call(const char *name, unsigned operands, uint16_t x, uint16_t y, uint16_t flushed,
+                  uint16_t gradual)
+{
+   char declaration[128], call[192];
+   snprintf(declaration, sizeof(declaration), "declare bfloat @%s(bfloat%s)\n", name,
+            operands == 2 ? ", bfloat" : "");
+   if (operands == 2)
+      snprintf(call, sizeof(call), "call bfloat @%s(bfloat 0xR%04X, bfloat 0xR%04X)", name, x, y);
+   else
+      snprintf(call, sizeof(call), "call bfloat @%s(bfloat 0xR%04X)", name, x);
+   CHECK_FOLD(declaration, "bfloat", call, flushed);
+   CHECK_FOLD_DENORMALS(declaration, "bfloat", call, gradual);
+}
+
+/* bfloat functions whose result depends on a bfloat's precision step,
+ * clamp and round at it, not at a float's; the others round single
+ * precision's exact results, ties and signed zeros kept. */
+static void
+bfloat_functions_round_at_a_bfloats_own_precision(void)
+{
+   /* nextafter steps a bfloat's bits: from 1 up and down, from -1 toward
+    * 0, from either zero to the least subnormal of y's sign (built from
+    * bits, so not flushed), toward an equal y to y, from the largest finite
+    * bfloat to infinity and back. NaN stays NaN. */
+   const char *next = "air.nextafter.bf16";
+   check_bfloat_call(next, 2, 0x3f80, 0x4000, 0x3f81, 0x3f81);
+   check_bfloat_call(next, 2, 0x3f80, 0x0000, 0x3f7f, 0x3f7f);
+   check_bfloat_call(next, 2, 0xbf80, 0x0000, 0xbf7f, 0xbf7f);
+   check_bfloat_call(next, 2, 0x0000, 0x3f80, 0x0001, 0x0001);
+   check_bfloat_call(next, 2, 0x8000, 0x3f80, 0x0001, 0x0001);
+   check_bfloat_call(next, 2, 0x8000, 0xbf80, 0x8001, 0x8001);
+   check_bfloat_call(next, 2, 0x0000, 0xbf80, 0x8001, 0x8001);
+   check_bfloat_call(next, 2, 0x4000, 0x4000, 0x4000, 0x4000);
+   check_bfloat_call(next, 2, 0x0000, 0x8000, 0x8000, 0x8000);
+   check_bfloat_call(next, 2, 0x7f7f, 0x7f80, 0x7f80, 0x7f80);
+   check_bfloat_call(next, 2, 0x7f80, 0x0000, 0x7f7f, 0x7f7f);
+   check_bfloat_call(next, 2, 0x7fc0, 0x3f80, 0x7fc0, 0x7fc0);
+   check_bfloat_call(next, 2, 0x3f80, 0x7fc0, 0x7fc0, 0x7fc0);
+   check_bfloat_call(next, 2, 0x0001, 0x0000, 0x0000, 0x0000);
+   /* A subnormal steps as one with gradual underflow. */
+   CHECK_FOLD_DENORMALS("declare bfloat @air.nextafter.bf16(bfloat, bfloat)\n", "bfloat",
+                        "call bfloat @air.nextafter.bf16(bfloat 0xR007F, bfloat 0xR3F80)", 0x0080);
+   assert(fold_lane("declare <2 x bfloat> @air.nextafter.v2bf16(<2 x bfloat>, <2 x bfloat>)\n",
+                    "<2 x bfloat>", "bfloat",
+                    "call <2 x bfloat> @air.nextafter.v2bf16(<2 x bfloat> <bfloat 0xR3F80, bfloat 0xR3F80>, "
+                    "<2 x bfloat> <bfloat 0xR4000, bfloat 0xR0000>)",
+                    1) == 0x3f7f);
+   /* fract stays below 1: fract(-2^-10) is 1 - 2^-10, which rounds to 1, so
+    * the largest bfloat under 1. */
+   check_bfloat_call("air.fract.bf16", 1, 0xba80, 0, 0x3f7f, 0x3f7f);
+   check_bfloat_call("air.fast_fract.bf16", 1, 0xba80, 0, 0x3f7f, 0x3f7f);
+   check_bfloat_call("air.fract.bf16", 1, 0x4030, 0, 0x3f40, 0x3f40);
+   check_bfloat_call("air.fract.bf16", 1, 0xbfa0, 0, 0x3f40, 0x3f40);
+   check_bfloat_call("air.fract.bf16", 1, 0x3f7f, 0, 0x3f7f, 0x3f7f);
+
+   /* Integral rounding at halves: rint ties to even, round away from zero;
+    * negative halves keep a zero's sign. */
+   check_bfloat_call("llvm.rint.bf16", 1, 0x4020, 0, 0x4000, 0x4000);
+   check_bfloat_call("air.rint.bf16", 1, 0x4060, 0, 0x4080, 0x4080);
+   check_bfloat_call("air.rint.bf16", 1, 0xbf00, 0, 0x8000, 0x8000);
+   check_bfloat_call("air.round.bf16", 1, 0x4020, 0, 0x4040, 0x4040);
+   check_bfloat_call("air.round.bf16", 1, 0xc020, 0, 0xc040, 0xc040);
+   check_bfloat_call("air.round.bf16", 1, 0x3f00, 0, 0x3f80, 0x3f80);
+   check_bfloat_call("air.round.bf16", 1, 0xbe80, 0, 0x8000, 0x8000);
+   check_bfloat_call("air.trunc.bf16", 1, 0xbf00, 0, 0x8000, 0x8000);
+   check_bfloat_call("air.floor.bf16", 1, 0xbf00, 0, 0xbf80, 0xbf80);
+   check_bfloat_call("air.ceil.bf16", 1, 0xbf00, 0, 0x8000, 0x8000);
+   check_bfloat_call("air.ceil.bf16", 1, 0x3f00, 0, 0x3f80, 0x3f80);
+   check_bfloat_call("air.floor.bf16", 1, 0x4320, 0, 0x4320, 0x4320);
+   /* fmin and fmax order signed zeros and skip a NaN; fdim, fmod and sqrt
+    * round single precision's exact or correctly rounded result. */
+   check_bfloat_call("air.fmax.bf16", 2, 0x8000, 0x0000, 0x0000, 0x0000);
+   check_bfloat_call("air.fmin.bf16", 2, 0x0000, 0x8000, 0x8000, 0x8000);
+   check_bfloat_call("air.fmax.bf16", 2, 0x7fc0, 0x3f80, 0x3f80, 0x3f80);
+   check_bfloat_call("air.fmin.bf16", 2, 0x3f80, 0x7fc0, 0x3f80, 0x3f80);
+   check_bfloat_call("air.fdim.bf16", 2, 0x3f80, 0x4000, 0x0000, 0x0000);
+   check_bfloat_call("air.fdim.bf16", 2, 0x4040, 0x3f80, 0x4000, 0x4000);
+   check_bfloat_call("air.fdim.bf16", 2, 0x3f81, 0x3f80, 0x3c00, 0x3c00);
+   check_bfloat_call("air.fmod.bf16", 2, 0xc0e0, 0x4040, 0xbf80, 0xbf80);
+   check_bfloat_call("air.fmod.bf16", 2, 0x40b0, 0x4000, 0x3fc0, 0x3fc0);
+   check_bfloat_call("air.sqrt.bf16", 1, 0x4000, 0, 0x3fb5, 0x3fb5);
 }
 
 /* A bfloat's value as an integer times a power of two: sign, significand
@@ -1625,6 +1716,7 @@ main(void)
    bfloats_compute_in_single_precision();
    bfloat_fmas_round_as_the_exact_sum_does(false, 50000);
    bfloat_fmas_round_as_the_exact_sum_does(true, 50000);
+   bfloat_functions_round_at_a_bfloats_own_precision();
    fast_functions_meet_their_bounds();
    fast_inverse_trigonometry_stays_single();
    half_functions_stay_single();

@@ -604,11 +604,14 @@ fn items(descriptor: &[u8]) -> Result<(Vec<Item>, usize), ParseError> {
 fn pointer(items: &[Item]) -> Option<Pointer> {
     let mut layouts: Vec<Pointer> = Vec::new();
     for item in items {
-        // Gamepad and Finger X/Y are not a native mouse. Uncollected fields
-        // remain accepted for existing standalone descriptor-reader users.
+        // Gamepad and Finger X/Y are not a native mouse, and a Touch
+        // Screen's Finger X/Y stays its events' and frames' own. A Touch
+        // Pad's Finger X/Y is a pointing device's position, so it is a
+        // pointer like a mouse's. Uncollected fields remain accepted for
+        // existing standalone descriptor-reader users.
         if !matches!(
             item.application,
-            0 | 0x0001_0001 | 0x0001_0002 | 0x000d_0002
+            0 | 0x0001_0001 | 0x0001_0002 | 0x000d_0002 | 0x000d_0005
         ) {
             continue;
         }

@@ -190,16 +190,20 @@ impl Composition {
     }
 
     /// Queues the flip of the hidden buffer's composed frame once its
-    /// composition completed. On the boot CPU, the display's buffers are
-    /// shared first, so presents on any processor may compose.
-    pub(super) fn flush(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
+    /// composition completed. Returns `true` when it queued and flushed a
+    /// completed composition on `display`. On the boot CPU, the display's
+    /// buffers are shared first, so presents on any processor may compose.
+    pub(super) fn flush(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) -> bool {
         if self.refused.is_none() {
             let _ = self.share(name, display);
         }
         match self.composed() {
             Some(true) => self.flipped(display, tsc_hz),
-            Some(false) => {}
-            None => self.forget_lost(),
+            Some(false) => false,
+            None => {
+                self.forget_lost();
+                false
+            }
         }
         self.redraw_overdrawn(display);
     }
@@ -265,14 +269,16 @@ impl Composition {
         shared.service.display_composed(&shared.target, serial)
     }
 
-    /// The pending composition completed: its flip is queued.
-    fn flipped(&mut self, display: &mut Display<Node>, tsc_hz: u64) {
+    /// The pending composition completed: its flip is queued. Returns
+    /// `true` if a pending composition was handed to `display`.
+    fn flipped(&mut self, display: &mut Display<Node>, tsc_hz: u64) -> bool {
         let Some((_, committed)) = self.pending.take() else {
-            return;
+            return false;
         };
         self.note(committed, tsc_hz, false);
         // A refused flip is the display's to report at its next flush.
         let _ = display.present_drawn();
+        true
     }
 
     fn note(&mut self, committed: u64, tsc_hz: u64, replaced: bool) {

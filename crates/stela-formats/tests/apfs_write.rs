@@ -964,7 +964,7 @@ fn set_checkpoint_objects(image: &mut Memory, objects: &mut [(Vec<u8>, Vec<u8>)]
     for (i, (entry, data)) in objects.iter_mut().enumerate() {
         entry[32..40].copy_from_slice(&(data_base + next % data_blocks).to_le_bytes());
         image.0[at + 40 + i * 40..][..40].copy_from_slice(entry);
-        for chunk in data.chunks_exact(4096) {
+        for chunk in data.as_chunks::<4096>().0 {
             let paddr = data_base + next % data_blocks;
             image.0[paddr as usize * 4096..][..4096].copy_from_slice(chunk);
             next += 1;

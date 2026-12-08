@@ -753,7 +753,7 @@ aggregates_load_and_store_by_leaf(void)
 /* Thread memory holds 8-lane vectors whole: one scratch access of 8 lanes
  * each, at a dynamic, a constant and an unaligned offset. */
 static void
-wide_vectors_in_thread_memory(void)
+thread_memory_holds_wide_vectors_whole(void)
 {
    nir_shader *shader = compiled("",
       "%a = alloca [2 x <8 x i8>], align 8\n"
@@ -810,7 +810,7 @@ main(void)
    kernels_read_constant_buffers();
    rate_map_decoders_read_their_parameters();
    aggregates_load_and_store_by_leaf();
-   wide_vectors_in_thread_memory();
+   thread_memory_holds_wide_vectors_whole();
    stack_pointers_keep_their_origin();
    unaliased_read_buffers_load_read_only();
    glsl_type_singleton_decref();

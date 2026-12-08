@@ -3142,7 +3142,7 @@ little_endian(const uint8_t *bytes, unsigned count)
  * bytes a lane, adds them to themselves, flips them through an i64 and
  * raises the trip's lane by 100, and negates and turns the halves. */
 static void
-wide_vector_loop_semantics(void)
+wide_vectors_carried_through_a_loop_keep_every_lane(void)
 {
    uint8_t acc[8] = {1, 2, 3, 4, 5, 6, 7, 0x80};
    uint16_t halves[8] = {0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800};
@@ -3191,7 +3191,7 @@ wide_vector_loop_semantics(void)
 }
 
 static void
-wide_vector_memory_semantics(void)
+wide_vector_loads_shuffles_and_stores_keep_every_lane(void)
 {
    uint8_t memory[256], initial[256];
    for (unsigned i = 0; i < sizeof(memory); i++)
@@ -3244,7 +3244,7 @@ wide_vector_memory_semantics(void)
 /* Wide float arithmetic, conversions and math intrinsics, folded to the
  * exact bits of one lane; wide integer intrinsics, folded too. */
 static void
-wide_vector_floating_semantics(void)
+wide_vector_arithmetic_folds_to_each_lanes_exact_bits(void)
 {
    const char *eight = "<i8 -3, i8 1, i8 2, i8 3, i8 4, i8 5, i8 100, i8 7>";
    char body[1024];
@@ -3346,7 +3346,7 @@ static const char *reduction_body =
    "ret void\n";
 
 static void
-vector_reductions_and_masks(void)
+vector_reductions_combine_every_lane_and_bool_masks_bitcast_to_integers(void)
 {
    uint8_t memory[128];
    for (unsigned i = 0; i < sizeof(memory); i++)
@@ -3431,10 +3431,10 @@ tests(void)
    integer_minmax_tests();
    integer_funnel_tests();
    vector_semantics();
-   wide_vector_loop_semantics();
-   wide_vector_memory_semantics();
-   wide_vector_floating_semantics();
-   vector_reductions_and_masks();
+   wide_vectors_carried_through_a_loop_keep_every_lane();
+   wide_vector_loads_shuffles_and_stores_keep_every_lane();
+   wide_vector_arithmetic_folds_to_each_lanes_exact_bits();
+   vector_reductions_combine_every_lane_and_bool_masks_bitcast_to_integers();
    undefined_phi_values();
    conditional_semantics();
    loop_semantics();

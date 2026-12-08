@@ -95,12 +95,7 @@ pub fn run(fix: bool, low_memory: bool) -> Result<()> {
         uefi(["-p", "stela-driver-storage"]),
         uefi(["-p", "stela-driver-audio"]),
         uefi(["-p", "stela-drivers", "--features", "native-acpi"]),
-        uefi([
-            "-p",
-            "stela-driver-gpu",
-            "--features",
-            "metal-linked",
-        ]),
+        uefi(["-p", "stela-driver-gpu", "--features", "metal-linked"]),
         uefi([
             "-p",
             "stela-driver-gpu",

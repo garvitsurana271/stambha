@@ -2401,12 +2401,15 @@ pub unsafe fn probe_observed(
                         }
                     };
                     crate::working(&alloc::format!("LPSS SPI {address} claimed"));
-                    let mapping = match services.map_bar(address, crate::bus::pci::Bar::Memory {
-                        address: bar0.unwrap_or(0),
-                        size: 0x1000,
-                        prefetchable: false,
-                        wide: false,
-                    }) {
+                    let mapping = match services.map_bar(
+                        address,
+                        crate::bus::pci::Bar::Memory {
+                            address: bar0.unwrap_or(0),
+                            size: 0x1000,
+                            prefetchable: false,
+                            wide: false,
+                        },
+                    ) {
                         Ok(mapping) => mapping,
                         Err(error) => {
                             crate::working(&alloc::format!(
@@ -2424,32 +2427,43 @@ pub unsafe fn probe_observed(
                             requester,
                             mapping,
                             handoff.clock,
-                            1,  // chip_selects
-                            10_000_000,  // timeout_us
+                            1,          // chip_selects
+                            10_000_000, // timeout_us
                         )
                     } {
                         crate::working(&alloc::format!(
                             "LPSS SPI {address} attach failed: {error:?}"
                         ));
-                        devices.failures.push((address, Error::Native(ServiceError::Refused("LPSS SPI attach failed"))));
+                        devices.failures.push((
+                            address,
+                            Error::Native(ServiceError::Refused("LPSS SPI attach failed")),
+                        ));
                         continue;
                     }
                     // Query the touchpad model info so touch_surface() works.
                     if let Err(error) = driver.query_tp_info() {
                         // If the query fails, the driver still works for keyboard;
                         // just log the error and continue.
-                        devices.warnings.push((address, crate::probe::Warning::Text(
-                            alloc::format!("SPI touchpad info query failed: {error:?}")
-                        )));
+                        devices.warnings.push((
+                            address,
+                            crate::probe::Warning::Text(alloc::format!(
+                                "SPI touchpad info query failed: {error:?}"
+                            )),
+                        ));
                     }
                     // Initialize multitouch mode so the touchpad reports contacts.
                     if let Err(error) = driver.init_multitouch() {
-                        devices.warnings.push((address, crate::probe::Warning::Text(
-                            alloc::format!("SPI multitouch init failed: {error:?}")
-                        )));
+                        devices.warnings.push((
+                            address,
+                            crate::probe::Warning::Text(alloc::format!(
+                                "SPI multitouch init failed: {error:?}"
+                            )),
+                        ));
                     }
                     devices.inputs.push(InputDevice::SpiHid(Box::new(driver)));
-                    crate::working(&alloc::format!("LPSS SPI {address} attached, built-in input"));
+                    crate::working(&alloc::format!(
+                        "LPSS SPI {address} attached, built-in input"
+                    ));
                 } else {
                     devices.unsupported.push((
                         address,

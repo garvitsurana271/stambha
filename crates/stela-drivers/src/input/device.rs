@@ -167,7 +167,9 @@ impl InputDevice {
             Self::Virtio(_) | Self::Touchpad(_) => Ok(()),
             Self::SpiHid(device) => {
                 // Bit 1 is Caps Lock.
-                device.set_capsl_led(leds & 0x02 != 0).map_err(InputError::Spi)?;
+                device
+                    .set_capsl_led(leds & 0x02 != 0)
+                    .map_err(InputError::Spi)?;
                 Ok(())
             }
             Self::Usb(device) => device.set_leds(u16::from(leds)).map_err(InputError::Usb),
@@ -186,11 +188,9 @@ impl InputDevice {
     /// Brightness is 0..=255; 0 turns the backlight off.
     pub fn set_backlight(&mut self, brightness: u8) -> Result<(), InputError> {
         match self {
-            Self::SpiHid(device) => {
-                device
-                    .set_backlight(u16::from(brightness))
-                    .map_err(InputError::Spi)
-            }
+            Self::SpiHid(device) => device
+                .set_backlight(u16::from(brightness))
+                .map_err(InputError::Spi),
             _ => Ok(()),
         }
     }

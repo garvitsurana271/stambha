@@ -66,6 +66,10 @@ const SFQ_NODE_LIMIT: usize = 0x18;
 pub(super) const SFQ_IP: usize = 0;
 pub(super) const SFQ_MAIN: usize = 1;
 
+/// The checkpoint rings, the internal pool and its bitmap ring, as
+/// `(base, blocks)`.
+type Areas = [(u64, u64); 4];
+
 /// The space manager's state beside its ephemeral object.
 #[derive(Default)]
 pub(super) struct State {
@@ -80,6 +84,10 @@ pub(super) struct State {
     addr_offset: usize,
     ip_base: u64,
     ip_blocks: u64,
+    /// The checkpoint descriptor and data rings, the internal pool and its
+    /// bitmap ring, as `(base, blocks)`. The main device's bitmaps mark
+    /// them all allocated; a block of one is never handed out.
+    reserved: Areas,
     /// The internal pool's allocation bitmap, one block per entry.
     ip_bitmaps: Vec<Vec<u8>>,
     ip_dirty: Vec<bool>,
@@ -200,6 +208,32 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
             return malformed("the internal pool lies outside the container");
         }
     }
+    // The commit writes bitmaps into their ring, copied chunk bitmaps into
+    // the pool and the checkpoint into its rings while the previous
+    // checkpoint still uses blocks of each, so no two of them share a block
+    // (`check_container` already keeps the checkpoint rings apart). All
+    // four lie inside the container, so their ends do not overflow.
+    let reserved = [
+        (
+            le64(&txn.nx, nx::DESC_BASE)?,
+            u64::from(le32(&txn.nx, nx::DESC_BLOCKS)?),
+        ),
+        (
+            le64(&txn.nx, nx::DATA_BASE)?,
+            u64::from(le32(&txn.nx, nx::DATA_BLOCKS)?),
+        ),
+        (ip_base, ip_blocks),
+        (bm_base, ring as u64),
+    ];
+    for (i, &(base, blocks)) in reserved.iter().enumerate() {
+        for &(other, other_blocks) in &reserved[i + 1..] {
+            if base < other + other_blocks && other < base + blocks {
+                return malformed(
+                    "the internal pool, its bitmap ring and the checkpoint areas overlap",
+                );
+            }
+        }
+    }
     let mut ip_bitmaps = Vec::with_capacity(bitmap_count);
     for i in 0..bitmap_count {
         let offset = le16(&raw, le32(&raw, SM_IP_BITMAP_OFFSET)? as usize + 2 * i)?;
@@ -216,6 +250,7 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         addr_offset,
         ip_base,
         ip_blocks,
+        reserved,
         ip_dirty: vec![false; bitmap_count],
         ip_bitmaps,
         freed: Vec::new(),
@@ -237,7 +272,10 @@ fn one_side_of_ip<D>(txn: &Txn<D>, paddr: u64, end: u64) -> bool {
 }
 
 /// Take a free block of the internal pool (`apfs_ip_find_free` and
-/// `apfs_ip_mark_used`).
+/// `apfs_ip_mark_used`). A block this transaction already writes is never
+/// free: a pool bitmap that says so (a queued block flushed back while its
+/// copy is still pending) is malformed, where the caller would silently
+/// replace that copy.
 fn ip_take<D>(txn: &mut Txn<D>) -> Result<u64> {
     let bits = 8 * txn.block_size as u64;
     for (i, bitmap) in txn.sm.ip_bitmaps.iter_mut().enumerate() {
@@ -248,11 +286,32 @@ fn ip_take<D>(txn: &mut Txn<D>) -> Result<u64> {
         if offset >= txn.sm.ip_blocks {
             break;
         }
+        let paddr = txn.sm.ip_base + offset;
+        if txn.dirty.contains_key(&paddr) {
+            return malformed("the internal pool hands out a block the transaction already uses");
+        }
         bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
         txn.sm.ip_dirty[i] = true;
-        return Ok(txn.sm.ip_base + offset);
+        return Ok(paddr);
     }
     refused("the space manager's internal pool is full")
+}
+
+/// Whether `paddr` is a block of the checkpoint rings, the internal pool or
+/// its bitmap ring, none of which the main device's bitmaps hand out.
+fn reserved<D>(txn: &Txn<D>, paddr: u64) -> bool {
+    txn.sm
+        .reserved
+        .iter()
+        .any(|&(base, blocks)| paddr >= base && paddr - base < blocks)
+}
+
+/// Whether `paddr` is a block of either checkpoint ring, which the commit
+/// writes only as the new checkpoint, never as a block of the transaction.
+pub(super) fn in_checkpoint_ring(sm: &State, paddr: u64) -> bool {
+    sm.reserved[..2]
+        .iter()
+        .any(|&(base, blocks)| paddr >= base && paddr - base < blocks)
 }
 
 fn first_zero(bitmap: &[u8], bits: u64) -> Option<u64> {
@@ -393,6 +452,13 @@ pub(super) fn allocate<D: WriteAt>(txn: &mut Txn<D>, backwards: bool) -> Result<
             };
             loaded.bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
             let paddr = loaded.address + bit;
+            // A bitmap that marks one of these blocks free would have the
+            // commit write a node over the checkpoint it follows, or a
+            // block the commit then overwrites with a checkpoint or a pool
+            // bitmap, and still succeed.
+            if reserved(txn, paddr) {
+                return malformed("a chunk bitmap marks a checkpoint or internal pool block free");
+            }
             let free = loaded.free - 1;
             store_chunk(txn, loaded, free)?;
             if txn.is_new(paddr) {
@@ -782,6 +848,58 @@ mod tests {
                 matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
                 "{list:?}: {result:?}"
             );
+        }
+    }
+
+    /// Whether `result` is malformed for a reason that mentions `what`.
+    fn malformed_for<T: core::fmt::Debug>(result: &Result<T>, what: &str) -> bool {
+        matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains(what))
+    }
+
+    /// Open the fixture's space manager again after `change` to its object,
+    /// which gets the reserved areas and the space manager's identifier.
+    fn reopened(change: impl FnOnce(&mut Vec<u8>, Areas, u64)) -> Result<()> {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let (reserved, oid) = (txn.sm.reserved, txn.sm.oid);
+        change(sm_mut(&mut txn).unwrap(), reserved, oid);
+        open(&mut txn)
+    }
+
+    #[test]
+    fn the_internal_pool_never_hands_out_a_block_the_transaction_writes() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let bits = 8 * txn.block_size as u64;
+        let free = first_zero(&txn.sm.ip_bitmaps[0], bits).expect("a free pool block");
+        let paddr = txn.sm.ip_base + free;
+        assert!(free < txn.sm.ip_blocks && !txn.is_new(paddr));
+        // As a queued pool block flushed back while its copy is pending.
+        let data = vec![0; txn.block_size];
+        txn.dirty.insert(
+            paddr,
+            Block {
+                data,
+                object: false,
+            },
+        );
+        let result = ip_take(&mut txn);
+        assert!(malformed_for(&result, "already uses"), "{result:?}");
+    }
+
+    #[test]
+    fn a_pool_or_bitmap_ring_laid_over_another_reserved_area_is_malformed() {
+        assert_eq!(reopened(|_, _, _| {}), Ok(()));
+        // The bitmap ring from the pool's last block, the pool on the data
+        // ring, the bitmap ring on the descriptor ring.
+        let cases: [fn(&mut Vec<u8>, Areas); 3] = [
+            |sm, [_, _, (ip, blocks), _]| put64(sm, SM_IP_BM_BASE, ip + blocks - 1),
+            |sm, [_, (data, _), _, _]| put64(sm, SM_IP_BASE, data),
+            |sm, [(desc, _), _, _, _]| put64(sm, SM_IP_BM_BASE, desc),
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let result = reopened(|sm, reserved, _| case(sm, reserved));
+            assert!(malformed_for(&result, "overlap"), "{i}: {result:?}");
         }
     }
 }

@@ -1435,3 +1435,53 @@ fn writes_after_an_unclean_unmount_on_mkapfs_images() {
     let dir = volume.lookup(&mut container.device, "c", false).unwrap();
     assert_eq!(dir.kind, FileKind::Directory);
 }
+
+/// A chunk bitmap that marks a block of a checkpoint ring, the internal
+/// pool or the pool's bitmap ring free is malformed. The writer would
+/// otherwise copy the volume superblock over a block the checkpoint it
+/// follows still uses, before the new superblock exists, and commit.
+/// Nothing is written.
+#[test]
+fn a_chunk_bitmap_that_frees_a_checkpoint_or_internal_pool_block_is_malformed() {
+    let mut image = fixture();
+    let (_, map) = newest_checkpoint(&mut image);
+    let objects = checkpoint_objects(&mut image);
+    let (entry, spaceman) = objects
+        .iter()
+        .find(|(entry, _)| is_spaceman(entry))
+        .unwrap();
+    // `sm_dev[SD_MAIN].sm_addr_offset`, then the main device's only
+    // chunk-info block and its first chunk's bitmap.
+    let cib = u64_at(spaceman, u32_at(spaceman, 0x30 + 0x20) as usize) as usize;
+    let cib = &image.0[cib * 4096..][..4096];
+    assert_eq!((u32_at(cib, 36), u64_at(cib, 40 + 8)), (1, 0), "one chunk");
+    let bitmap = u64_at(cib, 40 + 24);
+    let free = |image: &Memory, block: u64| {
+        image.0[bitmap as usize * 4096 + block as usize / 8] & (1 << (block % 8)) == 0
+    };
+    let first_free = (0..8 * 4096).find(|&block| free(&image, block)).unwrap();
+    // `sm_ip_bm_base` and the slot of the pool's first bitmap there.
+    let slots = u32_at(spaceman, 0x148) as usize;
+    let slot = u16::from_le_bytes(spaceman[slots..slots + 2].try_into().unwrap());
+    let pool_bitmap = u64_at(spaceman, 0xa8) + u64::from(slot);
+    for (what, block) in [
+        ("checkpoint map", map),
+        ("space manager", u64_at(entry, 32)),
+        ("chunk bitmap", bitmap),
+        ("pool bitmap", pool_bitmap),
+    ] {
+        // The lowest free block, so the first one handed out.
+        assert!(block < first_free && !free(&image, block), "{what}");
+        let mut changed = image.clone();
+        changed.0[bitmap as usize * 4096 + block as usize / 8] &= !(1 << (block % 8));
+        let before = changed.clone();
+        let volume = preboot(&mut changed);
+        let result = Writer::open(&mut changed, 0, &volume).err();
+        assert!(
+            matches!(&result, Some(WriteError::Apfs(ApfsError::Malformed(why)))
+                if why.contains("checkpoint or internal pool block free")),
+            "{what} at {block:#x}: {result:?}"
+        );
+        assert_eq!(changed.0, before.0, "{what}");
+    }
+}

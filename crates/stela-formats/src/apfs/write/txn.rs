@@ -881,10 +881,17 @@ impl<D: WriteAt> Txn<D> {
         put64(&mut self.nx, 0, checksum);
 
         // Every block written below is new to this transaction or lies in the
-        // free part of a checkpoint ring.
+        // free part of a checkpoint ring. The rings take only the checkpoint
+        // laid out above: a block of the transaction there could overwrite
+        // the checkpoint this one follows before the new superblock exists,
+        // or be overwritten by the new checkpoint after it was counted
+        // written.
         for (&paddr, block) in self.dirty.iter_mut() {
             if paddr == 0 || paddr >= self.block_count {
                 return malformed("a new block outside the container");
+            }
+            if spaceman::in_checkpoint_ring(&self.sm, paddr) {
+                return malformed("a new block inside a checkpoint area");
             }
             if block.object {
                 if le64(&block.data, 16)? != xid {

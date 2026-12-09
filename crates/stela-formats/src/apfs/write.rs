@@ -743,4 +743,36 @@ mod tests {
         // Elsewhere, removal goes on.
         remove::remove_tree(txn, "/", "pattern.bin", 2).unwrap();
     }
+
+    /// The checkpoint rings take only the checkpoint the commit lays out: a
+    /// block of the transaction there is refused before anything is
+    /// written, here one over the checkpoint the transaction follows.
+    #[test]
+    fn a_new_block_inside_a_checkpoint_area_fails_the_commit_before_any_write() {
+        let mut device = Memory(fixture());
+        let before = device.0.0.clone();
+        // The first block of the newest checkpoint in each ring.
+        for (base, index) in [
+            (txn::nx::DESC_BASE, txn::nx::DESC_INDEX),
+            (txn::nx::DATA_BASE, txn::nx::DATA_INDEX),
+        ] {
+            let mut txn = fixture_txn(&mut device);
+            let paddr = le64(&txn.nx, base).unwrap() + u64::from(le32(&txn.nx, index).unwrap());
+            let data = alloc::vec![0xa5; txn.block_size];
+            txn.dirty.insert(
+                paddr,
+                txn::Block {
+                    data,
+                    object: false,
+                },
+            );
+            let result = txn.commit(1);
+            assert!(
+                matches!(&result, Err(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("checkpoint area")),
+                "{paddr:#x}: {:?}",
+                result.err()
+            );
+            assert!(device.0.0 == before);
+        }
+    }
 }

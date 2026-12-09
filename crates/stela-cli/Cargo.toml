@@ -16,11 +16,10 @@ name = "stambha"
 path = "src/main.rs"
 
 [features]
-# The Intel GPU port's firmware on the sticks `stela` makes, as the boot
-# image `cargo xtask boot build` makes holds xe and i915 outside a release.
-# The AMD port's firmware is left out of every stick, and the release
-# workflow builds `stela` without default features and its image without the
-# ports (`.github/workflows/release.yml`).
+# The AMD and Intel GPU ports' firmware on the sticks `stela` makes, as the
+# boot image `cargo xtask boot build` makes holds amdgpu, xe and i915 outside
+# a release. The release workflow builds `stela` without default features and
+# its image without the ports (`.github/workflows/release.yml`).
 default = ["amdgpu-port", "intel-port"]
 amdgpu-port = ["stela-loader/amdgpu-port"]
 intel-port = ["stela-loader/xe-port", "stela-loader/i915-port"]

@@ -539,8 +539,8 @@ enum Gpu {
 /// nouveau, and, outside a release, amdgpu and the Intel port. Which GPUs
 /// draw is then the image's own detection: AMD's stack gives RADV and
 /// Intel's ANV where `gpu nvk` built them (`stela_vulkan_amd`,
-/// `stela_vulkan_intel`), and otherwise its GPUs show frames another GPU
-/// draws. A release leaves the AMD and Intel ports and its firmware out.
+/// `stela_vulkan_intel`), and otherwise their GPUs show frames another GPU
+/// draws. A release leaves the AMD and Intel ports and their firmware out.
 pub(crate) fn linked_features(release: bool) -> &'static str {
     if release { "nvk" } else { "nvk,amdgpu,intel" }
 }

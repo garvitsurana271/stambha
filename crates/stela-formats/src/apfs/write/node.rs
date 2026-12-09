@@ -412,16 +412,20 @@ impl Node {
 
 /// Fields of the `btree_info_t` footer.
 pub(super) mod info {
-    use super::super::{le32, le64, put32, put64};
+    use super::super::{Result, le32, le64, malformed, put32, put64};
     use super::INFO_BYTES;
 
+    /// Count `keys` more records and `nodes` more nodes, and note the
+    /// longest key and value. A count that would go below zero or wrap is
+    /// malformed (a tree whose footer counts fewer records than it holds),
+    /// never published wrapped, as the volume counters are not.
     pub(in super::super) fn adjust(
         info: &mut [u8; INFO_BYTES],
         keys: i64,
         nodes: i64,
         key_len: usize,
         value_len: usize,
-    ) {
+    ) -> Result<()> {
         let longest_key = le32(info, 16).unwrap_or(0);
         if key_len as u32 > longest_key {
             put32(info, 16, key_len as u32);
@@ -430,10 +434,13 @@ pub(super) mod info {
         if value_len as u32 > longest_value {
             put32(info, 20, value_len as u32);
         }
-        let key_count = le64(info, 24).unwrap_or(0);
-        put64(info, 24, key_count.wrapping_add_signed(keys));
-        let node_count = le64(info, 32).unwrap_or(0);
-        put64(info, 32, node_count.wrapping_add_signed(nodes));
+        for (at, delta) in [(24, keys), (32, nodes)] {
+            let Some(count) = le64(info, at).unwrap_or(0).checked_add_signed(delta) else {
+                return malformed("a B-tree info count out of range");
+            };
+            put64(info, at, count);
+        }
+        Ok(())
     }
 
     pub(in super::super) fn node_count(info: &[u8; INFO_BYTES]) -> u64 {
@@ -446,6 +453,28 @@ mod tests {
     use super::super::WriteError;
     use super::*;
     use crate::apfs::ApfsError;
+
+    #[test]
+    fn info_counts_that_would_go_below_zero_or_wrap_are_malformed() {
+        // Key and node counts of zero and of `u64::MAX`.
+        for (count, delta) in [(0u64, -1i64), (u64::MAX, 1)] {
+            for at in [24, 32] {
+                let mut footer = [0u8; INFO_BYTES];
+                put64(&mut footer, at, count);
+                let (keys, nodes) = if at == 24 { (delta, 0) } else { (0, delta) };
+                let result = info::adjust(&mut footer, keys, nodes, 8, 8);
+                assert!(
+                    matches!(result, Err(WriteError::Apfs(ApfsError::Malformed(_)))),
+                    "{at:#x} {count:#x}{delta:+}: {result:?}"
+                );
+            }
+        }
+        let mut footer = [0u8; INFO_BYTES];
+        put64(&mut footer, 24, 1);
+        put64(&mut footer, 32, 1);
+        info::adjust(&mut footer, -1, 1, 8, 8).unwrap();
+        assert_eq!((le64(&footer, 24), le64(&footer, 32)), (Ok(0), Ok(2)));
+    }
 
     #[test]
     fn records_that_name_the_same_bytes_again_are_malformed() {

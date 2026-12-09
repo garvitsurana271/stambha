@@ -695,7 +695,7 @@ impl<D: WriteAt> Txn<D> {
         let Some(mut footer) = node.info else {
             return malformed("a B-tree root without its info");
         };
-        info::adjust(&mut footer, keys, nodes, sizes.0, sizes.1);
+        info::adjust(&mut footer, keys, nodes, sizes.0, sizes.1)?;
         node.info = Some(footer);
         self.store_node(tree, root, &node)
     }

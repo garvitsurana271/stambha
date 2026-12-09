@@ -522,8 +522,13 @@ fn release_main<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<
             }
             *byte &= !(1 << (bit % 8));
         }
-        let free = loaded.free + (stop - block) as u32;
-        store_chunk(txn, loaded, free)?;
+        // A chunk whose bitmap marks more blocks used than its free count
+        // leaves room for would count more free blocks than it holds.
+        let free = u64::from(loaded.free) + (stop - block);
+        if free > loaded.block_count {
+            return malformed("a chunk's free count disagrees with its bitmap");
+        }
+        store_chunk(txn, loaded, free as u32)?;
         block = stop;
     }
     Ok(())
@@ -707,8 +712,10 @@ fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<
     if le64(raw, at + SFQ_OLDEST_XID)? == 0 {
         put64(raw, at + SFQ_OLDEST_XID, xid);
     }
-    let queued = le64(raw, at + SFQ_COUNT)?;
-    put64(raw, at + SFQ_COUNT, queued + count);
+    let Some(queued) = le64(raw, at + SFQ_COUNT)?.checked_add(count) else {
+        return malformed("a free queue's block count");
+    };
+    put64(raw, at + SFQ_COUNT, queued);
     let limit = u64::from(le16(raw, at + SFQ_NODE_LIMIT)?);
     if txn.tree_node_count(TreeId::FreeQueue(queue))? > limit {
         return refused("a free queue would exceed its node limit");
@@ -932,5 +939,34 @@ mod tests {
         // The pool's queue on the space manager itself.
         let result = reopened(|sm, _, oid| put64(sm, tree(SFQ_IP), oid));
         assert!(malformed_for(&result, "share an object"), "{result:?}");
+    }
+
+    #[test]
+    fn a_free_queue_count_that_would_wrap_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let count = SM_FQ + SFQ_MAIN * SFQ_BYTES + SFQ_COUNT;
+        put64(sm_mut(&mut txn).unwrap(), count, u64::MAX);
+        let last = txn.block_count - 1;
+        assert!(!in_ip(&txn, last));
+        let result = queue_insert(&mut txn, last, 1);
+        assert!(malformed_for(&result, "block count"), "{result:?}");
+    }
+
+    #[test]
+    fn freeing_a_block_of_a_chunk_counted_all_free_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        // The chunk-info block, copied on open, now counts every block of
+        // the chunk free; its bitmap still marks the volume's blocks used.
+        let (paddr, mut cib, count) = load_cib(&mut txn, 0).unwrap();
+        assert!(count > 0 && txn.is_new(paddr));
+        let blocks = le32(&cib, CIB_HEADER + 16).unwrap();
+        put32(&mut cib, CIB_HEADER + 20, blocks);
+        txn.put_block(paddr, cib, true).unwrap();
+        let used = txn.vsb_paddr;
+        assert!(used < u64::from(blocks));
+        let result = release_main(&mut txn, used, 1);
+        assert!(malformed_for(&result, "free count"), "{result:?}");
     }
 }

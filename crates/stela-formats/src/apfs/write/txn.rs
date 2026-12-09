@@ -764,7 +764,13 @@ impl<D: WriteAt> Txn<D> {
         }
         let reserve = le64(self.vsb(), vsb::RESERVE_BLOCK_COUNT)?;
         if reserve != 0 {
-            let delta = alloc.min(reserve) as i64 - self.initial_alloc.min(reserve) as i64;
+            // Both counts are 64-bit; their difference is taken exactly and
+            // must fit the signed change, never wrap.
+            let delta =
+                i128::from(alloc.min(reserve)) - i128::from(self.initial_alloc.min(reserve));
+            let Ok(delta) = i64::try_from(delta) else {
+                return malformed("the volume's allocation count");
+            };
             spaceman::add_reserved(self, delta)?;
         }
         let xid = self.xid;

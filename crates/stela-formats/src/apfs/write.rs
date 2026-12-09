@@ -775,4 +775,24 @@ mod tests {
             assert!(device.0.0 == before);
         }
     }
+
+    /// The reserve arithmetic takes the counts' difference exactly: an
+    /// allocation count past `i64::MAX` neither wraps nor overflows.
+    #[test]
+    fn a_reserve_follows_an_allocation_count_past_i64() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let initial = le64(txn.vsb(), txn::vsb::ALLOC_COUNT).unwrap();
+        assert!(initial > 0);
+        let alloc = 1u64 << 63;
+        txn.vsb_set(txn::vsb::ALLOC_COUNT, alloc);
+        txn.vsb_set(txn::vsb::RESERVE_BLOCK_COUNT, u64::MAX);
+        assert_eq!(le64(spaceman::reserves(&mut txn), 8).unwrap(), 0);
+        txn.commit(1).unwrap();
+        let mut txn = fixture_txn(&mut device);
+        assert_eq!(
+            le64(spaceman::reserves(&mut txn), 8).unwrap(),
+            alloc - initial
+        );
+    }
 }

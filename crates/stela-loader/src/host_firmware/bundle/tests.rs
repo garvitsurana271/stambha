@@ -8,12 +8,12 @@ use super::*;
 /// AX211's but the 9560's and Arrow Lake's, and MT7902's two images).
 const BASE: (usize, usize) = (107, 196_899_040);
 /// What each port adds to the bundle, as files and bytes, and how many of
-/// its recipes hold another's bytes. amdgpu: 349 files, 60.6 MiB; `mec2`
+/// its recipes hold another's bytes. amdgpu: 367 files, 62.0 MiB; `mec2`
 /// and `mec` of most families and a revision's files that did not change
 /// are one file. xe: 22 files, 5.4 MiB (GuC and display programs, and the
 /// GSC images Meteor Lake's and Lunar Lake's media C6 needs; no HuC). i915:
 /// 5 files, 59.5 KiB.
-const AMD: (usize, usize, usize) = (349, 63_515_756, 62);
+const AMD: (usize, usize, usize) = (367, 65_024_964, 63);
 const INTEL: (usize, usize, usize) = (22, 5_687_884, 0);
 const I915: (usize, usize, usize) = (5, 60_900, 0);
 use stela_driver_core::firmware::{Provenance, Resource, Target};
@@ -578,16 +578,15 @@ fn the_boot_images_drivers_and_the_bundle_name_the_same_gpu_ports() {
     assert_eq!(drivers, Ports::NONE);
     assert_eq!(ports_of(line(boot, "stela-loader = ")), drivers);
     assert_eq!(ports_of(line(loader, "default = ")), drivers);
-    // An image with amdgpu reads its firmware, and `stela`, which carries
-    // that image outside a release, writes it.
+    // The AMD port, when an image and a stick turn it on, reads the
+    // firmware amdgpu may ask for, and `stela` writes it.
     let amdgpu = line(boot, "amdgpu = ");
     assert!(amdgpu.contains("\"stela-drivers/amdgpu-port\""), "{amdgpu}");
     assert!(amdgpu.contains("\"stela-loader/amdgpu-port\""), "{amdgpu}");
     let port = line(cli, "amdgpu-port = ");
     assert!(port.contains("\"stela-loader/amdgpu-port\""), "{port}");
-    assert!(line(cli, "default = ").contains("\"amdgpu-port\""));
-    // The same for the Intel port: the image reads the firmware of each
-    // driver its feature turns on, and `stela` writes it.
+    // The Intel port: the image reads the firmware of each driver its
+    // feature turns on, and `stela` writes it.
     let intel = line(boot, "intel = ");
     let of = |entries: &str, owner: &str| {
         ports_of(
@@ -605,10 +604,15 @@ fn the_boot_images_drivers_and_the_bundle_name_the_same_gpu_ports() {
     assert_eq!(of(intel, "stela-drivers/"), driven, "{intel}");
     assert_eq!(of(intel, "stela-loader/"), driven, "{intel}");
     assert_eq!(ports_of(line(cli, "intel-port = ")), driven);
-    assert!(line(cli, "default = ").contains("\"intel-port\""));
-    // The image `xtask boot build` makes outside a release turns both on.
+    // `stela` carries the Intel port and no AMD port by default, and no
+    // release carries the AMD port at all.
+    let default = line(cli, "default = ");
+    assert!(default.contains("\"intel-port\""), "{default}");
+    assert!(!default.contains("amdgpu-port"), "{default}");
+    // The image `xtask boot build` makes outside a release turns on the
+    // Intel port and no AMD port.
     let features = include_str!("../../../../../xtask/src/boot.rs");
-    assert!(features.contains("{ \"nvk\" } else { \"nvk,amdgpu,intel\" }"));
+    assert!(features.contains("{ \"nvk\" } else { \"nvk,intel\" }"));
     // A release builds its image without the port (`STELA_RELEASE`, which
     // `xtask boot build` reads) and `stela` without its default features.
     assert!(release.contains("STELA_RELEASE: \"1\""));

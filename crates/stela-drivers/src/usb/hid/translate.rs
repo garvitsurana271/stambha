@@ -39,8 +39,22 @@ pub struct Translator {
     pub(super) position: Option<(u16, u16)>,
     /// Keyboard reports holding usages the native keyboard cannot report.
     pub(super) dropped: u64,
+    /// Reports decoded since the interface started, for diagnostics.
+    pub(super) received: u64,
+    /// Reports the descriptor rejected since the interface started, for
+    /// diagnostics.
+    pub(super) rejected: u64,
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics. Each one leaves `received` and `rejected` both at zero, so
+    /// an interface that never decodes a report looks exactly like one whose
+    /// endpoint transfers nothing until this counts them.
+    pub(super) boot_reports: u64,
     /// The last report received, as it arrived.
     pub(super) last_report: Vec<u8>,
+    /// The pointer reports belong to a Digitizers Touch Pad: the touch
+    /// frames assembly and a precision touchpad profile read them, and the
+    /// translator's pointer leaves them alone.
+    touch_pad: bool,
 }
 
 impl Translator {
@@ -55,12 +69,27 @@ impl Translator {
             buttons: 0,
             position: None,
             dropped: 0,
+            received: 0,
+            boot_reports: 0,
+            rejected: 0,
             last_report: Vec::new(),
+            touch_pad: false,
+        }
+    }
+
+    /// A translator whose pointer reports belong to a Digitizers Touch
+    /// Pad: the touch frames assembly and a precision touchpad profile
+    /// read them, and the translator's pointer leaves them alone.
+    pub(super) fn new_touch_pad(descriptor: Option<Descriptor>, reports: Reports) -> Self {
+        Self {
+            touch_pad: true,
+            ..Self::new(descriptor, reports)
         }
     }
 
     /// A translator for a report-protocol device whose report descriptor is
-    /// `bytes`.
+    /// `bytes`. A descriptor that is a precision touchpad leaves its pointer
+    /// reports to its own touchpad profile, as a USB interface's does.
     pub fn describe(bytes: &[u8]) -> Result<Self, ParseError> {
         let descriptor = Descriptor::parse(bytes)?;
         let reports = report::parse(bytes)?;
@@ -72,7 +101,12 @@ impl Translator {
                 pointer.y.map(|field| field.relative),
             ));
         }
-        Ok(Self::new(Some(descriptor), reports))
+        let translator = if crate::input::ptp::Profile::select(&descriptor).is_some() {
+            Self::new_touch_pad(Some(descriptor), reports)
+        } else {
+            Self::new(Some(descriptor), reports)
+        };
+        Ok(translator)
     }
 
     pub fn descriptor(&self) -> Option<&Descriptor> {
@@ -96,6 +130,25 @@ impl Translator {
         self.dropped
     }
 
+    /// Reports decoded since the interface started, for diagnostics.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// Reports the descriptor rejected since the interface started, for
+    /// diagnostics.
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics. A translator without one leaves both other counts at zero,
+    /// so this is what tells an interface that decodes nothing because it has
+    /// nothing to decode against from one that transfers nothing at all.
+    pub fn boot_reports(&self) -> u64 {
+        self.boot_reports
+    }
+
     /// The last report received, as it arrived, for diagnostics.
     pub fn last_report(&self) -> &[u8] {
         &self.last_report
@@ -111,6 +164,7 @@ impl Translator {
         inputs: &mut Vec<Input>,
     ) -> Translated {
         let Some(descriptor) = &self.descriptor else {
+            self.boot_reports += 1;
             self.report(bytes, inputs);
             return Translated::Boot;
         };
@@ -119,9 +173,11 @@ impl Translator {
             Err(error) => {
                 // Never partially mutate legacy state for a malformed report.
                 self.last_report = bytes.to_vec();
+                self.rejected += 1;
                 return Translated::Rejected(error);
             }
         };
+        self.received += 1;
         let events_at = events.len();
         events.extend(self.events.update(descriptor, &frame));
         // Native keys merge every report ID; a receiver's second keyboard
@@ -255,7 +311,8 @@ impl Translator {
         {
             self.keys(body, inputs);
         }
-        if let Some(pointer) = &self.reports.pointer
+        if !self.touch_pad
+            && let Some(pointer) = &self.reports.pointer
             && pointer.report == id
         {
             let pointer = pointer.clone();
@@ -378,5 +435,29 @@ impl Translator {
                 Input::HWheel(detents)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_report_tests {
+    use super::{Reports, Translator};
+
+    /// A translator without a descriptor answers every transfer with nothing to
+    /// decode it against, leaving both other counts at zero. Without its own
+    /// count that looks exactly like an interface whose endpoint transfers
+    /// nothing, and the two are different failures.
+    #[test]
+    fn a_transfer_with_no_descriptor_counts_itself_alone() {
+        let mut translator = Translator::new(None, Reports::default());
+        let mut inputs = alloc::vec::Vec::new();
+        let mut events = alloc::vec::Vec::new();
+        translator.translate(&[0x01, 0x02], &mut events, &mut inputs);
+        assert_eq!(
+            translator.boot_reports(),
+            1,
+            "the undecodable transfer was not counted"
+        );
+        assert_eq!(translator.received(), 0);
+        assert_eq!(translator.rejected(), 0);
     }
 }

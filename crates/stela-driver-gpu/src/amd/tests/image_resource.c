@@ -85,7 +85,7 @@ refused_layout(const struct radeon_info *info, struct ac_addrlib *addrlib,
 
 int main(void)
 {
-   const char *names[] = {"pitcairn", "bonaire", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
+   const char *names[] = {"pitcairn", "bonaire", "polaris11", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "strix1", "gfx1201"};
    const unsigned geometries[][4] = {{63,17,6,3}, {257,131,9,5}, {1,1,1,8192}, {16384,1,15,2}, {1,1,1,1}};
    unsigned layouts = 0, views = 0;
    for (unsigned target = 0; target < ARRAY_SIZE(names); target++) {

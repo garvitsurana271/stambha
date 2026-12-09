@@ -88,6 +88,9 @@ struct Reported {
     /// For an i8042: its bytes read and dropped at the last report, and
     /// the standing status and configuration byte last logged.
     ps2: Option<Ps2Seen>,
+    /// Distinct HID reports logged for a silent interface, up to
+    /// [`MAX_SILENT_REPORTS`]: bytes as they arrived, for the log.
+    silent_reports: Vec<alloc::vec::Vec<u8>>,
 }
 
 /// What [`Reported`] keeps of an i8042 between lines.
@@ -119,6 +122,9 @@ struct Times {
 
 /// How often the input devices' poll times are reported.
 const TIMES_SECONDS: u64 = 10;
+/// How many distinct reports a HID interface that gives no input logs: each
+/// one once, so a boot shows what its endpoint actually carries.
+const MAX_SILENT_REPORTS: usize = 4;
 
 pub struct HostInput {
     inputs: Inputs,
@@ -161,6 +167,13 @@ impl HostInput {
     pub fn new(inputs: Inputs) -> Self {
         for device in &inputs.devices {
             output::arguments(format_args!("INPUT host device {}\n", device.name()));
+            if let Some(negotiation) = device.negotiation() {
+                output::arguments(format_args!(
+                    "INPUT {} read: {}\n",
+                    device.name(),
+                    negotiation
+                ));
+            }
         }
         if inputs.devices.is_empty() {
             output::arguments(format_args!(
@@ -257,6 +270,13 @@ impl HostInput {
         }
         for device in devices {
             output::arguments(format_args!("INPUT host device {}\n", device.name()));
+            if let Some(negotiation) = device.negotiation() {
+                output::arguments(format_args!(
+                    "INPUT {} read: {}\n",
+                    device.name(),
+                    negotiation
+                ));
+            }
             self.inputs.devices.push(device);
             self.reported.push(Reported {
                 id: self.next_id,
@@ -463,6 +483,32 @@ impl HostInput {
             for notice in device.take_notices() {
                 output::arguments(format_args!("INPUT {}: {notice}\n", device.name()));
             }
+            // A HID device's reports while it gives no input: its first one
+            // once, and up to four distinct reports, each once.
+            if !delivered && reported.silent_reports.len() < MAX_SILENT_REPORTS {
+                let report = device.last_report();
+                if !report.is_empty() && !reported.silent_reports.iter().any(|seen| seen == report)
+                {
+                    let bytes: alloc::vec::Vec<alloc::string::String> = report
+                        .iter()
+                        .map(|byte| alloc::format!("{byte:02x}"))
+                        .collect();
+                    if reported.silent_reports.is_empty() {
+                        output::arguments(format_args!(
+                            "INPUT {} first report: {} bytes\n",
+                            device.name(),
+                            bytes.join(" ")
+                        ));
+                    } else {
+                        output::arguments(format_args!(
+                            "INPUT {} report: {} bytes\n",
+                            device.name(),
+                            bytes.join(" ")
+                        ));
+                    }
+                    reported.silent_reports.push(report.to_vec());
+                }
+            }
             if let Err(error) = polled {
                 let error = alloc::format!("{error}");
                 if !core::mem::replace(&mut reported.failed, true) {
@@ -486,14 +532,15 @@ impl HostInput {
     }
 
     /// `INPUT TIMES name:polls/waited_us/longest_wait_us/polled_us/
-    /// longest_poll_us/skipped/delivered/late=P50+P95+MAX/gap=P50+P95+MAX
-    /// [/read=K+M/dropped=D] …`: each device's polls since the last report,
-    /// the host-drivers lock waits before them, their own time, the turns a
-    /// busy lock skipped it, the inputs they gave the guest, how late its
-    /// polls ran after they were due and the gaps between its deliveries
-    /// within a motion (in microseconds; a percentile is its bucket's upper
-    /// bound, `-` for none), and for an i8042 the bytes read from its
-    /// keyboard and mouse ports and the bytes dropped since the last report.
+    /// longest_poll_us/skipped/delivered/received/rejected/late=P50+P95+MAX/
+    /// gap=P50+P95+MAX [/read=K+M/dropped=D] …`: each device's polls since
+    /// the last report, the host-drivers lock waits before them, their own
+    /// time, the turns a busy lock skipped it, the inputs they gave the
+    /// guest, the reports they decoded and rejected, how late its polls ran
+    /// after they were due and the gaps between its deliveries within a
+    /// motion (in microseconds; a percentile is its bucket's upper bound,
+    /// `-` for none), and for an i8042 the bytes read from its keyboard and
+    /// mouse ports and the bytes dropped since the last report.
     fn report_times(&mut self) {
         let micros = |ticks: u64| ticks / (super::host::COUNTER_HZ / 1_000_000);
         let mut line = alloc::string::String::from("INPUT TIMES");
@@ -502,7 +549,7 @@ impl HostInput {
             let _ = core::fmt::Write::write_fmt(
                 &mut line,
                 format_args!(
-                    " {}:{}/{}/{}/{}/{}/{}/{}/late={}/gap={}",
+                    " {}:{}/{}/{}/{}/{}/{}/{}/{}/{}/late={}/gap={}",
                     device.name().replace(' ', "_"),
                     t.polls,
                     micros(t.waited),
@@ -511,6 +558,8 @@ impl HostInput {
                     micros(t.longest_poll),
                     t.skipped,
                     t.delivered,
+                    device.received(),
+                    device.rejected(),
                     t.late,
                     t.gap,
                 ),
@@ -614,8 +663,8 @@ impl core::fmt::Display for Millimetres {
 /// Why a device stopped, for its removal's line: the cause the device
 /// holds, else its last polling failure, else that neither is known.
 /// Whether `device` is a laptop's own: its i8042 keyboard or touchpad, an
-/// I2C HID device, an ELAN or Cypress touchpad or an ISH client, where a
-/// USB or virtio device is plugged in.
+/// I2C HID device, an ELAN or Cypress touchpad, an ISH client or an Apple
+/// SPI keyboard/trackpad, where a USB or virtio device is plugged in.
 fn built_in(device: &InputDevice) -> bool {
     matches!(
         device,
@@ -623,6 +672,7 @@ fn built_in(device: &InputDevice) -> bool {
             | InputDevice::I2cHid(_)
             | InputDevice::Touchpad(_)
             | InputDevice::Ish(_)
+            | InputDevice::SpiHid(_)
     )
 }
 

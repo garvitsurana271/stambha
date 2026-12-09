@@ -2161,13 +2161,11 @@ extern "C" fn stela_libc_now_ns() -> u64 {
     installed().map_or(0, |gpu| gpu.libc_clock.now_ns(host::rdtsc(), gpu.tsc_hz))
 }
 
-/// Whether ANV keeps Gen12's CCS aux compression on (`--intel-ccs`); off by
-/// default, as `compat/libc/libc.c`'s INTEL_DEBUG says.
-static INTEL_CCS: AtomicBool = AtomicBool::new(false);
+/// Whether ANV keeps Gen12's CCS aux compression on; on by default, as
+/// `compat/libc/libc.c`'s INTEL_DEBUG says (`--no-intel-ccs` turns it off).
+static INTEL_CCS: AtomicBool = AtomicBool::new(true);
 
 /// Keeps Intel's CCS compression on for the Vulkan devices opened after it.
-/// Only a build with Intel's driver (feature `intel`) sets it.
-#[cfg(feature = "intel")]
 pub(in crate::engine) fn keep_intel_ccs(on: bool) {
     INTEL_CCS.store(on, Ordering::Relaxed);
 }

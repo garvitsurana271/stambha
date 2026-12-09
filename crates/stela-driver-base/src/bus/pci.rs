@@ -17,7 +17,8 @@ mod kept;
 mod transaction;
 pub use access::{ConfigEffect, ConfigError, ConfigFailure};
 pub use inventory::{
-    EnumerationError, EnumerationFailure, InventoryError, InventoryFailure, InventoryReleaseFailure,
+    EnumerationError, EnumerationFailure, InventoryError, InventoryFailure,
+    InventoryReleaseFailure, Skip, SkipReason,
 };
 mod aspm;
 pub mod assignment;

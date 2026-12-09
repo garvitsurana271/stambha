@@ -6,10 +6,10 @@ use crate::{
     block::{BlockDevice, BlockError},
     bus::{
         dma::DmaAllocator,
-        pci::{Address, EcamWindow, Function},
+        pci::{Address, EcamWindow, Function, Skip},
     },
     gpu,
-    input::{self, InputDevice, virtio::VirtioInput},
+    input::{self, InputDevice, spi_hid, virtio::VirtioInput},
     net::{
         self, Link, LinkError, Mac,
         alx::Alx,
@@ -257,6 +257,7 @@ pub enum PlatformError {
     I2c(crate::bus::i2c::Error),
     Lpss(crate::bus::lpss::Error),
     LpssAttach(crate::bus::lpss::AttachError),
+    LpssSpi(crate::bus::lpss::spi::Error),
     HidI2c(input::hid_i2c::Error),
     /// The HID report descriptor could not be interpreted as input.
     HidDescriptor(usb::hid::ParseError),
@@ -321,6 +322,7 @@ impl fmt::Display for PlatformError {
             Self::I2c(error) => write!(f, "I2C controller: {error:?}"),
             Self::Lpss(error) => write!(f, "LPSS: {error:?}"),
             Self::LpssAttach(error) => write!(f, "LPSS I2C attach: {error:?}"),
+            Self::LpssSpi(error) => write!(f, "LPSS SPI: {error:?}"),
             Self::HidI2c(error) => error.fmt(f),
             Self::HidDescriptor(error) => error.fmt(f),
             Self::Touchpad(error) => error.fmt(f),
@@ -830,6 +832,15 @@ pub fn plan(
     if display_audio(function, displays) {
         return Cow::Owned(alloc::format!("unsupported: {DISPLAY_AUDIO}"));
     }
+    // The LPSS SPI functions of a 100-series PCH carry the built-in
+    // keyboard and trackpad of a 2016-2017 MacBook Pro; the profile table
+    // takes them, and the census names them where it lists them.
+    if function.vendor == 0x8086
+        && function.class[..2] == [0x11, 0x80]
+        && matches!(function.device, 0xa160 | 0xa166)
+    {
+        return Cow::Borrowed("Intel LPSS SPI (built-in keyboard and trackpad)");
+    }
     #[cfg(feature = "native-acpi")]
     if smbus::matches_identity(function) {
         return Cow::Borrowed("i801 SMBus");
@@ -1133,6 +1144,11 @@ pub struct Devices {
         >,
     >,
     pub failures: Vec<(Address, Error)>,
+    /// Functions the scan observed and left out of its inventory, with the
+    /// raw vendor word each read back. The boot prints these so a display
+    /// controller the probe silently drops (an all-zero identity, a device
+    /// power-gated after firmware) can be told apart from one it never saw.
+    pub skipped: Vec<Skip>,
     /// The PCI class of every function the scan found, which names the
     /// subsystem of a failure whose error kind does not, such as an audio
     /// controller the mount refused.
@@ -2340,6 +2356,268 @@ pub unsafe fn probe_observed(
                     .push((address, function.class, DISPLAY_AUDIO));
                 continue;
             }
+            if function.vendor == 0x8086
+                && function.class[..2] == [0x11, 0x80]
+                && matches!(function.device, 0xa160 | 0xa166)
+            {
+                if let Some(services) = services {
+                    // The BAR the firmware assigned, read before the claim:
+                    // a 0x1000 memory BAR, whose address the mapping needs
+                    // rather than the zero a fixed guess would map.
+                    use crate::bus::pci::ConfigSpace as _;
+                    let word = function
+                        .config()
+                        .read32(crate::bus::pci::regs::BASE_ADDRESS_0);
+                    crate::working(&alloc::format!(
+                        "LPSS SPI {address} BAR0 word={:08x}",
+                        word.unwrap_or(u32::MAX)
+                    ));
+                    let bar0 = word
+                        .ok()
+                        .map(|word| u64::from(word) & !0xf)
+                        .filter(|address| *address != 0);
+                    if bar0.is_none() {
+                        crate::working(&alloc::format!(
+                            "LPSS SPI {address}: BAR0 holds no address the firmware assigned, \
+                             left unattached"
+                        ));
+                        devices.failures.push((
+                            address,
+                            Error::Native(ServiceError::Refused(
+                                "LPSS SPI BAR0 holds no address the firmware assigned",
+                            )),
+                        ));
+                        continue;
+                    }
+                    // The owner below reads the command register as MEMORY |
+                    // INTX_DISABLE and refuses anything else, and the firmware
+                    // leaves bus master and INTX as it found them. The prepared
+                    // function is the writer this claim has before the stopped
+                    // requester consumes it, so the register is brought to that
+                    // state here: memory decoding on, DMA and interrupt publish
+                    // off. Without it the claim refuses the register as the
+                    // firmware left it, which is what both functions on this
+                    // laptop do.
+                    let mut prepared = match services.prepare_requester(address) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            crate::working(&alloc::format!(
+                                "LPSS SPI {address} preparation refused: {error:?}"
+                            ));
+                            devices.failures.push((address, Error::Native(error)));
+                            continue;
+                        }
+                    };
+                    {
+                        use crate::bus::pci::{ConfigSpace as _, regs};
+                        let owned_function = prepared.function_mut();
+                        match owned_function.config().read16(regs::COMMAND) {
+                            // All ones is a failed read, not a register state:
+                            // normalizing it would leave bits the owner refuses,
+                            // so nothing is written and the claim says why.
+                            Ok(command) if command != u16::MAX => {
+                                let wanted = command & !(regs::COMMAND_MASTER | regs::COMMAND_IO)
+                                    | regs::COMMAND_MEMORY
+                                    | regs::COMMAND_INTX_DISABLE;
+                                match owned_function.config().write16(regs::COMMAND, wanted) {
+                                    Ok(()) => {}
+                                    // Command admission is not a failed write:
+                                    // it says this producer will not make the
+                                    // transition, which is why the register
+                                    // below still reads what the firmware left.
+                                    Err(ref error)
+                                        if matches!(
+                                            error.reason,
+                                            crate::bus::pci::ConfigFailure::CommandAdmission
+                                        ) =>
+                                    {
+                                        devices.warnings.push((
+                                            address,
+                                            Warning::Text(alloc::format!(
+                                                "LPSS SPI {address} command register {command:#06x} \
+                                                 cannot be written as {wanted:#06x}: the owner's \
+                                                 policy refuses the transition, so the owner below \
+                                                 will refuse the register as it stands"
+                                            )),
+                                        ))
+                                    }
+                                    Err(error) => devices.warnings.push((
+                                        address,
+                                        Warning::Text(alloc::format!(
+                                            "LPSS SPI {address} command register {command:#06x} \
+                                             could not be written as {wanted:#06x}: {error:?}"
+                                        )),
+                                    )),
+                                }
+                                // Read it back: the owner refuses anything that
+                                // does not read as memory decode with INTx
+                                // disabled, and a write that did not take is the
+                                // reason the refusal follows.
+                                match owned_function.config().read16(regs::COMMAND) {
+                                    Ok(observed) if observed != wanted => devices.warnings.push((
+                                        address,
+                                        Warning::Text(alloc::format!(
+                                            "LPSS SPI {address} command register reads \
+                                             {observed:#06x} after {wanted:#06x} was written"
+                                        )),
+                                    )),
+                                    Ok(_) => {}
+                                    Err(error) => devices.warnings.push((
+                                        address,
+                                        Warning::Text(alloc::format!(
+                                            "LPSS SPI {address} command register reread failed: \
+                                             {error:?}"
+                                        )),
+                                    )),
+                                }
+                            }
+                            Ok(_) => devices.warnings.push((
+                                address,
+                                Warning::Text(alloc::format!(
+                                    "LPSS SPI {address} command register read all ones: not \
+                                     written, so the owner will refuse it"
+                                )),
+                            )),
+                            Err(error) => devices.warnings.push((
+                                address,
+                                Warning::Text(alloc::format!(
+                                    "LPSS SPI {address} command register read failed: {error:?}"
+                                )),
+                            )),
+                        }
+                    }
+                    // Claim from this same preparation, so the function is
+                    // prepared once: `claim_unmastered` would prepare again, and
+                    // a preparation is unique.
+                    // SAFETY: a preparation exists only for a physical function
+                    // of the complete inventory, parked with Bus Master clear and
+                    // its outstanding requests drained. Its seal stays set for this
+                    // owner's life, so it can issue no memory request, MSI included;
+                    // the stopped check confirms its MSI, MSI-X and INTx are off. Any
+                    // engine it has reaches no memory.
+                    let requester = match unsafe {
+                        crate::bus::pci::requester::StoppedRequester::from_stopped_pci(
+                            prepared.into_unmastered(),
+                            crate::bus::pci::requester::FunctionRole::Physical,
+                        )
+                    } {
+                        Ok(requester) => requester,
+                        Err((error, function)) => {
+                            core::mem::forget(function);
+                            crate::working(&alloc::format!(
+                                "LPSS SPI {address} claim refused: {error:?}"
+                            ));
+                            devices
+                                .failures
+                                .push((address, Error::Native(ServiceError::Claim(error))));
+                            continue;
+                        }
+                    };
+                    crate::working(&alloc::format!("LPSS SPI {address} claimed"));
+                    // Say what BAR0 read as and which check maps it: the mount's
+                    // own window check needs the address inside a memory window,
+                    // so a refusal here is about that address rather than about
+                    // the controller, and the log cannot tell them apart
+                    // otherwise.
+                    crate::working(&alloc::format!(
+                        "LPSS SPI {address} mapping through the mount's window check: BAR0 low \
+                         word {:08x}, {} bytes",
+                        bar0.unwrap_or(0),
+                        0x1000u32,
+                    ));
+                    let mapping = match services.map_bar(
+                        address,
+                        crate::bus::pci::Bar::Memory {
+                            address: bar0.unwrap_or(0),
+                            size: 0x1000,
+                            prefetchable: false,
+                            wide: false,
+                        },
+                    ) {
+                        Ok(mapping) => mapping,
+                        Err(error) => {
+                            crate::working(&alloc::format!(
+                                "LPSS SPI {address} BAR0 mapping at {:#x} refused: {error:?}",
+                                bar0.unwrap_or(0)
+                            ));
+                            devices.failures.push((address, Error::Native(error)));
+                            continue;
+                        }
+                    };
+                    let mut driver = spi_hid::Driver::new();
+                    driver.set_location(address);
+                    // SAFETY: requester is stopped, mapping is exclusive BAR0 UC RW.
+                    if let Err(error) = unsafe {
+                        driver.attach(
+                            requester,
+                            mapping,
+                            handoff.clock,
+                            1,          // chip_selects
+                            10_000_000, // timeout_us
+                        )
+                    } {
+                        // Which half of the attach refused, so a bus refusal is
+                        // told apart from a controller one: the claim parks and
+                        // validates the function and its mapping, and the
+                        // controller is prepared after that.
+                        let stage = match driver.last_attach_stage() {
+                            Some(crate::bus::lpss::spi::AttachStage::Claim) => {
+                                "in the claim, which parks and validates the function and its mapping before any register is written"
+                            }
+                            Some(crate::bus::lpss::spi::AttachStage::Controller) => {
+                                "in the controller preparation, after the claim passed"
+                            }
+                            None => "with no stage recorded",
+                        };
+                        crate::working(&alloc::format!(
+                            "LPSS SPI {address} attach failed {stage}: {error:?}"
+                        ));
+                        devices.failures.push((
+                            address,
+                            Error::Native(ServiceError::Refused("LPSS SPI attach failed")),
+                        ));
+                        continue;
+                    }
+                    // Query the touchpad model info so touch_surface() works.
+                    // Only the trackpad function answers it; the keyboard
+                    // function holds no touchpad to ask.
+                    if function.device == 0xa166 {
+                        if let Err(error) = driver.query_tp_info() {
+                            devices.warnings.push((
+                                address,
+                                crate::probe::Warning::Text(alloc::format!(
+                                    "SPI touchpad info query failed: {error:?}"
+                                )),
+                            ));
+                        }
+                        // Initialize multitouch mode so the touchpad reports
+                        // contacts rather than a plain pointer.
+                        if let Err(error) = driver.init_multitouch() {
+                            devices.warnings.push((
+                                address,
+                                crate::probe::Warning::Text(alloc::format!(
+                                    "SPI multitouch init failed: {error:?}"
+                                )),
+                            ));
+                        }
+                    } else {
+                        crate::working(&alloc::format!(
+                            "LPSS SPI {address} is the keyboard: no touchpad query"
+                        ));
+                    }
+                    devices.inputs.push(InputDevice::SpiHid(Box::new(driver)));
+                    crate::working(&alloc::format!(
+                        "LPSS SPI {address} attached, built-in input"
+                    ));
+                } else {
+                    devices.unsupported.push((
+                        address,
+                        function.class,
+                        "LPSS SPI requires native services",
+                    ));
+                }
+                continue;
+            }
             crate::working(&alloc::format!("PCI {address}"));
             if let Start::Skip(why) = observer.starting(&function.identity()) {
                 devices.unsupported.push((address, function.class, why));
@@ -3333,10 +3611,14 @@ fn scan(handoff: &Handoff, devices: &mut Devices) -> (Vec<Vec<Function>>, bool) 
             continue;
         }
         // SAFETY: mapped as checked; the caller owns the machine.
-        match unsafe { Function::enumerate(window) } {
-            Ok(found) => scanned.push(found),
-            Err(failure) => {
+        match unsafe { Function::enumerate_logged(window) } {
+            Ok((found, skipped)) => {
+                scanned.push(found);
+                devices.skipped.extend(skipped);
+            }
+            Err(mut failure) => {
                 pci_scan_complete = false;
+                devices.skipped.append(&mut failure.skipped);
                 devices
                     .failures
                     .push((failure.address(), Error::Enumeration(failure.error)));
@@ -3864,6 +4146,22 @@ mod tests {
         let nvidia = identity(1, 1, 0x10de, 0x22e9, 0x04_03_00);
         assert!(plan(&nvidia, &displays).starts_with("unsupported: HDMI/DP audio"));
         assert_eq!(plan(&nvidia, &[]), "HD Audio");
+    }
+
+    /// The LPSS SPI functions of a 100-series PCH carry the built-in
+    /// keyboard and trackpad of a 2016-2017 MacBook Pro: the census names
+    /// them, so the next boot's `HOST PCI` line says what they are.
+    #[test]
+    fn the_lpss_spi_functions_are_named_for_their_builtin_input() {
+        for device in [0xa160, 0xa166] {
+            let function = identity(0x00, 0, 0x8086, device, 0x11_80_00);
+            assert_eq!(
+                plan(&function, &[]),
+                "Intel LPSS SPI (built-in keyboard and trackpad)",
+                "{:?}",
+                function.address
+            );
+        }
     }
 
     /// The ASUS TUF A16 FA608PP's census (a 2026-11-19 host check): an RTX
@@ -5299,6 +5597,47 @@ mod tests {
             format!("{unplaced}"),
             "BAR0 (0x1000 bytes) left unassigned by the firmware and not placed: no free \
              0x1000-byte span is left"
+        );
+    }
+
+    /// The LPSS owner reads the command register as exactly MEMORY |
+    /// INTX_DISABLE and refuses anything else, so a function the firmware
+    /// left with bus master or INTX enabled would be refused outright. The
+    /// normalization this applies keeps memory decoding, clears the DMA and
+    /// IO gates and disables INTx: the state the owner accepts, from whatever
+    /// the firmware happened to leave.
+    #[test]
+    fn the_command_register_is_brought_to_the_state_the_lpss_owner_accepts() {
+        use crate::bus::pci::regs;
+        let accepted = regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE;
+        // Every state a live register can hold normalizes to the accepted one.
+        for firmware_state in [
+            0u16,
+            regs::COMMAND_MASTER,
+            regs::COMMAND_IO,
+            regs::COMMAND_MASTER | regs::COMMAND_IO,
+            regs::COMMAND_MEMORY | regs::COMMAND_MASTER,
+            regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE,
+            regs::COMMAND_MEMORY | regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE,
+            regs::COMMAND_MEMORY | regs::COMMAND_IO | regs::COMMAND_INTX_DISABLE,
+        ] {
+            let normalized = firmware_state & !(regs::COMMAND_MASTER | regs::COMMAND_IO)
+                | regs::COMMAND_MEMORY
+                | regs::COMMAND_INTX_DISABLE;
+            assert_eq!(
+                normalized, accepted,
+                "firmware state {firmware_state:#06x} normalized to {normalized:#06x}, not {accepted:#06x}"
+            );
+        }
+        // A failed read of all ones is not a register state: normalizing it
+        // leaves bits the owner refuses, so the read is not trusted here and
+        // the claim reports the reason rather than a half-written register.
+        let failed = u16::MAX & !(regs::COMMAND_MASTER | regs::COMMAND_IO)
+            | regs::COMMAND_MEMORY
+            | regs::COMMAND_INTX_DISABLE;
+        assert_ne!(
+            failed, accepted,
+            "a failed read is not a state to normalize"
         );
     }
 }

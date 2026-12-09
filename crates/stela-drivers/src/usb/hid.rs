@@ -56,6 +56,10 @@ const REPORT_DESCRIPTOR: u8 = 0x22;
 /// Boot reports fit eight bytes (HID 1.11 Appendix B); Linux `usbmouse`
 /// caps its transfer there.
 const BOOT_REPORT_BYTES: usize = 8;
+/// How many report-descriptor bytes one interface's negotiation line dumps
+/// in full when it describes neither a keyboard nor a pointer: both of a
+/// laptop's internal iBridge descriptors (782 and 634 bytes) fit in it.
+const MAX_DUMPED_DESCRIPTOR_BYTES: usize = 1024;
 /// An interrupt endpoint's wMaxPacketSize payload bits.
 const MAX_PACKET_SIZE: u16 = 0x7ff;
 /// Linux `hid_io_error`: retry after 13 ms, doubling to at least 100 ms,
@@ -216,6 +220,11 @@ fn boot_interface(
 pub(in crate::usb) struct Negotiated {
     chosen: u16,
     reports: Reports,
+    /// The interface's pointer is a Digitizers Touch Pad read by the touch
+    /// frames assembly and a precision touchpad profile, which needs a profile
+    /// the descriptor describes; otherwise the pointer is read as an absolute
+    /// one the translator reports.
+    touch_pad: bool,
     descriptor: Option<Descriptor>,
     report_descriptor: Vec<u8>,
 }
@@ -306,6 +315,16 @@ pub struct UsbInput {
     output: Option<(Endpoint, DmaBuffer)>,
     /// The queued TD, if one is out.
     queued: Option<u64>,
+    /// Polls that found a queued transfer the controller reports not yet
+    /// complete, so a TD that never completes is counted rather than only
+    /// waited for: an endpoint whose device sends nothing leaves its TD out
+    /// and the poll returns without a word.
+    incomplete: u64,
+    /// Transfers the controller completed with no payload. A transfer with
+    /// nothing in it decodes to no report and leaves the decoded and rejected
+    /// counts both at zero, so it reads like an endpoint that transfers nothing
+    /// until this counts it.
+    empty_completions: u64,
     /// Transfer errors being retried.
     retry: Option<Retry>,
     translator: Translator,
@@ -321,6 +340,8 @@ pub struct UsbInput {
     /// Why polling stopped for good.
     stop_cause: Option<String>,
     pub name: String,
+    /// What the interface negotiated to be read as, said once at its start.
+    negotiation: String,
 }
 
 impl UsbInput {
@@ -356,13 +377,20 @@ impl UsbInput {
         let described = raw.as_ref().map_err(Clone::clone).and_then(|bytes| {
             let descriptor = Descriptor::parse(bytes)
                 .map_err(|error| BlockError::Unsupported(error.message()))?;
-            let reports =
-                report::parse(bytes).map_err(|error| BlockError::Unsupported(error.message()))?;
-            Ok((descriptor, reports))
+            let (reports, touch_pad) = report::parse_with_application(bytes)
+                .map_err(|error| BlockError::Unsupported(error.message()))?;
+            // A Touch Pad's pointer is read by the frames assembly and the
+            // precision touchpad profile only where a profile exists; the
+            // trackpad here describes fingers' X and Y with no Input Mode
+            // feature, so its pointer is read as an absolute one instead of
+            // being left to a profile that never arrives.
+            let touch_pad =
+                touch_pad.is_some() && crate::input::ptp::Profile::select(&descriptor).is_some();
+            Ok((descriptor, reports, touch_pad))
         });
         let legacy = described
             .as_ref()
-            .map(|(_, reports)| reports.clone())
+            .map(|(_, reports, _)| reports.clone())
             .map_err(Clone::clone);
         let boot = match (interface.subclass, interface.protocol) {
             (BOOT, KEYBOARD) => Some(boot_interface(
@@ -406,20 +434,22 @@ impl UsbInput {
                     Ok(_) | Err(BlockError::Device { status: STALL }) => {}
                     Err(error) => return Err(error),
                 }
-                let descriptor = if chosen == REPORT_PROTOCOL {
-                    Some(described?.0)
+                let (descriptor, touch_pad) = if chosen == REPORT_PROTOCOL {
+                    let (descriptor, _, touch_pad) = described?;
+                    (Some(descriptor), touch_pad)
                 } else {
-                    None
+                    (None, false)
                 };
                 Negotiated {
                     chosen,
                     reports,
+                    touch_pad,
                     descriptor,
                     report_descriptor: raw.unwrap_or_default(),
                 }
             }
             None => {
-                let (descriptor, reports) = described?;
+                let (descriptor, reports, touch_pad) = described?;
                 // SET_PROTOCOL is only defined for boot-subclass devices.
                 // SET_IDLE is optional for an ordinary report interface.
                 match control(idle).await {
@@ -429,6 +459,7 @@ impl UsbInput {
                 Negotiated {
                     chosen: REPORT_PROTOCOL,
                     reports,
+                    touch_pad,
                     descriptor: Some(descriptor),
                     report_descriptor: raw?,
                 }
@@ -449,6 +480,7 @@ impl UsbInput {
         let Negotiated {
             chosen,
             reports,
+            touch_pad,
             descriptor,
             report_descriptor,
         } = negotiated;
@@ -472,6 +504,67 @@ impl UsbInput {
         if length == 0 {
             return Err(BlockError::Unsupported("HID input report without data"));
         }
+        let describes = reports.keys.is_some() || reports.pointer.is_some();
+        let mut negotiation = format!(
+            "class {:02x} subclass {:02x} protocol {:02x}: read as the {} protocol, {} \
+             report-descriptor bytes describing {} input bytes, interrupt endpoint {} \
+             max-packet interval {}{}",
+            interface.class,
+            interface.subclass,
+            interface.protocol,
+            if chosen == REPORT_PROTOCOL {
+                "report"
+            } else {
+                "boot"
+            },
+            report_descriptor.len(),
+            descriptor
+                .as_ref()
+                .map_or(BOOT_REPORT_BYTES, Descriptor::input_bytes),
+            usize::from(endpoint.max_packet & MAX_PACKET_SIZE),
+            endpoint.interval,
+            if describes {
+                if touch_pad {
+                    String::from(", a Digitizers Touch Pad's reports are its own")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::from(", describes neither a keyboard nor a pointer")
+            }
+        );
+        // Only one report ID decodes as a keyboard: `Keys::report` is the first
+        // keyboard item's ID and `translate.rs` compares each report's own ID
+        // against it, so a keyboard that reports over several IDs decodes only
+        // that one and the others are read as noise. Say which ID it is, for
+        // the log to be read against the reports that arrive.
+        let keyboard_report =
+            reports
+                .keys
+                .as_ref()
+                .map_or(String::new(), |keys| match keys.report {
+                    Some(report) => format!(", the keyboard report is ID {report}"),
+                    None => String::from(", the keyboard report has no ID"),
+                });
+        let _ = core::fmt::Write::write_fmt(&mut negotiation, format_args!("{keyboard_report}"));
+        // The descriptor is dumped for every interface: one that describes
+        // neither a keyboard nor a pointer says what it holds instead, and one
+        // that does describes reports whose IDs decide what decodes, so both
+        // need their bytes in the log to be read against the reports.
+        let bytes: Vec<String> = report_descriptor
+            .iter()
+            .take(MAX_DUMPED_DESCRIPTOR_BYTES)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let truncated = report_descriptor.len() > MAX_DUMPED_DESCRIPTOR_BYTES;
+        let _ = core::fmt::Write::write_fmt(
+            &mut negotiation,
+            format_args!(
+                ", descriptor: {}{}",
+                bytes.join(" "),
+                if truncated { " …" } else { "" }
+            ),
+        );
         let buffer = dma.allocate(length, length.next_power_of_two())?;
         let longest = descriptor.as_ref().map_or(0, |descriptor| {
             descriptor
@@ -500,8 +593,14 @@ impl UsbInput {
             length,
             output,
             queued: None,
+            incomplete: 0,
+            empty_completions: 0,
             retry: None,
-            translator: Translator::new(descriptor, reports),
+            translator: if touch_pad {
+                Translator::new_touch_pad(descriptor, reports)
+            } else {
+                Translator::new(descriptor, reports)
+            },
             pending: TouchPoll::default(),
             touch: None,
             receiver: None,
@@ -514,6 +613,7 @@ impl UsbInput {
                 device.location,
                 interface.number
             ),
+            negotiation,
         }))
     }
 
@@ -584,12 +684,20 @@ impl UsbInput {
                 Err(error) => Some(Err(error)),
             };
             let Some(result) = result else {
+                self.incomplete += 1;
                 break;
             };
             match result {
                 Ok(bytes) => {
                     self.queued = None;
                     self.retry = None;
+                    // A transfer the controller completed with no payload
+                    // decodes to nothing and leaves the decoded and rejected
+                    // counts both at zero, which reads like an endpoint that
+                    // transfers nothing. Counted so the log can say which.
+                    if bytes == 0 {
+                        self.empty_completions += 1;
+                    }
                     let bytes = self.buffer.bytes()[..bytes].to_vec();
                     let events_at = self.pending.hid.events.len();
                     let translated = self.translator.translate(
@@ -692,9 +800,51 @@ impl UsbInput {
         self.translator.last_report()
     }
 
+    /// What the interface negotiated to be read as: its class, subclass and
+    /// protocol, the protocol chosen for it, how many report-descriptor bytes
+    /// and input bytes they describe, and its interrupt endpoint's size and
+    /// interval, said once at its start for the log.
+    pub fn negotiation(&self) -> &str {
+        &self.negotiation
+    }
+
     /// Keyboard reports holding usages the native keyboard cannot report.
     pub fn dropped(&self) -> u64 {
         self.translator.dropped()
+    }
+
+    /// Reports decoded since the interface started, for diagnostics.
+    pub fn received(&self) -> u64 {
+        self.translator.received()
+    }
+
+    /// Polls whose queued transfer the controller reported not yet complete,
+    /// for diagnostics. A device that sends nothing leaves its TD out and every
+    /// poll counts one of these without the log saying so.
+    pub fn incomplete(&self) -> u64 {
+        self.incomplete
+    }
+
+    /// Transfers the controller completed with no payload, for diagnostics.
+    /// Each one decodes to no report and leaves the decoded and rejected counts
+    /// both at zero, so this is what tells an endpoint that completes empty from
+    /// one that never completes at all.
+    pub fn empty_completions(&self) -> u64 {
+        self.empty_completions
+    }
+
+    /// Reports the descriptor rejected since the interface started, for
+    /// diagnostics.
+    pub fn rejected(&self) -> u64 {
+        self.translator.rejected()
+    }
+
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics; the decoded and rejected counts both stay at zero for every
+    /// one, so this is what tells an interface that decodes nothing because it
+    /// has nothing to decode against from one that transfers nothing.
+    pub fn boot_reports(&self) -> u64 {
+        self.translator.boot_reports()
     }
 
     /// Whether polling stopped for good: the device left, or its endpoint

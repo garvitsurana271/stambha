@@ -329,8 +329,8 @@ fn concrete_native_registers_use_owned_mapping_and_acknowledged_reset_release() 
     assert_eq!(registers.read32(RESET), Ok(7));
     assert_eq!(registers.read32(REMAP_LOW), Ok(physical as u32));
     assert_eq!(registers.read32(REMAP_HIGH), Ok((physical >> 32) as u32));
-    assert_eq!(registers.read32(WINDOW_BYTES), Err(Error::Mapping));
-    assert_eq!(registers.write32(1, 0), Err(Error::Mapping));
+    assert_eq!(registers.read32(WINDOW_BYTES), Err(Error::Offset));
+    assert_eq!(registers.write32(1, 0), Err(Error::Offset));
     for counts in [config_counts.as_ref(), &*bar_counts] {
         assert_eq!(counts.unmaps.load(Ordering::Relaxed), 0);
         assert_eq!(counts.resource_drops.load(Ordering::Relaxed), 0);
@@ -430,14 +430,31 @@ fn concrete_native_rejections_return_exact_unmodified_mapping_and_config_owners(
                 Err(rejected) => rejected,
                 Ok(_) => panic!("invalid resources admitted"),
             };
+        // Each scenario refuses at a different check, so each names it: a
+        // malformed BAR low dword, a BAR type the claim does not admit, the
+        // command register without memory decoding, a high dword of all ones,
+        // and a retired mapping.
         assert_eq!(
             error,
-            if scenario == 2 {
-                Error::Configuration
-            } else if scenario == 4 {
-                Error::Mmio(crate::bus::mmio::owned::Error::Retired)
-            } else {
-                Error::Mapping
+            match scenario {
+                // 0x1234_0004 is a well-formed BAR: bits 0 and 3 clear and
+                // type 01b, so it decodes as above 4 GiB with a zero high
+                // dword, and the base the span must begin at is 0.
+                // The BAR decodes to 0x1234_0000 and the mapping's span
+                // begins at 0x8021_9000, so the span does not begin where the
+                // BAR says it does. Both numbers are what the refusal carries.
+                0 => Error::Mapping(crate::bus::lpss::Refusal::Span {
+                    base: 0x1234_0000,
+                    start: 0x8021_9000,
+                    bytes: 4096,
+                }),
+                // The BAR reads 1, which has bit 0 set, so the BAR is malformed
+                // and the refusal carries the word as it read.
+                1 => Error::Mapping(crate::bus::lpss::Refusal::Bar(1)),
+                2 => Error::Configuration(0x0400),
+                3 => Error::Mapping(crate::bus::lpss::Refusal::BarHigh),
+                4 => Error::Mmio(crate::bus::mmio::owned::Error::Retired),
+                _ => unreachable!(),
             }
         );
         assert_eq!(config_counts.unmaps.load(Ordering::Relaxed), 0);
@@ -715,7 +732,13 @@ fn unchanged_source_reset_remap_effects() {
             drop(unsafe { owner.retire() }.unwrap().registers);
         } else {
             let failure = Controller::initialize(registers).err().unwrap();
-            assert_eq!(failure.error, Error::Unsupported);
+            // The refusal carries the capabilities register as it read, so the
+            // log says which type field the register held rather than only that
+            // the controller was unsupported.
+            assert_eq!(
+                failure.error,
+                Error::Unsupported(type_field << 4 | absent << 8)
+            );
             assert!(h.borrow().writes.is_empty());
             #[expect(
                 clippy::drop_non_drop,
@@ -727,4 +750,107 @@ fn unchanged_source_reset_remap_effects() {
         cases += 1;
     }
     assert_eq!(cases, 6144);
+}
+
+/// The claim's refusals reach the boot log wrapped once: `custody.rs:148`
+/// turns a claim error into `spi::Error::Platform`, which `probe.rs` prints
+/// with `{:?}`. Each named refusal still reads as its own name after that
+/// wrapping, so the log says which check failed and, for the command
+/// register, what it held.
+#[test]
+fn the_named_claim_refusals_survive_the_platform_wrapping() {
+    let refusals = [
+        Refusal::Bar(0x8272_8004),
+        Refusal::BarHigh,
+        Refusal::Span {
+            base: 0x8272_8000,
+            start: 0x8272_8000,
+            bytes: crate::bus::lpss::WINDOW_BYTES as u64,
+        },
+        Refusal::Attribute(crate::bus::dma::memory::CacheAttribute::WriteBack),
+        Refusal::Protection(crate::bus::mmio::owned::Protection::ReadOnly),
+        Refusal::Pointer(0x8272_8001),
+    ];
+    for refusal in refusals {
+        let wrapped = spi::Error::Platform(Error::Mapping(refusal));
+        assert_eq!(
+            format!("{wrapped:?}"),
+            alloc::format!("Platform(Mapping({refusal:?}))")
+        );
+    }
+    // The command register prints as the value it read, with which of the
+    // bits it wanted were missing and which unwanted ones it held, rather than
+    // one bare variant name a derived `Debug` would give. `0x0406` holds memory
+    // decode and INTx disabled as well as bus master, so nothing is missing and
+    // only the extra bit refuses it.
+    let extra = spi::Error::Platform(Error::Configuration(0x0406));
+    assert_eq!(
+        format!("{extra:?}"),
+        "Platform(Configuration(0x0406, needs 0x0402 with no bus master, missing 0x0000 (none), extra 0x0004 (master)))"
+    );
+    // IO, memory decode and bus master on with INTx enabled, which is what a
+    // BIOS leaves behind: INTx disable is the bit missing and master the
+    // unwanted one it holds. Memory decode is already on here, so only one bit
+    // is missing.
+    let missing = spi::Error::Platform(Error::Configuration(0x0007));
+    assert_ne!(
+        format!("{extra:?}"),
+        format!("{missing:?}"),
+        "two different command registers print the same"
+    );
+    assert_eq!(
+        format!("{missing:?}"),
+        "Platform(Configuration(0x0007, needs 0x0402 with no bus master, missing 0x0400 (intx-disabled), extra 0x0004 (master)))"
+    );
+}
+
+/// What the firmware leaves on this laptop: memory decode off, IO and bus
+/// master on, INTx enabled — the value a BIOS leaves on a placed function.
+const LEFT_BY_FIRMWARE: u16 = 0x0007;
+
+#[test]
+fn the_normalization_brings_the_laptops_command_register_to_what_the_claim_requires() {
+    const NORMALIZED: u16 = regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE;
+
+    // The probe's normalization, as `crates/stela-drivers/src/probe.rs`
+    // computes it: master and IO cleared, memory decode and INTx disabled set.
+    let normalized = LEFT_BY_FIRMWARE & !(regs::COMMAND_MASTER | regs::COMMAND_IO) | NORMALIZED;
+    assert_eq!(normalized, NORMALIZED);
+
+    // What the claim requires, applied to the normalized value.
+    assert_eq!(
+        normalized & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE),
+        NORMALIZED
+    );
+    // And what the claim refuses: the value before normalization, whose
+    // master bit is the extra one and whose INTx disable is the missing one.
+    assert_ne!(
+        LEFT_BY_FIRMWARE & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE),
+        NORMALIZED
+    );
+}
+
+#[test]
+fn parking_leaves_memory_decode_for_the_normalization_to_supply() {
+    // What containment writes when it parks the function: bus master cleared,
+    // INTx disabled, and memory decoding left exactly as the firmware had it.
+    // Memory decode off with IO and master on: the state parking must supply
+    // the memory bit for, since it clears master and sets INTx but never turns
+    // decoding on.
+    const UNDECODED: u16 = regs::COMMAND_IO | regs::COMMAND_MASTER;
+    const PARKED: u16 = UNDECODED & !regs::COMMAND_MASTER | regs::COMMAND_INTX_DISABLE;
+    assert_eq!(PARKED & regs::COMMAND_MEMORY, 0);
+    // The claim's mask spans memory and INTx together, so a parked register
+    // with memory decoding off does not satisfy it.
+    assert_ne!(
+        PARKED & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE),
+        regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+    );
+    // The probe's normalization reads that parked register and supplies the
+    // missing bit, which is the value the claim then requires.
+    let normalized = PARKED & !(regs::COMMAND_MASTER | regs::COMMAND_IO) | regs::COMMAND_MEMORY;
+    assert_eq!(
+        normalized,
+        regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+    );
 }

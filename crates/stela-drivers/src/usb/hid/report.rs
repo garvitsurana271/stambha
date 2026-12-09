@@ -37,6 +37,8 @@ const CONSUMER_AC_PAN: u32 = 0x000c_0238;
 const BUTTON_1: u32 = 0x0009_0001;
 const BUTTON_5: u32 = 0x0009_0005;
 const KEYBOARD_PAGE: u32 = 0x07;
+/// Digitizers Touch Pad, the application a built-in trackpad describes.
+const TOUCH_PAD: u32 = 0x000d_0005;
 const ERROR_ROLL_OVER: u32 = 0x01;
 /// Array values that are no key: none, ErrorRollOver, POSTFail, ErrorUndefined.
 const NOT_KEYS: core::ops::RangeInclusive<u32> = 0x00..=0x03;
@@ -602,11 +604,14 @@ fn items(descriptor: &[u8]) -> Result<(Vec<Item>, usize), ParseError> {
 fn pointer(items: &[Item]) -> Option<Pointer> {
     let mut layouts: Vec<Pointer> = Vec::new();
     for item in items {
-        // Gamepad and Finger X/Y are not a native mouse. Uncollected fields
-        // remain accepted for existing standalone descriptor-reader users.
+        // Gamepad and Finger X/Y are not a native mouse, and a Touch
+        // Screen's Finger X/Y stays its events' and frames' own. A Touch
+        // Pad's Finger X/Y is a pointing device's position, so it is a
+        // pointer like a mouse's. Uncollected fields remain accepted for
+        // existing standalone descriptor-reader users.
         if !matches!(
             item.application,
-            0 | 0x0001_0001 | 0x0001_0002 | 0x000d_0002
+            0 | 0x0001_0001 | 0x0001_0002 | 0x000d_0002 | 0x000d_0005
         ) {
             continue;
         }
@@ -677,6 +682,33 @@ pub fn parse(descriptor: &[u8]) -> Result<Reports, ParseError> {
     })
 }
 
+/// The pointer and keyboard reports of `descriptor`, with the application
+/// the pointer came from, or `None` for none.
+pub(crate) fn parse_with_application(
+    descriptor: &[u8],
+) -> Result<(Reports, Option<u32>), ParseError> {
+    let (items, input_bytes) = items(descriptor)?;
+    let pointer = pointer(&items);
+    let application = pointer.as_ref().and_then(|pointer| {
+        let x = pointer.x?;
+        items.iter().find_map(|item| {
+            (item.application == TOUCH_PAD
+                && item.usage == Usage::Variable(GENERIC_DESKTOP_X)
+                && item.field == x
+                && pointer.report == item.report)
+                .then_some(item.application)
+        })
+    });
+    Ok((
+        Reports {
+            pointer,
+            keys: keys(&items),
+            input_bytes,
+        },
+        application,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     mod sparse;
@@ -707,6 +739,70 @@ mod tests {
         assert_eq!(reports.input_bytes, 5);
         let collection_only = parse(&[0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0xc0]).unwrap();
         assert_eq!(collection_only, Reports::default());
+    }
+
+    #[test]
+    fn touch_pad_finger_axes_decode_as_a_pointer() {
+        // A Digitizers Touch Pad application (0x0d,0x05) with one Finger
+        // collection (0x0d,0x22) holding absolute Generic Desktop X (16
+        // bits) and Y (8 bits), as a laptop's built-in trackpad describes.
+        let descriptor = [
+            0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, // Touch Pad application
+            0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, // Finger collection
+            0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+            0x02, // X: 16 bits, 0..32767
+            0x09, 0x31, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81,
+            0x02, // Y: 8 bits
+            0xc0, 0xc0,
+        ];
+        let reports = parse(&descriptor).unwrap();
+        let layout = reports
+            .pointer
+            .expect("a touch pad's X and Y are a pointer");
+        assert_eq!(layout.report, None);
+        assert_eq!(layout.x.unwrap().offset, 0);
+        assert_eq!(layout.y.unwrap().offset, 16);
+        assert!(!layout.x.unwrap().relative);
+        assert_eq!(reports.input_bytes, 3);
+    }
+
+    #[test]
+    fn a_multitouch_pad_of_repeated_finger_collections_decodes_as_a_pointer() {
+        // A laptop's built-in pad describes one Touch Pad application over
+        // several Finger collections, each holding its own absolute Generic
+        // Desktop X (16 bits) and Y (8 bits) with no Report ID, as the
+        // interface's 782-byte descriptor does. Every Finger shares report
+        // 0, so the first X and Y are the pointer and the rest extend it.
+        let mut descriptor = vec![0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01];
+        for _ in 0..10 {
+            descriptor.extend_from_slice(&[
+                0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, // Finger collection
+                0x05, 0x0d, 0x09, 0x38, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02, // tip switch
+                0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x09, 0x32,
+                0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x02, 0x95, 0x01,
+                0x81, 0x01, // ID
+                0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+                0x02, // X: 16 bits, 0..32767
+                0x09, 0x31, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81,
+                0x02, // Y: 8 bits
+                0xc0,
+            ]);
+        }
+        descriptor.extend_from_slice(&[0xc0]);
+        let reports = parse(&descriptor).unwrap();
+        let layout = reports
+            .pointer
+            .expect("a repeated-Finger pad's X and Y are a pointer");
+        assert_eq!(layout.report, None);
+        // Each Finger's tip switch, contact count and ID precede its X, so
+        // the first finger's X is not at offset 0.
+        assert!(layout.x.is_some() && layout.y.is_some());
+        assert!(layout.x.unwrap().offset < layout.y.unwrap().offset);
+        assert!(!layout.x.unwrap().relative);
+        assert!(
+            reports.input_bytes > 3,
+            "the pad's report carries every finger"
+        );
     }
 
     #[test]

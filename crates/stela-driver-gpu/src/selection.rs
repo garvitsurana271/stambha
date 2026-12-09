@@ -313,6 +313,11 @@ impl Planned {
     pub fn saw(&self, address: Address) -> bool {
         self.find(address).is_some()
     }
+
+    /// The display controllers the plan saw, in the order it saw them.
+    pub fn addresses(&self) -> impl Iterator<Item = Address> + '_ {
+        self.seen[..self.count].iter().map(|&(address, _)| address)
+    }
 }
 
 /// The started GPUs of `chosen`, by census index, at `addresses`, that the

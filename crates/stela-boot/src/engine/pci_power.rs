@@ -158,8 +158,14 @@ impl core::fmt::Display for Failure {
 /// Power on each PCI port reachable from the ACPI host bridges whose
 /// secondary bus answers nothing while ACPI reports its power off, and wait
 /// for what lies below it, before the census. Nothing is logged where no
-/// port qualifies.
-pub(super) fn power_on_ports(acpi: &'static HostAcpi, source: &'static Source, tsc_hz: u64) {
+/// port qualifies. Then each display controller the memory plan saw is
+/// brought to D0 as Linux does before it probes one ([`power_on_gpus`]).
+pub(super) fn power_on_ports(
+    acpi: &'static HostAcpi,
+    source: &'static Source,
+    tsc_hz: u64,
+    census: Option<stela_drivers::gpu::selection::Planned>,
+) {
     let Some(roots) = acpi.firmware(
         "PCI host bridge buses",
         "no PCI port is powered on",
@@ -187,58 +193,140 @@ pub(super) fn power_on_ports(acpi: &'static HostAcpi, source: &'static Source, t
             return;
         }
     };
-    if topology.empty_ports().next().is_none() {
-        return;
-    }
-    let ports = {
-        let topology = topology.clone();
-        acpi.firmware(
-            "PCI port power check",
-            "no PCI port is powered on",
-            false,
-            move |session| d3cold::powered_off(session, &topology),
-        )
-        .unwrap_or_default()
-    };
-    for port in ports {
-        let started = host::rdtsc();
-        let came = power_on(acpi, source, &mut topology, port, tsc_hz);
-        let ms = host::rdtsc().wrapping_sub(started) / (tsc_hz / 1000).max(1);
-        match came {
-            Ok(Came::Up {
-                done,
-                child,
-                identity,
-                class,
-                notes,
-            }) => {
-                let mut line = format!(
-                    "HOST PCI {port} powered on through ACPI ({done}) in {ms} ms: {child} \
-                     answers, {:04x}:{:04x} class {:06x}",
-                    identity & 0xffff,
-                    identity >> 16,
-                    class >> 8
-                );
-                for note in notes {
-                    line.push_str("; ");
-                    line.push_str(&note);
+    if topology.empty_ports().next().is_some() {
+        let ports = {
+            let topology = topology.clone();
+            acpi.firmware(
+                "PCI port power check",
+                "no PCI port is powered on",
+                false,
+                move |session| d3cold::powered_off(session, &topology),
+            )
+            .unwrap_or_default()
+        };
+        for port in ports {
+            let started = host::rdtsc();
+            let came = power_on(acpi, source, &mut topology, port, tsc_hz);
+            let ms = host::rdtsc().wrapping_sub(started) / (tsc_hz / 1000).max(1);
+            match came {
+                Ok(Came::Up {
+                    done,
+                    child,
+                    identity,
+                    class,
+                    notes,
+                }) => {
+                    let mut line = format!(
+                        "HOST PCI {port} powered on through ACPI ({done}) in {ms} ms: {child} \
+                         answers, {:04x}:{:04x} class {:06x}",
+                        identity & 0xffff,
+                        identity >> 16,
+                        class >> 8
+                    );
+                    for note in notes {
+                        line.push_str("; ");
+                        line.push_str(&note);
+                    }
+                    output::arguments(format_args!("{line}\n"));
                 }
-                output::arguments(format_args!("{line}\n"));
+                Ok(Came::EmptySlot { done }) => output::arguments(format_args!(
+                    "HOST PCI {port} powered on through ACPI ({done}) in {ms} ms: its hot-plug \
+                     slot is empty\n"
+                )),
+                Err(failure) => output::arguments(format_args!(
+                    "HOST PCI {port} power-on through ACPI failed after {ms} ms: {failure}; what \
+                     lies below it stays off and the PCI census does not see it\n"
+                )),
             }
-            Ok(Came::EmptySlot { done }) => output::arguments(format_args!(
-                "HOST PCI {port} powered on through ACPI ({done}) in {ms} ms: its hot-plug slot \
-                 is empty\n"
-            )),
-            Err(failure) => output::arguments(format_args!(
-                "HOST PCI {port} power-on through ACPI failed after {ms} ms: {failure}; what \
-                 lies below it stays off and the PCI census does not see it\n"
-            )),
         }
     }
+    power_on_gpus(acpi, source, &mut topology, tsc_hz, census);
     // Only amdgpu drives a GPU that ATPX powers: an image without it leaves
     // the GPU as firmware left it.
     if cfg!(feature = "amdgpu") {
         atpx_power_on(acpi, source, &mut topology, tsc_hz);
+    }
+}
+
+/// Bring each display controller the memory plan saw to D0 as Linux does
+/// before it probes one ([`d3cold::power_on`], then the PM capability), so
+/// the native probe reads it instead of all ones. A hybrid laptop's
+/// integrated GPU sits on the root bus, not below a port, so the port
+/// power-on above never reaches it; this runs for every display controller
+/// the plan saw, wherever it sits. Each one's ACPI companion and its PMCSR
+/// say what happened, and the boot log names it.
+fn power_on_gpus(
+    acpi: &'static HostAcpi,
+    source: &'static Source,
+    topology: &mut Topology,
+    tsc_hz: u64,
+    census: Option<stela_drivers::gpu::selection::Planned>,
+) {
+    let Some(census) = census else {
+        return;
+    };
+    let displays: Vec<Address> = census.addresses().collect();
+    if displays.is_empty() {
+        return;
+    }
+    let delay = |microseconds| wait(tsc_hz, microseconds);
+    for address in displays {
+        let mut config = Unclaimed { source, address };
+        let vendor = config.read32(0).unwrap_or(u32::MAX);
+        if vendor != u32::MAX {
+            output::arguments(format_args!(
+                "HOST PCI {address} display controller already answers, {vendor:08x}: its power \
+                 is left as firmware left it\n"
+            ));
+            continue;
+        }
+        let started = host::rdtsc();
+        let mut note = String::new();
+        let done = {
+            let topology = topology.clone();
+            acpi.firmware(
+                "display controller power-on",
+                "the display controller stays as firmware left it",
+                true,
+                move |session| d3cold::power_on(session, &topology, address),
+            )
+        };
+        match done {
+            Some(Ok(Some(done))) => {
+                note.push_str(&format!("ACPI {done}"));
+            }
+            Some(Ok(None)) => note.push_str("ACPI reports no power off"),
+            Some(Err(error)) => note.push_str(&format!("ACPI failed: {error}")),
+            None => note.push_str("its firmware call did not finish"),
+        }
+        let status = config.read16(0x06).unwrap_or(u16::MAX);
+        let pointer = config.read8(0x34).unwrap_or(u8::MAX);
+        output::arguments(format_args!(
+            "HOST PCI {address} display controller before its PMCSR: status {status:04x}, \
+             capability pointer {pointer:02x}\n"
+        ));
+        match power_up_config(&mut config, delay) {
+            Ok(()) => {}
+            Err(error) => note.push_str(&format!("; PMCSR {error:?}")),
+        }
+        let mut polls = 0;
+        let mut vendor = config.read32(0).unwrap_or(u32::MAX);
+        while vendor == u32::MAX && polls < 100 {
+            match delay(SLICE_US) {
+                Ok(()) => {}
+                Err(error) => {
+                    note.push_str(&format!("; wait {error:?}"));
+                    break;
+                }
+            }
+            polls += 1;
+            vendor = config.read32(0).unwrap_or(u32::MAX);
+        }
+        let ms = host::rdtsc().wrapping_sub(started) / (tsc_hz / 1000).max(1);
+        output::arguments(format_args!(
+            "HOST PCI {address} display controller power-on in {ms} ms after {polls} polls: \
+             {note}; now reads {vendor:08x}\n"
+        ));
     }
 }
 

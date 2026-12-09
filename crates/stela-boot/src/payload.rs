@@ -430,14 +430,46 @@ fn identify_text(bytes: &[u8]) -> Option<String> {
 /// Stela's own driver for that bus reads it after the firmware has exited,
 /// which finds the disk by it. SCSI disks' unit serial numbers (VPD page
 /// 0x80) are not read: no driver of Stela's reads them, so a disk named by
-/// one could not be found again.
+/// one could not be found again. Each read is stored to the USB before it
+/// is issued, so a boot that stops in the search leaves the read it stopped
+/// in on the stick, as the disk walk does.
 pub(crate) fn disk_serial(handle: Handle, path: &str) -> Option<String> {
-    nvme_identify(path)
-        .ok()
+    let bus = crate::installer::bus(path);
+    output::arguments(format_args!("SELECTION disk {bus} nvme\n"));
+    output::flush_log();
+    let nvme = nvme_identify(path).ok();
+    output::arguments(format_args!("SELECTION disk {bus} disk info\n"));
+    output::flush_log();
+    let info = disk_info_identify(handle);
+    output::arguments(format_args!("SELECTION disk {bus} ata pass thru\n"));
+    output::flush_log();
+    let ata = match info {
+        Some(data) => Some(data),
+        None => ata_pass_thru_identify(handle).ok(),
+    };
+    let mut serial = nvme
+        .as_deref()
         .and_then(|data| identify_text(data.get(NVME_SERIAL)?))
-        .or_else(|| ata_text(handle, ATA_SERIAL))
-        .or_else(|| usb_string(path, |device| device.str_serial_number))
-        .or_else(|| card_serial(handle, path))
+        .or_else(|| {
+            ata.as_deref().and_then(|data| {
+                let text = stela_drivers::block::ata_string(data, ATA_SERIAL);
+                (!text.is_empty()).then_some(text)
+            })
+        });
+    // The USB source is read only for a disk whose own path leads to a
+    // `UsbIo` node, once.
+    if usb_path(handle) {
+        serial = serial.or_else(|| {
+            output::arguments(format_args!("SELECTION disk {bus} usb serial\n"));
+            output::flush_log();
+            usb_string(handle, |device| device.str_serial_number)
+        });
+    }
+    serial.or_else(|| {
+        output::arguments(format_args!("SELECTION disk {bus} card serial\n"));
+        output::flush_log();
+        card_serial(handle, path)
+    })
 }
 
 /// An SD card's or eMMC's serial number, from the CID its firmware's SD/MMC
@@ -470,33 +502,32 @@ fn card_serial(handle: Handle, path: &str) -> Option<String> {
     stela_boot_core::chosen_disk::card_serial(sd, data.get(..bytes)?)
 }
 
-/// A whole disk's model name, from the same sources as [`disk_serial`]
-/// (the USB device's product string).
-pub(crate) fn disk_model(handle: Handle, path: &str) -> Option<String> {
-    nvme_identify(path)
-        .ok()
-        .and_then(|data| identify_text(data.get(NVME_MODEL)?))
-        .or_else(|| ata_text(handle, ATA_MODEL))
-        .or_else(|| usb_string(path, |device| device.str_product))
-}
-
 /// A string of the USB device the disk belongs to, `index` naming it in
 /// the device descriptor, in US English and trimmed as Stela's own USB
 /// driver reads it (`stela_drivers::usb::xhci`), so both name the disk
-/// alike. Hubs' paths prefix their devices', so the device is the one with
-/// the longest path the disk's starts with.
+/// alike. Read only through a `UsbIo` node the disk's own device path leads
+/// to: a path it does not reach no USB protocol is asked of, whose reads
+/// some firmware's USB controller wedges on.
 fn usb_string(
-    path: &str,
+    handle: Handle,
     index: impl FnOnce(&uefi::proto::usb::DeviceDescriptor) -> u8,
 ) -> Option<String> {
     use uefi::proto::usb::io::UsbIo;
     const LANGUAGE_EN_US: u16 = 0x0409;
-    let (device, _) = boot::find_handles::<UsbIo>()
-        .ok()?
-        .into_iter()
-        .filter_map(|device| Some((device, device_path(device)?)))
-        .filter(|(_, prefix)| path == prefix || path.starts_with(format!("{prefix}/").as_str()))
-        .max_by_key(|(_, prefix)| prefix.len())?;
+    // SAFETY: the disk's device path, only read while it is open.
+    let path = unsafe {
+        boot::open_protocol::<DevicePath>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    let mut remaining: &DevicePath = &path;
+    let device = boot::locate_device_path::<UsbIo>(&mut remaining).ok()?;
     // SAFETY: descriptors are only read.
     let mut io = unsafe {
         boot::open_protocol::<UsbIo>(
@@ -519,6 +550,28 @@ fn usb_string(
         .to_string();
     let text = text.trim();
     (!text.is_empty()).then(|| text.into())
+}
+
+/// Whether the disk's own device path leads to a `UsbIo` node, the only
+/// disks a USB string is read from.
+fn usb_path(handle: Handle) -> bool {
+    // SAFETY: the disk's device path, only read while it is open.
+    let path = unsafe {
+        boot::open_protocol::<DevicePath>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok();
+    let Some(path) = path else {
+        return false;
+    };
+    let mut remaining: &DevicePath = &path;
+    boot::locate_device_path::<uefi::proto::usb::io::UsbIo>(&mut remaining).is_ok()
 }
 
 /// The Identify Controller data of the NVMe controller `path` is on, or
@@ -565,29 +618,6 @@ fn nvme_identify(path: &str) -> core::result::Result<Vec<u8>, String> {
     Err(String::from(
         "its path has no NVMe node below an NVMe pass-through",
     ))
-}
-
-/// A whole disk's nominal rotation rate, from its ATA IDENTIFY data (word
-/// 217), read as Stela's AHCI driver reads it. Other buses report none
-/// through the firmware: its USB and NVMe disks give no such field.
-pub(crate) fn disk_rotation(handle: Handle) -> stela_drivers::block::Rotation {
-    ata_identify(handle)
-        .and_then(|data| {
-            data.get(2 * ATA_ROTATION..2 * ATA_ROTATION + 2)?
-                .first_chunk()
-                .copied()
-        })
-        .map_or(stela_drivers::block::Rotation::Unreported, |word| {
-            stela_drivers::block::Rotation::from_nominal(u16::from_le_bytes(word))
-        })
-}
-
-/// The disk's ATA IDENTIFY data: as much as the firmware's disk information
-/// keeps for an AHCI or IDE disk, or else what the disk answers an IDENTIFY
-/// DEVICE through its controller's ATA pass-through, as some firmware's ATA
-/// drivers install no disk information.
-fn ata_identify(handle: Handle) -> Option<Vec<u8>> {
-    disk_info_identify(handle).or_else(|| ata_pass_thru_identify(handle).ok())
 }
 
 /// The firmware's disk information's IDENTIFY data, for an AHCI or IDE
@@ -694,13 +724,6 @@ pub(crate) fn serial_sources(handle: Handle, path: &str) -> String {
         sources.push_str(&format!(" nvme-identify=\"{identify}\""));
     }
     sources
-}
-
-/// The text of the IDENTIFY words `words` of the disk's ATA IDENTIFY data.
-fn ata_text(handle: Handle, words: core::ops::Range<usize>) -> Option<String> {
-    // As Stela's AHCI driver reads the field, so both name the disk alike.
-    let text = stela_drivers::block::ata_string(&ata_identify(handle)?, words);
-    (!text.is_empty()).then_some(text)
 }
 
 /// `EFI_ATA_PASS_THRU_PROTOCOL` (UEFI 2.10 section 13.13); the slots the
@@ -857,4 +880,79 @@ fn ata_pass_thru_identify(handle: Handle) -> core::result::Result<Vec<u8>, Strin
     }
     let bytes = (packet.in_transfer_length as usize).min(ATA_IDENTIFY_BYTES);
     Ok(data.bytes()[..bytes].to_vec())
+}
+
+/// A whole disk's serial number, model name and nominal rotation rate, read
+/// from the same sources the firmware and Stela's own drivers read after
+/// boot: the NVMe controller's identify data, its ATA IDENTIFY data, and
+/// then the USB device's serial number and product strings, each only for a
+/// disk its own identify left unnamed; a disk the NVMe and ATA sources name
+/// is never asked of the USB protocol, and neither is a disk its own device
+/// path does not lead to a `UsbIo` node, which some firmware's USB
+/// controller wedges on. Each read stores its own line before it is issued,
+/// so a boot that stops in one leaves it on the USB as the last line stored.
+pub(crate) fn disk_identity(
+    handle: Handle,
+    path: &str,
+    bus: &'static str,
+) -> (
+    Option<String>,
+    Option<String>,
+    stela_drivers::block::Rotation,
+) {
+    output::arguments(format_args!("INSTALLER disk id {bus} nvme\n"));
+    output::flush_log();
+    let nvme = nvme_identify(path).ok();
+    output::arguments(format_args!("INSTALLER disk id {bus} disk info\n"));
+    output::flush_log();
+    let info = disk_info_identify(handle);
+    output::arguments(format_args!("INSTALLER disk id {bus} ata pass thru\n"));
+    output::flush_log();
+    let ata = match info {
+        Some(data) => Some(data),
+        None => ata_pass_thru_identify(handle).ok(),
+    };
+    let mut serial = nvme
+        .as_deref()
+        .and_then(|data| identify_text(data.get(NVME_SERIAL)?))
+        .or_else(|| {
+            ata.as_deref().and_then(|data| {
+                let text = stela_drivers::block::ata_string(data, ATA_SERIAL);
+                (!text.is_empty()).then_some(text)
+            })
+        });
+    let mut model = nvme
+        .as_deref()
+        .and_then(|data| identify_text(data.get(NVME_MODEL)?))
+        .or_else(|| {
+            ata.as_deref().and_then(|data| {
+                let text = stela_drivers::block::ata_string(data, ATA_MODEL);
+                (!text.is_empty()).then_some(text)
+            })
+        });
+    // The USB sources are read only for a disk whose own path leads to a
+    // `UsbIo` node, each read once.
+    if usb_path(handle) {
+        serial = serial.or_else(|| {
+            output::arguments(format_args!("INSTALLER disk id {bus} usb serial\n"));
+            output::flush_log();
+            usb_string(handle, |device| device.str_serial_number)
+        });
+        model = model.or_else(|| {
+            output::arguments(format_args!("INSTALLER disk id {bus} usb product\n"));
+            output::flush_log();
+            usb_string(handle, |device| device.str_product)
+        });
+    }
+    let rotation = ata
+        .as_deref()
+        .and_then(|data| {
+            data.get(2 * ATA_ROTATION..2 * ATA_ROTATION + 2)?
+                .first_chunk()
+                .copied()
+        })
+        .map_or(stela_drivers::block::Rotation::Unreported, |word| {
+            stela_drivers::block::Rotation::from_nominal(u16::from_le_bytes(word))
+        });
+    (serial, model, rotation)
 }

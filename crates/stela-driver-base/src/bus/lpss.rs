@@ -229,10 +229,13 @@ impl NativeRegisters {
             }
             // Keep the source's memory decode, with no DMA or interrupt publish.
             let command = config.read16(regs::COMMAND)?;
-            if command == u16::MAX
-                || command
-                    & (regs::COMMAND_MASTER | regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
-                    != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+            if command == u16::MAX {
+                return Err(Error::Configuration);
+            }
+            // The command register must have MEMORY and INTX_DISABLE set.
+            // MASTER may be set or clear (firmware-dependent on some Apple boards).
+            if command & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
+                != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
             {
                 return Err(Error::Configuration);
             }

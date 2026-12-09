@@ -47,7 +47,7 @@
 //! Controller save/restore requires observed U3 roots and acknowledged CSS/CRS;
 //! reset-on-resume profiles require fresh lifecycle publication. Hub over-current
 //! recovery remains a separate topology operation.
-use super::{audio, bluetooth, cdc, ethernet, hid, storage, storage::settle};
+use super::{audio, bluetooth, cdc, ethernet, hid, iphone, storage, storage::settle};
 use crate::{
     Clock, Deadline, Handoff,
     block::BlockError,
@@ -497,6 +497,10 @@ pub struct Controller {
     /// ([`Started::without_mass_storage`]): its disks' interfaces are
     /// reported unused, never configured or sent a command.
     mass_storage_unused: bool,
+    /// Whether a trusted iPhone's tethering interface may bind
+    /// ([`Started::with_iphone_tethering`]): off unless the boot line asked
+    /// for it, then the phone's vendor interface is reported unused.
+    iphone_tethering: bool,
     /// Transfer events that arrived while waiting for something else.
     pending: Vec<Event>,
     /// USBSTS once the controller reported a fatal error.
@@ -806,6 +810,7 @@ impl Controller {
             queued_resets: Vec::new(),
             after_boot: false,
             mass_storage_unused: false,
+            iphone_tethering: false,
             power: power::Ledger::new(slots.len()),
             slots,
             pending: Vec::new(),
@@ -1264,6 +1269,8 @@ pub struct Found {
     pub storage: Vec<storage::UsbStorage>,
     pub inputs: Vec<hid::UsbInput>,
     pub links: Vec<cdc::UsbNet>,
+    /// Apple iPhone tethering links, one per configured phone.
+    pub iphone_links: Vec<iphone::UsbIphone>,
     /// Raw physical HCI transports; vendor firmware initialization is unverified.
     pub bluetooth: Vec<bluetooth::UsbHci>,
     /// Pre-HCI upload evidence; never promoted to HCI without rebind.
@@ -1582,6 +1589,17 @@ impl Started {
     #[must_use]
     pub fn without_mass_storage(mut self) -> Self {
         self.controller.mass_storage_unused = true;
+        self
+    }
+
+    /// Allow a trusted iPhone's tethering interface to bind
+    /// (`--iphone-tethering`): the phone must already trust this computer
+    /// and have Personal Hotspot on, and its link can then be the guest's
+    /// network. Without this the interface is reported unused
+    /// ([`bind::NO_IPHONE_TETHERING`]), never configured.
+    #[must_use]
+    pub fn with_iphone_tethering(mut self) -> Self {
+        self.controller.iphone_tethering = true;
         self
     }
 

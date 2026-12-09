@@ -25,14 +25,24 @@ use stela_runtime::net::{NetError, stack::DHCP_WAIT_US};
 const HIDDEN: &str = "<ssid>";
 
 /// Which of the host's adapters macOS's network takes, given each one's
-/// `carriers` now and whether it is `wireless`, in probe order: the first
-/// with carrier; else, when a Wi-Fi network is configured (`--wifi`) or
-/// macOS's own Wi-Fi menu is to choose one, the first Wi-Fi adapter, whose
-/// keeper joins that network once the guest owns it; else the first. A Wi-Fi adapter has no carrier before its
-/// keeper runs, so on a laptop whose Ethernet port precedes its Wi-Fi and
-/// has no cable, the first adapter was always the empty port and macOS
-/// had no network although Wi-Fi was configured.
-pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool) -> usize {
+/// `carriers` now, whether it is `wireless` and whether it is an attached
+/// iPhone, in probe order: the first with carrier; else, when a Wi-Fi
+/// network is configured (`--wifi`) or macOS's own Wi-Fi menu is to choose
+/// one, the first Wi-Fi adapter, whose keeper joins that network once the
+/// guest owns it; else the first attached iPhone, whose carrier is down
+/// until a transfer has completed (`UsbIphone::carrier`), so its place here
+/// is about it being there, not about its Hotspot being on: the guest's link
+/// comes up when the phone does, without reselecting another adapter; else
+/// the first. A Wi-Fi adapter has no carrier before its keeper runs, so on a
+/// laptop whose Ethernet port precedes its Wi-Fi and has no cable, the first
+/// adapter was always the empty port and macOS had no network although Wi-Fi
+/// was configured.
+pub fn guest_adapter(
+    carriers: &[bool],
+    wireless: &[bool],
+    iphone: &[bool],
+    wifi_configured: bool,
+) -> usize {
     carriers
         .iter()
         .position(|&carrier| carrier)
@@ -41,6 +51,7 @@ pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool
                 .then(|| wireless.iter().position(|&wireless| wireless))
                 .flatten()
         })
+        .or_else(|| iphone.iter().position(|&iphone| iphone))
         .unwrap_or(0)
 }
 
@@ -132,6 +143,7 @@ pub fn wifi_home(
 pub fn usable_guest_adapter(
     carriers: &[bool],
     wireless: &[bool],
+    iphone: &[bool],
     usable: &[bool],
     wifi_configured: bool,
 ) -> Option<usize> {
@@ -146,7 +158,14 @@ pub fn usable_guest_adapter(
             .map(|&index| of.get(index).copied().unwrap_or(false))
             .collect()
     };
-    Some(kept[guest_adapter(&pick(carriers), &pick(wireless), wifi_configured)])
+    Some(
+        kept[guest_adapter(
+            &pick(carriers),
+            &pick(wireless),
+            &pick(iphone),
+            wifi_configured,
+        )],
+    )
 }
 
 /// `text` with the network's name `ssid` written `<ssid>` wherever it

@@ -394,6 +394,7 @@ fn controller(
             queued_resets: Vec::new(),
             after_boot: false,
             mass_storage_unused: false,
+            iphone_tethering: true,
             slots,
             slot_ownership: vec![reset::Ownership::Vacant, reset::Ownership::Enabled],
             test_retired_numbers: vec![false; 2],

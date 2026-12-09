@@ -338,7 +338,8 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         || !system.usb_storage.is_empty()
         || system.input
         || system.install.is_some()
-        || system.guest_network;
+        || system.guest_network
+        || system.iphone_tethering;
     let storage = if host_devices {
         crate::status::begin("Finding the PCI devices Stambha drives itself");
         let found = storage::discover()?;

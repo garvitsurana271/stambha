@@ -1,5 +1,5 @@
 //! xHCI controller and device models shared by tests across the USB stack.
-pub(crate) use super::bind::{bind, bind_with_provider};
+pub(crate) use super::bind::{AFTER_BOOT_IPHONE, NO_IPHONE_TETHERING, bind, bind_with_provider};
 pub(crate) use super::configuration::tests::{addressed_device, device, ecm};
 pub(crate) use super::configuration::{sanitize, select};
 pub(crate) use super::iso::tests::class_fixture as iso_class_fixture;
@@ -66,6 +66,11 @@ impl Controller {
     /// Record the speed a model device in `slot` was addressed at.
     pub(crate) fn set_slot_speed(&mut self, slot: u8, speed: u8) {
         self.slots[usize::from(slot)].as_mut().unwrap().speed = speed;
+    }
+    /// Turn the boot's iPhone tethering option on or off for a model host;
+    /// the fixture starts with it on, as a boot that asked for it.
+    pub(crate) fn set_iphone_tethering(&mut self, on: bool) {
+        self.iphone_tethering = on;
     }
     /// Whether failed cancellation poisoned an endpoint.
     pub(crate) fn endpoint_poisoned(&self, slot: u8, dci: usize) -> bool {
@@ -295,6 +300,7 @@ fn address_controller_with_capabilities(
         queued_resets: Vec::new(),
         after_boot: false,
         mass_storage_unused: false,
+        iphone_tethering: true,
         slot_ownership: vec![reset::Ownership::Vacant; 2],
         test_retired_numbers: vec![false; 2],
         power: power::Ledger::new(2),

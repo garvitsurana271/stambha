@@ -346,6 +346,7 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            IPHONE_TETHERING => options.iphone_tethering = true,
             BATTERY => {
                 if options.battery.replace(Battery::Host).is_some() {
                     return Err(Error::DuplicateBattery);

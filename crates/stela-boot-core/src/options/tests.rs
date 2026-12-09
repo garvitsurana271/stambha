@@ -603,6 +603,19 @@ fn chosen_disk_round_trips_and_the_mount_refuses_it_unreplaced() {
     assert!(System::parse_resolved(&resolved).is_ok());
 }
 
+#[test]
+fn the_iphone_tethering_option_is_off_by_default_and_round_trips() {
+    let plain = round_trip("--system --guest-network");
+    assert!(plain.guest_network && !plain.iphone_tethering);
+    assert_eq!(plain.to_string(), "--system --guest-network");
+    let tethering = round_trip("--system --guest-network --iphone-tethering");
+    assert!(tethering.guest_network && tethering.iphone_tethering);
+    assert_eq!(
+        tethering.to_string(),
+        "--system --guest-network --iphone-tethering"
+    );
+}
+
 /// `--medium-read-ahead` takes the install medium's read-ahead in 1 MiB
 /// chunks, 0 (read only when asked) to [`MAX_MEDIUM_READ_AHEAD`], once, for
 /// an `--install`; without it the engine takes its own default.

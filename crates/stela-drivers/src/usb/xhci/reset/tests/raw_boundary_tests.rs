@@ -118,6 +118,7 @@ fn unpublished_profile(
         queued_resets: Vec::new(),
         after_boot: false,
         mass_storage_unused: false,
+        iphone_tethering: true,
         slot_ownership: vec![Ownership::Vacant; max_slots + 1],
         test_retired_numbers: vec![false; max_slots + 1],
         power: power::Ledger::new(max_slots + 1),

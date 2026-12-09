@@ -3680,6 +3680,7 @@ fn start_devices(
             let wifi_scan_only = owned_wifi
                 .as_ref()
                 .is_some_and(stela_drivers::net::wifi::network::Network::is_scan_only);
+            let owned_iphone_tethering = options.iphone_tethering;
             let owned_writes = disk_writes(handoff);
             let external = options.external_disks.then(|| {
                 stela_soc::machine::UsbCables::disk_ports(
@@ -3737,6 +3738,7 @@ fn start_devices(
                             fdr: fdr_partition,
                             usb_disks: &owned_usb,
                             wifi: owned_wifi.as_ref(),
+                            iphone_tethering: owned_iphone_tethering,
                             external,
                             boot_disk: boot_disk.as_deref(),
                             device_skips,

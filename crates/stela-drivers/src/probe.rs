@@ -21,7 +21,7 @@ use crate::{
         virtio::VirtioNet,
     },
     storage::{ahci, nvme, rtsx, sdhci, virtio},
-    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, xhci},
+    usb::{self, bluetooth::UsbHci, cdc::UsbNet, ethernet::UsbEthernet, iphone::UsbIphone, xhci},
 };
 use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::fmt;
@@ -406,6 +406,8 @@ pub enum Adapter {
     Realtek(Realtek),
     Usb(UsbNet),
     UsbVendor(UsbEthernet),
+    /// An Apple iPhone's USB tethering link (Linux ipheth).
+    UsbIphone(UsbIphone),
     Tg3(Box<native::Located<native::Tg3>>),
     Aqtion(Box<native::Located<net::aqtion::native::Attached>>),
     #[cfg(feature = "native-acpi")]
@@ -428,6 +430,7 @@ impl Adapter {
             Self::Atl1c(_) => "atl1c",
             Self::Realtek(_) => "realtek",
             Self::Usb(_) => "usb-cdc",
+            Self::UsbIphone(_) => "ipheth",
             Self::Tg3(_) => "tg3",
             Self::Aqtion(_) => "atlantic",
             #[cfg(feature = "native-acpi")]
@@ -471,6 +474,7 @@ impl Adapter {
             Self::Realtek(device) => &device.location,
             Self::Usb(device) => &device.location,
             Self::UsbVendor(device) => &device.location,
+            Self::UsbIphone(device) => &device.location,
             Self::Tg3(device) => &device.location,
             Self::Aqtion(device) => &device.location,
             #[cfg(feature = "native-acpi")]
@@ -495,6 +499,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.diagnostic(),
             Self::Pch(device) => device.diagnostic(),
             Self::UsbVendor(device) => device.diagnostic(),
+            Self::UsbIphone(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
             _ => None,
         }
@@ -512,6 +517,8 @@ impl Link for Adapter {
         match self {
             Self::Realtek(device) => device.adopt_station(mac),
             Self::UsbVendor(device) => device.adopt_station(mac),
+            // The phone takes no address but its own, as its driver says.
+            Self::UsbIphone(device) => device.adopt_station(mac),
             _ => false,
         }
     }
@@ -539,6 +546,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.mac(),
             Self::Usb(device) => device.mac(),
             Self::UsbVendor(device) => device.mac(),
+            Self::UsbIphone(device) => device.mac(),
             Self::Tg3(device) => device.mac(),
             Self::Aqtion(device) => device.mac(),
             #[cfg(feature = "native-acpi")]
@@ -560,6 +568,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.carrier(),
             Self::Usb(device) => device.carrier(),
             Self::UsbVendor(device) => device.carrier(),
+            Self::UsbIphone(device) => device.carrier(),
             Self::Tg3(device) => device.carrier(),
             Self::Aqtion(device) => device.carrier(),
             #[cfg(feature = "native-acpi")]
@@ -581,6 +590,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.carrier_wait_us(),
             Self::Usb(device) => device.carrier_wait_us(),
             Self::UsbVendor(device) => device.carrier_wait_us(),
+            Self::UsbIphone(device) => device.carrier_wait_us(),
             Self::Tg3(device) => device.carrier_wait_us(),
             Self::Aqtion(device) => device.carrier_wait_us(),
             #[cfg(feature = "native-acpi")]
@@ -602,6 +612,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.signals(),
             Self::Usb(device) => device.signals(),
             Self::UsbVendor(device) => device.signals(),
+            Self::UsbIphone(device) => device.signals(),
             Self::Tg3(device) => device.signals(),
             Self::Aqtion(device) => device.signals(),
             #[cfg(feature = "native-acpi")]
@@ -709,6 +720,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.transmit(frame),
             Self::Usb(device) => device.transmit(frame),
             Self::UsbVendor(device) => device.transmit(frame),
+            Self::UsbIphone(device) => device.transmit(frame),
             Self::Tg3(device) => device.transmit(frame),
             Self::Aqtion(device) => device.transmit(frame),
             #[cfg(feature = "native-acpi")]
@@ -730,6 +742,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.receive(),
             Self::Usb(device) => device.receive(),
             Self::UsbVendor(device) => device.receive(),
+            Self::UsbIphone(device) => device.receive(),
             Self::Tg3(device) => device.receive(),
             Self::Aqtion(device) => device.receive(),
             #[cfg(feature = "native-acpi")]
@@ -751,6 +764,7 @@ impl Link for Adapter {
             Self::Realtek(device) => device.receive_reusing(frame),
             Self::Usb(device) => device.receive_reusing(frame),
             Self::UsbVendor(device) => device.receive_reusing(frame),
+            Self::UsbIphone(device) => device.receive_reusing(frame),
             Self::Tg3(device) => device.receive_reusing(frame),
             Self::Aqtion(device) => device.receive_reusing(frame),
             #[cfg(feature = "native-acpi")]
@@ -1489,6 +1503,8 @@ impl Devices {
             self.bluetooth.push(device);
         }
         self.nics.extend(found.links.into_iter().map(Adapter::Usb));
+        self.nics
+            .extend(found.iphone_links.into_iter().map(Adapter::UsbIphone));
         self.usb_vendor_warnings
             .extend(found.vendor_links.iter().filter_map(|link| {
                 let error = link.firmware_skipped.clone()?;
@@ -2050,7 +2066,10 @@ pub unsafe fn probe_with_provider(
             dma,
             firmware,
             services,
-            wifi,
+            NetworkOptions {
+                wifi,
+                iphone_tethering: false,
+            },
             &mut Unobserved,
         )
     }
@@ -2124,7 +2143,20 @@ fn network_handoff(handoff: &Handoff) -> Handoff {
     }
 }
 
+/// The boot's network choices for probing: the Wi-Fi network a radio
+/// joins, and whether a trusted iPhone's tethering interface may bind.
+#[derive(Clone, Copy, Default)]
+pub struct NetworkOptions<'a> {
+    /// The network a Wi-Fi adapter joins; `None` leaves Wi-Fi down.
+    pub wifi: Option<&'a Network>,
+    /// Bind a trusted iPhone's tethering interface (`--iphone-tethering`).
+    /// Off unless the boot line asked for it.
+    pub iphone_tethering: bool,
+}
+
 /// [`probe_with_provider`], with `observer` told of each start.
+/// `network` names the Wi-Fi network to join and whether a trusted iPhone's
+/// tethering interface may bind (`--iphone-tethering`).
 ///
 /// # Safety
 /// As for [`probe_with_provider`]; `observer` drives no device the probe
@@ -2136,17 +2168,19 @@ pub unsafe fn probe_observed(
     dma: &mut dyn DmaAllocator,
     firmware: &'static dyn crate::firmware::Provider,
     services: Option<&dyn NativeServices>,
-    wifi: Option<&Network>,
+    network: NetworkOptions<'_>,
     observer: &mut dyn Observer,
 ) -> Devices {
     let network_handoff = network_handoff(handoff);
     let host_audio = observer.host_audio();
+    let wifi = network.wifi;
+    let iphone_tethering = network.iphone_tethering;
     let mut devices = Devices {
         bluetooth_platform: captures.bluetooth,
         native_services: services.is_some(),
         ..Devices::default()
     };
-    let wifi_inputs = wifi.map(|network| WifiInputs {
+    let wifi_inputs = network.wifi.map(|network| WifiInputs {
         clock: handoff.clock,
         observations: captures.wifi,
         firmware,
@@ -2473,6 +2507,11 @@ pub unsafe fn probe_observed(
                         Ok(started) => {
                             claimed.started();
                             drop(start);
+                            let started = if iphone_tethering {
+                                started.with_iphone_tethering()
+                            } else {
+                                started
+                            };
                             xhci_started.push((function, minimum, started));
                         }
                         Err(error) => {
@@ -2482,21 +2521,17 @@ pub unsafe fn probe_observed(
                     }
                     continue;
                 }
-                let attached = xhci::attach_with_provider(
-                    &mut function,
+                let inputs = XhciInputs {
                     handoff,
-                    dma,
                     firmware,
-                    minimum.clone(),
-                );
+                    minimum: &minimum,
+                    iphone_tethering,
+                };
+                let attached = attach_xhci(&mut function, &inputs, dma);
                 absorb_xhci(
                     attached,
                     &mut function,
-                    &XhciInputs {
-                        handoff,
-                        firmware,
-                        minimum: &minimum,
-                    },
+                    &inputs,
                     dma,
                     &mut start,
                     &mut devices,
@@ -2772,6 +2807,7 @@ pub unsafe fn probe_observed(
                 handoff,
                 firmware,
                 minimum: &minimum,
+                iphone_tethering,
             },
             dma,
             &mut start,
@@ -2866,6 +2902,30 @@ struct XhciInputs<'a> {
     handoff: &'a Handoff,
     firmware: &'static dyn crate::firmware::Provider,
     minimum: &'a Rc<dyn crate::bus::pci::power::Timer>,
+    iphone_tethering: bool,
+}
+
+/// Attach an xHCI controller with the boot's iPhone tethering policy: the
+/// phone's tethering interface binds only when the boot line asked for it
+/// (`--iphone-tethering`).
+fn attach_xhci(
+    function: &mut Function,
+    inputs: &XhciInputs<'_>,
+    dma: &mut dyn DmaAllocator,
+) -> Result<xhci::Found, BlockError> {
+    let started = xhci::begin_with_provider(
+        function,
+        inputs.handoff,
+        dma,
+        inputs.firmware,
+        inputs.minimum.clone(),
+    )?;
+    let started = if inputs.iphone_tethering {
+        started.with_iphone_tethering()
+    } else {
+        started
+    };
+    Ok(started.finish(dma, inputs.firmware))
 }
 
 /// Record an xHCI controller's attachment. A controller that stopped
@@ -2895,13 +2955,7 @@ fn absorb_xhci(
             core::mem::forget(found);
         }
         start.renew(inputs.handoff.clock);
-        attached = xhci::attach_with_provider(
-            function,
-            inputs.handoff,
-            dma,
-            inputs.firmware,
-            inputs.minimum.clone(),
-        );
+        attached = attach_xhci(function, inputs, dma);
         if let Ok(found) = &attached
             && found.controller_died()
         {
@@ -4169,7 +4223,7 @@ mod tests {
                     &mut dma,
                     handoff_provider(&handoff),
                     Some(&services),
-                    None,
+                    NetworkOptions::default(),
                     &mut told,
                 )
             };
@@ -4269,7 +4323,7 @@ mod tests {
                 &mut dma,
                 handoff_provider(&handoff),
                 Some(&services),
-                None,
+                NetworkOptions::default(),
                 &mut observer,
             )
         };

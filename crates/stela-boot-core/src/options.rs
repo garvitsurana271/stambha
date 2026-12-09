@@ -39,6 +39,10 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Tether a trusted iPhone's Personal Hotspot into the guest
+/// (`--iphone-tethering`): the phone's USB tethering interface is bound only
+/// with this option, and only beside `--guest-network`.
+pub const IPHONE_TETHERING: &str = "--iphone-tethering";
 pub const NATIVE_CORES: &str = "--native-cores";
 pub const GUEST_PES: &str = "--guest-pes";
 /// The board's code window in MiB (`--code-window MIB`), in place of the
@@ -989,6 +993,11 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Bind a trusted iPhone's USB tethering interface, whose Personal
+    /// Hotspot can then be the guest's network (`--iphone-tethering`). Off
+    /// by default; without it the phone's vendor interface is reported
+    /// unused, as before the driver.
+    pub iphone_tethering: bool,
     /// Give the guest's SMC a battery and AC adapter: the host's
     /// (`--battery`) or a synthetic one (`--test-battery PERCENT,STATE`).
     /// Without either the SMC answers as the Mac mini's.
@@ -1131,6 +1140,7 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            iphone_tethering: false,
             battery: None,
             ssid: None,
             wifi_key: None,
@@ -1734,6 +1744,7 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(IPHONE_TETHERING, self.iphone_tethering)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
         line.value(
             TEST_BATTERY,

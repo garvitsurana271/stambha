@@ -42,7 +42,7 @@ use stela_soc::machine::AppleDevices;
 pub const RELAY_BUFFER: usize = 1 << 20;
 
 /// No adapter a native driver runs: what to connect, as the screen says it.
-const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, or a Realtek or ASIX USB adapter.";
+const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, a Realtek or ASIX USB adapter, or an iPhone that already trusts this computer for USB tethering.";
 /// What the screen says when DHCP gives the first adapter no lease.
 const NO_LEASE: &str = "No automatic network address. Connect Ethernet to a network with DHCPv4 or IPv6 router advertisements, or set an address with `stambha settings --ipv4 ADDRESS/PREFIX` on another computer. Stateful DHCPv6 is unsupported.";
 
@@ -1184,8 +1184,10 @@ fn station_address(link: &mut RootLink, who: &str) -> bool {
 impl GuestNetwork {
     /// The first adapter left in `links` with carrier now; else, with a
     /// Wi-Fi network configured or saved, the first Wi-Fi adapter; else the
-    /// first one left (`network_link::usable_guest_adapter`), among those
-    /// with a usable station address ([`station_address`]). The mount's own client, when it
+    /// first attached iPhone (its carrier is down until a transfer has
+    /// completed, so a plugged-in phone counts even before its Hotspot is
+    /// on); else the first one left (`network_link::usable_guest_adapter`),
+    /// among those with a usable station address ([`station_address`]). The mount's own client, when it
     /// runs, has taken its adapter first ([`HostNetwork::open`]), so the
     /// guest never takes the only adapter with a cable from an install.
     /// `ssid` is the configured Wi-Fi network's name, hidden in what a Wi-Fi
@@ -1231,6 +1233,11 @@ impl GuestNetwork {
                 output::millis_since(start)
             ));
         }
+        let iphone: Vec<bool> = links
+            .devices
+            .iter()
+            .map(|device| matches!(device, Adapter::UsbIphone(_)))
+            .collect();
         // A saved network counts as configured too: with no cable, macOS's
         // network goes to the Wi-Fi chip that joins it, where 0.6.1 gave it
         // the first adapter, an Ethernet port with no link.
@@ -1246,7 +1253,13 @@ impl GuestNetwork {
         let mut usable = alloc::vec![true; links.devices.len()];
         let link = loop {
             let Some(index) =
-                network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
+                network_link::usable_guest_adapter(
+                    &carriers,
+                    &wireless,
+                    &iphone,
+                    &usable,
+                    wifi_configured,
+                )
             else {
                 return Err(refuse!(
                     "the guest network needs a host network adapter with a station address; \

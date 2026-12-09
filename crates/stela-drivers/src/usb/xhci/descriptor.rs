@@ -56,8 +56,7 @@ impl Device {
     }
     /// Whether any configuration offers the phone tethering interface
     /// Linux `ipheth` drives: Apple's vendor ID with the vendor-specific
-    /// class ff, subclass fd, protocol 1. No driver here takes it
-    /// ([`super::bind::TETHERING`]).
+    /// class ff, subclass fd, protocol 1. The driver is [`super::iphone`].
     pub fn offers_tethering(&self) -> bool {
         const APPLE: u16 = 0x05ac;
         u16::from_le_bytes([self.descriptor[8], self.descriptor[9]]) == APPLE

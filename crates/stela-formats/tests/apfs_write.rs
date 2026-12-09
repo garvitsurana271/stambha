@@ -1379,7 +1379,7 @@ fn checkpoint_rings_that_overlap_are_malformed() {
     let volume = preboot(&mut image);
     let result = Writer::open(&mut image, 0, &volume).err();
     assert!(
-        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("overlap")),
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("descriptor and data areas overlap")),
         "{result:?}"
     );
     assert_eq!(image.0, before.0);

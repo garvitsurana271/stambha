@@ -233,14 +233,15 @@ impl<D: WriteAt> Txn<D> {
     /// be made while an object map is being changed, or before the volume
     /// superblock is copied.
     fn unused_oid(&mut self, tree: TreeId) -> Result<u64> {
-        let oid = self.next_oid()?;
+        // Looked at before `next_oid` takes it, so a refusal stages nothing.
+        let oid = le64(&self.nx, super::txn::nx::NEXT_OID)?;
         if self.ephemeral.iter().any(|object| object.oid == oid)
             || (tree.storage() == Storage::Virtual
                 && self.omap_lookup(TreeId::VolOmap, oid)?.is_some())
         {
             return malformed("the container's next object identifier is in use");
         }
-        Ok(oid)
+        self.next_oid()
     }
 
     /// A new nonroot node holding `node` (`apfs_create_node`).

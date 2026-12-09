@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn a_ring_superblock_naming_an_empty_ring_is_refused_without_an_overflow() {
         // The newest checkpoint's superblock, behind a garbled block zero,
-        // under a valid checksum: its ring geometry, index and length all
+        // under a valid checksum: its ring size, index and length all
         // zeroed, then only its index and length, the geometry kept so that
         // the length is what refuses it.
         for zero_geometry in [true, false] {

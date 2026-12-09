@@ -126,10 +126,10 @@ pub struct Committed<D> {
     /// or ring geometry damaged), in which case no reader opens the
     /// container until it does, not Stela's, Apple's driver, linux-apfs-rw
     /// or apfsck, which all start from block zero; or the check itself met
-    /// a read error, or the reader settled on another transaction. Either
-    /// way the commit has taken effect and must not be repeated. Restoring
+    /// a read error, or the reader settled on another transaction. In
+    /// every case the commit has taken effect and must not be repeated. Restoring
     /// block zero with [`restore_block_zero`] and [`Committed::superblock`]
-    /// is right in every case, so the caller does that before anything
+    /// is always right, so the caller does that before anything
     /// opens the container again, or, if the device keeps failing that
     /// write, leaves the container to repair elsewhere.
     pub opens: bool,

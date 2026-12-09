@@ -228,8 +228,9 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     // The commit writes bitmaps into their ring, copied chunk bitmaps into
     // the pool and the checkpoint into its rings while the previous
     // checkpoint still uses blocks of each, so no two of them share a block
-    // (`check_container` already keeps the checkpoint rings apart). All
-    // four lie inside the container, so their ends do not overflow.
+    // (`check_container` already keeps the two checkpoint rings apart, so
+    // that pair is not compared again). All four lie inside the container,
+    // so their ends do not overflow.
     let reserved = [
         (
             le64(&txn.nx, nx::DESC_BASE)?,
@@ -243,7 +244,7 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         (bm_base, ring as u64),
     ];
     for (i, &(base, blocks)) in reserved.iter().enumerate() {
-        for &(other, other_blocks) in &reserved[i + 1..] {
+        for &(other, other_blocks) in &reserved[(i + 1).max(2)..] {
             if base < other + other_blocks && other < base + blocks {
                 return malformed(
                     "the internal pool, its bitmap ring and the checkpoint areas overlap",
@@ -721,21 +722,22 @@ fn queue_insert<D: WriteAt>(txn: &mut Txn<D>, paddr: u64, count: u64) -> Result<
         return malformed("a freed range crosses the internal pool's boundary");
     }
     let queue = if ip { SFQ_IP } else { SFQ_MAIN };
+    let at = SM_FQ + queue * SFQ_BYTES;
+    // The count is checked before anything is staged.
+    let Some(queued) = le64(sm(txn)?, at + SFQ_COUNT)?.checked_add(count) else {
+        return malformed("a free queue's block count");
+    };
     let mut key = vec![0u8; 16];
     put64(&mut key, 0, txn.xid);
     put64(&mut key, 8, paddr);
     // A single block is a ghost record, without a value.
     let value = (count != 1).then(|| count.to_le_bytes().to_vec());
     txn.tree_insert(TreeId::FreeQueue(queue), key, value)?;
-    let at = SM_FQ + queue * SFQ_BYTES;
     let xid = txn.xid;
     let raw = sm_mut(txn)?;
     if le64(raw, at + SFQ_OLDEST_XID)? == 0 {
         put64(raw, at + SFQ_OLDEST_XID, xid);
     }
-    let Some(queued) = le64(raw, at + SFQ_COUNT)?.checked_add(count) else {
-        return malformed("a free queue's block count");
-    };
     put64(raw, at + SFQ_COUNT, queued);
     let limit = u64::from(le16(raw, at + SFQ_NODE_LIMIT)?);
     if txn.tree_node_count(TreeId::FreeQueue(queue))? > limit {

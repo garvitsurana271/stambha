@@ -21,7 +21,7 @@ path = "src/main.rs"
 # The AMD port's firmware is left out of every stick, and the release
 # workflow builds `stela` without default features and its image without the
 # ports (`.github/workflows/release.yml`).
-default = ["intel-port"]
+default = ["amdgpu-port", "intel-port"]
 amdgpu-port = ["stela-loader/amdgpu-port"]
 intel-port = ["stela-loader/xe-port", "stela-loader/i915-port"]
 # Set only by `--all-features` gates (`cargo xtask check`), whose feature

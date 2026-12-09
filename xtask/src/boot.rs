@@ -536,12 +536,13 @@ enum Gpu {
 }
 
 /// stela-boot's features for an image with its Mesa drivers: NVK over
-/// nouveau, and, outside a release, the Intel port. Which GPUs draw is then
-/// the image's own detection: Intel's stack gives ANV where `gpu nvk` built
-/// it (`stela_vulkan_intel`), and otherwise its GPUs show frames another GPU
-/// draws. A release leaves the Intel port and its firmware out.
+/// nouveau, and, outside a release, amdgpu and the Intel port. Which GPUs
+/// draw is then the image's own detection: AMD's stack gives RADV and
+/// Intel's ANV where `gpu nvk` built them (`stela_vulkan_amd`,
+/// `stela_vulkan_intel`), and otherwise its GPUs show frames another GPU
+/// draws. A release leaves the AMD and Intel ports and its firmware out.
 pub(crate) fn linked_features(release: bool) -> &'static str {
-    if release { "nvk" } else { "nvk,intel" }
+    if release { "nvk" } else { "nvk,amdgpu,intel" }
 }
 
 fn build_for_boot(release: bool, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {

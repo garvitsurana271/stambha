@@ -120,7 +120,3 @@ The USB added line now names each new device by its full summary — location, s
 ### Iteration note (42210e145) — input device negotiation and silent HID report logging
 
 Each host input device now logs the negotiation it read at start, and a HID interface that gives no input logs up to four distinct reports as they arrived, each once (a boot shows what its endpoint actually carries where the cursor never moved). Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.
-
-### Iteration note (3f7963df5) — AMD test targets include polaris11
-
-The AMD image, copy and resource tests exercise `polaris11` beside the other GFX targets, the RADV device test probes the robustness2 and maintenance5 feature structures the Metal backend's chain needs, and surface.c follows the same target list. Verified with `cargo test -p stela-driver-gpu --lib` (73 passed); the working tree is clean.

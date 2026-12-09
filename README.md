@@ -152,7 +152,3 @@ ANV keeps Gen12's CCS aux compression on by default (the counterpart of RADV's n
 ### Iteration note (54e73892b) — disk serial search stores each read
 
 The disk serial search (`whole_disks` → `disk_serial`) now stores each of its reads to the USB before it is issued — NVMe identify, disk info, ATA pass-through, USB serial, card serial — so a boot that stops in the search leaves the read it stopped in on the stick, as the disk walk does. The search's lines name the bus and the read. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.
-
-### Iteration note (boot image built) — the dist image carries the new diagnostics
-
-`cargo xtask dist` now builds cleanly: the boot image (`stela-dist.efi`) and the CLI (`stambha`) carry the disk-walk, disk-serial-search, GPU-claim, host-firmware and bundle-search trace lines, the AMD Polaris 11 firmware files and command-line words, and ANV's CCS-on default. The libc test's `!getenv("INTEL_DEBUG")` check passes (ANV keeps CCS on by default). The image is ready to boot; the `apple_set_os` GPU switch takes effect at the next start, and the new trace lines show where the disk walk or serial search stops.

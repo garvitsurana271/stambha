@@ -1627,6 +1627,90 @@ fn a_second_boot_over_a_full_pack_keeps_the_code_it_uses() {
     assert!(boot.new.0 + boot.used.0 >= 700, "{boot:?}");
 }
 
+/// Held or unencoded entries can trip `ShedReason::Pack` before the
+/// segments already written to the file even reach `kept_bytes`. A refill
+/// merge must not run on those smaller segments: it would evict nothing,
+/// burn `refills` for failing to free a sixteenth of `limit`, and strand
+/// the held batch once written.
+#[test]
+fn held_entries_do_not_trigger_a_zero_eviction_refill() {
+    const ENTRY: usize = 4 << 10;
+    let record_bytes = {
+        let mut record = Record::new(translator_id(), page_key(0));
+        record.insert(entry(0, 0, ENTRY));
+        record.encode().len() as u64 + 56
+    };
+    let limit = 1000 * record_bytes;
+    let mut disk = Disk::new(DATA_START + 8 * limit.div_ceil(journal::ALIGN) * journal::ALIGN);
+    disk.track = false;
+    let file: File<'_> = load(&disk.bytes.clone(), limit);
+    let mut run = Run::new(file, 1);
+    run.boot.entry_bytes = ENTRY;
+    run.boot.bound = 400;
+    for chunk in (0..300).collect::<Vec<u32>>().chunks(50) {
+        for &page in chunk {
+            run.boot.add_page(page);
+        }
+        run.run(&mut disk, 2).unwrap();
+    }
+    run.run(&mut disk, 2 * FIRST_DELTA_SECONDS).unwrap();
+    run.stop(&mut disk).unwrap();
+    drop(run);
+
+    let file = load_holding(&disk.bytes.clone(), limit, true);
+    let mut run = Run::new(file, 2);
+    run.boot.entry_bytes = ENTRY;
+    run.boot.bound = 400;
+    run.boot.heap_total = 64 * limit;
+    run.boot.found = (0..100).map(page_key).collect();
+
+    // First segment of 180 pages keeps on-disk segments (~480 records) below
+    // `kept_bytes` (500 records). While that write stalls on the device, 290
+    // more pages press into `held` and trip `ShedReason::Pack` (~770 > 750).
+    let mut fresh = 10_000u32..;
+    for _ in 0..180 {
+        run.boot.add_page(fresh.next().unwrap());
+    }
+    run.run(&mut disk, QUIET_SECONDS).unwrap();
+    run.stall(1);
+    for _ in 0..290 {
+        run.boot.add_page(fresh.next().unwrap());
+    }
+    run.stall(1);
+    assert!(
+        run.events.iter().any(|event| matches!(
+            event,
+            Event::Shed {
+                reason: ShedReason::Pack,
+                ..
+            }
+        )),
+        "{:?}",
+        run.events
+    );
+
+    run.run(&mut disk, 3 * FIRST_DELTA_SECONDS).unwrap();
+    let merges: Vec<(usize, u64)> = run
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Merged {
+                full: true,
+                records,
+                evicted,
+                ..
+            } => Some((*records, *evicted)),
+            _ => None,
+        })
+        .collect();
+    assert!(!merges.is_empty(), "{:?}", run.events);
+    assert!(
+        merges.iter().all(|&(_, evicted)| evicted > 0),
+        "expected no zero-eviction refill merge: {merges:?}"
+    );
+    assert!(!run.boot.shedding, "expected writer to recover from shed");
+}
+
 /// The longest step of a merge from the file and what it read: two
 /// segments of 15 000 records of 4 KiB sharing a third of their keys, each
 /// step [`STEP_WORK`] units with the reads served between steps.

@@ -124,7 +124,3 @@ Each host input device now logs the negotiation it read at start, and a HID inte
 ### Iteration note (3f7963df5) — AMD test targets include polaris11
 
 The AMD image, copy and resource tests exercise `polaris11` beside the other GFX targets, the RADV device test probes the robustness2 and maintenance5 feature structures the Metal backend's chain needs, and surface.c follows the same target list. Verified with `cargo test -p stela-driver-gpu --lib` (73 passed); the working tree is clean.
-
-### Iteration note (b81beaf8d) — libc test reads ANV's CCS state as the boot leaves it
-
-The libc test reads ANV's CCS state as the boot leaves it — CCS on by default, no `INTEL_DEBUG=noccs` unless the boot turns it off — matching the driver's default. Verified with `cargo test -p stela-driver-gpu --lib`; the working tree is clean.

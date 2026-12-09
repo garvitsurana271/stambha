@@ -132,7 +132,3 @@ The libc test reads ANV's CCS state as the boot leaves it — CCS on by default,
 ### Iteration note (daa15b73b) — Polaris 11 firmware files pinned in the amdgpu recipe table
 
 The amdgpu recipe table now holds the 19 Polaris 11 firmware files the board GPU loads (CE, MC, ME, MEC, PFP, RLC, SDMA, SMC and their variants) at the pins linux-firmware carries. The left-out test reads POLARIS11 as driven by the early Apple family list, the bundle counts follow (367 files, 65 MB), and the CLI's default features leave the AMD port out of every stick as the Intel-only boot image holds. Verified with `cargo test -p stela-loader --features amdgpu-port` (400 passed) and `cargo clippy -D warnings`; the working tree is clean.
-
-### Iteration note (8825a72d1) — AMD IVMR test resolves a dGPU's unit and VRAM scope
-
-The AMD IVMR test resolves a discrete GPU's IOMMU unit and its per-device VRAM scope to one requester in every block order, so a dGPU behind a root port reads the same requester whichever order the tables come in. Verified with `cargo test -p stela-driver-base --lib bus::dma::amd::ivrs` (13 passed); the working tree is clean.

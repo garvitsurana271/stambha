@@ -157,6 +157,16 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
             return malformed("a free queue tree is missing from the checkpoint");
         }
     }
+    // Each queue is a tree of its own (apfsck parses them apart): a shared
+    // one would mix the pool's records with the main device's, and a tree
+    // at the space manager's identifier would be the space manager itself.
+    let trees = [
+        free_queue_tree(txn, SFQ_IP)?,
+        free_queue_tree(txn, SFQ_MAIN)?,
+    ];
+    if trees[0] == trees[1] || trees.contains(&oid) {
+        return malformed("the free queue trees share an object");
+    }
     if le64(&raw, SM_FQ + 2 * SFQ_BYTES + SFQ_TREE_OID)? != 0 {
         return refused("a tier-2 free queue");
     }
@@ -235,12 +245,19 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         }
     }
     let mut ip_bitmaps = Vec::with_capacity(bitmap_count);
+    let mut slots = BTreeSet::new();
     for i in 0..bitmap_count {
         let offset = le16(&raw, le32(&raw, SM_IP_BITMAP_OFFSET)? as usize + 2 * i)?;
         if offset as usize >= ring {
             return malformed("internal pool bitmap offset");
         }
+        slots.insert(offset);
         ip_bitmaps.push(txn.read_block(bm_base + u64::from(offset))?);
+    }
+    // Two bitmaps in one slot (apfsck: "same bitmap used twice") would both
+    // return it to the free list on commit, which then loops.
+    if slots.len() != bitmap_count {
+        return malformed("two internal pool bitmaps share a slot");
     }
     txn.sm = State {
         oid,
@@ -901,5 +918,19 @@ mod tests {
             let result = reopened(|sm, reserved, _| case(sm, reserved));
             assert!(malformed_for(&result, "overlap"), "{i}: {result:?}");
         }
+    }
+
+    #[test]
+    fn free_queues_that_share_a_tree_are_malformed() {
+        let tree = |queue: usize| SM_FQ + queue * SFQ_BYTES + SFQ_TREE_OID;
+        // The main queue on the pool queue's tree.
+        let result = reopened(|sm, _, _| {
+            let ip = le64(sm, tree(SFQ_IP)).unwrap();
+            put64(sm, tree(SFQ_MAIN), ip);
+        });
+        assert!(malformed_for(&result, "share an object"), "{result:?}");
+        // The pool's queue on the space manager itself.
+        let result = reopened(|sm, _, oid| put64(sm, tree(SFQ_IP), oid));
+        assert!(malformed_for(&result, "share an object"), "{result:?}");
     }
 }

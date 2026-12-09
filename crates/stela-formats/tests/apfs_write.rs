@@ -1666,6 +1666,45 @@ fn chunks_that_share_a_bitmap_are_malformed() {
     refused(&mut image, "two chunks");
 }
 
+/// A chunk bitmap or chunk-info block that the internal pool's bitmap
+/// marks free: the pool would hand it out and the commit write over it
+/// before the new checkpoint exists.
+#[test]
+fn a_chunk_info_block_or_bitmap_the_internal_pool_marks_free_is_malformed() {
+    let mut image = fixture();
+    let cib = chunk_info_blocks(&mut image)[0];
+    let bitmap = u64_at(block(&mut image, cib), 40 + 24);
+    let objects = checkpoint_objects(&mut image);
+    let (_, spaceman) = objects
+        .iter()
+        .find(|(entry, _)| is_spaceman(entry))
+        .unwrap();
+    // `sm_ip_base`, `sm_ip_block_count` and the pool's only bitmap, at its
+    // slot of `sm_ip_bm_base`.
+    let (base, blocks) = (u64_at(spaceman, 0xb0), u64_at(spaceman, 0x98));
+    assert!(blocks <= 8 * 4096, "one pool bitmap");
+    let slots = u32_at(spaceman, 0x148) as usize;
+    let slot = u16::from_le_bytes(spaceman[slots..slots + 2].try_into().unwrap());
+    let pool_bitmap = u64_at(spaceman, 0xa8) + u64::from(slot);
+    for (what, paddr) in [("chunk-info block", cib), ("chunk bitmap", bitmap)] {
+        assert!(paddr >= base && paddr < base + blocks, "{what} in the pool");
+        let bit = paddr - base;
+        let mut changed = image.clone();
+        let byte = &mut block(&mut changed, pool_bitmap)[bit as usize / 8];
+        assert_ne!(*byte & (1 << (bit % 8)), 0, "{what} used");
+        *byte &= !(1 << (bit % 8));
+        let before = changed.clone();
+        let volume = preboot(&mut changed);
+        let result = Writer::open(&mut changed, 0, &volume).err();
+        assert!(
+            matches!(&result, Some(WriteError::Apfs(ApfsError::Malformed(why)))
+                if why.contains("marks a chunk-info block or bitmap free")),
+            "{what}: {result:?}"
+        );
+        assert_eq!(changed.0, before.0, "{what}");
+    }
+}
+
 #[test]
 fn writes_after_an_unclean_unmount_on_mkapfs_images() {
     let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {

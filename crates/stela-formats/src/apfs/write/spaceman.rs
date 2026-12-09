@@ -288,9 +288,11 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
 /// Every chunk-info block and committed chunk bitmap belongs to one chunk
 /// alone: `store_chunk` copies what it changes and frees the old block, so
 /// a block that two chunks (or a chunk and a chunk-info block) name would
-/// be freed while the new checkpoint still uses it. This reads every
-/// chunk-info block, of which there are few (chunk-info address blocks are
-/// refused).
+/// be freed while the new checkpoint still uses it. Those in the internal
+/// pool are also marked used there, or `ip_take` could hand one out and
+/// the commit write over it before the new checkpoint exists. This reads
+/// every chunk-info block, of which there are few (chunk-info address
+/// blocks are refused).
 fn check_chunk_blocks<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
     let mut owned = BTreeSet::new();
     for index in 0..txn.sm.cib_count {
@@ -303,9 +305,20 @@ fn check_chunk_blocks<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
             if block != 0 && !owned.insert(block) {
                 return malformed("two chunks share a chunk-info block or bitmap");
             }
+            if block != 0 && in_ip(txn, block) && !ip_used(txn, block) {
+                return malformed("the internal pool marks a chunk-info block or bitmap free");
+            }
         }
     }
     Ok(())
+}
+
+/// Whether the internal pool's bitmap marks its block `paddr` used.
+fn ip_used<D>(txn: &Txn<D>, paddr: u64) -> bool {
+    let bits = 8 * txn.block_size as u64;
+    let offset = paddr - txn.sm.ip_base;
+    let bit = offset % bits;
+    txn.sm.ip_bitmaps[(offset / bits) as usize][(bit / 8) as usize] & (1 << (bit % 8)) != 0
 }
 
 fn in_ip<D>(txn: &Txn<D>, paddr: u64) -> bool {

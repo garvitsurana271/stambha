@@ -180,12 +180,17 @@ fn check_ancestors<D: WriteAt>(txn: &mut Txn<D>, dir: u64) -> Result<()> {
 }
 
 /// Find and check `entry` of directory `parent` and, for a directory,
-/// everything under it; children come before their directory.
+/// everything under it; children come before their directory. `planned`
+/// holds the inodes planned so far. One named by a second directory record
+/// is malformed: a directory is never hard-linked, and a file reaches its
+/// second record only after its link count was found to be one. Walking it
+/// again would repeat its whole subtree, once per record at every level.
 fn plan<D: WriteAt>(
     txn: &mut Txn<D>,
     parent: u64,
     entry: Entry,
     doomed: &mut Vec<Doomed>,
+    planned: &mut BTreeSet<u64>,
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -195,6 +200,9 @@ fn plan<D: WriteAt>(
         return refused("directory records with extended fields (hard links)");
     }
     let ino = entry.file_id()?;
+    if !planned.insert(ino) {
+        return malformed("an inode named by two directory records");
+    }
     let inode = fs::read_inode(txn, ino)?;
     if le64(&inode, 0)? != parent {
         return refused("an entry whose inode names another parent (a hard link)");
@@ -235,7 +243,7 @@ fn plan<D: WriteAt>(
     check_stream(txn, private_id, &stream)?;
     if directory {
         for child in fs::entries(txn, ino)? {
-            plan(txn, ino, child, doomed, depth + 1)?;
+            plan(txn, ino, child, doomed, planned, depth + 1)?;
         }
     }
     doomed.push(Doomed {
@@ -411,10 +419,11 @@ pub(super) fn remove_tree<D: WriteAt>(
         return Err(super::WriteError::NotFound(format!("{dir_path}/{name}")));
     };
     let mut doomed = Vec::new();
-    plan(txn, dir, entry, &mut doomed, 0)?;
-    // Each object's parent is the directory or a planned one; a set, so
-    // that a large tree is not searched once per object.
-    let planned: BTreeSet<u64> = doomed.iter().map(|object| object.ino).collect();
+    // Every planned inode; each object's parent is the directory or one of
+    // them, checked in a set so that a large tree is not searched once per
+    // object.
+    let mut planned = BTreeSet::new();
+    plan(txn, dir, entry, &mut doomed, &mut planned, 0)?;
     for object in &doomed {
         if object.parent != dir && !planned.contains(&object.parent) {
             return malformed("a planned removal outside its tree");

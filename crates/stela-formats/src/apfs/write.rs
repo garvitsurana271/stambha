@@ -706,6 +706,33 @@ mod tests {
         assert!(matches!(writer.commit(1), Err(WriteError::Refused(_))));
     }
 
+    /// A directory named by a second record of its parent would be walked
+    /// once per record, at every level of the tree; it is refused at the
+    /// second record, before anything changes.
+    #[test]
+    fn an_inode_named_by_two_directory_records_is_malformed() {
+        let mut device = Memory(fixture());
+        let mut txn = fixture_txn(&mut device);
+        let txn = &mut txn;
+        fs::create(txn, "/", "twice", fs::NewKind::Directory, 1).unwrap();
+        let sub = fs::create(txn, "twice", "sub", fs::NewKind::Directory, 1).unwrap();
+        fs::create(txn, "twice/sub", "f", fs::NewKind::File(b"f"), 1).unwrap();
+        fs::create(txn, "twice", "other", fs::NewKind::Directory, 1).unwrap();
+        // `other`'s record now names `sub` as well.
+        let twice = fs::resolve_dir(txn, "twice").unwrap();
+        let entry = fs::find(txn, twice, "other").unwrap().unwrap();
+        let mut value = entry.value.clone();
+        put64(&mut value, 0, sub);
+        txn.tree_replace(TreeId::Fs, &entry.key, (entry.key.clone(), Some(value)))
+            .unwrap();
+        let result = remove::remove_tree(txn, "/", "twice", 2);
+        assert!(
+            matches!(&result, Err(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("two directory records")),
+            "{result:?}"
+        );
+        assert!(fs::find(txn, sub, "f").unwrap().is_some());
+    }
+
     #[test]
     fn removals_under_a_directory_that_keeps_statistics_are_refused() {
         const INO_INTERNAL_FLAGS: usize = 48;

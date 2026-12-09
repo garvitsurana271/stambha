@@ -300,6 +300,15 @@ fn swaps_current_and_proposed_on_the_preboot_fixture() {
         .unwrap();
     assert_eq!(proposed.name.as_deref(), Some("proposed"));
     assert_ne!(current.oid, proposed.oid);
+    // `apfs_modified_by[0]`: the writer's name, padded to 32 bytes, then
+    // the time and the transaction of the swap.
+    let vsb = &image.0[volume.paddr as usize * 4096..][..4096];
+    let entry = &vsb[0x140..0x140 + 48];
+    let id = b"stela (linux-apfs-rw port)";
+    assert_eq!(&entry[..id.len()], id);
+    assert!(entry[id.len()..32].iter().all(|&byte| byte == 0));
+    assert_eq!(u64_at(entry, 32), NOW + 1);
+    assert_eq!(u64_at(entry, 40), u64_at(vsb, 16));
 
     // Swapping back restores the first layout.
     let volume = preboot(&mut image);
@@ -1134,7 +1143,7 @@ fn removes_what_apple_wrote() {
     assert!(
         !names(&mut image, "/")
             .iter()
-            .any(|n| n == "pattern.bin" || n == "sparse")
+            .any(|n| n == "pattern.bin" || n == "sparse" || n == "empty")
     );
     assert_eq!(names(&mut image, GROUP), ["System"]);
     let plist = read_file(

@@ -328,6 +328,14 @@ impl<D: WriteAt> Txn<D> {
                 return malformed("a checkpoint area lies outside the container");
             }
         }
+        // The commit writes into one ring while the other holds the
+        // checkpoint it follows, so the two must not share a block.
+        let (desc_start, data_start) = (le64(nx, nx::DESC_BASE)?, le64(nx, nx::DATA_BASE)?);
+        if desc_start < data_start + u64::from(data_blocks)
+            && data_start < desc_start + u64::from(desc_blocks)
+        {
+            return malformed("the checkpoint descriptor and data areas overlap");
+        }
         let desc_base = le64(nx, nx::DESC_BASE)?;
         let desc_len = le32(nx, nx::DESC_LEN)?;
         if desc_len == 0 {
@@ -355,6 +363,9 @@ impl<D: WriteAt> Txn<D> {
         let data_index = le32(&self.nx, nx::DATA_INDEX)?;
         let data_len = le32(&self.nx, nx::DATA_LEN)?;
         let max_maps = (bs - CPM_HEADER) / CPM_ENTRY;
+        // The blocks of the data window claimed so far, as ranges counted
+        // from `nx_xp_data_index`: two mappings never share a block.
+        let mut claimed = alloc::collections::BTreeMap::<u64, u64>::new();
         // Every block of the checkpoint carries its checksum and its
         // transaction, as Apple's driver and apfsck require of the
         // checkpoint they mount; one that does not is never trusted.
@@ -404,6 +415,15 @@ impl<D: WriteAt> Txn<D> {
                 if from_index + (size / bs) as u64 > u64::from(data_len) {
                     return malformed("an ephemeral object outside its checkpoint's data blocks");
                 }
+                let end = from_index + (size / bs) as u64;
+                let after_previous = claimed
+                    .range(..end)
+                    .next_back()
+                    .is_none_or(|(_, &previous_end)| previous_end <= from_index);
+                if !after_previous {
+                    return malformed("two ephemeral objects share a block");
+                }
+                claimed.insert(from_index, end);
                 let mut data = vec![0u8; size];
                 let mut index = (mapped - data_base) as u32;
                 for chunk in data.chunks_exact_mut(bs) {

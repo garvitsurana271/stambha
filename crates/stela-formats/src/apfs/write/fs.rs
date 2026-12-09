@@ -341,6 +341,10 @@ pub(super) fn create<D: WriteAt>(
     if find(txn, parent, name)?.is_some() {
         return refused(format!("{parent_path}/{name} exists"));
     }
+    // The parent counts one more child, checked before anything is staged.
+    let Some(children) = le32(&read_inode(txn, parent)?, INO_NLINK)?.checked_add(1) else {
+        return malformed("a directory with too many children");
+    };
     let ino = le64(txn.vsb(), vsb::NEXT_OBJ_ID)?;
     txn.vsb_add(vsb::NEXT_OBJ_ID, 1)?;
     let bs = txn.block_size;
@@ -440,8 +444,7 @@ pub(super) fn create<D: WriteAt>(
     txn.tree_insert(TreeId::Fs, key, Some(value))?;
 
     let mut parent_inode = read_inode(txn, parent)?;
-    let children = le32(&parent_inode, INO_NLINK)?;
-    put32(&mut parent_inode, INO_NLINK, children + 1);
+    put32(&mut parent_inode, INO_NLINK, children);
     put64(&mut parent_inode, INO_MOD_TIME, now);
     put64(&mut parent_inode, INO_CHANGE_TIME, now);
     write_inode(txn, parent, parent_inode)?;

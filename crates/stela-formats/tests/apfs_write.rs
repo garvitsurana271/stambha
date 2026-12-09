@@ -1345,6 +1345,59 @@ fn a_checkpoint_without_descriptor_blocks_is_malformed() {
     );
 }
 
+/// A data ring laid over the descriptor ring would have the commit write
+/// its first new object onto the checkpoint map it follows, before the new
+/// superblock exists; such rings are refused at open, with nothing written.
+#[test]
+fn checkpoint_rings_that_overlap_are_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let (paddr, _) = newest_checkpoint(&mut image);
+    let nx = &mut image.0[paddr as usize * 4096..][..4096];
+    let desc_base = u64_at(nx, 0x70);
+    let (data_base, index, len) = (u64_at(nx, 0x78), u32_at(nx, 0x90), u32_at(nx, 0x94));
+    // The same active data blocks, in a data ring that starts at the
+    // descriptor ring and ends with them, so that its next block wraps to
+    // the descriptor ring's first.
+    let index = u32::try_from(data_base + u64::from(index) - desc_base).unwrap();
+    let blocks = index + len;
+    nx[0x6c..0x70].copy_from_slice(&blocks.to_le_bytes());
+    nx[0x78..0x80].copy_from_slice(&desc_base.to_le_bytes());
+    nx[0x84..0x88].copy_from_slice(&((index + len) % blocks).to_le_bytes());
+    nx[0x90..0x94].copy_from_slice(&index.to_le_bytes());
+    let sum = fletcher64(nx);
+    nx[..8].copy_from_slice(&sum.to_le_bytes());
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("overlap")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+}
+
+/// A checkpoint map that names one object twice is refused before the
+/// second copy is read: repeated mappings would otherwise each be loaded,
+/// and kept, in full.
+#[test]
+fn ephemeral_mappings_that_share_blocks_are_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let (_, map) = newest_checkpoint(&mut image);
+    let block = &mut image.0[map as usize * 4096..][..4096];
+    let count = u32_at(block, 36) as usize;
+    let first = block[40..80].to_vec();
+    block[40 + count * 40..][..40].copy_from_slice(&first);
+    block[36..40].copy_from_slice(&(count as u32 + 1).to_le_bytes());
+    let sum = fletcher64(block);
+    block[..8].copy_from_slice(&sum.to_le_bytes());
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("share a block")),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn writes_after_an_unclean_unmount_on_mkapfs_images() {
     let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {

@@ -500,6 +500,9 @@ impl<D: WriteAt> Txn<D> {
             }
             return Ok(true);
         }
+        if node.records.is_empty() {
+            return malformed("an empty B-tree index node");
+        }
         // Start in the last child whose first key is below the target: an
         // equal key can also end the previous child.
         let mut start = 0;

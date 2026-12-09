@@ -120,15 +120,17 @@ pub struct Committed<D> {
     /// the new checkpoint as after an unclean unmount, and the next commit
     /// writes block zero again.
     ///
-    /// `false` means block zero no longer locates the descriptor ring (its
-    /// magic, block size or ring geometry is damaged), and no reader opens
-    /// the container until it does: not Stela's, Apple's driver,
-    /// linux-apfs-rw or apfsck, which all start from block zero. The
-    /// commit has still taken effect and must not be repeated. The caller
-    /// must restore block zero with [`restore_block_zero`] and
-    /// [`Committed::superblock`] before anything opens the container again,
-    /// or, if the device keeps failing that write, leave the container to
-    /// repair elsewhere.
+    /// `false` means that check did not confirm the new checkpoint: block
+    /// zero may no longer locate the descriptor ring (its magic, block size
+    /// or ring geometry damaged), in which case no reader opens the
+    /// container until it does, not Stela's, Apple's driver, linux-apfs-rw
+    /// or apfsck, which all start from block zero; or the check itself met
+    /// a read error, or the reader settled on another transaction. Either
+    /// way the commit has taken effect and must not be repeated. Restoring
+    /// block zero with [`restore_block_zero`] and [`Committed::superblock`]
+    /// is right in every case, so the caller does that before anything
+    /// opens the container again, or, if the device keeps failing that
+    /// write, leaves the container to repair elsewhere.
     pub opens: bool,
     /// The new checkpoint's container superblock: what block zero holds
     /// when it is current.

@@ -112,7 +112,3 @@ The AMD GPU claim now fills the Polaris 11 part's command-line words (`amdgpu.ru
 ### Iteration note (6fdb1f99d, 356d79702) — boot log trace lines for the host-firmware read and the bundle search
 
 The host-firmware read now stores each of its subphases to the USB as it runs (smbios, wifi, manifest, bundle, catalog), and the bundle search stores each volume it names before reading it (boot volume first, then each other volume in turn). Each line is flushed before the phase's work starts, so a stall leaves the last stored phase or volume on the stick — the last line names where the read stopped. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.
-
-### Iteration note (0ec956eae) — USB added line names each device by its summary
-
-The USB added line now names each new device by its full summary — location, speed, IDs, product and each interface's class, subclass and protocol — where it named only the location, so a USB device Stela did not take can be told apart on the stick. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.

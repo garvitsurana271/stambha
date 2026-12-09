@@ -144,7 +144,3 @@ The AMD IVMR test resolves a discrete GPU's IOMMU unit and its per-device VRAM s
 ### Iteration note (aaad6d4ac) — cargo fmt over the boot crate
 
 `cargo fmt --manifest-path crates/stela-boot/Cargo.toml` over the settings resolve's ready line, so the tree's formatting matches what cargo fmt writes for the boot crate's manifest (the check lane's per-manifest `cargo fmt --check` step had been failing on it). Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean. Also freed ~1.6 GB of stale build artifacts (4 xtask test binaries and the host-target incremental cache) after the disk hit 100%.
-
-### Iteration note (97f42ee17) — ANV keeps CCS on by default
-
-ANV keeps Gen12's CCS aux compression on by default (the counterpart of RADV's nodcc), where the boot runs it with `INTEL_DEBUG=noccs` only when asked to turn it off (`--no-intel-ccs`). The libc test's host stub (`stela_libc_intel_ccs`) answers the boot's default (on), so the C library's test reads ANV's CCS state as the boot leaves it — fixing the `!getenv("INTEL_DEBUG")` check that failed during `cargo xtask dist`. Verified with `cargo test -p stela-driver-gpu --lib` (73 passed).

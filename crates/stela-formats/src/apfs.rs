@@ -13,6 +13,10 @@
 //! guessed: encrypted volumes and objects, transparently compressed files,
 //! Fusion containers, ephemeral B-tree children and B-tree checkpoint
 //! descriptor areas each return a distinct [`ApfsError`].
+//!
+//! With the `apfs-write` feature, `write` adds contained copy-on-write
+//! changes to unencrypted, unsealed volumes without snapshots, ported from
+//! linux-apfs-rw (GPL-2.0-only).
 use crate::payload::{ReadAt, gpt};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt;
@@ -23,6 +27,12 @@ pub mod container;
 pub mod decmpfs;
 pub mod object;
 pub mod volume;
+#[cfg(feature = "apfs-write")]
+pub mod write;
+
+/// Whether this build carries the GPL-2.0-only writer (the `apfs-write`
+/// feature): stela.efi may, the GPL-3.0-or-later CLI must not.
+pub const WRITER: bool = cfg!(feature = "apfs-write");
 
 pub use container::Container;
 pub use volume::{Entry, FileKind, Inode, Volume};

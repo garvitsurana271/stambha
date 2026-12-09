@@ -136,7 +136,3 @@ The amdgpu recipe table now holds the 19 Polaris 11 firmware files the board GPU
 ### Iteration note (8825a72d1) — AMD IVMR test resolves a dGPU's unit and VRAM scope
 
 The AMD IVMR test resolves a discrete GPU's IOMMU unit and its per-device VRAM scope to one requester in every block order, so a dGPU behind a root port reads the same requester whichever order the tables come in. Verified with `cargo test -p stela-driver-base --lib bus::dma::amd::ivrs` (13 passed); the working tree is clean.
-
-### Iteration note (9fe24913b) — cargo fmt --all
-
-`cargo fmt --all` over the LPSS SPI driver, the input device's SPI arm, the probe's SPI claim and the check lane's feature lists, so the tree's formatting matches what cargo fmt writes (the check lane's `cargo fmt --check` step had been failing on these). Verified with `cargo check -p stela-drivers` and `cargo test -p stela-drivers --lib` (1836 passed); the working tree is clean.

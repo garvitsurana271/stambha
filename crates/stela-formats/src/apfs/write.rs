@@ -66,9 +66,10 @@ pub enum WriteError {
     /// The container could not be read or is malformed.
     Apfs(ApfsError),
     /// The device failed a write or a flush, or a block read back different
-    /// from what was written, before the new checkpoint's superblock was
-    /// written: the commit did not take effect, and the checkpoint that was
-    /// current before it is intact.
+    /// from what was written. From [`Writer::commit`], this happened before
+    /// the new checkpoint's superblock was written: the commit did not take
+    /// effect, and the checkpoint that was current before it is intact.
+    /// From [`restore_block_zero`], block zero may be partly written.
     Io(String),
     /// The new checkpoint's superblock was sent to the device, but its
     /// write, its read-back or the flush after it failed: the container
@@ -156,6 +157,15 @@ impl<D> fmt::Debug for Committed<D> {
 /// what `apfs_make_super_copy` does on unmount. Anything but a container
 /// superblock of a valid block size that passes its checksum is refused
 /// before anything is written.
+///
+/// # Errors
+///
+/// [`WriteError::Refused`] means nothing was written. [`WriteError::Io`]
+/// (the write, its read-back or the flush failed) and [`WriteError::Apfs`]
+/// (the container still does not open from what was written) both come
+/// after the write was sent: block zero may be partly or fully written.
+/// Either way the commit stands; retry, or leave the container to repair
+/// elsewhere.
 pub fn restore_block_zero<D: WriteAt>(mut device: D, offset: u64, superblock: &[u8]) -> Result<()> {
     let valid = superblock.len().is_power_of_two()
         && (4096..=65536).contains(&superblock.len())
@@ -267,12 +277,16 @@ impl<D: WriteAt> Writer<D> {
     /// Remove the entry `name` of the directory at `dir_path` and, if it
     /// is a directory, everything under it: inodes, directory records,
     /// extended attributes and data streams, whose blocks go to the free
-    /// queue once no physical extent record references them. The whole
-    /// tree is checked before anything changes; hard links, clones sharing
-    /// a data stream, encrypted extents, directory statistics (kept by the
-    /// tree, the directory or any of its ancestors) and document
-    /// identifiers are refused. The directory's change and modification
-    /// times become `now_ns`.
+    /// queue once no physical extent record references them. The tree's
+    /// inodes and records are checked before anything changes; hard links,
+    /// clones sharing a data stream, encrypted extents, directory
+    /// statistics (kept by the tree, the directory or any of its ancestors)
+    /// and document identifiers are refused. Where the file extents point
+    /// is checked only as the removal comes to them: a file extent outside
+    /// the container, or a physical extent record refused or malformed
+    /// there, leaves this transaction half done, and it then refuses to
+    /// commit, so nothing is written. The directory's change and
+    /// modification times become `now_ns`.
     pub fn remove_tree(&mut self, dir_path: &str, name: &str, now_ns: u64) -> Result<()> {
         self.check()?;
         let result = remove::remove_tree(&mut self.txn, dir_path, name, now_ns);

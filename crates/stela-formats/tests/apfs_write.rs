@@ -1398,6 +1398,56 @@ fn ephemeral_mappings_that_share_blocks_are_malformed() {
     );
 }
 
+/// Ephemeral objects are found by identifier alone: of two in different
+/// blocks under one identifier, only the first would ever be read or
+/// written again, so such a checkpoint is refused at open.
+#[test]
+fn ephemeral_objects_that_share_an_identifier_are_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let mut objects = checkpoint_objects(&mut image);
+    assert!(objects.len() > 1, "{} ephemeral objects", objects.len());
+    // The second object takes the first one's identifier, in its mapping
+    // and its header, under a valid checksum.
+    let oid = u64_at(&objects[0].0, 24);
+    let (entry, data) = &mut objects[1];
+    entry[24..32].copy_from_slice(&oid.to_le_bytes());
+    data[8..16].copy_from_slice(&oid.to_le_bytes());
+    let sum = fletcher64(data);
+    data[..8].copy_from_slice(&sum.to_le_bytes());
+    set_checkpoint_objects(&mut image, &mut objects);
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("share an identifier")),
+        "{result:?}"
+    );
+}
+
+/// Two `nx_fs_oid` entries that reach one volume superblock: the commit
+/// would free its block while the other entry still maps it.
+#[test]
+fn volumes_that_share_a_superblock_are_malformed() {
+    let mut image = lagging(fixture(), GROUP);
+    let (paddr, _) = newest_checkpoint(&mut image);
+    let nx = &mut image.0[paddr as usize * 4096..][..4096];
+    // The fixture's container holds one volume (`nx_max_file_systems`);
+    // room for two, the second slot of `nx_fs_oid` naming the first's.
+    assert_eq!(u64_at(nx, 0xc0), 0);
+    nx[0xb4..0xb8].copy_from_slice(&2u32.to_le_bytes());
+    let first = u64_at(nx, 0xb8);
+    nx[0xc0..0xc8].copy_from_slice(&first.to_le_bytes());
+    let sum = fletcher64(nx);
+    nx[..8].copy_from_slice(&sum.to_le_bytes());
+    let before = image.clone();
+    let volume = preboot(&mut image);
+    let result = Writer::open(&mut image, 0, &volume).err();
+    assert!(
+        matches!(result, Some(WriteError::Apfs(ApfsError::Malformed(why))) if why.contains("share a superblock")),
+        "{result:?}"
+    );
+    assert_eq!(image.0, before.0);
+}
+
 #[test]
 fn writes_after_an_unclean_unmount_on_mkapfs_images() {
     let Some(mut image) = mkapfs("mkapfs-unclean.img", 16384, &[]) else {

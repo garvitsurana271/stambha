@@ -368,6 +368,9 @@ impl<D: WriteAt> Txn<D> {
         // The blocks of the data window claimed so far, as ranges counted
         // from `nx_xp_data_index`: two mappings never share a block.
         let mut claimed = alloc::collections::BTreeMap::<u64, u64>::new();
+        // The identifiers mapped so far: an ephemeral object is found by its
+        // identifier alone, so a second object with one would never be.
+        let mut oids = BTreeSet::<u64>::new();
         // Every block of the checkpoint carries its checksum and its
         // transaction, as Apple's driver and apfsck require of the
         // checkpoint they mount; one that does not is never trusted.
@@ -426,6 +429,9 @@ impl<D: WriteAt> Txn<D> {
                     return malformed("two ephemeral objects share a block");
                 }
                 claimed.insert(from_index, end);
+                if !oids.insert(oid) {
+                    return malformed("two ephemeral objects share an identifier");
+                }
                 let mut data = vec![0u8; size];
                 let mut index = (mapped - data_base) as u32;
                 for chunk in data.chunks_exact_mut(bs) {
@@ -465,6 +471,9 @@ impl<D: WriteAt> Txn<D> {
     fn open_volume(&mut self, volume: &Volume) -> Result<()> {
         let max = (le32(&self.nx, nx::MAX_FILE_SYSTEMS)? as usize).min(100);
         let mut found = None;
+        // Where every volume's superblock is: the copy-on-write frees the
+        // block of this one, which no other volume may still map.
+        let mut paddrs = Vec::new();
         for index in 0..max {
             let oid = le64(&self.nx, nx::FS_OID + index * 8)?;
             if oid == 0 {
@@ -473,15 +482,21 @@ impl<D: WriteAt> Txn<D> {
             let Some(mapping) = self.omap_lookup(TreeId::NxOmap, oid)? else {
                 return malformed("a volume missing from the container object map");
             };
+            paddrs.push(mapping.paddr);
+            if found.is_some() {
+                continue;
+            }
             let block = self.read_object(mapping.paddr)?;
             if block.get(0xf0..0x100) == Some(&volume.uuid[..]) {
                 found = Some((oid, mapping.paddr));
-                break;
             }
         }
         let Some((oid, paddr)) = found else {
             return Err(WriteError::NotFound(format!("volume {}", volume.name)));
         };
+        if paddrs.iter().filter(|&&other| other == paddr).count() > 1 {
+            return malformed("two volumes share a superblock");
+        }
         if paddr != volume.paddr {
             return refused("the volume was read from an older state of the container");
         }

@@ -108,7 +108,3 @@ See [LICENSE](LICENSE).
 ### Iteration note (8b66af3bd) — AMD Polaris 11 command-line words
 
 The AMD GPU claim now fills the Polaris 11 part's command-line words (`amdgpu.runpm=0 amdgpu.dc=1`) from the recipe's family name, where before it left `parameters` empty. The words name the two settings the 2016 MacBook Pro 15" needs turned off and on there; the recipe exposes them by the family name (`POLARIS11`), and the claim passes them to the GPU's Linux environment instead of leaving them out. Verified with uefi `cargo check` and `cargo clippy -D warnings` for the boot crate with the `amdgpu` feature, plus `cargo check -p stela-loader --features amdgpu-port`; the working tree is clean.
-
-### Iteration note (6fdb1f99d, 356d79702) — boot log trace lines for the host-firmware read and the bundle search
-
-The host-firmware read now stores each of its subphases to the USB as it runs (smbios, wifi, manifest, bundle, catalog), and the bundle search stores each volume it names before reading it (boot volume first, then each other volume in turn). Each line is flushed before the phase's work starts, so a stall leaves the last stored phase or volume on the stick — the last line names where the read stopped. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.

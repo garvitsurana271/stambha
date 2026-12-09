@@ -649,7 +649,7 @@ fn boot_disk() -> Option<String> {
 }
 
 /// The bus a disk's device path names.
-fn bus(path: &str) -> &'static str {
+pub(crate) fn bus(path: &str) -> &'static str {
     [
         ("/NVMe(", "NVMe"),
         ("/Sata(", "SATA"),

@@ -430,14 +430,46 @@ fn identify_text(bytes: &[u8]) -> Option<String> {
 /// Stela's own driver for that bus reads it after the firmware has exited,
 /// which finds the disk by it. SCSI disks' unit serial numbers (VPD page
 /// 0x80) are not read: no driver of Stela's reads them, so a disk named by
-/// one could not be found again.
+/// one could not be found again. Each read is stored to the USB before it
+/// is issued, so a boot that stops in the search leaves the read it stopped
+/// in on the stick, as the disk walk does.
 pub(crate) fn disk_serial(handle: Handle, path: &str) -> Option<String> {
-    nvme_identify(path)
-        .ok()
+    let bus = crate::installer::bus(path);
+    output::arguments(format_args!("SELECTION disk {bus} nvme\n"));
+    output::flush_log();
+    let nvme = nvme_identify(path).ok();
+    output::arguments(format_args!("SELECTION disk {bus} disk info\n"));
+    output::flush_log();
+    let info = disk_info_identify(handle);
+    output::arguments(format_args!("SELECTION disk {bus} ata pass thru\n"));
+    output::flush_log();
+    let ata = match info {
+        Some(data) => Some(data),
+        None => ata_pass_thru_identify(handle).ok(),
+    };
+    let mut serial = nvme
+        .as_deref()
         .and_then(|data| identify_text(data.get(NVME_SERIAL)?))
-        .or_else(|| ata_text(handle, ATA_SERIAL))
-        .or_else(|| usb_string(handle, |device| device.str_serial_number))
-        .or_else(|| card_serial(handle, path))
+        .or_else(|| {
+            ata.as_deref().and_then(|data| {
+                let text = stela_drivers::block::ata_string(data, ATA_SERIAL);
+                (!text.is_empty()).then_some(text)
+            })
+        });
+    // The USB source is read only for a disk whose own path leads to a
+    // `UsbIo` node, once.
+    if usb_path(handle) {
+        serial = serial.or_else(|| {
+            output::arguments(format_args!("SELECTION disk {bus} usb serial\n"));
+            output::flush_log();
+            usb_string(handle, |device| device.str_serial_number)
+        });
+    }
+    serial.or_else(|| {
+        output::arguments(format_args!("SELECTION disk {bus} card serial\n"));
+        output::flush_log();
+        card_serial(handle, path)
+    })
 }
 
 /// An SD card's or eMMC's serial number, from the CID its firmware's SD/MMC
@@ -588,14 +620,6 @@ fn nvme_identify(path: &str) -> core::result::Result<Vec<u8>, String> {
     ))
 }
 
-/// The disk's ATA IDENTIFY data: as much as the firmware's disk information
-/// keeps for an AHCI or IDE disk, or else what the disk answers an IDENTIFY
-/// DEVICE through its controller's ATA pass-through, as some firmware's ATA
-/// drivers install no disk information.
-fn ata_identify(handle: Handle) -> Option<Vec<u8>> {
-    disk_info_identify(handle).or_else(|| ata_pass_thru_identify(handle).ok())
-}
-
 /// The firmware's disk information's IDENTIFY data, for an AHCI or IDE
 /// disk, or a disk of an interface the UEFI specification does not name
 /// whose data carries ATA's integrity word, as only ATA IDENTIFY data does.
@@ -700,13 +724,6 @@ pub(crate) fn serial_sources(handle: Handle, path: &str) -> String {
         sources.push_str(&format!(" nvme-identify=\"{identify}\""));
     }
     sources
-}
-
-/// The text of the IDENTIFY words `words` of the disk's ATA IDENTIFY data.
-fn ata_text(handle: Handle, words: core::ops::Range<usize>) -> Option<String> {
-    // As Stela's AHCI driver reads the field, so both name the disk alike.
-    let text = stela_drivers::block::ata_string(&ata_identify(handle)?, words);
-    (!text.is_empty()).then_some(text)
 }
 
 /// `EFI_ATA_PASS_THRU_PROTOCOL` (UEFI 2.10 section 13.13); the slots the

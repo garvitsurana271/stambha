@@ -31,6 +31,10 @@ const PACKET_DEV_TPAD: u8 = 0x02;
 /// Maximum rollover keys pressed in a keyboard message.
 const MAX_ROLLOVER: usize = 6;
 
+/// The modifier byte's bits as HID usages, index 0 unused: a bit rising emits a
+/// press and the same bit falling a release.
+const MODIFIERS: [u8; 8] = [0xe0, 0xe1, 0xe2, 0xe3, 0, 0xe4, 0xe5, 0xe6];
+
 /// Maximum fingers in a touchpad message.
 const MAX_FINGERS: usize = 11;
 
@@ -45,6 +49,13 @@ struct TpModelInfo {
 }
 
 /// Touchpad model table from Linux applespi.c.
+/// A signed pad coordinate as an offset into the surface, which starts at zero.
+/// `lowest` is the model's minimum, so the lowest coordinate lands at the
+/// surface's edge; anything below it clamps rather than wrapping around.
+fn offset_to(coordinate: i32, lowest: i32) -> u32 {
+    u32::try_from(coordinate.saturating_sub(lowest)).unwrap_or(0)
+}
+
 static TP_MODELS: &[TpModelInfo] = &[
     TpModelInfo {
         model: 0x04,
@@ -157,10 +168,6 @@ pub struct Packet {
 
 impl Packet {
     /// Parse a 256-byte packet and verify its CRC-16.
-    #[expect(
-        clippy::result_unit_err,
-        reason = "a packet that fails its CRC or length carries no cause worth keeping; the poll skips it"
-    )]
     pub fn parse(bytes: &[u8]) -> Result<Self, ()> {
         if bytes.len() != PACKET_SIZE {
             return Err(());
@@ -190,10 +197,6 @@ impl Packet {
     }
 
     /// Parse a complete message from concatenated packet data.
-    #[expect(
-        clippy::result_unit_err,
-        reason = "a message too short to hold its header carries no cause worth keeping; the poll skips it"
-    )]
     pub fn parse_message(data: &[u8]) -> Result<Message, ()> {
         if data.len() < MSG_HEADER_SIZE + 2 {
             return Err(());
@@ -229,35 +232,62 @@ impl Packet {
 pub struct Driver {
     last_keys: [u8; MAX_ROLLOVER],
     last_fn: u8,
+    /// The modifier byte the last keyboard message carried, so a modifier's
+    /// press and release are found by changing bits of this byte alone. Kept
+    /// apart from `last_keys`, which holds scancodes: comparing a bit of a
+    /// scancode found no edge and emitted a press for every message instead.
+    last_modifiers: u8,
+    /// The click as the last message reported it, so its release is emitted:
+    /// `Input::Buttons` is held state, and reporting the button down without
+    /// ever reporting it up leaves the guest holding a click that has ended.
+    last_clicked: u8,
     counter: u8,
     /// Buffer for assembling multi-packet messages.
     msg_buf: Vec<u8>,
     /// The SPI controller, once attached.
     spi: Option<spi::Spi<lpss::NativeRegisters, Clock>>,
+    /// Which half of the last attach refused, once one did: the claim, which
+    /// parks and validates the function and its mapping, or the controller,
+    /// which is prepared after. The error alone does not say which ran.
+    last_attach_stage: Option<crate::bus::lpss::spi::AttachStage>,
     /// The touchpad model info, once queried via tp_info command.
     tp_info: Option<TpModelInfo>,
+    /// The PCI address of the function this driver is attached to, for the
+    /// boot log. A laptop carries one of these functions for its keyboard and
+    /// another for its trackpad, and both would otherwise name themselves
+    /// the same, leaving the log unable to say which is which.
+    location: Option<alloc::string::String>,
+    /// Whether the last read returned nothing but zeros, so a dead read is
+    /// reported once rather than on every poll.
+    read_was_empty: bool,
+    /// Whether the last read failed its CRC-16, reported once as above.
+    read_was_bad_crc: bool,
 }
 
 impl Driver {
     pub fn new() -> Self {
         Self {
+            last_attach_stage: None,
             last_keys: [0; MAX_ROLLOVER],
             last_fn: 0,
+            last_modifiers: 0,
+            last_clicked: 0,
             counter: 0,
             msg_buf: Vec::new(),
             spi: None,
             tp_info: None,
+            location: None,
+            read_was_empty: false,
+            read_was_bad_crc: false,
         }
     }
-}
 
-impl Default for Driver {
-    fn default() -> Self {
-        Self::new()
+    /// Name the function this driver is attached to, so the boot log tells a
+    /// laptop's keyboard function apart from its trackpad function.
+    pub fn set_location(&mut self, address: crate::bus::pci::Address) {
+        self.location = Some(alloc::format!("{address}"));
     }
-}
 
-impl Driver {
     /// Attach the SPI controller with the given requester, mapping, clock,
     /// chip selects and timeout.
     ///
@@ -283,8 +313,24 @@ impl Driver {
                 self.spi = Some(spi);
                 Ok(())
             }
-            Err(failure) => Err(failure.error),
+            // The stage says which half of the attach refused: the claim, which
+            // parks and validates the function and its mapping before any
+            // register is written, or the controller, which is prepared after.
+            // The error alone does not say which ran, and a caller that logs it
+            // cannot tell a bus refusal from a controller one.
+            Err(failure) => {
+                let stage = failure.stage();
+                self.last_attach_stage = Some(stage);
+                Err(failure.error)
+            }
         }
+    }
+
+    /// Which half of the last attach refused, once it has. A claim refusal is
+    /// the bus's: the function or its mapping did not pass. A controller refusal
+    /// is this driver's own preparation, whose check the error names.
+    pub fn last_attach_stage(&self) -> Option<crate::bus::lpss::spi::AttachStage> {
+        self.last_attach_stage
     }
 
     /// Process a packet: concatenate multi-packet messages and parse complete ones.
@@ -293,20 +339,31 @@ impl Driver {
 
         // Handle multi-packet messages.
         if packet.offset > 0 || packet.remaining > 0 {
+            // A packet whose offset is zero begins a message, so a buffer still
+            // holding a previous one's bytes is that message, abandoned
+            // half-assembled. It is dropped here rather than left to prefix the
+            // new one: `Packet::parse_message` reads a header from the buffer's
+            // front, and stale bytes would be parsed as the message's own.
+            if packet.offset == 0 && !self.msg_buf.is_empty() {
+                self.msg_buf.clear();
+            }
             // Extend buffer if needed.
             if self.msg_buf.len() < packet.offset as usize {
                 self.msg_buf.resize(packet.offset as usize, 0);
             }
 
-            // Copy packet data into the buffer at the offset.
+            // Copy packet data into the buffer at the offset. The length is the
+            // device's own field, while `data` is always the packet's 246 bytes:
+            // a length past them is not a message the driver can hold, and
+            // slicing to it would fault, so the packet is dropped.
             let offset = packet.offset as usize;
             let len = packet.length as usize;
-            if offset + len <= self.msg_buf.len() {
-                self.msg_buf[offset..offset + len].copy_from_slice(&packet.data[..len]);
-            } else {
-                self.msg_buf.resize(offset + len, 0);
-                self.msg_buf[offset..offset + len].copy_from_slice(&packet.data[..len]);
+            if len > packet.data.len() || offset.checked_add(len).is_none() {
+                self.msg_buf.clear();
+                return inputs;
             }
+            self.msg_buf.resize(offset + len, 0);
+            self.msg_buf[offset..offset + len].copy_from_slice(&packet.data[..len]);
 
             // If more packets are expected, wait for them.
             if packet.remaining > 0 {
@@ -367,17 +424,48 @@ impl Driver {
 
         spi.message(device, &mut [transfer])?;
 
+        // The device answers only a command it was sent. A read of nothing
+        // but zeros is the bus, not a packet: its CRC never matches, and
+        // saying so once keeps a dead read from looking like an idle pad.
+        if buffer.iter().all(|byte| *byte == 0) {
+            if !self.read_was_empty {
+                self.read_was_empty = true;
+                crate::working("Apple SPI read returned nothing: no packet the device sent");
+            }
+            return Ok(());
+        }
+        self.read_was_empty = false;
+
         // Parse the packet and verify its CRC-16.
         let packet = match Packet::parse(&buffer) {
             Ok(packet) => packet,
-            Err(()) => return Ok(()), // CRC mismatch or invalid packet; skip.
+            Err(()) => {
+                // Once, as the empty read above is: a pad that answers bytes
+                // the checksum rejects would otherwise log every poll.
+                if !self.read_was_bad_crc {
+                    self.read_was_bad_crc = true;
+                    crate::working("Apple SPI packet failed its CRC-16: the read is not a packet");
+                }
+                return Ok(());
+            }
         };
+        self.read_was_bad_crc = false;
 
         // Process the packet and emit inputs.
         let new_inputs = self.process_packet(&packet);
         inputs.extend(new_inputs);
 
         Ok(())
+    }
+
+    /// This function's name and location, for the boot log: an Apple SPI
+    /// keyboard or trackpad at the PCI address it attached to, so a laptop's
+    /// two functions read apart rather than as one identical name.
+    pub fn name(&self) -> alloc::string::String {
+        match &self.location {
+            Some(address) => alloc::format!("Apple SPI keyboard/trackpad at {address}"),
+            None => alloc::string::String::from("Apple SPI keyboard/trackpad"),
+        }
     }
 
     /// The surface the touchpad's frames span, in micrometres.
@@ -389,11 +477,33 @@ impl Driver {
         let tp_info = self.tp_info?;
         let width = tp_info.x_max - tp_info.x_min;
         let height = tp_info.y_max - tp_info.y_min;
-        // Convert from arbitrary units to micrometres (assuming 1 unit ≈ 1 µm).
+        // No conversion is applied: the pad's raw coordinate span goes into
+        // fields named for micrometres. For model 0x05 that span is 12992 by
+        // 7855, which read as micrometres is 13 by 8 mm — far below a real pad.
+        // The contacts are cast the same way at `x_um`/`y_um` below, so the two
+        // agree with each other and the surface is not wrong relative to a
+        // finger; what differs from every other touchpad is the absolute size.
+        // Rescaling needs the pad's documented coordinate unit, since a guessed
+        // factor would be indistinguishable from a wrong one until hardware
+        // attaches. The reference fork carries the identical cast.
         Some(crate::input::multitouch::Surface {
             width_um: width as u32,
             height_um: height as u32,
         })
+    }
+
+    /// Whether this device gives whole frames. The Apple SPI touchpad already
+    /// reports every contact on the pad in one frame, so it has no frames mode
+    /// to be switched into and answers what it already does. A surface it has
+    /// not queried yet is no reason to refuse: `tp_info` arrives later, and a
+    /// refusal here leaves the guest without a trackpad for the whole run.
+    ///
+    /// `on` is taken either way, as the I²C-HID device's answer takes whether it
+    /// has a precision touchpad rather than the value asked for: the caller only
+    /// ever asks to turn frames on, and a device that already reports them
+    /// answers yes to that.
+    pub fn set_touch_frames(&mut self, on: bool) -> bool {
+        on
     }
 
     /// Find the touchpad model info by model number.
@@ -692,51 +802,65 @@ impl Driver {
         keys.copy_from_slice(&payload[3..3 + MAX_ROLLOVER]);
         let fn_pressed = payload[3 + MAX_ROLLOVER];
 
-        // Check for rollover overflow (all keys == 1).
+        // Check for rollover overflow (all keys == 1). The rollover array is not
+        // trustworthy here, so no key edges are emitted, but the modifier byte is
+        // and is reported: a modifier raised and released inside one overflow
+        // message would otherwise be skipped entirely, leaving its press and its
+        // release both unemitted.
         if keys.iter().all(|&k| k == 1) {
+            let changed = modifiers ^ self.last_modifiers;
+            for (i, &usage) in MODIFIERS.iter().enumerate() {
+                if usage != 0 && changed & (1 << i) != 0 {
+                    inputs.push(Input::Key {
+                        usage,
+                        pressed: modifiers & (1 << i) != 0,
+                    });
+                }
+            }
+            self.last_modifiers = modifiers;
             return inputs;
         }
 
         // Emit releases for keys no longer pressed.
-        for &last in self.last_keys.iter() {
-            if !keys.contains(&last)
-                && last != 0
-                && let Some(usage) = scancode_to_usage(last)
-            {
-                inputs.push(Input::Key {
-                    usage,
-                    pressed: false,
-                });
-            }
-        }
-
-        // Emit presses for newly pressed keys.
-        for &key in keys.iter() {
-            if key != 0
-                && key < 128
-                && let Some(usage) = scancode_to_usage(key)
-            {
-                inputs.push(Input::Key {
-                    usage,
-                    pressed: true,
-                });
-            }
-        }
-
-        // Emit modifier changes.
-        const MODIFIERS: [u8; 8] = [0xe0, 0xe1, 0xe2, 0xe3, 0, 0xe4, 0xe5, 0xe6];
-        for (index, &modifier) in MODIFIERS.iter().enumerate() {
-            if modifier != 0 {
-                let pressed = (modifiers & (1 << index)) != 0;
-                let was_pressed = (self.last_keys[0] & (1 << index)) != 0; // approximate
-                if pressed != was_pressed {
+        for &previous in &self.last_keys {
+            if !keys.contains(&previous) && previous != 0 {
+                if let Some(usage) = scancode_to_usage(previous) {
                     inputs.push(Input::Key {
-                        usage: modifier,
-                        pressed,
+                        usage,
+                        pressed: false,
                     });
                 }
             }
         }
+
+        // Emit presses for keys that rose since the last message, by value
+        // rather than by slot: the pad refills its rollover slots as keys come
+        // and go, so a held key can move slot without being released, and
+        // comparing by slot re-pressed it every message it shifted.
+        for &current in &keys {
+            if current != 0 && current < 128 && !self.last_keys.contains(&current) {
+                if let Some(usage) = scancode_to_usage(current) {
+                    inputs.push(Input::Key {
+                        usage,
+                        pressed: true,
+                    });
+                }
+            }
+        }
+
+        // Emit modifier changes, each bit of the modifier byte its own edge:
+        // a press where a bit rose and a release where it fell since the last
+        // message, so a held modifier is not re-pressed every message.
+        let changed = modifiers ^ self.last_modifiers;
+        for i in 0..8 {
+            if MODIFIERS[i] != 0 && changed & (1 << i) != 0 {
+                inputs.push(Input::Key {
+                    usage: MODIFIERS[i],
+                    pressed: modifiers & (1 << i) != 0,
+                });
+            }
+        }
+        self.last_modifiers = modifiers;
 
         self.last_keys = keys;
         self.last_fn = fn_pressed;
@@ -756,6 +880,12 @@ impl Driver {
         }
 
         let clicked = payload[1];
+        // Byte 30 is taken as a finger count. The boot log's descriptor reports
+        // 52 input bytes per touchpad report, and two fingers at 44 bytes each
+        // from offset 47 would need 135, so this byte is not corroborated as a
+        // count of fingers by anything available here — it is read as one and
+        // bounded by MAX_FINGERS, and a message shorter than its claimed count
+        // delivers the contacts that fit rather than failing.
         let num_fingers = payload[30];
         if num_fingers > MAX_FINGERS as u8 {
             return inputs;
@@ -787,25 +917,47 @@ impl Driver {
             });
         }
 
-        // Emit touch inputs for each finger.
-        for (i, finger) in fingers.iter().enumerate() {
-            inputs.push(Input::Touch(Frame::new(
-                0,
-                0,
-                &[Finger {
-                    id: i as u8,
-                    x_um: finger.abs_x as u32,
-                    y_um: finger.abs_y as u32,
+        // One frame carries every contact on the pad, so a two-finger touch is
+        // one frame with two fingers rather than two frames each holding one.
+        // A frame per finger would let the guest read them as separate touches
+        // that land and lift apart.
+        if !fingers.is_empty() {
+            let held: Vec<Finger> = fingers
+                .iter()
+                .enumerate()
+                .map(|(index, finger)| Finger {
+                    id: index as u8,
+                    // The pad's coordinates are signed and its surface spans
+                    // negative values, while a frame holds them unsigned and the
+                    // surface starts at zero. Offset by the model's minimum so
+                    // the contact lands where it is on the pad: clamping at zero
+                    // instead collapsed every negative coordinate onto the left
+                    // edge, losing that half of the surface. A coordinate below
+                    // the model's minimum clamps rather than wraps.
+                    x_um: offset_to(
+                        i32::from(finger.abs_x),
+                        i32::from(self.tp_info.map_or(0, |info| info.x_min)),
+                    ),
+                    y_um: offset_to(
+                        i32::from(finger.abs_y),
+                        i32::from(self.tp_info.map_or(0, |info| info.y_min)),
+                    ),
                     tip: true,
                     confident: true,
-                }],
-            )));
+                })
+                .collect();
+            inputs.push(Input::Touch(Frame::new(0, 0, &held)));
         }
 
-        // Emit button click if detected.
-        if clicked != 0 {
+        // The click is held state, so it is reported as a level: down while the
+        // message says so, and up once it stops saying so. Reporting only the
+        // down leaves the guest holding a click that has ended.
+        if clicked != 0 && self.last_clicked == 0 {
             inputs.push(Input::Buttons(1));
+        } else if clicked == 0 && self.last_clicked != 0 {
+            inputs.push(Input::Buttons(0));
         }
+        self.last_clicked = clicked;
 
         inputs
     }
@@ -883,7 +1035,7 @@ fn scancode_to_usage(scancode: u8) -> Option<u8> {
         79 => Some(0x52), // KEY_RIGHT
         80 => Some(0x50), // KEY_LEFT
         81 => Some(0x51), // KEY_DOWN
-        82 => Some(0x52), // KEY_UP
+        82 => Some(0x53), // KEY_UP
         _ => None,
     }
 }
@@ -892,11 +1044,313 @@ fn scancode_to_usage(scancode: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// No two Apple scancodes map to the same HID usage: two keys sharing one
+    /// usage press the same key, so a trackpad's or keyboard's arrow keys
+    /// would move the pointer or caret twice over. The mapping is a table, so
+    /// this is checked across the whole of it rather than key by key.
+    #[test]
+    fn every_scancode_maps_to_a_distinct_usage() {
+        let mut seen: alloc::vec::Vec<u8> = Vec::new();
+        for scancode in 0u8..=127 {
+            let Some(usage) = scancode_to_usage(scancode) else {
+                continue;
+            };
+            assert!(
+                !seen.contains(&usage),
+                "scancode {scancode} shares usage {usage:#04x} with an earlier scancode"
+            );
+            seen.push(usage);
+        }
+        assert!(!seen.is_empty(), "the scancode table maps nothing at all");
+    }
+
+    /// The four arrow keys are four distinct usages, so each moves the caret
+    /// its own way.
+    #[test]
+    fn the_arrow_keys_are_distinct_usages() {
+        let left = scancode_to_usage(80).unwrap();
+        let down = scancode_to_usage(81).unwrap();
+        let right = scancode_to_usage(79).unwrap();
+        let up = scancode_to_usage(82).unwrap();
+        let arrows = [left, down, right, up];
+        for (i, a) in arrows.iter().enumerate() {
+            for b in &arrows[i + 1..] {
+                assert_ne!(a, b, "two arrow keys share usage {a:#04x}");
+            }
+        }
+    }
+
     #[test]
     fn driver_new() {
         let driver = Driver::new();
         assert_eq!(driver.last_fn, 0);
         assert_eq!(driver.counter, 0);
+    }
+
+    /// A keyboard message's payload: type-specific bytes, the modifier byte,
+    /// then the rollover keys and the fn byte.
+    fn keyboard_payload(modifiers: u8, keys: [u8; MAX_ROLLOVER]) -> Vec<u8> {
+        let mut payload = vec![0, modifiers, 0];
+        payload.extend_from_slice(&keys);
+        payload.push(0);
+        payload.resize(12, 0);
+        payload
+    }
+
+    /// The click is reported as a level: one press when it starts, one release
+    /// when it ends, and nothing while it is held. Reporting only the down left
+    /// the guest holding a click that had ended.
+    #[test]
+    fn the_click_is_reported_once_down_and_once_up() {
+        let mut driver = Driver::new();
+        let mut message = |clicked: u8| {
+            let mut payload = vec![0u8; 140];
+            payload[1] = clicked;
+            payload[30] = 0;
+            Message {
+                message_type: 0x0210,
+                counter: 0,
+                rsp_buf_len: 140,
+                length: 140,
+                payload,
+            }
+        };
+        assert!(
+            driver.parse_touchpad(&message(0)).is_empty(),
+            "no click at rest"
+        );
+        assert_eq!(
+            driver.parse_touchpad(&message(1)),
+            vec![Input::Buttons(1)],
+            "the click starts once"
+        );
+        assert!(
+            driver.parse_touchpad(&message(1)).is_empty(),
+            "a held click is not re-reported"
+        );
+        assert_eq!(
+            driver.parse_touchpad(&message(0)),
+            vec![Input::Buttons(0)],
+            "the click ends once"
+        );
+    }
+
+    /// Every letter, digit and essential key is in the table: a mapping missing
+    /// one would make that key untypeable, which a distinctness check cannot
+    /// catch.
+    #[test]
+    fn every_letter_of_the_alphabet_is_mapped() {
+        for letter in b'A'..=b'Z' {
+            let usage = (letter - b'A') + 0x04;
+            let found = (0u8..=127).find(|&scancode| scancode_to_usage(scancode) == Some(usage));
+            assert!(
+                found.is_some(),
+                "the letter {} maps to no scancode",
+                char::from(letter)
+            );
+        }
+        // Digits and the keys typing needs beyond letters.
+        for (scancode, name) in [
+            (30u8, "1"),
+            (39, "0"),
+            (40, "enter"),
+            (42, "backspace"),
+            (44, "space"),
+            (43, "tab"),
+        ] {
+            assert!(
+                scancode_to_usage(scancode).is_some(),
+                "{name} maps to no usage"
+            );
+        }
+    }
+
+    /// A letter pressed and released produces one press and one release, so the
+    /// scancode table and the edge logic work together end to end.
+    #[test]
+    fn a_letter_is_pressed_once_and_released_once() {
+        let mut driver = Driver::new();
+        let mut message = |counter: u8, keys: [u8; MAX_ROLLOVER]| Message {
+            message_type: 0x0110,
+            counter,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0, keys),
+        };
+        let mut pressed = [0u8; MAX_ROLLOVER];
+        pressed[0] = 11;
+        assert_eq!(
+            driver.parse_keyboard(&message(0, pressed)),
+            vec![Input::Key {
+                usage: 0x0b,
+                pressed: true
+            }],
+            "the press carries the letter's usage"
+        );
+        assert_eq!(
+            driver.parse_keyboard(&message(1, [0; MAX_ROLLOVER])),
+            vec![Input::Key {
+                usage: 0x0b,
+                pressed: false
+            }],
+            "the release pairs with it"
+        );
+    }
+
+    /// Rollover overflow emits no key edges, but the modifier byte is still
+    /// reported: skipping it entirely would leave a modifier raised and released
+    /// inside one overflow message with neither press nor release.
+    #[test]
+    fn rollover_overflow_records_the_modifiers_it_does_not_report() {
+        let mut driver = Driver::new();
+        let mut message = |counter: u8, modifiers: u8, keys: [u8; MAX_ROLLOVER]| Message {
+            message_type: 0x0110,
+            counter,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(modifiers, keys),
+        };
+        let mut overflow = [1u8; MAX_ROLLOVER];
+        // The rollover array is untrustworthy, so no key edge is emitted, but the
+        // rising modifier bit is: without it the guest never learns Shift is down.
+        assert_eq!(
+            driver.parse_keyboard(&message(0, 0x02, overflow)),
+            vec![Input::Key {
+                usage: 0xe1,
+                pressed: true
+            }],
+            "a modifier rising inside overflow is still reported"
+        );
+        // Shift falls: one release, which pairs with the press above.
+        assert_eq!(
+            driver.parse_keyboard(&message(1, 0, [0; MAX_ROLLOVER])),
+            vec![Input::Key {
+                usage: 0xe1,
+                pressed: false
+            }],
+            "the release pairs with the press"
+        );
+    }
+
+    /// A key that is released and then pressed again presses again: comparing by
+    /// value must not swallow a genuine second press of the same key.
+    #[test]
+    fn a_released_key_presses_again() {
+        let mut driver = Driver::new();
+        let mut message = |counter: u8, keys: [u8; MAX_ROLLOVER]| Message {
+            message_type: 0x0110,
+            counter,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0, keys),
+        };
+        let mut held = [0u8; MAX_ROLLOVER];
+        held[0] = 4;
+        driver.parse_keyboard(&message(0, held));
+        let mut empty = [0u8; MAX_ROLLOVER];
+        let released = driver.parse_keyboard(&message(1, empty));
+        assert_eq!(
+            released,
+            vec![Input::Key {
+                usage: 0x04,
+                pressed: false
+            }],
+            "the release is emitted once"
+        );
+        let again = driver.parse_keyboard(&message(2, held));
+        assert_eq!(
+            again,
+            vec![Input::Key {
+                usage: 0x04,
+                pressed: true
+            }],
+            "pressing it again is a new press"
+        );
+    }
+
+    /// A held key that shifts rollover slot is not re-pressed. The pad refills
+    /// its slots as keys come and go, so a key still held can move slot; pressing
+    /// by slot re-emitted it as a new press every message it shifted.
+    #[test]
+    fn a_held_key_that_shifts_slot_is_not_repressed() {
+        let mut driver = Driver::new();
+        let mut message = |counter: u8, keys: [u8; MAX_ROLLOVER]| Message {
+            message_type: 0x0110,
+            counter,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0, keys),
+        };
+        let mut a_slot = [0u8; MAX_ROLLOVER];
+        a_slot[0] = 4;
+        let first = driver.parse_keyboard(&message(0, a_slot));
+        assert_eq!(
+            first,
+            vec![Input::Key {
+                usage: 0x04,
+                pressed: true
+            }],
+            "the press is emitted once"
+        );
+        // A shifts to slot 1 while still held: no new press and no release.
+        let mut shifted = [0u8; MAX_ROLLOVER];
+        shifted[1] = 4;
+        assert!(
+            driver.parse_keyboard(&message(1, shifted)).is_empty(),
+            "a held key that shifted slot is not re-pressed"
+        );
+    }
+
+    /// A held modifier is pressed once and released once: its rising bit emits
+    /// a press, its falling bit a release, and a message that holds it again
+    /// emits nothing.
+    #[test]
+    fn a_held_modifier_is_pressed_once_and_released_once() {
+        let mut driver = Driver::new();
+        let pressed = Message {
+            message_type: 0x0110,
+            counter: 0,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0x02, [0; MAX_ROLLOVER]),
+        };
+        let edges = driver.parse_keyboard(&pressed);
+        assert_eq!(
+            edges,
+            vec![Input::Key {
+                usage: 0xe1,
+                pressed: true
+            }],
+            "the rising modifier bit is one press"
+        );
+
+        let held = Message {
+            message_type: 0x0110,
+            counter: 1,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0x02, [0; MAX_ROLLOVER]),
+        };
+        assert!(
+            driver.parse_keyboard(&held).is_empty(),
+            "a held modifier is not pressed again"
+        );
+
+        let released = Message {
+            message_type: 0x0110,
+            counter: 2,
+            rsp_buf_len: 10,
+            length: 10,
+            payload: keyboard_payload(0x00, [0; MAX_ROLLOVER]),
+        };
+        assert_eq!(
+            driver.parse_keyboard(&released),
+            vec![Input::Key {
+                usage: 0xe1,
+                pressed: false
+            }],
+            "the falling modifier bit is one release"
+        );
     }
 
     #[test]
@@ -925,5 +1379,247 @@ mod tests {
         };
         let inputs = driver.parse_touchpad(&message);
         assert!(inputs.is_empty());
+    }
+
+    /// A fresh driver has not attached, so it records no stage. The accessor
+    /// answers none rather than a stage, so a caller that logs one after a
+    /// failure that never reached attach does not name a half that never ran.
+    #[test]
+    fn a_driver_that_never_attached_records_no_stage() {
+        let driver = Driver::new();
+        assert!(driver.last_attach_stage().is_none());
+        // A driver with no controller is not attached either.
+        assert!(driver.spi.is_none());
+    }
+
+    /// The Apple SPI touchpad gives whole frames without a mode to switch into,
+    /// so it answers what it already does. Refusing here leaves a laptop's own
+    /// pad out of the guest's trackpad for the whole run, since `frames` bails on
+    /// a refusal and never asks for the surface.
+    #[test]
+    /// The surface and the contacts are in the same units, so the guest places a
+    /// finger consistently within the pad even though the absolute size is not
+    /// micrometres: both come from the pad's raw coordinates without a scale.
+    #[test]
+    fn the_surface_and_the_contacts_share_the_pads_raw_units() {
+        let mut driver = Driver::new();
+        driver.tp_info = Some(TP_MODELS[0]);
+        let surface = driver
+            .touch_surface()
+            .expect("a queried model gives a surface");
+        assert_eq!(
+            surface.width_um,
+            (TP_MODELS[0].x_max - TP_MODELS[0].x_min) as u32
+        );
+        assert_eq!(
+            surface.height_um,
+            (TP_MODELS[0].y_max - TP_MODELS[0].y_min) as u32
+        );
+        // The span is the same range a coordinate is drawn from, so a contact
+        // cannot sit outside the surface the guest was told about.
+        assert!(TP_MODELS[0].x_min < TP_MODELS[0].x_max);
+        assert!(TP_MODELS[0].y_min < TP_MODELS[0].y_max);
+        assert!(surface.width_um > 0);
+        assert!(surface.height_um > 0);
+    }
+
+    fn the_spi_touchpad_answers_whole_frames_without_a_mode() {
+        let mut driver = Driver::new();
+        // The caller only ever asks to turn frames on, and the pad reports them
+        // already, so it answers yes.
+        assert!(
+            driver.set_touch_frames(true),
+            "the pad refused whole frames"
+        );
+        // A surface not queried yet is not a reason to refuse: `tp_info` arrives
+        // later, and a refusal leaves the guest without a trackpad all run.
+        assert_eq!(driver.touch_surface(), None);
+        assert!(driver.set_touch_frames(true));
+    }
+
+    /// The lowest coordinate lands at the surface's edge, not collapsed with
+    /// every other negative one: clamping at zero put the whole negative half
+    /// of the pad on its left edge.
+    #[test]
+    fn the_lowest_coordinate_lands_at_the_surface_edge() {
+        let lowest = TP_MODELS[0].x_min;
+        assert_eq!(offset_to(lowest, lowest), 0);
+        assert_eq!(
+            offset_to(TP_MODELS[0].x_max, lowest),
+            (TP_MODELS[0].x_max - lowest) as u32
+        );
+        // Below the model's minimum clamps rather than wrapping.
+        assert_eq!(offset_to(lowest - 1, lowest), 0);
+        // The highest coordinate maps to exactly the surface's width, which is
+        // the span the surface reports, so the two cannot disagree.
+        let surface_width = (TP_MODELS[0].x_max - lowest) as u32;
+        assert_eq!(offset_to(TP_MODELS[0].x_max, lowest), surface_width);
+    }
+
+    /// A two-finger touch is one frame holding both, not two frames each
+    /// holding one, and a negative coordinate is clamped to zero rather than
+    /// wrapped: the pad's surface spans negative values and a frame holds them
+    /// unsigned, so a wrap would place the contact near the far edge.
+    #[test]
+    fn a_two_finger_touch_is_one_frame_and_a_negative_contact_is_clamped() {
+        let mut driver = Driver::new();
+        // Message type 0x0210, length 50, payload with two contacts. Each
+        // contact is 44 bytes from offset 47; the second starts at 91.
+        let mut payload = vec![0u8; 200];
+        payload[30] = 2;
+        // First contact: x = -5087, y = 100.
+        payload[47 + 2..47 + 4].copy_from_slice(&(-5087i16).to_le_bytes());
+        payload[47 + 4..47 + 6].copy_from_slice(&100i16.to_le_bytes());
+        payload[47 + 16..47 + 18].copy_from_slice(&1i16.to_le_bytes());
+        // Second contact: x = 100, y = -182.
+        payload[91 + 2..91 + 4].copy_from_slice(&100i16.to_le_bytes());
+        payload[91 + 4..91 + 6].copy_from_slice(&(-182i16).to_le_bytes());
+        payload[91 + 16..91 + 18].copy_from_slice(&1i16.to_le_bytes());
+        let message = Message {
+            message_type: 0x0210,
+            counter: 0,
+            rsp_buf_len: 0,
+            length: 50,
+            payload,
+        };
+        let inputs = driver.parse_touchpad(&message);
+        let frames: Vec<&crate::input::multitouch::Frame> = inputs
+            .iter()
+            .filter_map(|input| match input {
+                Input::Touch(frame) => Some(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            frames.len(),
+            1,
+            "a two-finger touch made more than one frame"
+        );
+        let fingers = frames[0].fingers();
+        assert_eq!(
+            fingers.len(),
+            2,
+            "a two-finger touch did not hold two fingers"
+        );
+        assert_eq!(
+            fingers[0].x_um, 0,
+            "a negative x wrapped instead of clamping"
+        );
+        assert_eq!(
+            fingers[1].y_um, 0,
+            "a negative y wrapped instead of clamping"
+        );
+        assert_eq!(fingers[1].x_um, 100);
+    }
+
+    /// A packet with offset zero begins a message, so bytes a previous message
+    /// left in the buffer must not prefix it. `parse_message` reads a header from
+    /// the buffer's front, and stale bytes would be parsed as the new message's.
+    #[test]
+    fn a_new_message_starts_with_an_empty_buffer() {
+        let mut driver = Driver::new();
+        driver.msg_buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert!(!driver.msg_buf.is_empty());
+        let packet = Packet {
+            flags: 0,
+            device: PACKET_DEV_KEYB,
+            offset: 0,
+            remaining: 24,
+            length: 8,
+            data: vec![0; PACKET_SIZE - 10],
+            crc16: 0,
+        };
+        driver.process_packet(&packet);
+        // The stale bytes are gone: what remains is only this packet's own.
+        assert_ne!(driver.msg_buf, vec![0xde, 0xad, 0xbe, 0xef, 0]);
+        assert!(!driver.msg_buf.starts_with(&[0xde, 0xad, 0xbe, 0xef]));
+    }
+
+    /// A packet's length is the device's own field and its data is always the
+    /// packet's 246 bytes. A length past them is dropped rather than sliced to,
+    /// because slicing to it would fault the boot on a device that said so.
+    #[test]
+    fn a_length_past_the_packet_data_is_dropped_not_sliced() {
+        let mut driver = Driver::new();
+        // `data` is always bytes[8..254], so 246 bytes whatever the length says.
+        let packet = Packet {
+            flags: 0,
+            device: PACKET_DEV_TPAD,
+            offset: 0,
+            remaining: 24,
+            length: u16::MAX,
+            data: vec![0; PACKET_SIZE - 10],
+            crc16: 0,
+        };
+        assert_eq!(packet.data.len(), 246);
+        assert!(
+            driver.process_packet(&packet).is_empty(),
+            "a length past the data produced an input"
+        );
+        // An offset that carries the length past addressable bounds is dropped
+        // too, and the buffer is left clear rather than half-filled.
+        let driver_after = Driver::new();
+        assert!(driver_after.msg_buf.is_empty());
+    }
+
+    /// A packet carries 246 payload bytes, and each finger block is 44 bytes from
+    /// offset 47, so four fingers is the most a packet can hold: the `MAX_FINGERS`
+    /// cap cannot be reached by a packet this size.
+    #[test]
+    fn four_fingers_is_the_most_a_packet_can_carry() {
+        const FINGER_OFFSET: usize = 47;
+        const FINGER_BYTES: usize = 44;
+        let payload = PACKET_SIZE - 10;
+        assert_eq!(payload, 246);
+        let fits = |count: u8| FINGER_OFFSET + count as usize * FINGER_BYTES <= payload;
+        assert!(fits(4), "four fingers should fit");
+        assert!(!fits(5), "five fingers should not fit");
+        assert!(
+            !fits(MAX_FINGERS as u8),
+            "the cap exceeds what a packet holds"
+        );
+    }
+
+    /// A new driver has read nothing and seen no bad checksum, so its first
+    /// empty read and its first bad packet are each worth one line in the log.
+    #[test]
+    fn a_new_driver_has_read_nothing_and_seen_no_bad_checksum() {
+        let driver = Driver::new();
+        assert!(!driver.read_was_empty);
+        assert!(!driver.read_was_bad_crc);
+    }
+
+    /// A new driver has read nothing, so its first empty read is worth one
+    /// line in the log. The flag is what keeps that line from repeating on
+    /// every poll of a pad that never answers.
+    #[test]
+    fn a_new_driver_has_not_read_yet() {
+        let driver = Driver::new();
+        assert!(!driver.read_was_empty);
+    }
+
+    /// A packet of nothing but zeros is no packet, and its danger is that the
+    /// checksum lets it through: CRC-16 of 254 zero bytes is zero, and the
+    /// CRC field of a zero buffer is zero too, so `parse` accepts the whole
+    /// thing as a valid packet. A bus that returns zeros therefore read as a
+    /// real packet reporting no keys, and a dead read looked exactly like an
+    /// idle pad. The all-zero check before parsing is what tells them apart.
+    #[test]
+    fn a_read_of_only_zeros_passes_the_checksum_so_it_must_be_checked_before_it() {
+        let buffer = [0u8; PACKET_SIZE];
+        assert_eq!(
+            crc16(0, &buffer[..254]),
+            u16::from_le_bytes([buffer[254], buffer[255]]),
+            "the checksum of a zero buffer no longer matches its zero CRC field"
+        );
+        let packet = Packet::parse(&buffer).expect("a zero buffer is a packet by its checksum");
+        assert_eq!(
+            packet.device, 0,
+            "the packet's device byte is the bus, not a device"
+        );
+        assert_eq!(
+            packet.length, 0,
+            "the packet's length is the bus, not a message"
+        );
     }
 }

@@ -315,6 +315,16 @@ pub struct UsbInput {
     output: Option<(Endpoint, DmaBuffer)>,
     /// The queued TD, if one is out.
     queued: Option<u64>,
+    /// Polls that found a queued transfer the controller reports not yet
+    /// complete, so a TD that never completes is counted rather than only
+    /// waited for: an endpoint whose device sends nothing leaves its TD out
+    /// and the poll returns without a word.
+    incomplete: u64,
+    /// Transfers the controller completed with no payload. A transfer with
+    /// nothing in it decodes to no report and leaves the decoded and rejected
+    /// counts both at zero, so it reads like an endpoint that transfers nothing
+    /// until this counts it.
+    empty_completions: u64,
     /// Transfer errors being retried.
     retry: Option<Retry>,
     translator: Translator,
@@ -523,22 +533,38 @@ impl UsbInput {
                 String::from(", describes neither a keyboard nor a pointer")
             }
         );
-        if !describes {
-            let bytes: Vec<String> = report_descriptor
-                .iter()
-                .take(MAX_DUMPED_DESCRIPTOR_BYTES)
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let truncated = report_descriptor.len() > MAX_DUMPED_DESCRIPTOR_BYTES;
-            let _ = core::fmt::Write::write_fmt(
-                &mut negotiation,
-                format_args!(
-                    ", descriptor: {}{}",
-                    bytes.join(" "),
-                    if truncated { " …" } else { "" }
-                ),
-            );
-        }
+        // Only one report ID decodes as a keyboard: `Keys::report` is the first
+        // keyboard item's ID and `translate.rs` compares each report's own ID
+        // against it, so a keyboard that reports over several IDs decodes only
+        // that one and the others are read as noise. Say which ID it is, for
+        // the log to be read against the reports that arrive.
+        let keyboard_report =
+            reports
+                .keys
+                .as_ref()
+                .map_or(String::new(), |keys| match keys.report {
+                    Some(report) => format!(", the keyboard report is ID {report}"),
+                    None => String::from(", the keyboard report has no ID"),
+                });
+        let _ = core::fmt::Write::write_fmt(&mut negotiation, format_args!("{keyboard_report}"));
+        // The descriptor is dumped for every interface: one that describes
+        // neither a keyboard nor a pointer says what it holds instead, and one
+        // that does describes reports whose IDs decide what decodes, so both
+        // need their bytes in the log to be read against the reports.
+        let bytes: Vec<String> = report_descriptor
+            .iter()
+            .take(MAX_DUMPED_DESCRIPTOR_BYTES)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let truncated = report_descriptor.len() > MAX_DUMPED_DESCRIPTOR_BYTES;
+        let _ = core::fmt::Write::write_fmt(
+            &mut negotiation,
+            format_args!(
+                ", descriptor: {}{}",
+                bytes.join(" "),
+                if truncated { " …" } else { "" }
+            ),
+        );
         let buffer = dma.allocate(length, length.next_power_of_two())?;
         let longest = descriptor.as_ref().map_or(0, |descriptor| {
             descriptor
@@ -567,6 +593,8 @@ impl UsbInput {
             length,
             output,
             queued: None,
+            incomplete: 0,
+            empty_completions: 0,
             retry: None,
             translator: if touch_pad {
                 Translator::new_touch_pad(descriptor, reports)
@@ -656,12 +684,20 @@ impl UsbInput {
                 Err(error) => Some(Err(error)),
             };
             let Some(result) = result else {
+                self.incomplete += 1;
                 break;
             };
             match result {
                 Ok(bytes) => {
                     self.queued = None;
                     self.retry = None;
+                    // A transfer the controller completed with no payload
+                    // decodes to nothing and leaves the decoded and rejected
+                    // counts both at zero, which reads like an endpoint that
+                    // transfers nothing. Counted so the log can say which.
+                    if bytes == 0 {
+                        self.empty_completions += 1;
+                    }
                     let bytes = self.buffer.bytes()[..bytes].to_vec();
                     let events_at = self.pending.hid.events.len();
                     let translated = self.translator.translate(
@@ -764,11 +800,6 @@ impl UsbInput {
         self.translator.last_report()
     }
 
-    /// Keyboard reports holding usages the native keyboard cannot report.
-    pub fn dropped(&self) -> u64 {
-        self.translator.dropped()
-    }
-
     /// What the interface negotiated to be read as: its class, subclass and
     /// protocol, the protocol chosen for it, how many report-descriptor bytes
     /// and input bytes they describe, and its interrupt endpoint's size and
@@ -777,15 +808,43 @@ impl UsbInput {
         &self.negotiation
     }
 
+    /// Keyboard reports holding usages the native keyboard cannot report.
+    pub fn dropped(&self) -> u64 {
+        self.translator.dropped()
+    }
+
     /// Reports decoded since the interface started, for diagnostics.
     pub fn received(&self) -> u64 {
         self.translator.received()
+    }
+
+    /// Polls whose queued transfer the controller reported not yet complete,
+    /// for diagnostics. A device that sends nothing leaves its TD out and every
+    /// poll counts one of these without the log saying so.
+    pub fn incomplete(&self) -> u64 {
+        self.incomplete
+    }
+
+    /// Transfers the controller completed with no payload, for diagnostics.
+    /// Each one decodes to no report and leaves the decoded and rejected counts
+    /// both at zero, so this is what tells an endpoint that completes empty from
+    /// one that never completes at all.
+    pub fn empty_completions(&self) -> u64 {
+        self.empty_completions
     }
 
     /// Reports the descriptor rejected since the interface started, for
     /// diagnostics.
     pub fn rejected(&self) -> u64 {
         self.translator.rejected()
+    }
+
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics; the decoded and rejected counts both stay at zero for every
+    /// one, so this is what tells an interface that decodes nothing because it
+    /// has nothing to decode against from one that transfers nothing.
+    pub fn boot_reports(&self) -> u64 {
+        self.translator.boot_reports()
     }
 
     /// Whether polling stopped for good: the device left, or its endpoint

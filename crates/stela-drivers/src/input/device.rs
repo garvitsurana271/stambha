@@ -80,7 +80,7 @@ impl InputDevice {
             Self::I2cHid(device) => device.name.clone(),
             Self::Touchpad(device) => device.name.clone(),
             Self::Ish(device) => device.name.clone(),
-            Self::SpiHid(_) => String::from("Apple SPI keyboard/trackpad"),
+            Self::SpiHid(device) => device.name(),
         }
     }
 
@@ -132,6 +132,10 @@ impl InputDevice {
     pub fn set_touch_frames(&mut self, on: bool) -> bool {
         match self {
             Self::I2cHid(device) => device.set_touch_frames(on),
+            // The Apple SPI touchpad reports every contact in one frame already,
+            // so it has no mode to switch into. Left out, a laptop's own pad is
+            // refused here and never feeds the guest a frame at all.
+            Self::SpiHid(device) => device.set_touch_frames(on),
             _ => false,
         }
     }
@@ -254,6 +258,41 @@ impl InputDevice {
     pub fn rejected(&self) -> u64 {
         match self {
             Self::Usb(device) => device.rejected(),
+            _ => 0,
+        }
+    }
+
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics; `0` for a device that is not a USB HID interface. Each one
+    /// leaves the decoded and rejected counts both at zero, so an interface that
+    /// decodes nothing because it has nothing to decode against is told apart
+    /// from one whose endpoint transfers nothing only by this count.
+    pub fn boot_reports(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.boot_reports(),
+            _ => 0,
+        }
+    }
+
+    /// Polls whose queued transfer the controller reported not yet complete,
+    /// for diagnostics; `0` for a device that is not a USB HID interface. A
+    /// device whose endpoint transfers nothing leaves its TD out and every poll
+    /// counts one of these.
+    pub fn incomplete(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.incomplete(),
+            _ => 0,
+        }
+    }
+
+    /// Transfers the controller completed with no payload, for diagnostics;
+    /// `0` for a device that is not a USB HID interface. A transfer with nothing
+    /// in it decodes to no report and leaves the decoded and rejected counts both
+    /// at zero, so this tells an endpoint that completes empty from one that
+    /// never completes at all.
+    pub fn empty_completions(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.empty_completions(),
             _ => 0,
         }
     }

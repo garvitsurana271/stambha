@@ -2,7 +2,7 @@
 // Source SPI PCI profiles: intel-lpss-pci.c at
 // cc9de5d4b5ab6459f5774946aa3195ad51236fa8. Copyright (C) 2015 Intel.
 //! Intel LPSS SPI PCI profiles from intel-lpss-pci.c.
-use super::{Error, Identity, pxa2xx};
+use super::{Configuration, Error, Identity, pxa2xx};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     device: u16,
@@ -12,7 +12,7 @@ pub struct Profile {
 impl Profile {
     pub fn select(identity: Identity) -> Result<Self, Error> {
         if identity.vendor != 0x8086 {
-            return Err(Error::Configuration);
+            return Err(Error::Configuration(Configuration::Vendor(identity.vendor)));
         }
         let (root, family) = match identity.device {
             0x02aa | 0x02ab | 0x02fb | 0x06aa | 0x06ab | 0x06fb | 0x34aa | 0x34ab | 0x34fb
@@ -36,7 +36,7 @@ impl Profile {
             // Sunrisepoint-patch SPI on a 100-series PCH: the touchpad and
             // keyboard of a 2016-2017 MacBook Pro sit here.
             0xa160 | 0xa166 => (120_000_000, pxa2xx::Profile::Sunrisepoint),
-            _ => return Err(Error::Configuration),
+            _ => return Err(Error::Configuration(Configuration::Device(identity.device))),
         };
         Ok(Self {
             device: identity.device,

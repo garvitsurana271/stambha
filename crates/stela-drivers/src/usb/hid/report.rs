@@ -742,6 +742,70 @@ mod tests {
     }
 
     #[test]
+    fn touch_pad_finger_axes_decode_as_a_pointer() {
+        // A Digitizers Touch Pad application (0x0d,0x05) with one Finger
+        // collection (0x0d,0x22) holding absolute Generic Desktop X (16
+        // bits) and Y (8 bits), as a laptop's built-in trackpad describes.
+        let descriptor = [
+            0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, // Touch Pad application
+            0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, // Finger collection
+            0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+            0x02, // X: 16 bits, 0..32767
+            0x09, 0x31, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81,
+            0x02, // Y: 8 bits
+            0xc0, 0xc0,
+        ];
+        let reports = parse(&descriptor).unwrap();
+        let layout = reports
+            .pointer
+            .expect("a touch pad's X and Y are a pointer");
+        assert_eq!(layout.report, None);
+        assert_eq!(layout.x.unwrap().offset, 0);
+        assert_eq!(layout.y.unwrap().offset, 16);
+        assert!(!layout.x.unwrap().relative);
+        assert_eq!(reports.input_bytes, 3);
+    }
+
+    #[test]
+    fn a_multitouch_pad_of_repeated_finger_collections_decodes_as_a_pointer() {
+        // A laptop's built-in pad describes one Touch Pad application over
+        // several Finger collections, each holding its own absolute Generic
+        // Desktop X (16 bits) and Y (8 bits) with no Report ID, as the
+        // interface's 782-byte descriptor does. Every Finger shares report
+        // 0, so the first X and Y are the pointer and the rest extend it.
+        let mut descriptor = vec![0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01];
+        for _ in 0..10 {
+            descriptor.extend_from_slice(&[
+                0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, // Finger collection
+                0x05, 0x0d, 0x09, 0x38, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02, // tip switch
+                0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x09, 0x32,
+                0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x02, 0x95, 0x01,
+                0x81, 0x01, // ID
+                0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+                0x02, // X: 16 bits, 0..32767
+                0x09, 0x31, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81,
+                0x02, // Y: 8 bits
+                0xc0,
+            ]);
+        }
+        descriptor.extend_from_slice(&[0xc0]);
+        let reports = parse(&descriptor).unwrap();
+        let layout = reports
+            .pointer
+            .expect("a repeated-Finger pad's X and Y are a pointer");
+        assert_eq!(layout.report, None);
+        // Each Finger's tip switch, contact count and ID precede its X, so
+        // the first finger's X is not at offset 0.
+        assert!(layout.x.is_some() && layout.y.is_some());
+        assert!(layout.x.unwrap().offset < layout.y.unwrap().offset);
+        assert!(!layout.x.unwrap().relative);
+        assert!(
+            reports.input_bytes > 3,
+            "the pad's report carries every finger"
+        );
+    }
+
+    #[test]
     fn global_stack_and_field_bounds_follow_linux() {
         // Push saves the page; Pop restores it, so X keeps Generic Desktop.
         let pushed = [

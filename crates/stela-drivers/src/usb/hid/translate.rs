@@ -44,6 +44,11 @@ pub struct Translator {
     /// Reports the descriptor rejected since the interface started, for
     /// diagnostics.
     pub(super) rejected: u64,
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics. Each one leaves `received` and `rejected` both at zero, so
+    /// an interface that never decodes a report looks exactly like one whose
+    /// endpoint transfers nothing until this counts them.
+    pub(super) boot_reports: u64,
     /// The last report received, as it arrived.
     pub(super) last_report: Vec<u8>,
     /// The pointer reports belong to a Digitizers Touch Pad: the touch
@@ -65,6 +70,7 @@ impl Translator {
             position: None,
             dropped: 0,
             received: 0,
+            boot_reports: 0,
             rejected: 0,
             last_report: Vec::new(),
             touch_pad: false,
@@ -135,6 +141,14 @@ impl Translator {
         self.rejected
     }
 
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics. A translator without one leaves both other counts at zero,
+    /// so this is what tells an interface that decodes nothing because it has
+    /// nothing to decode against from one that transfers nothing at all.
+    pub fn boot_reports(&self) -> u64 {
+        self.boot_reports
+    }
+
     /// The last report received, as it arrived, for diagnostics.
     pub fn last_report(&self) -> &[u8] {
         &self.last_report
@@ -150,6 +164,7 @@ impl Translator {
         inputs: &mut Vec<Input>,
     ) -> Translated {
         let Some(descriptor) = &self.descriptor else {
+            self.boot_reports += 1;
             self.report(bytes, inputs);
             return Translated::Boot;
         };
@@ -420,5 +435,29 @@ impl Translator {
                 Input::HWheel(detents)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod boot_report_tests {
+    use super::{Reports, Translator};
+
+    /// A translator without a descriptor answers every transfer with nothing to
+    /// decode it against, leaving both other counts at zero. Without its own
+    /// count that looks exactly like an interface whose endpoint transfers
+    /// nothing, and the two are different failures.
+    #[test]
+    fn a_transfer_with_no_descriptor_counts_itself_alone() {
+        let mut translator = Translator::new(None, Reports::default());
+        let mut inputs = alloc::vec::Vec::new();
+        let mut events = alloc::vec::Vec::new();
+        translator.translate(&[0x01, 0x02], &mut events, &mut inputs);
+        assert_eq!(
+            translator.boot_reports(),
+            1,
+            "the undecodable transfer was not counted"
+        );
+        assert_eq!(translator.received(), 0);
+        assert_eq!(translator.rejected(), 0);
     }
 }

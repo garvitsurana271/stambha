@@ -27,15 +27,33 @@ const CAPS: usize = PRIVATE + 0xfc;
 const CAPS_TYPE: u32 = 0xf << 4;
 const RESET_FUNCTION_AND_IDMA: u32 = 7;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Error {
     Claim(crate::bus::pci::requester::ClaimError),
     Config(crate::bus::pci::ConfigError),
-    Unsupported,
+    /// A register this stage cannot use, and what it held. This controller is
+    /// the I2C one [`crate::bus::lpss::child`] attaches, which requires a type
+    /// field of zero at the capabilities register; the SPI controller reads the
+    /// same offset and requires two, so a refusal that carries the value says
+    /// which controller met which register.
+    Unsupported(u32),
     Identity,
-    Mapping,
+    /// A BAR or mapping this claim needs, and which of the four checks
+    /// refused: a BAR the firmware left unassigned or malformed, a span that
+    /// is not the BAR's own or too small for the window, an attribute or
+    /// protection that is not uncached read-write, or a pointer that is not
+    /// four-byte aligned.
+    Mapping(Refusal),
     Mmio(super::mmio::owned::Error),
-    Configuration,
+    /// The PCI command register, and what it held: memory decoding on, bus
+    /// master and IO off, and INTx disabled.
+    Configuration(u16),
+    /// An offset outside the window this driver's registers occupy, or outside
+    /// the private registers a child may reach. It names no BAR and no mapping.
+    Offset,
+    /// A base the programming stage needs, which must be a real page-aligned
+    /// address with room for the window.
+    Base,
     Register {
         offset: usize,
         expected: u32,
@@ -43,6 +61,102 @@ pub enum Error {
     },
     Io,
 }
+
+/// What each refusal read, so a failure names the check that refused rather
+/// than answering one bare variant name. The two `Configuration` variants are
+/// the reason: one is this driver's PCI command register and the other is the
+/// SPI controller's own check, and a derived `Debug` prints the same word for
+/// both, which leaves the log unable to say which of the two refused.
+impl core::fmt::Debug for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Claim(error) => write!(f, "Claim({error:?})"),
+            Self::Config(error) => write!(f, "Config({error:?})"),
+            Self::Unsupported(value) => write!(f, "Unsupported({value:#x})"),
+            Self::Identity => f.write_str("Identity"),
+            Self::Mapping(refusal) => write!(f, "Mapping({refusal:?})"),
+            Self::Mmio(error) => write!(f, "Mmio({error:?})"),
+            // The PCI command register as it read, and what it needed.
+            Self::Configuration(command) => {
+                let needs = regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE;
+                let missing = !command & needs;
+                let extra = command
+                    & (regs::COMMAND_MASTER | regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
+                    & !needs;
+                // Name the bits, so a reader who does not have the register
+                // layout can tell which of the refusals this is.
+                let named = |mask: u16| {
+                    let mut out = alloc::string::String::new();
+                    for (bit, name) in [
+                        (regs::COMMAND_IO, "io"),
+                        (regs::COMMAND_MEMORY, "memory"),
+                        (regs::COMMAND_MASTER, "master"),
+                        (regs::COMMAND_INTX_DISABLE, "intx-disabled"),
+                    ] {
+                        if mask & bit != 0 {
+                            if !out.is_empty() {
+                                out.push('+');
+                            }
+                            out.push_str(name);
+                        }
+                    }
+                    if out.is_empty() {
+                        out.push_str("none");
+                    }
+                    out
+                };
+                write!(
+                    f,
+                    "Configuration({command:#06x}, needs {needs:#06x} with no bus master, \
+                     missing {missing:#06x} ({}), extra {extra:#06x} ({}))",
+                    named(missing),
+                    named(extra)
+                )
+            }
+            Self::Offset => f.write_str("Offset"),
+            Self::Base => f.write_str("Base"),
+            Self::Register {
+                offset,
+                expected,
+                observed,
+            } => write!(
+                f,
+                "Register({offset:#x}, expected {expected:#x}, observed {observed:#x})"
+            ),
+            Self::Io => f.write_str("Io"),
+        }
+    }
+}
+
+/// Which of the checks in this claim refused a BAR or its mapping. Each reads
+/// a different register or a different property, so the refusals are told
+/// apart by name rather than all answering one bare value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// BAR0's low dword: all ones, bits 0 and 3 set, or neither 32-bit nor
+    /// above-4GiB as bits 1 and 2 say — and the word as it read, so a refusal
+    /// says which of the three conditions failed rather than only that the BAR
+    /// was not one this claim admits.
+    Bar(u32),
+    /// BAR0's high dword for an above-4GiB BAR: all ones.
+    BarHigh,
+    /// The mapping's span, which must begin at the BAR and hold the window, and
+    /// the three numbers the check compared: the base the BAR words gave, the
+    /// span's start, and the span's size against the window.
+    Span { base: u64, start: u64, bytes: u64 },
+    /// The mapping's cache attribute, which must be uncached, and the
+    /// attribute the mapping holds.
+    Attribute(crate::bus::dma::memory::CacheAttribute),
+    /// The mapping's protection, which must be read and write, and the
+    /// protection the mapping holds.
+    Protection(crate::bus::mmio::owned::Protection),
+    /// The mapping's CPU pointer, which must be four-byte aligned, and the
+    /// address the pointer held. A pointer this far off means the mapping is
+    /// not where the claim asked for it, which is a different failure from a
+    /// window the BAR does not cover.
+    Pointer(u64),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub vendor: u16,
@@ -71,7 +185,9 @@ pub struct Profile {
 impl Profile {
     pub fn select(identity: Identity) -> Result<Self, Error> {
         if identity.vendor != 0x8086 {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported(
+                (u32::from(identity.vendor) << 16) | u32::from(identity.device),
+            ));
         }
         let kind = match identity.device {
             0x02c5 | 0x02c6 | 0x02e8 | 0x02e9 | 0x02ea | 0x02eb | 0x06e8 | 0x06e9 | 0x06ea
@@ -105,7 +221,7 @@ impl Profile {
             | 0xa2e1 | 0xa2e2 | 0xa2e3 | 0xa3e0 | 0xa3e1 | 0xa3e2 | 0xa3e3 => {
                 ProfileKind::Sunrisepoint
             }
-            _ => return Err(Error::Unsupported),
+            _ => return Err(Error::Unsupported(u32::from(identity.device))),
         };
         Ok(Self {
             device: identity.device,
@@ -203,7 +319,7 @@ impl NativeRegisters {
             let config = function.config();
             let low = config.read32(0x10)?;
             if low == u32::MAX || low & 9 != 0 || !matches!(low & 6, 0 | 4) {
-                return Err(Error::Mapping);
+                return Err(Error::Mapping(Refusal::Bar(low)));
             }
             let high = if low & 6 == 4 {
                 config.read32(0x14)?
@@ -211,33 +327,38 @@ impl NativeRegisters {
                 0
             };
             if high == u32::MAX {
-                return Err(Error::Mapping);
+                return Err(Error::Mapping(Refusal::BarHigh));
             }
             let base = u64::from(high) << 32 | u64::from(low & !15);
             let span = mapping.physical_span().map_err(Error::Mmio)?;
-            if base == 0
-                || span.start() != base
-                || span.bytes() < WINDOW_BYTES as u64
-                || mapping.attribute().map_err(Error::Mmio)? != CacheAttribute::Uncached
-                || mapping.protection().map_err(Error::Mmio)? != Protection::ReadWrite
-            {
-                return Err(Error::Mapping);
+            if base == 0 || span.start() != base || span.bytes() < WINDOW_BYTES as u64 {
+                return Err(Error::Mapping(Refusal::Span {
+                    base,
+                    start: span.start(),
+                    bytes: span.bytes(),
+                }));
+            }
+            let attribute = mapping.attribute().map_err(Error::Mmio)?;
+            if attribute != CacheAttribute::Uncached {
+                return Err(Error::Mapping(Refusal::Attribute(attribute)));
+            }
+            let protection = mapping.protection().map_err(Error::Mmio)?;
+            if protection != Protection::ReadWrite {
+                return Err(Error::Mapping(Refusal::Protection(protection)));
             }
             let pointer = mapping.address(0, WINDOW_BYTES).map_err(Error::Mmio)?;
-            if !(pointer.as_ptr() as usize).is_multiple_of(4) {
-                return Err(Error::Mapping);
+            let address = pointer.as_ptr() as u64;
+            if !address.is_multiple_of(4) {
+                return Err(Error::Mapping(Refusal::Pointer(address)));
             }
             // Keep the source's memory decode, with no DMA or interrupt publish.
             let command = config.read16(regs::COMMAND)?;
-            if command == u16::MAX {
-                return Err(Error::Configuration);
-            }
-            // The command register must have MEMORY and INTX_DISABLE set.
-            // MASTER may be set or clear (firmware-dependent on some Apple boards).
-            if command & (regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
-                != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
+            if command == u16::MAX
+                || command
+                    & (regs::COMMAND_MASTER | regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE)
+                    != regs::COMMAND_MEMORY | regs::COMMAND_INTX_DISABLE
             {
-                return Err(Error::Configuration);
+                return Err(Error::Configuration(command));
             }
             Ok(base)
         })();
@@ -256,7 +377,7 @@ impl NativeRegisters {
     /// `offset` as a register of the window.
     fn register(offset: usize) -> Result<usize, Error> {
         if !offset.is_multiple_of(4) || offset > WINDOW_BYTES - 4 {
-            return Err(Error::Mapping);
+            return Err(Error::Offset);
         }
         Ok(offset)
     }
@@ -354,14 +475,14 @@ impl<R: Registers> Controller<R> {
     fn program(&mut self) -> Result<(), Error> {
         let caps = self.registers.as_mut().unwrap().read32(CAPS)?;
         if caps == u32::MAX || caps & CAPS_TYPE != 0 {
-            return Err(Error::Unsupported);
+            return Err(Error::Unsupported(caps));
         }
         let base = self.registers.as_ref().unwrap().physical_base();
         if base == 0
             || !base.is_multiple_of(4096)
             || base.checked_add(WINDOW_BYTES as u64).is_none()
         {
-            return Err(Error::Mapping);
+            return Err(Error::Base);
         }
         self.phase = Phase::Programming;
         self.write_verified(RESET, 0)?;
@@ -431,13 +552,13 @@ impl<R: Registers> Drop for Controller<R> {
 unsafe impl ChildAccess for NativeRegisters {
     fn child_read32(&mut self, offset: usize) -> Result<u32, Error> {
         if offset >= PRIVATE {
-            return Err(Error::Mapping);
+            return Err(Error::Offset);
         }
         self.read32(offset)
     }
     fn child_write32(&mut self, offset: usize, value: u32) -> Result<(), Error> {
         if offset >= PRIVATE {
-            return Err(Error::Mapping);
+            return Err(Error::Offset);
         }
         self.write32(offset, value)
     }

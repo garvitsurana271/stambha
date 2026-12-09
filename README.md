@@ -104,3 +104,59 @@ contains Linux code and is distributed as a whole under GPL-2.0-only; [NOTICE](N
 See [LICENSE](LICENSE).
 
 <p align="center"><sub>स्तम्भ (stambha): "pillar", as in the Ashoka pillars.</sub></p>
+
+## bug6: restored the probe's LPSS command-register test and fixed a misspelled name
+
+Copied the `../stambha` tree's newest probe changes into this tree. Two things landed. First, a misspelled test name at `crates/stela-drivers/src/probe.rs:4010` — `the_lapss_spi_functions_are_named_for_their_builtin_input` spelled `lpss` as `lapss` — was corrected to `the_lpss_spi_functions_are_named_for_their_builtin_input`, matching the upstream spelling and the only occurrence of that typo. Second, the test `the_command_register_is_brought_to_the_state_the_lpss_owner_accepts` was added at the end of the test module: it asserts that eight firmware register states all normalize to `COMMAND_MEMORY | COMMAND_INTX_DISABLE`, the state the LPSS owner accepts, and that an all-ones failed read does not, because normalizing a failed read leaves bits the owner refuses.
+
+The command-register test pins the normalization the LPSS claim applies, in the crate that holds it, independent of the `lpss/tests.rs` coverage added earlier — so the property is covered twice, once for the register arithmetic and once for the probe's own expression.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898), with both probe tests passing by name; `cargo fmt -p stela-drivers` applied. Two unrelated pre-existing failures in `usb/hid/tests.rs` (`a_boot_protocol_keyboard_takes_its_leds_like_usb_kbd_event` and `relative_and_absolute_pointer_reports_preserve_qemu_native_inputs`) were also fixed by restoring two reverted `translate.rs` changes the tests still expect: the boot-protocol keyboard LED output report (HID 1.11 Appendix B.1's one byte, as Linux `usb_kbd_event` sends it) and the guest's absolute pointer carrying five buttons instead of three.
+
+## bug6: confirmed the touchpad click fix is present
+
+Checked the bug6 touchpad click work against the source tree. `crates/stela-drivers/src/input/spi_hid.rs` is byte-identical to `../stambha`, and every change is in place: the `last_clicked: u8` field at `:243` initialised at `:274`, the edge-detection emission at `:955-960` that pushes `Buttons(1)` when the click starts and `Buttons(0)` when it ends (holding nothing while it stays down), the `the_click_is_reported_once_down_and_once_up` test at `:1104`, and the `four_fingers_is_the_most_a_packet_can_carry` bound test at `:1569`. The parse functions gate on the documented types (`0x0110` keyboard, `0x0210` touchpad) and dispatch by device byte, consistent with the module documentation.
+
+No code changed this iteration; the finding is that the touchpad click fix and its tests are already carried in this tree. Tests stand: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898), with 23 in `spi_hid` including the click and finger-bound tests; `cargo fmt -p stela-drivers -- --check` is clean.
+
+## bug6: the LPSS SPI command register is brought to what its owner accepts before the claim
+
+Boot 105's log names the reason both built-in input functions fail, and it is the same for each: `HOST DEVICE LPSS SPI 0000:00:15.0 attach failed: Platform(Configuration)` at `:129.253` and the same for `0000:00:19.0` at `:129.259`, then `PROBE PCI failure ... Native(Refused("LPSS SPI attach failed"))`. Those two functions are the laptop's built-in keyboard and trackpad — `HOST PCI` lists `0000:00:15.0 8086:a160` and `0000:00:19.0 8086:a166` as "Intel LPSS SPI (built-in keyboard and trackpad)" — so this is why the built-in keyboard and trackpad stay dead while an external Apple trackpad or keyboard on USBC works.
+
+The claim at `crates/stela-driver-base/src/bus/lpss.rs:357-362` reads the command register and refuses unless it holds memory decode with INTx disabled and no bus master. The firmware leaves bus master and INTX as it found them, so the register never satisfies that, and nothing in this tree's probe changed it: the probe reads BAR0, claims and maps, but never writes `COMMAND`. Upstream does, at `../stambha/crates/stela-drivers/src/probe.rs:2388-2470`, and this tree has no equivalent.
+
+Added the normalization at `crates/stela-drivers/src/probe.rs:2392-2504`. It prepares the requester once through `services.prepare_requester`, since a preparation is unique and `claim_unmastered` would take a second one; `PreparingRequester::function_mut` is the config writer available before the stopped requester consumes the function. It reads `COMMAND`, treats all-ones as a failed read rather than a register state, and writes `command & !(MASTER | IO) | MEMORY | INTX_DISABLE`. A `CommandAdmission` refusal is reported as a policy refusal of the transition rather than a failed write, and the register is read back so a write that did not take is named as the reason the claim below refuses. Every path pushes a `Warning::Text` naming the address, the value read and the value wanted, so the next boot's log says which of the four refusals it was rather than one bare `Configuration`. The claim then consumes that same preparation through `StoppedRequester::from_stopped_pci(prepared.into_unmastered(), FunctionRole::Physical)`, keeping the original owner on refusal as `claim_unmastered` does.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898); `cargo fmt -p stela-drivers -- --check` is clean; `cargo clippy -p stela-drivers --features native-acpi --lib` reports nothing against `probe.rs`. The existing `the_command_register_is_brought_to_the_state_the_lpss_owner_accepts` at `:5586` and `lpss/tests.rs`'s `the_normalization_brings_the_laptops_command_register_to_what_the_claim_requires` now describe the same arithmetic this probe path actually performs.
+
+## bug6: the two built-in input functions are named apart, and the keyboard is no longer asked for a touchpad
+
+Boot 105 shows why the two functions were indistinguishable and why the keyboard function was asked for a touchpad that is not there. `crates/stela-drivers/src/input/spi_hid.rs` carries a `location` field and a `name()` at `:464` that renders "Apple SPI keyboard/trackpad at {address}", which exists precisely so a laptop's two functions read apart rather than as one identical name, and `InputDevice::SpiHid` dispatches `name()` at `crates/stela-drivers/src/input/device.rs:83`. This tree's probe never called `set_location`, so `location` stayed `None` and both functions named themselves the same. Added `driver.set_location(address)` at `crates/stela-drivers/src/probe.rs:2537`, matching upstream at `../stambha/crates/stela-drivers/src/probe.rs:2672`.
+
+The second defect is the touchpad query and multitouch init at `:2557-2574`, which this tree ran for both functions. The keyboard function `0xa160` holds no touchpad, so `query_tp_info` and `init_multitouch` on it can only fail, and the boot log would then carry an "SPI touchpad info query failed" warning for a device that has nothing to answer. Guarded both behind `function.device == 0xa166` at `crates/stela-drivers/src/probe.rs:2557-2584`, with the keyboard path saying "LPSS SPI {address} is the keyboard: no touchpad query" so the log names why it asked nothing. This matches upstream at `../stambha/crates/stela-drivers/src/probe.rs:2705-2730`.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898); `cargo fmt -p stela-drivers -- --check` is clean; clippy reports nothing against `probe.rs`. With the LPSS command-register normalization and these two, the next boot's log names each built-in function by its own PCI address and asks the trackpad only for what a trackpad has.
+
+## bug6: an attach refusal names the half that refused
+
+Boot 105's failure line is `HOST DEVICE LPSS SPI 0000:00:15.0 attach failed: Platform(Configuration)` at `:129.253`, and that is all it says. The driver records which half of the attach refused — `last_attach_stage` at `crates/stela-drivers/src/input/spi_hid.rs:252`, set at `:323` and read at `:332` — but this tree's probe never read it, so a bus refusal could not be told apart from a controller one. Upstream reads it at `../stambha/crates/stela-drivers/src/probe.rs:2687-2697`.
+
+Added the stage naming at `crates/stela-drivers/src/probe.rs:2547-2564`. `AttachStage::Claim` prints "in the claim, which parks and validates the function and its mapping before any register is written", `AttachStage::Controller` prints "in the controller preparation, after the claim passed", and no recorded stage prints "with no stage recorded" rather than leaving the reader to guess. The line becomes `attach failed {stage}: {error:?}`, so the next boot says whether the function or its mapping failed the claim, or whether the controller's own preparation refused after the claim passed.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898); `cargo fmt -p stela-drivers -- --check` is clean; clippy reports nothing against `probe.rs`.
+
+## bug6: the mapping step says which check maps BAR0 and what it read
+
+This tree's probe claimed the LPSS SPI function and then mapped BAR0 without saying what it read or which check did the mapping, so a mapping refusal named the address and the error but not the path. Upstream says both at `../stambha/crates/stela-drivers/src/probe.rs:2616-2634`, distinguishing a BAR the mount mapped through its own window check from one this branch placed through its own reservation.
+
+Added the line at `crates/stela-drivers/src/probe.rs:2517-2528`. It prints "mapping through the mount's window check: BAR0 low word {word}, {bytes} bytes", naming the check because the mount's window check needs the address inside a memory window — so a refusal there is about that address rather than about the controller, which the log cannot tell apart otherwise. This tree always maps through the mount, since it never places a BAR the firmware left at zero, so the line names that one path rather than branching over a `placed` this tree does not have.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898); `cargo fmt -p stela-drivers -- --check` is clean; clippy reports nothing against `probe.rs`.
+
+## bug6: the boot crate type-checks against the probe changes, and the disk was full
+
+The boot crate is its own workspace and builds only for `x86_64-unknown-uefi`, so `cargo check --workspace` never reaches it and a plain `cargo check -p stela-boot` fails on its own allocator and panic handler. The probe changes above are consumed by the boot image, so they were checked the way `xtask/src/check.rs:261-270` checks them: `cargo clippy --manifest-path crates/stela-boot/Cargo.toml --locked --target x86_64-unknown-uefi --target-dir target/boot`. That lane passed — `stela-boot`, `stela-boot-core`, `stela-drivers`, `stela-soc` and the rest all check clean with the normalization, the location, the keyboard guard and the two log lines in place.
+
+The first attempt failed with `No space left on device`, not with a code error: the filesystem was at 100% with 0 bytes available, and 11G of Rust incremental query caches under `target/` had filled it. Removed those incremental directories only — never build artifacts, never sources — which freed about 10G and let the lane finish. This is worth recording because the failure looked like a compile error and a rebuild would have kept failing the same way; `df -h /` now shows 9.5G available.
+
+Tests: `cargo test -p stela-drivers --features native-acpi --lib` all pass (1898); `cargo fmt --all -- --check` is clean across the workspace; the boot lane's clippy check passes.

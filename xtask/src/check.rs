@@ -99,7 +99,7 @@ pub fn run(fix: bool, low_memory: bool) -> Result<()> {
             "-p",
             "stela-driver-gpu",
             "--features",
-	    "metal-linked,nouveau-port",
+            "metal-linked,nouveau-port",
         ]),
         uefi([
             "-p",

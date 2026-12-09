@@ -148,7 +148,3 @@ The AMD IVMR test resolves a discrete GPU's IOMMU unit and its per-device VRAM s
 ### Iteration note (97f42ee17) — ANV keeps CCS on by default
 
 ANV keeps Gen12's CCS aux compression on by default (the counterpart of RADV's nodcc), where the boot runs it with `INTEL_DEBUG=noccs` only when asked to turn it off (`--no-intel-ccs`). The libc test's host stub (`stela_libc_intel_ccs`) answers the boot's default (on), so the C library's test reads ANV's CCS state as the boot leaves it — fixing the `!getenv("INTEL_DEBUG")` check that failed during `cargo xtask dist`. Verified with `cargo test -p stela-driver-gpu --lib` (73 passed).
-
-### Iteration note (54e73892b) — disk serial search stores each read
-
-The disk serial search (`whole_disks` → `disk_serial`) now stores each of its reads to the USB before it is issued — NVMe identify, disk info, ATA pass-through, USB serial, card serial — so a boot that stops in the search leaves the read it stopped in on the stick, as the disk walk does. The search's lines name the bus and the read. Verified with uefi `cargo check` and `cargo clippy -D warnings`; the working tree is clean.

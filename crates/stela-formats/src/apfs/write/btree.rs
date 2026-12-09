@@ -223,6 +223,26 @@ impl<D: WriteAt> Txn<D> {
         }
     }
 
+    /// A new object identifier for a node of `tree` that no object of its
+    /// kind has yet. linux-apfs-rw trusts `nx_next_oid`; a counter at or
+    /// below an identifier in use would have a new virtual node's mapping
+    /// shadow the existing object's, or two ephemeral objects share one
+    /// identifier, of which only the first is ever found (apfsck reports an
+    /// object at or past `nx_next_oid`). The volume's object map is looked
+    /// at only for a virtual node: an ephemeral one (a free-queue node) can
+    /// be made while an object map is being changed, or before the volume
+    /// superblock is copied.
+    fn unused_oid(&mut self, tree: TreeId) -> Result<u64> {
+        let oid = self.next_oid()?;
+        if self.ephemeral.iter().any(|object| object.oid == oid)
+            || (tree.storage() == Storage::Virtual
+                && self.omap_lookup(TreeId::VolOmap, oid)?.is_some())
+        {
+            return malformed("the container's next object identifier is in use");
+        }
+        Ok(oid)
+    }
+
     /// A new nonroot node holding `node` (`apfs_create_node`).
     fn create_node(&mut self, tree: TreeId, mut node: Node) -> Result<u64> {
         let kind = self.kind(tree);
@@ -248,10 +268,10 @@ impl<D: WriteAt> Txn<D> {
                 Ok(paddr)
             }
             Storage::Virtual => {
+                let oid = self.unused_oid(tree)?;
                 let paddr = spaceman::allocate(self, true)?;
                 self.vsb_add(vsb::ALLOC_COUNT, 1)?;
                 self.vsb_add(vsb::TOTAL_BLOCKS_ALLOCED, 1)?;
-                let oid = self.next_oid()?;
                 node.type_flags = 0;
                 let block = node.encode(self.block_size, kind, oid, self.xid)?;
                 self.dirty.insert(
@@ -265,7 +285,7 @@ impl<D: WriteAt> Txn<D> {
                 Ok(oid)
             }
             Storage::Ephemeral => {
-                let oid = self.next_oid()?;
+                let oid = self.unused_oid(tree)?;
                 node.type_flags = OBJ_EPHEMERAL;
                 let data = node.encode(self.block_size, kind, oid, self.xid)?;
                 self.ephemeral.push(Ephemeral {
@@ -790,9 +810,43 @@ mod tests {
         WriteError,
         node::{BTNODE_LEAF, BTNODE_ROOT},
         tests::{Memory, fixture_txn},
+        txn::nx,
     };
     use super::*;
     use crate::apfs::{ApfsError, tests::fixture};
+
+    /// A counter naming the file-system root (virtual, in the volume's
+    /// object map) or a free-queue root (ephemeral), or a reserved
+    /// identifier, is refused before a node takes it.
+    #[test]
+    fn a_new_node_never_takes_an_identifier_in_use_or_reserved() {
+        for (tree, reserved) in [
+            (TreeId::Fs, None),
+            (TreeId::FreeQueue(1), None),
+            (TreeId::Fs, Some(1)),
+            (TreeId::FreeQueue(1), Some(1023)),
+        ] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            let (next, why) = match reserved {
+                Some(oid) => (oid, "reserved"),
+                None => (txn.root(tree).unwrap(), "in use"),
+            };
+            put64(&mut txn.nx, nx::NEXT_OID, next);
+            let leaf = Node {
+                type_flags: 0,
+                flags: BTNODE_LEAF,
+                level: 0,
+                records: vec![],
+                info: None,
+            };
+            let result = txn.create_node(tree, leaf);
+            assert!(
+                matches!(&result, Err(WriteError::Apfs(ApfsError::Malformed(what))) if what.contains(why)),
+                "{tree:?} {next:#x}: {result:?}"
+            );
+        }
+    }
 
     /// The records a whole scan of the file-system tree visits.
     fn scan_all(txn: &mut Txn<&mut Memory>) -> Result<usize> {

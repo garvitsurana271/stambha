@@ -36,6 +36,8 @@ const CPM_HEADER: usize = 40;
 /// Ephemeral objects larger than this are refused (linux-apfs-rw stops at
 /// two blocks; a big container's space manager can be larger).
 const EPHEMERAL_MAX_BLOCKS: usize = 64;
+/// Object identifiers below this are reserved (`OID_RESERVED_COUNT`).
+const OID_RESERVED_COUNT: u64 = 1024;
 
 const NX_INCOMPAT_VERSION2: u64 = 0x0000_0002;
 const NX_INCOMPAT_FUSION: u64 = 0x0000_0100;
@@ -742,9 +744,15 @@ impl<D: WriteAt> Txn<D> {
         Ok(new)
     }
 
-    /// A new object identifier from the container (`nx_next_oid`).
+    /// A new object identifier from the container (`nx_next_oid`). The
+    /// identifiers below `OID_RESERVED_COUNT` are reserved for objects at
+    /// fixed identifiers, and apfsck reports a virtual or ephemeral object
+    /// among them, so a counter that would hand one out is malformed.
     pub(super) fn next_oid(&mut self) -> Result<u64> {
         let oid = le64(&self.nx, nx::NEXT_OID)?;
+        if oid < OID_RESERVED_COUNT {
+            return malformed("the container's next object identifier is a reserved one");
+        }
         let Some(next) = oid.checked_add(1) else {
             return malformed("the container's object identifiers are exhausted");
         };

@@ -502,6 +502,27 @@ impl<D: WriteAt> Txn<D> {
         }
         let vsb = self.read_object(paddr)?;
         self.check_volume(&vsb)?;
+        // The transaction also frees this volume's object map and, as they
+        // change, the roots of its object map tree and extent-reference
+        // tree; no other volume may use one of those blocks. Nodes below
+        // the roots are not compared: that would mean walking every
+        // volume's trees.
+        let own = self.volume_roots(&vsb)?;
+        for &other in paddrs.iter().filter(|&&other| other != paddr) {
+            let other = self.read_object(other)?;
+            if other.get(32..36) != Some(APFS_MAGIC)
+                || le32(&other, 24)? & OBJECT_TYPE_MASK != OBJECT_TYPE_FS
+            {
+                return malformed("not a volume superblock");
+            }
+            let theirs = self.volume_roots(&other)?;
+            if theirs
+                .iter()
+                .any(|&block| block != 0 && own.contains(&block))
+            {
+                return malformed("two volumes share an object map or tree root");
+            }
+        }
         let incompat = le64(&vsb, vsb::INCOMPAT)?;
         self.case_insensitive = incompat & APFS_INCOMPAT_CASE_INSENSITIVE != 0;
         self.fs_kind = Kind::Fs {
@@ -516,6 +537,26 @@ impl<D: WriteAt> Txn<D> {
         self.initial_alloc = le64(self.vsb(), vsb::ALLOC_COUNT)?;
         self.omap_phys_writable(TreeId::VolOmap)?;
         Ok(())
+    }
+
+    /// The physical blocks besides its superblock that a transaction on a
+    /// volume copies and frees: its object map, the root of that map's
+    /// tree and the root of its extent-reference tree (`0` where a volume
+    /// has none, or its tree is not a physical one).
+    fn volume_roots(&mut self, vsb: &[u8]) -> Result<[u64; 3]> {
+        let omap = le64(vsb, vsb::OMAP_OID)?;
+        let map = self.read_object(omap)?;
+        if le32(&map, 24)? != OBJ_PHYSICAL | OBJECT_TYPE_OMAP {
+            return malformed("expected a volume object map");
+        }
+        let omap_tree = le64(&map, super::btree::OMAP_TREE_OID)?;
+        let physical = OBJ_PHYSICAL | OBJECT_TYPE_BTREE;
+        let extentref = if le32(vsb, vsb::EXTENTREF_TREE_TYPE)? == physical {
+            le64(vsb, vsb::EXTENTREF_TREE_OID)?
+        } else {
+            0
+        };
+        Ok([omap, omap_tree, extentref])
     }
 
     fn check_volume(&mut self, vsb: &[u8]) -> Result<()> {

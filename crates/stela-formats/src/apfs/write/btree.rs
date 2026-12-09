@@ -28,7 +28,7 @@ use core::cmp::Ordering;
 
 /// Deeper trees are refused rather than followed (linux-apfs-rw uses 12).
 const MAX_DEPTH: usize = 12;
-const OMAP_TREE_OID: usize = 0x30;
+pub(super) const OMAP_TREE_OID: usize = 0x30;
 const OMAP_VAL_DELETED: u32 = 0x01;
 const OMAP_VAL_SAVED: u32 = 0x02;
 const OMAP_VAL_ENCRYPTED: u32 = 0x04;

@@ -705,6 +705,17 @@ fn a_block_zero_garbled_past_reading_is_reported_and_restored() {
         Err(WriteError::Refused(_))
     ));
     assert_eq!(image.0, before.0);
+    // Nor one that passes as a container superblock but for its object
+    // type, which the reader would refuse only after the write.
+    let mut wrong = superblock.to_vec();
+    wrong[24..26].copy_from_slice(&0x0du16.to_le_bytes());
+    let sum = fletcher64(&wrong);
+    wrong[..8].copy_from_slice(&sum.to_le_bytes());
+    assert!(matches!(
+        write::restore_block_zero(&mut image, 0, &wrong),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(image.0, before.0);
 
     write::restore_block_zero(&mut image, 0, &superblock).unwrap();
     assert!(block_zero_is_current(&mut image));
@@ -1455,6 +1466,204 @@ fn volumes_that_share_a_superblock_are_malformed() {
         "{result:?}"
     );
     assert_eq!(image.0, before.0);
+}
+
+fn checksum(block: &mut [u8]) {
+    let sum = fletcher64(block);
+    block[..8].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn block(image: &mut Memory, paddr: u64) -> &mut [u8] {
+    &mut image.0[paddr as usize * 4096..][..4096]
+}
+
+/// The main device's chunk-info blocks of the newest checkpoint.
+fn chunk_info_blocks(image: &mut Memory) -> Vec<u64> {
+    let objects = checkpoint_objects(image);
+    let (_, spaceman) = objects
+        .iter()
+        .find(|(entry, _)| is_spaceman(entry))
+        .unwrap();
+    // `sm_dev[SD_MAIN]`: `sm_cib_count` and `sm_addr_offset`.
+    let (count, at) = (u32_at(spaceman, 0x30 + 0x10), u32_at(spaceman, 0x30 + 0x20));
+    (0..count as usize)
+        .map(|i| u64_at(spaceman, at as usize + 8 * i))
+        .collect()
+}
+
+/// `count` blocks the fixture's only chunk bitmap marks free, from its
+/// last block down, well away from what a writer hands out first.
+fn free_fixture_blocks(image: &mut Memory, count: usize) -> Vec<u64> {
+    let cib = chunk_info_blocks(image)[0];
+    let cib = block(image, cib).to_vec();
+    assert_eq!(u32_at(&cib, 36), 1, "one chunk");
+    let (blocks, bitmap) = (u64::from(u32_at(&cib, 40 + 16)), u64_at(&cib, 40 + 24));
+    let bitmap = block(image, bitmap).to_vec();
+    (0..blocks)
+        .rev()
+        .filter(|&b| bitmap[b as usize / 8] & (1 << (b % 8)) == 0)
+        .take(count)
+        .collect()
+}
+
+/// A second volume in the fixture's container: a copy of the Preboot
+/// volume's superblock at a free block, under a new identifier mapped in
+/// the container object map; `edit` changes the copy before its checksum.
+/// Returns the Preboot volume as the reader saw it before.
+fn add_volume(
+    image: &mut Memory,
+    edit: impl FnOnce(&mut Memory, &mut [u8]),
+) -> stela_formats::apfs::Volume {
+    let volume = preboot(image);
+    let (nx_paddr, _) = newest_checkpoint(image);
+    let nx = block(image, nx_paddr).to_vec();
+    let oid = u64_at(&nx, 0x58);
+    let at = free_fixture_blocks(image, 1)[0];
+    // The container object map's tree: a single leaf of fixed-size
+    // entries, with room in its table for a second one.
+    let leaf = u64_at(block(image, u64_at(&nx, 0xa0)), 0x30);
+    let node = block(image, leaf);
+    assert_eq!(
+        (u16::from_le_bytes([node[32], node[33]]), u32_at(node, 36)),
+        (7, 1)
+    );
+    let field = |node: &[u8], at: usize| usize::from(u16::from_le_bytes([node[at], node[at + 1]]));
+    let (table, free, free_len) = (field(node, 42), field(node, 44), field(node, 46));
+    assert!(table >= 8 && free_len >= 32 && field(node, 56) == 0 && field(node, 58) == 16);
+    let keys = 56 + table;
+    let values = 4096 - 40;
+    let first = u64_at(node, keys);
+    assert!(first < oid && u64_at(node, values - 8) == volume.paddr);
+    node[60..64].copy_from_slice(&[free as u8, 0, 32, 0]);
+    node[keys + free..][..8].copy_from_slice(&oid.to_le_bytes());
+    let xid = u64_at(node, keys + 8);
+    node[keys + free + 8..][..8].copy_from_slice(&xid.to_le_bytes());
+    node.copy_within(values - 16..values - 8, values - 32);
+    node[values - 24..values - 16].copy_from_slice(&at.to_le_bytes());
+    node[36..40].copy_from_slice(&2u32.to_le_bytes());
+    node[44..46].copy_from_slice(&(free as u16 + 16).to_le_bytes());
+    node[46..48].copy_from_slice(&(free_len as u16 - 32).to_le_bytes());
+    let count = u64_at(node, values + 24) + 1;
+    node[values + 24..values + 32].copy_from_slice(&count.to_le_bytes());
+    checksum(node);
+
+    let mut copy = block(image, volume.paddr).to_vec();
+    copy[8..16].copy_from_slice(&oid.to_le_bytes());
+    copy[0xf0] ^= 0xff;
+    edit(image, &mut copy);
+    checksum(&mut copy);
+    block(image, at).copy_from_slice(&copy);
+
+    let nx = block(image, nx_paddr);
+    assert_eq!(u64_at(nx, 0xc0), 0);
+    nx[0x58..0x60].copy_from_slice(&(oid + 1).to_le_bytes());
+    nx[0xb4..0xb8].copy_from_slice(&2u32.to_le_bytes());
+    nx[0xc0..0xc8].copy_from_slice(&oid.to_le_bytes());
+    checksum(nx);
+    volume
+}
+
+/// A copy at a free block of the physical object at `paddr`, with its
+/// identifier set to where it now is; `edit` changes it first.
+fn copy_object(image: &mut Memory, paddr: u64, at: u64, edit: impl FnOnce(&mut [u8])) {
+    let mut copy = block(image, paddr).to_vec();
+    copy[8..16].copy_from_slice(&at.to_le_bytes());
+    edit(&mut copy);
+    checksum(&mut copy);
+    block(image, at).copy_from_slice(&copy);
+}
+
+/// A second volume that uses the Preboot volume's object map, the root of
+/// that map's tree or its extent-reference tree root: the transaction
+/// would free the block the other volume still uses. A volume with its
+/// own copies of all three opens.
+#[test]
+fn volumes_that_share_an_object_map_or_tree_root_are_malformed() {
+    const OMAP: usize = 0x80;
+    const EXTENTREF: usize = 0x90;
+    for case in [
+        "object map",
+        "object map tree",
+        "extent-reference tree",
+        "none",
+    ] {
+        let mut image = lagging(fixture(), GROUP);
+        let volume = add_volume(&mut image, |image, copy| {
+            // The first free block holds the new volume superblock.
+            let blocks = free_fixture_blocks(image, 4);
+            let (omap, tree, extentref) = (blocks[1], blocks[2], blocks[3]);
+            let old_omap = u64_at(copy, OMAP);
+            let old_tree = u64_at(block(image, old_omap), 0x30);
+            let old_extentref = u64_at(copy, EXTENTREF);
+            if case != "object map" {
+                let tree = if case == "object map tree" {
+                    old_tree
+                } else {
+                    copy_object(image, old_tree, tree, |_| ());
+                    tree
+                };
+                copy_object(image, old_omap, omap, |map| {
+                    map[0x30..0x38].copy_from_slice(&tree.to_le_bytes());
+                });
+                copy[OMAP..OMAP + 8].copy_from_slice(&omap.to_le_bytes());
+            }
+            if case != "extent-reference tree" {
+                copy_object(image, old_extentref, extentref, |_| ());
+                copy[EXTENTREF..EXTENTREF + 8].copy_from_slice(&extentref.to_le_bytes());
+            }
+        });
+        let before = image.clone();
+        let result = Writer::open(&mut image, 0, &volume).err();
+        if case == "none" {
+            assert!(result.is_none(), "{result:?}");
+        } else {
+            assert!(
+                matches!(&result, Some(WriteError::Apfs(ApfsError::Malformed(why)))
+                    if why.contains("share an object map or tree root")),
+                "{case}: {result:?}"
+            );
+            assert_eq!(image.0, before.0, "{case}");
+        }
+    }
+}
+
+/// A chunk whose bitmap is a block another chunk, or a chunk-info block,
+/// already uses: changing one chunk frees the old bitmap while the other
+/// still names it.
+#[test]
+fn chunks_that_share_a_bitmap_are_malformed() {
+    let refused = |image: &mut Memory, what: &str| {
+        let before = image.clone();
+        let volume = any_volume(image);
+        let result = Writer::open(&mut *image, 0, &volume).err();
+        assert!(
+            matches!(&result, Some(WriteError::Apfs(ApfsError::Malformed(why)))
+                if why.contains("share a chunk-info block or bitmap")),
+            "{what}: {result:?}"
+        );
+        assert_eq!(image.0, before.0, "{what}");
+    };
+
+    // The fixture's only chunk names its own chunk-info block.
+    let mut image = fixture();
+    let cib = chunk_info_blocks(&mut image)[0];
+    let info = block(&mut image, cib);
+    info[40 + 24..40 + 32].copy_from_slice(&cib.to_le_bytes());
+    checksum(info);
+    refused(&mut image, "a chunk-info block");
+
+    // The second chunk of a larger container names the first's bitmap.
+    let Some(mut image) = mkapfs("mkapfs-two-chunks.img", 32768 + 4096, &[]) else {
+        return;
+    };
+    let cibs = chunk_info_blocks(&mut image);
+    let info = block(&mut image, cibs[0]);
+    assert_eq!(u32_at(info, 36), 2, "two chunks");
+    let first = u64_at(info, 40 + 24);
+    assert_ne!(first, 0);
+    info[40 + 32 + 24..40 + 32 + 32].copy_from_slice(&first.to_le_bytes());
+    checksum(info);
+    refused(&mut image, "two chunks");
 }
 
 #[test]

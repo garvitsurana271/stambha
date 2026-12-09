@@ -155,8 +155,8 @@ impl<D> fmt::Debug for Committed<D> {
 /// the container opens. This is the repair for a commit whose block zero
 /// was left unreadable ([`Committed::opens`] false); writing block zero is
 /// what `apfs_make_super_copy` does on unmount. Anything but a container
-/// superblock of a valid block size that passes its checksum is refused
-/// before anything is written.
+/// superblock (its object type and magic) of a valid block size that
+/// passes its checksum is refused before anything is written.
 ///
 /// # Errors
 ///
@@ -170,6 +170,9 @@ pub fn restore_block_zero<D: WriteAt>(mut device: D, offset: u64, superblock: &[
     let valid = superblock.len().is_power_of_two()
         && (4096..=65536).contains(&superblock.len())
         && superblock.get(32..36) == Some(b"NXSB")
+        && u32_at(superblock, 24).is_ok_and(|kind| {
+            kind & super::object::OBJECT_TYPE_MASK == super::object::OBJECT_TYPE_NX_SUPERBLOCK
+        })
         && u32_at(superblock, 36).is_ok_and(|size| size as usize == superblock.len())
         && super::object::checksum_valid(superblock);
     if !valid {

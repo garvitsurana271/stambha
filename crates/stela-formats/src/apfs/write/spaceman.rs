@@ -282,6 +282,29 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         freed: Vec::new(),
         queue_nodes: [0; 2],
     };
+    check_chunk_blocks(txn)
+}
+
+/// Every chunk-info block and committed chunk bitmap belongs to one chunk
+/// alone: `store_chunk` copies what it changes and frees the old block, so
+/// a block that two chunks (or a chunk and a chunk-info block) name would
+/// be freed while the new checkpoint still uses it. This reads every
+/// chunk-info block, of which there are few (chunk-info address blocks are
+/// refused).
+fn check_chunk_blocks<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
+    let mut owned = BTreeSet::new();
+    for index in 0..txn.sm.cib_count {
+        let (paddr, cib, count) = load_cib(txn, index)?;
+        let mut blocks = vec![paddr];
+        for chunk in 0..count {
+            blocks.push(le64(&cib, CIB_HEADER + chunk * CHUNK_INFO + 24)?);
+        }
+        for block in blocks {
+            if block != 0 && !owned.insert(block) {
+                return malformed("two chunks share a chunk-info block or bitmap");
+            }
+        }
+    }
     Ok(())
 }
 

@@ -20,7 +20,11 @@ use super::{
 use crate::apfs::ApfsError;
 use crate::apfs::object::{OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_MASK};
 use crate::payload::WriteAt;
-use alloc::{collections::BTreeSet, format, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format, vec,
+    vec::Vec,
+};
 
 const OBJECT_TYPE_SPACEMAN: u32 = 0x05;
 const OBJECT_TYPE_SPACEMAN_CIB: u32 = 0x07;
@@ -91,6 +95,9 @@ pub(super) struct State {
     /// The internal pool's allocation bitmap, one block per entry.
     ip_bitmaps: Vec<Vec<u8>>,
     ip_dirty: Vec<bool>,
+    /// The chunk bitmaps this transaction copied into the internal pool,
+    /// each with the address of its chunk.
+    chunk_bitmaps: BTreeMap<u64, u64>,
     /// The ranges this transaction freed, queued on commit.
     freed: Vec<(u64, u64)>,
     /// The node count of each free queue before this transaction flushed it.
@@ -270,6 +277,7 @@ pub(super) fn open<D: WriteAt>(txn: &mut Txn<D>) -> Result<()> {
         reserved,
         ip_dirty: vec![false; bitmap_count],
         ip_bitmaps,
+        chunk_bitmaps: BTreeMap::new(),
         freed: Vec::new(),
         queue_nodes: [0; 2],
     };
@@ -383,6 +391,10 @@ fn load_chunk<D: WriteAt>(
     {
         return malformed("chunk-info fields");
     }
+    // Chunk bitmaps live in the internal pool, as apfsck requires.
+    if bitmap_paddr != 0 && !in_ip(txn, bitmap_paddr) {
+        return malformed("a chunk bitmap outside the internal pool");
+    }
     let bitmap = if bitmap_paddr == 0 {
         vec![0u8; txn.block_size]
     } else {
@@ -404,14 +416,23 @@ fn load_chunk<D: WriteAt>(
 /// Store a changed chunk (`apfs_chunk_alloc_free`): its bitmap and its
 /// chunk-info block are copied into the internal pool unless this
 /// transaction already did, and the free counts follow.
+///
+/// A bitmap block the transaction already writes is reused only if it is
+/// this chunk's own copy: one that names another chunk's copy, a node or
+/// any other block of the transaction would have this bitmap written over
+/// it.
 fn store_chunk<D: WriteAt>(txn: &mut Txn<D>, mut chunk: Chunk, free: u32) -> Result<()> {
     let bitmap_paddr = if chunk.bitmap_paddr != 0 && txn.is_new(chunk.bitmap_paddr) {
+        if txn.sm.chunk_bitmaps.get(&chunk.bitmap_paddr) != Some(&chunk.address) {
+            return malformed("a chunk bitmap names another block of the transaction");
+        }
         chunk.bitmap_paddr
     } else {
         let new = ip_take(txn)?;
         if chunk.bitmap_paddr != 0 {
             free_blocks(txn, chunk.bitmap_paddr, 1)?;
         }
+        txn.sm.chunk_bitmaps.insert(new, chunk.address);
         new
     };
     txn.dirty.insert(
@@ -968,5 +989,38 @@ mod tests {
         assert!(used < u64::from(blocks));
         let result = release_main(&mut txn, used, 1);
         assert!(malformed_for(&result, "free count"), "{result:?}");
+    }
+
+    #[test]
+    fn a_chunk_bitmap_at_another_block_of_the_transaction_is_malformed() {
+        for outside in [false, true] {
+            let mut device = Memory(fixture());
+            let mut txn = fixture_txn(&mut device);
+            // Chunk 0's bitmap and chunk-info block, both copied on open.
+            let (cib_paddr, mut cib, _) = load_cib(&mut txn, 0).unwrap();
+            let bitmap_paddr = le64(&cib, CIB_HEADER + 24).unwrap();
+            assert!(txn.is_new(cib_paddr) && txn.is_new(bitmap_paddr));
+            let (other, what) = if outside {
+                // The volume superblock copy, outside the pool.
+                (txn.vsb_paddr, "outside the internal pool")
+            } else {
+                // A pool block of the transaction that holds the same
+                // bitmap but is not this chunk's copy.
+                let other = ip_take(&mut txn).unwrap();
+                let data = txn.read_block(bitmap_paddr).unwrap();
+                txn.dirty.insert(
+                    other,
+                    Block {
+                        data,
+                        object: false,
+                    },
+                );
+                (other, "another block of the transaction")
+            };
+            put64(&mut cib, CIB_HEADER + 24, other);
+            txn.put_block(cib_paddr, cib, true).unwrap();
+            let result = allocate(&mut txn, true);
+            assert!(malformed_for(&result, what), "{other:#x}: {result:?}");
+        }
     }
 }

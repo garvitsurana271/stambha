@@ -104,7 +104,3 @@ contains Linux code and is distributed as a whole under GPL-2.0-only; [NOTICE](N
 See [LICENSE](LICENSE).
 
 <p align="center"><sub>स्तम्भ (stambha): "pillar", as in the Ashoka pillars.</sub></p>
-
-### Iteration note (8b66af3bd) — AMD Polaris 11 command-line words
-
-The AMD GPU claim now fills the Polaris 11 part's command-line words (`amdgpu.runpm=0 amdgpu.dc=1`) from the recipe's family name, where before it left `parameters` empty. The words name the two settings the 2016 MacBook Pro 15" needs turned off and on there; the recipe exposes them by the family name (`POLARIS11`), and the claim passes them to the GPU's Linux environment instead of leaving them out. Verified with uefi `cargo check` and `cargo clippy -D warnings` for the boot crate with the `amdgpu` feature, plus `cargo check -p stela-loader --features amdgpu-port`; the working tree is clean.

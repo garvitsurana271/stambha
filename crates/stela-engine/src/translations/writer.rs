@@ -103,8 +103,10 @@ const LOOKS_PER_SECOND: u64 = 10;
 /// The work a step does between looks at the clock: records encoded, page
 /// keys merged, or records indexed.
 pub const STEP_WORK: usize = 32;
-/// The most bytes a write step queues.
-pub const PIECE_BYTES: u64 = 512 << 10;
+/// The most bytes a write step queues: the controller's maximum transfer
+/// (128 KiB), which every tag's PRP pages are sized for. A 512 KiB piece
+/// asked for 129 pages and wrote its PRP list past them.
+pub const PIECE_BYTES: u64 = 128 << 10;
 /// Full merges a boot runs when its pack reached its share and the file
 /// holds records of earlier boots: each writes up to [`KEPT_EIGHTHS`] of
 /// the limit, so this bounds what the boot writes for them.
@@ -518,9 +520,21 @@ impl<'a> Writer<'a> {
         let heap_short = heap.is_some_and(|Heap { total, room }| {
             room < total / SHED_SHARE || resident >= total / RESIDENT_SHARE
         });
+        // A finished merge's output is written beside the segments it will
+        // replace, so the file holds both until that write completes and
+        // commits: the peak is the commit not having landed yet, not the pack
+        // being full, and shedding on it throws away offers the commit is
+        // about to make room for.
+        let committing = matches!(
+            self.task,
+            Task::Write {
+                done: Done::Merge(..),
+                ..
+            }
+        );
         let reason = if heap_short {
             Some(ShedReason::Heap)
-        } else if pack >= left || records >= self.records {
+        } else if !committing && (pack >= left || records >= self.records) {
             Some(ShedReason::Pack)
         } else {
             None

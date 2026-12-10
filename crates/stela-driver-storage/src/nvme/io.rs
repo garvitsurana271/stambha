@@ -402,6 +402,16 @@ impl Controller {
     ) -> Result<u32, BlockError> {
         refuse_unsendable(&command)?;
         self.ready()?;
+        // A command takes at most the pages of `max_transfer`: each tag's
+        // pages are sized for that, so a larger one writes its PRP list past
+        // them and trips the typed-write assertion in `nvme/owned.rs`.
+        // Refuse it as the caller error it is instead of letting it corrupt
+        // memory.
+        if command_pages(&command) > pages_for(self.max_transfer) {
+            return Err(BlockError::Protocol(
+                "a command takes more pages than a tag carries",
+            ));
+        }
         let tag = self
             .tags
             .iter()
@@ -772,6 +782,15 @@ impl Controller {
             0 | 1 => Ok((first, 0)),
             2 => Ok((first, self.tag_page(tag, 1).address()?)),
             pages => {
+                // One PRP list page names 512 pages, so a command of more
+                // than 2 MiB needs a second list page this driver does not
+                // lay out. Refuse it instead of writing past the page
+                // (`nvme/owned.rs`'s typed write).
+                if pages > PAGE / size_of::<u64>() {
+                    return Err(BlockError::Protocol(
+                        "a command spans more PRP pages than one list holds",
+                    ));
+                }
                 for index in 1..pages {
                     let address = self.tag_page(tag, index).address()?;
                     self.tag_page(tag, pages).write(8 * (index - 1), address);

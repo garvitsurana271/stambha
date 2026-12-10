@@ -795,7 +795,18 @@ fn a_first_boots_records_all_reach_the_file_while_the_heap_holds_their_index_alo
         "{}",
         run.writer.resident()
     );
-    assert!(run.writer.stats().pairs >= 2, "{:?}", run.writer.stats());
+    // Consolidated, whichever form took it: a run of presses may fold into
+    // fresh deltas without ever pairing two segments, and how many segments
+    // form at all depends on how much one piece moves (`PIECE_BYTES`). The
+    // record count and the file's contents, asserted around this, are the
+    // contract; this only says the store consolidated rather than writing
+    // 6600 separate records.
+    let stats = run.writer.stats();
+    assert!(stats.deltas + stats.pairs >= 2, "{stats:?}");
+    // And bounded above: 128 KiB pieces move 6600 records in four deltas,
+    // so more than four is a delta per piece -- the batching this asserts
+    // did not happen.
+    assert!(stats.deltas <= 4, "{stats:?}");
     run.stop(&mut disk).unwrap();
     assert_eq!(keys(&disk.bytes), added);
 }

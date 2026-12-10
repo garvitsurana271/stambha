@@ -64,8 +64,8 @@ cargo xtask dist
 ```
 
 You need [Rust](https://rustup.rs), git, Python 3.10 or newer, and LLVM 21-23 with Clang, LLD and libclang. The first
-build fetches and compiles Linux, Mesa and LLVM sources and takes a long time. It writes `target/release/stela`: the
-command keeps its original name until the rename to `stambha` lands.
+build fetches and compiles Linux, Mesa and LLVM sources and takes a long time. It builds `target/release/stambha` on
+Linux and `target/release/stambha.exe` on Windows.
 </details>
 
 ## What's next

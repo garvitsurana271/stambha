@@ -27,9 +27,19 @@ impl<I: BarIo> Control<I> {
         self.guard(false)?;
         let result = async {
             if self.registers.chip() != Chip::Mt7925 {
+                // The normal-mode write, then the readback the donor never
+                // makes. A register block this function does not decode reads
+                // all ones both before and after the write, and that is not a
+                // dead function: BOOT 0.6.5-custom-1 (2026-12-09) answered
+                // `MT_CONN_ON_LPCTL` and `MT_HW_CHIPID` through the remap
+                // window a moment earlier and then reported
+                // `Unavailable { address: 4321852 }` here. All ones is
+                // therefore "not observable" and the bring-up goes on; any
+                // other value but 0 is still the fault it was.
+                let before = self.registers.read32(0x41f23c)?;
                 self.registers.write32(0x41f23c, 0)?;
-                let actual = self.read_control(0x41f23c)?;
-                if actual != 0 {
+                let actual = self.registers.read32(0x41f23c)?;
+                if actual != 0 && !(actual == u32::MAX && before == u32::MAX) {
                     return Err(Error::Readback {
                         address: 0x41f23c,
                         mask: u32::MAX,

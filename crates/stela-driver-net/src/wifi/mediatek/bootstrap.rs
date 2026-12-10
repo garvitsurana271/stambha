@@ -79,9 +79,10 @@ impl core::fmt::Display for Error {
 }
 impl core::error::Error for Error {}
 /// The [`Identity`] of the function `pci` names, as `mt7925_pci_probe` reads
-/// it: the firmware, then the driver, owns the function, then its identity
-/// registers are read through the remap window its PCI IDs select. `aspm`
-/// is whether its link enables ASPM.
+/// it: an MT7921 or MT7922 is reset first, then the firmware, then the
+/// driver, owns the function, then its identity registers are read through
+/// the remap window its PCI IDs select. `aspm` is whether its link enables
+/// ASPM.
 ///
 /// # Safety
 /// As for [`Controller::new`], before its firmware epoch: the mapping is
@@ -105,6 +106,23 @@ pub async unsafe fn identify(
     // SAFETY: `identify` requires `Controller::new`'s contract: `clock` is
     // calibrated on this CPU and these are the exclusive requester's registers.
     let mut control = unsafe { Control::new(registers, clock) }.map_err(Error::Control)?;
+    // An MT7921 or MT7922 has no reset anywhere else in its path, and a warm
+    // restart can leave its WLAN subsystem running under whatever firmware it
+    // was left with. `driver_own` then times out on `MT_CONN_ON_LPCTL` -- the
+    // firmware keeps ownership -- and nothing between two bring-up attempts
+    // changes the chip, so all ten attempts fail the same way (BOOT
+    // 0.6.5-custom-4: `Control(Timeout { address: 0x7c060010, mask: 4,
+    // expected: 0, last: 4 })` after 8.7 s). Resetting WFSYS first is what
+    // makes the retry above it mean something, and it is the donor's order:
+    // `mt792x_wfsys_reset`, then the ownership request. The MT7902 and MT7925
+    // keep the reset `install_with` already issues for them.
+    if matches!(chip, Chip::Mt7921 | Chip::Mt7922) {
+        // SAFETY: `identify`'s contract: the initial exclusive install epoch,
+        // before any ring or engine publication.
+        unsafe { control.initial_wfsys_reset() }
+            .await
+            .map_err(Error::Control)?;
+    }
     control.firmware_own().await.map_err(Error::Control)?;
     control.driver_own(aspm).await.map_err(Error::Control)?;
     let (raw_chip, raw_revision, raw_bound) =
@@ -337,6 +355,33 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
     /// bring-up that runs from station polls needs; set before the install.
     pub(in crate::wifi::mediatek) fn bound_commands(&mut self) {
         self.state_mut().runtime_commands = true;
+    }
+    /// Stop the engine and hand the function back to its firmware, after a
+    /// bring-up failed.
+    ///
+    /// A bring-up that fails once the engine is running leaves the firmware's
+    /// WFDMA started and the function driver-owned, and this controller is
+    /// then quarantined rather than released: its rings stay owned, because a
+    /// failed install cannot prove the device has finished with them. The
+    /// radio itself is a different matter -- a laptop may keep the card's
+    /// power through S5, so a running WLAN subsystem can survive the shutdown
+    /// and meet the next boot as a chip whose firmware will not answer the
+    /// ownership handshake. This stops it: the acknowledged WFDMA stop the
+    /// install uses, then the ownership request back to the firmware.
+    ///
+    /// Nothing is written when the last access was uncertain: `stop_dma` and
+    /// `firmware_own` both refuse a poisoned control, and the first failure
+    /// ends the hand-back. The rings are not released here -- that stays with
+    /// `release_after_quiesce`, under the newer controller's reset.
+    pub async fn hand_back(&mut self) {
+        let s = self.state_mut();
+        if !s.control.hands_back() {
+            return;
+        }
+        if s.control.stop_dma(true).await.is_err() {
+            return;
+        }
+        let _ = s.control.firmware_own().await;
     }
     fn require(&self, phase: Phase) -> Result<(), Error> {
         if self.phase() == phase {

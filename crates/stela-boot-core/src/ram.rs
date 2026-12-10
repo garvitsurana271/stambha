@@ -50,6 +50,31 @@ pub fn runs(
     true
 }
 
+/// Add `start..end` to `ranges`, kept sorted with touching and overlapping
+/// ones joined, and report whether it was not already inside one of them.
+///
+/// The physmap is built from the firmware's RAM ranges, and a reservation
+/// taken after that map was read is in no range it holds: the pages are then
+/// real and owned, but unreachable through the physmap the drivers use. This
+/// is how such a reservation is taken into the map. `false` means the range
+/// was already covered and nothing changed.
+pub fn cover(ranges: &mut alloc::vec::Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    if start >= end || ranges.iter().any(|&(s, e)| s <= start && end <= e) {
+        return false;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut joined: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::with_capacity(ranges.len());
+    for &(s, e) in ranges.iter() {
+        match joined.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => joined.push((s, e)),
+        }
+    }
+    *ranges = joined;
+    true
+}
+
 /// The host ranges `candidates` (`start..end`, in the firmware map's order,
 /// which UEFI does not sort) hold, sorted by address with touching and
 /// overlapping ones joined, into `ranges` as (start, bytes): how many, and
@@ -135,6 +160,31 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_covered_range_is_reported_and_a_new_one_joins_its_neighbours() {
+        let mut ranges = alloc::vec![(0x1000, 0x3000), (0x5000, 0x7000)];
+        // Inside one range: nothing changes.
+        assert!(!cover(&mut ranges, 0x1800, 0x2000));
+        assert_eq!(ranges, alloc::vec![(0x1000, 0x3000), (0x5000, 0x7000)]);
+        // Reaching past one into the gap extends it, and stays separate.
+        assert!(cover(&mut ranges, 0x2000, 0x4000));
+        assert_eq!(ranges, alloc::vec![(0x1000, 0x4000), (0x5000, 0x7000)]);
+        // Bridging the gap joins both sides into one range.
+        assert!(cover(&mut ranges, 0x4000, 0x5000));
+        assert_eq!(ranges, alloc::vec![(0x1000, 0x7000)]);
+        // A range after every other one, then one before them all.
+        assert!(cover(&mut ranges, 0x9000, 0xa000));
+        assert!(cover(&mut ranges, 0x100, 0x800));
+        assert_eq!(
+            ranges,
+            alloc::vec![(0x100, 0x800), (0x1000, 0x7000), (0x9000, 0xa000)]
+        );
+        // An empty or reversed range is not a range.
+        assert!(!cover(&mut ranges, 0x100, 0x100));
+        assert!(!cover(&mut ranges, 0x200, 0x100));
+        assert!(cover(&mut alloc::vec::Vec::new(), 0x2000, 0x3000));
+    }
 
     #[test]
     fn merged_ranges_are_sorted_joined_and_count_what_does_not_fit() {

@@ -30,7 +30,10 @@ pub(crate) unsafe fn initialize_amd_tables(
     let bytes = usize::try_from(region.bytes).map_err(|_| MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the AMD table heap is its only owner.
     unsafe {
         AMD_TABLE_HEAP.initialize(cpu as *mut u8, bytes);
@@ -126,7 +129,10 @@ pub(crate) unsafe fn initialize_low_dma(region: crate::handoff::Region) -> Resul
         .ok_or(MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the low DMA heap is its only owner.
     unsafe {
         LOW_DMA_HEAP.initialize(cpu as *mut u8, bytes);

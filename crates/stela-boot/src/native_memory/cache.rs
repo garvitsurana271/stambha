@@ -98,6 +98,46 @@ pub(crate) fn verify_writeback(
     .writeback(start, bytes, variables)
 }
 
+/// Say why a write-back check refused a range: the root, the paging mode and
+/// the entry each level of the walk for the range's first page read, up to the
+/// level that is not present. Called only after a refusal, so the log names the
+/// level that is missing instead of leaving the range to be guessed at.
+pub(crate) fn explain(cpu: u64, physical: u64, bytes: usize, table_offset: u64) {
+    use crate::cpu::msr::PAT;
+    use core::arch::asm;
+    let (cr3, cr4): (u64, u64);
+    // SAFETY: read-only architectural control registers at CPL0, in the same
+    // context that just walked these tables.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    let levels = if cr4 & (1 << 12) != 0 { 5 } else { 4 };
+    // SAFETY: CPUID PAT was already required by the check that refused.
+    let pat = unsafe { PAT.read() };
+    crate::output::arguments(format_args!(
+        "HOST MEMORY walk cpu={cpu:#x} physical={physical:#x} bytes={bytes:#x} root={:#x} \
+         levels={levels} pat={pat:#x}\n",
+        cr3 & ADDRESS
+    ));
+    let mut table = cr3 & ADDRESS;
+    for level in (0..levels).rev() {
+        let index = ((cpu >> (12 + 9 * level)) & 511) as usize;
+        let at = table_offset
+            .wrapping_add(table)
+            .wrapping_add(index as u64 * 8);
+        // SAFETY: the physmap's table frames, read exactly as the refusal did.
+        let entry = unsafe { (at as *const u64).read_volatile() };
+        crate::output::arguments(format_args!(
+            "HOST MEMORY walk level={level} index={index} entry={entry:#x}\n"
+        ));
+        if entry & 1 == 0 || level == 0 || entry & (1 << 7) != 0 {
+            return;
+        }
+        table = entry & ADDRESS;
+    }
+}
+
 /// AMD's effective DRAM routing is additional to the common PAT/MTRR fields.
 /// Reuse the one native capture/query owner, including fixed-attribute visibility
 /// restoration. A captured image alone is never a live cache-policy grant.

@@ -1,33 +1,42 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 // Copyright (C) 2023 MediaTek Inc.
 // Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
-//! Initial MT7925 WLAN reset from Linux mt792x_wfsys_reset_default. This private
-//! install step provides neither runtime recovery nor shared reset permission.
+//! Initial WLAN subsystem (WFSYS) reset from Linux `mt792x_wfsys_reset`. This
+//! private install step provides neither runtime recovery nor shared reset
+//! permission.
 use super::{BarIo, Control, Error, Observation};
 use crate::wifi::mediatek::identity::Chip;
 use stela_driver_base::stepped::until;
 
 const WFSYS: u32 = 0x7c000140;
-/// `mt792x_wfsys_reset`'s address on the MT7921 family, MT7902 among them.
+/// `mt792x_wfsys_reset`'s address on the MT7921 family, MT7902 among them:
+/// the Connac2 chips reach it through their remap window, which is why this
+/// address is a control address and not a BAR offset.
 const WFSYS_MT7921: u32 = 0x18000140;
 const RESET_B: u32 = 1;
 const INIT_DONE: u32 = 1 << 4;
 
 impl<I: BarIo> Control<I> {
     /// # Safety
-    /// This is the initial exclusive MT7925 WLAN install epoch, before
-    /// any rings/engine publication, with no old WLAN firmware/DMA/IRQ users.
-    /// External shared power/reset operations still require retirement of all
-    /// affected functions; this WLAN observation grants no such permission.
+    /// This is the initial exclusive WLAN install epoch, before any rings or
+    /// engine publication, with no old WLAN firmware/DMA/IRQ users. External
+    /// shared power/reset operations still require retirement of all affected
+    /// functions; this WLAN observation grants no such permission.
     pub(in crate::wifi::mediatek) async unsafe fn initial_wfsys_reset(
         &mut self,
     ) -> Result<Observation, Error> {
-        self.guard(true)?;
+        // Ownership is not the precondition: a reset is what a bring-up does
+        // when it does *not* own the chip, and the MT7921's reset runs before
+        // its first ownership request (`identify`). The epoch is the
+        // precondition, and the poisoned check still refuses a control whose
+        // last access was uncertain.
+        self.guard(false)?;
         // MT7902 as mt7921e's probe does since "fix possible probe failure
-        // after reboot": a warm restart leaves its WFDMA busy otherwise.
+        // after reboot": a warm restart leaves its WFDMA busy otherwise. The
+        // MT7921 and MT7922 use the same register, and had no reset at all.
         let wfsys = match self.registers.chip() {
             Chip::Mt7925 => WFSYS,
-            Chip::Mt7902 => WFSYS_MT7921,
+            chip if chip.connac2() => WFSYS_MT7921,
             _ => return Err(Error::InitialResetRefused),
         };
         if self.initial_reset_attempted {
@@ -218,17 +227,13 @@ mod tests {
         }
     }
     #[test]
-    fn reset_requires_initial_chip_ownership_and_failures_cannot_retry() {
-        for chip in [Chip::Mt7921, Chip::Mt7922, Chip::Mt7925] {
-            let mut c = setup(chip, 0, Some(1));
-            assert_eq!(run(&mut c), Err(Error::NotDriverOwned));
-            assert!(c.registers.test_io().log.is_empty());
-            if chip != Chip::Mt7925 {
-                block_on(c.driver_own(false)).unwrap();
-                assert_eq!(run(&mut c), Err(Error::InitialResetRefused));
-                assert!(c.registers.test_io().log.iter().all(|v| v.1 != 0xf0140));
-            }
-        }
+    fn reset_needs_the_initial_epoch_not_ownership_and_failures_cannot_retry() {
+        // Ownership is not the precondition: `identify` resets an MT7921
+        // before its first ownership request, which is the whole point of
+        // doing it there. The epoch is, and a second reset is refused.
+        let mut c = setup(Chip::Mt7925, 0, Some(1));
+        assert!(run(&mut c).is_ok());
+        assert_eq!(run(&mut c), Err(Error::InitialResetRefused));
         // Two RMWs and the first poll: fail every MMIO boundary.
         for fail in 1..=5 {
             let mut c = setup(Chip::Mt7925, 0, Some(1));
@@ -284,5 +289,93 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 18);
+    }
+    /// The Connac2 remap window: a selector write at `0xfe24c`, then the register
+    /// at `0x40000 +` the address's low half. This is how an MT7921 reaches
+    /// `0x18000140`, which no fixed window holds.
+    struct Connac2 {
+        selector: u32,
+        value: u32,
+        released: bool,
+        log: Vec<(u8, u32, u32, u64)>,
+        clock: crate::Clock,
+    }
+    // SAFETY: the model answers only for this test's simulated device; nothing else reaches its
+    // state.
+    unsafe impl BarIo for Connac2 {
+        fn read32(&mut self, offset: u32) -> Result<u32, registers::Error> {
+            let value = match offset {
+                0xfe24c => self.selector,
+                0x40140 => {
+                    if self.released {
+                        self.value |= INIT_DONE;
+                    }
+                    self.value
+                }
+                other => panic!("unexpected read {other:#x}"),
+            };
+            self.log.push((0, offset, value, self.clock.now_us()));
+            Ok(value)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), registers::Error> {
+            self.log.push((1, offset, value, self.clock.now_us()));
+            match offset {
+                0xfe24c => self.selector = value,
+                0x40140 => {
+                    self.value = value;
+                    // `RESET_B` is a reset bar: clearing it holds the subsystem in
+                    // reset and clears `INIT_DONE`; setting it releases the reset.
+                    self.released = value & RESET_B != 0;
+                    if !self.released {
+                        self.value &= !INIT_DONE;
+                    }
+                }
+                other => panic!("unexpected write {other:#x}"),
+            }
+            Ok(())
+        }
+    }
+
+    /// An MT7921 is reset through the remap window, at the address the family
+    /// shares with the MT7902 -- the reset BOOT 0.6.5-custom-4 needed and never
+    /// got, because the gate refused every chip but the MT7902 and the MT7925.
+    #[test]
+    fn the_mt7921_family_is_reset_through_its_remap_window() {
+        for chip in [Chip::Mt7921, Chip::Mt7922] {
+            let clock = crate::Clock {
+                ticks_per_microsecond: 10,
+            };
+            let io = Connac2 {
+                selector: 0,
+                value: 0xa5a50011,
+                released: true,
+                log: Vec::new(),
+                clock,
+            };
+            // SAFETY: the model device, its pages and its domain belong to this test alone.
+            let mut c = unsafe { Control::new(Registers::new(chip, io), clock) }.unwrap();
+            // No ownership first: a reset is what a bring-up does when it does
+            // not own the chip, which is where `identify` runs it.
+            // SAFETY: the model device, its pages and its domain belong to this test alone.
+            let observation = block_on(unsafe { c.initial_wfsys_reset() }).unwrap();
+            assert_eq!(observation.address, WFSYS_MT7921);
+            assert_eq!(observation.value & INIT_DONE, INIT_DONE);
+            let io = c.registers.test_io();
+            // Every window access selected the 0x1800 half of the address space.
+            for &(kind, address, value, _) in &io.log {
+                if kind == 1 && address == 0xfe24c {
+                    assert_eq!(value & 0xffff, 0x1800);
+                }
+            }
+            // The reset is asserted by clearing the bar, then released by setting
+            // it, and the other bits are kept.
+            let writes: Vec<u32> = io
+                .log
+                .iter()
+                .filter(|v| v.0 == 1 && v.1 == 0x40140)
+                .map(|v| v.2)
+                .collect();
+            assert_eq!(writes, [0xa5a50010, 0xa5a50001], "{chip:?}");
+        }
     }
 }

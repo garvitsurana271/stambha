@@ -282,7 +282,12 @@ impl<C: 'static> Hardware<C> {
         {
             Ok(up) => Ok(up),
             Err((error, controller)) => {
-                if let Some(controller) = controller {
+                if let Some(mut controller) = controller {
+                    // The radio is stopped and the function handed back
+                    // before the controller is kept: a failure must not leave
+                    // a running WLAN subsystem for the next boot, which may
+                    // find the card still powered. Its rings stay owned.
+                    controller.hand_back().await;
                     self.failed.push(controller);
                 }
                 Err(error)

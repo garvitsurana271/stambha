@@ -291,6 +291,7 @@ pub(crate) mod tests {
     extern crate std;
     use super::super::tests::{Domain, Io, Source, State};
     use super::*;
+    use crate::bus::dma::memory::MemoryError;
     use std::sync::Mutex;
     fn setup(count: usize) -> (RxRing<Io>, Arc<Mutex<State>>) {
         let state = Arc::new(Mutex::new(State::default()));
@@ -565,5 +566,73 @@ pub(crate) mod tests {
             );
             assert_eq!(state.lock().unwrap().queue_drops, 1);
         }
+    }
+
+    /// A source with only the pages a 32-bit requester's pool holds: the low
+    /// DMA pool's, counted, and refused once they are gone.
+    struct Budget {
+        pages: usize,
+        used: core::sync::atomic::AtomicUsize,
+    }
+
+    impl PageSource for Budget {
+        fn allocate(
+            &self,
+            bytes: usize,
+            alignment: usize,
+            attribute: crate::bus::dma::memory::CacheAttribute,
+        ) -> Result<crate::bus::dma::memory::PinnedPages, MemoryError> {
+            let pages = bytes.div_ceil(4096);
+            let used = self.used.load(Ordering::Relaxed);
+            if used + pages > self.pages {
+                return Err(MemoryError::OutOfMemory);
+            }
+            self.used.fetch_add(pages, Ordering::Relaxed);
+            Source.allocate(bytes, alignment, attribute)
+        }
+    }
+
+    /// The MT7921's data receive ring is `MT7921_RX_RING_SIZE`, 1536 entries,
+    /// and this ring gives each entry its own 2048-byte buffer: 1536 pages,
+    /// plus the descriptors' 1536 × 16 bytes rounded to 6. That is the
+    /// allocation BOOT 0.6.5-custom-3 refused with
+    /// `Data(Ring(Memory(OutOfMemory)))`, because the pool those pages must
+    /// come from below 4 GiB was never registered -- so the count is pinned
+    /// here: a pool that cannot give 1542 pages cannot install this ring, and
+    /// one page less is the field's refusal, not a different one.
+    #[test]
+    fn a_1536_slot_data_ring_takes_1542_pages_and_says_so_when_they_are_gone() {
+        if crate::test_process::isolate_model() {
+            return;
+        }
+        const NEEDED: usize = 1536 + 6;
+        let budget = Budget {
+            pages: NEEDED,
+            used: core::sync::atomic::AtomicUsize::new(0),
+        };
+        let state = Arc::new(Mutex::new(State::default()));
+        let domain: Arc<dyn DmaDomain> = Arc::new(Domain(state.lock().unwrap().memory.clone()));
+        // SAFETY: exclusive, idle queue in the stateful device model.
+        let mut ring =
+            unsafe { RxRing::install(Io(state.clone()), &budget, domain, 1536) }.unwrap();
+        assert_eq!(budget.used.load(Ordering::Relaxed), NEEDED);
+        // SAFETY: explicit model stop permits quiescent invalidation.
+        unsafe { ring.release_after_quiesce() }.unwrap();
+        drop(ring);
+
+        let short = Budget {
+            pages: NEEDED - 1,
+            used: core::sync::atomic::AtomicUsize::new(0),
+        };
+        let state = Arc::new(Mutex::new(State::default()));
+        let domain: Arc<dyn DmaDomain> = Arc::new(Domain(state.lock().unwrap().memory.clone()));
+        // SAFETY: exclusive, idle queue in the stateful device model.
+        let refused =
+            unsafe { RxRing::install(Io(state.clone()), &short, domain, 1536) }.map(|_| ());
+        assert!(
+            matches!(refused, Err(Error::Memory(MemoryError::OutOfMemory))),
+            "{refused:?}"
+        );
+        assert!(short.used.load(Ordering::Relaxed) < NEEDED);
     }
 }

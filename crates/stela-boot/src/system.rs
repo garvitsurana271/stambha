@@ -906,7 +906,7 @@ fn load(
         translation_store(bundle, storage, cores, image_bytes, system.pack_preload())
     };
     crate::status::begin("Setting up Stambha's memory");
-    let image = memory::prepare_image(&snapshot)?;
+    let mut image = memory::prepare_image(&snapshot)?;
     let mut memory = memory::reserve(cores, &image.ram, system.code_window)?;
     if let stela_boot_core::host_core::Plan::Reserve { executors } = host_core {
         let reserved = memory.native_resources.cores as usize;
@@ -942,6 +942,29 @@ fn load(
     let remapping = crate::native_dma::firmware_units()?;
     let amd_tables = crate::native_dma::reserve_amd_tables(&remapping);
     let low_dma = crate::native_memory::reserve_low_dma(crate::storage::mt792x_present());
+    // A driver reaches both of these through the physmap, which is built from
+    // the firmware's RAM ranges as they stood before either reservation: a
+    // region taken after that map is in none of them, so the physmap leaves
+    // its pages unmapped and the check that proves them write-back refuses
+    // the pool (`HOST LOW DMA memory unavailable: OutsideReservation`) --
+    // and then every 32-bit DMA request the heap cannot meet below 4 GiB
+    // fails, which is how the MediaTek's rings died. Take each region into
+    // the map, so its pages are reachable and their policy provable.
+    for (what, region) in [("AMD-Vi tables", amd_tables), ("LOW DMA", low_dma)] {
+        if region.bytes == 0 {
+            continue;
+        }
+        let start = region.physical as usize;
+        let end = start.saturating_add(region.bytes as usize);
+        let added = stela_boot_core::ram::cover(&mut image.ram, start, end);
+        output::arguments(format_args!(
+            "HOST {what} physmap {} {start:#x}..{end:#x}\n",
+            match added {
+                true => "took",
+                false => "already held",
+            }
+        ));
+    }
 
     let mut native_mmio = crate::native_mmio::Prepared::capture().map_err(|error| {
         output::arguments(format_args!("NATIVE MMIO unavailable capture={error}\n"));

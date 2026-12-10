@@ -158,6 +158,12 @@ impl<I: BarIo> Control<I> {
         }
         Ok(())
     }
+    /// Whether a failed bring-up may still stop this engine and hand the
+    /// function back: the last access was observed, and the driver owns the
+    /// function, so the two requests have something to act on.
+    pub fn hands_back(&self) -> bool {
+        !self.is_poisoned() && self.driver_owned
+    }
     fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
             self.driver_owned = false;

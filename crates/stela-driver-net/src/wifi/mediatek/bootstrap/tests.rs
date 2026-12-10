@@ -1,5 +1,6 @@
 extern crate std;
 
+use crate::bus::dma::memory::{CacheAttribute, MemoryError, PageSource, PinnedPages};
 use crate::wifi::mediatek::mailbox::clc::{remaining::tests::*, tests::*};
 use crate::wifi::mediatek::{
     firmware::{
@@ -288,6 +289,14 @@ impl NativeFixture {
         self.controller = Controller::claim(identity(chip), control, guard, None).unwrap();
     }
     pub(crate) async fn install_stepped(&mut self) -> Result<(), BootError> {
+        self.install_stepped_from(&Source).await
+    }
+    /// The install with a chosen page source, so a test can give the rings
+    /// less memory than they ask for.
+    pub(crate) async fn install_stepped_from(
+        &mut self,
+        source: &dyn PageSource,
+    ) -> Result<(), BootError> {
         let domain: Arc<dyn crate::bus::dma::mapping::DmaDomain> =
             Arc::new(Domain(self.memory.clone()));
         let bar = self.bar.clone();
@@ -299,7 +308,7 @@ impl NativeFixture {
         // other driver, worker or DMA touches them.
         unsafe {
             self.controller
-                .install_with(&Source, domain, false, move |offset| {
+                .install_with(source, domain, false, move |offset| {
                     let state = states.get(&offset).unwrap().clone();
                     let inner =
                         if offset == 0xd4400 || offset == if is_c3 { 0xd43f0 } else { 0xd4410 } {
@@ -1128,4 +1137,86 @@ fn a_bring_up_dropped_mid_download_leaves_the_device_to_the_next_reset() {
     f.policy(Chip::Mt7925);
     assert_eq!(f.controller.phase(), Phase::Policy);
     f.retire();
+}
+
+/// A page source with only the pages a 32-bit requester's pool holds: the low
+/// DMA pool's, counted, and refused once they are gone.
+struct Budget {
+    pages: usize,
+    used: AtomicUsize,
+}
+
+impl PageSource for Budget {
+    fn allocate(
+        &self,
+        bytes: usize,
+        alignment: usize,
+        attribute: CacheAttribute,
+    ) -> Result<PinnedPages, MemoryError> {
+        let pages = bytes.div_ceil(4096);
+        let used = self.used.load(Ordering::Relaxed);
+        if used + pages > self.pages {
+            return Err(MemoryError::OutOfMemory);
+        }
+        self.used.fetch_add(pages, Ordering::Relaxed);
+        Source.allocate(bytes, alignment, attribute)
+    }
+}
+
+/// A failed install must not leave the radio running or the function
+/// driver-owned: the engine is stopped with the acknowledged stop the install
+/// uses, and the ownership request goes back to the firmware. The rings stay
+/// owned -- a failed install cannot prove the device has finished with them --
+/// but a laptop that keeps the card powered through S5 then meets a chip in
+/// the state its firmware expects, not one a dead driver still owns.
+#[test]
+fn a_failed_install_stops_the_engine_and_hands_the_function_back() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let mut f = NativeFixture::new(Chip::Mt7921);
+    // Enough for the transmit rings and the event ring, not for the 1536-slot
+    // data receive ring: BOOT 0.6.5-custom-3's failure, one ring later.
+    let budget = Budget {
+        pages: 40,
+        used: AtomicUsize::new(0),
+    };
+    let result = block_on(f.install_stepped_from(&budget));
+    assert!(
+        matches!(
+            result,
+            Err(BootError::Ring(ring::Error::Memory(
+                MemoryError::OutOfMemory
+            )))
+        ),
+        "{result:?}"
+    );
+    // Everything the hand-back writes comes after this position: the stop
+    // must be issued by it, not by the install that failed.
+    let before = f.bar.0.lock().unwrap().log.len();
+    block_on(f.controller.hand_back());
+    let bar = f.bar.0.lock().unwrap();
+    // The handshake ends firmware-owned: `driver_own` left it at 0, and the
+    // hand-back's `firmware_own` asked for 1 and was answered with 4.
+    assert_eq!(bar.values.get(&0xe0010).copied(), Some(4));
+    let after = &bar.log[before..];
+    // The engine was stopped by the hand-back: the forced WFDMA0 reset is
+    // written after the last ring the install left. A failed install leaves
+    // `GLO_CFG`'s disable bit clear already, so the reset write -- not that
+    // register -- is what says a stop ran.
+    let stop = after
+        .iter()
+        .position(|w| w.0 == 1 && w.1 == 0xd4100)
+        .unwrap_or_else(|| panic!("no WFDMA0 stop was issued: {after:?}"));
+    // And before the function went back to the firmware: a stop after the
+    // ownership request would leave the engine running for a chip the
+    // firmware believes it owns.
+    let release = after
+        .iter()
+        .position(|w| w.0 == 1 && w.1 == 0xe0010 && w.2 == 1)
+        .unwrap_or_else(|| panic!("no firmware-ownership request was issued: {after:?}"));
+    assert!(
+        stop < release,
+        "the stop at {stop} came after the ownership request at {release}: {after:?}"
+    );
 }

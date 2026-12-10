@@ -268,18 +268,58 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
         ask(&mut credentials, &mut counter(), 25, &[7, 0]),
         (-5i32 as u32, Vec::new())
     );
-    // Variables answered by data providers (69, the context pool's
-    // statistics; 75, resource usage) are named once each.
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
+    // A variable answered by a data provider (75, resource usage) is named
+    // once.
+    refused(&mut credentials, 25, &75u32.to_le_bytes());
     refused(&mut credentials, 25, &75u32.to_le_bytes());
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(
         notes,
         [
-            "SEP credential manager: environment variable 69 needs its data provider, which is not modeled",
-            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled",
+            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled"
         ]
+    );
+}
+
+/// Variable 69 (the context pool's statistics) says how many contexts there
+/// are: with no answer LocalAuthentication takes the pool for full and
+/// deletes the caller's own earlier context when it makes another one, which
+/// ends a password sheet's context while System Settings still holds it.
+#[test]
+fn the_pool_statistics_count_the_contexts_by_kind_and_age() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let statistics = |credentials: &mut Credentials, entropy: &mut dyn Entropy| {
+        let (status, output) = ask(credentials, entropy, 25, &69u32.to_le_bytes());
+        assert_eq!(status, 0);
+        assert_eq!(output.len(), 26);
+        assert_eq!(output[..4], [0x00, 0x01, 0xc0, 0x00]);
+        output[4..]
+            .chunks(2)
+            .map(|count| u16::from_le_bytes([count[0], count[1]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(statistics(&mut credentials, &mut entropy), [0; 11]);
+    credentials.set_time(1_000);
+    create(&mut credentials, &mut entropy);
+    create(&mut credentials, &mut entropy);
+    let (status, _) = ask(&mut credentials, &mut entropy, 52, &501u32.to_le_bytes());
+    assert_eq!(status, 0);
+    assert_eq!(
+        statistics(&mut credentials, &mut entropy),
+        [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 3]
+    );
+    // One minute and one second later the sets are 61 seconds old.
+    credentials.set_time(62_000);
+    assert_eq!(
+        statistics(&mut credentials, &mut entropy),
+        [3, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0]
+    );
+    credentials.set_time(1_000 + 7 * 24 * 3600 * 1000 + 1_000);
+    create(&mut credentials, &mut entropy);
+    assert_eq!(
+        statistics(&mut credentials, &mut entropy),
+        [4, 3, 1, 3, 0, 0, 0, 0, 0, 0, 1]
     );
 }
 
@@ -1450,8 +1490,8 @@ fn an_extractable_password_is_read_back_sealed_with_its_age() {
         ask(&mut credentials, &mut entropy, 41, &input).0,
         NO_PLAIN_TEXT
     );
-    // It is not the passphrase the keystore verifies.
-    assert!(credentials.passphrase(&handle).is_err());
+    // With no type 5, the keystore's verify takes the type 7 password.
+    assert_eq!(&credentials.passphrase(&handle).unwrap()[..], b"hunter2");
 }
 
 /// The kernel keystore's `fv_init_cred_from_secret` reads type 5; a user

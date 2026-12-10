@@ -23,7 +23,8 @@ pub fn run() -> Result<()> {
     crate::clang::toolset()?.apply(&mut command);
     exec(&mut command)?;
     let release = root().join("target/release");
-    println!("{}", release.join("stambha").display());
+    let executable = format!("stambha{}", std::env::consts::EXE_SUFFIX);
+    println!("{}", release.join(executable).display());
     println!("{}", efi.display());
     Ok(())
 }

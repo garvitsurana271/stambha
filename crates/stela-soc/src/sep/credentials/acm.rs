@@ -199,6 +199,9 @@ const SLOTS: [Slot; 15] = [
 ];
 /// The type whose item is the passphrase the SEP reads.
 const PASSPHRASE: u32 = 5;
+/// The type of the extractable password (`LACCredentialExtractablePassword`),
+/// which some sheets set instead of [`PASSPHRASE`].
+const EXTRACTABLE_PASSWORD: u32 = 7;
 /// The type the seed provider answers.
 const TRANSPORT_SEED: u32 = 13;
 /// GetData's property for when the item was set.
@@ -228,6 +231,21 @@ const LOCKDOWN_MODE: u32 = 41;
 const LOCKDOWN_OFF: u8 = 0;
 /// The environment variable `DataProvider_SEPTimeSinceBootInMs` answers.
 const TIME_SINCE_BOOT: u32 = 71;
+/// The environment variable the context pool's statistics provider answers
+/// (0xfffffe00092e3c6c, registered by `InitCredentialEngine`).
+const POOL_STATISTICS: u32 = 69;
+/// The provider's answer is 0x1a bytes: the pool's size and its
+/// non-auto-disposable bound as two u16, then eleven u16 counts
+/// (0xfffffe00092e3a44).
+const POOL_AGE_LIMITS: [u64; 7] = [
+    604_801_000,
+    86_401_000,
+    43_201_000,
+    3_601_000,
+    1_801_000,
+    601_000,
+    61_000,
+];
 /// The executor's answer to a command shorter than its input
 /// (`Exec_ACMGetEnvironmentVariable`+0x194,
 /// `Exec_ACMSetEnvironmentVariable` 0xfffffe0009289668 +0x1b8, +0x248).
@@ -297,7 +315,8 @@ impl From<i32> for Failure {
 /// What the keystore asks of the credential manager inside the SEP.
 pub trait Link {
     /// The passphrase of the newest PassphraseEntered credential in
-    /// `context`, or with none its passphrase context data (type 5).
+    /// `context`, or with none its passphrase context data (type 5, or
+    /// failing that the extractable password, type 7).
     fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>>;
     fn exists(&self, context: &Handle) -> bool;
     /// Give `context` a PasscodeValidated credential.
@@ -343,6 +362,8 @@ struct Set {
     externalized: bool,
     /// Its place in the use order: larger is more recent.
     used: u64,
+    /// [`Credentials::now`] when it was made.
+    created: u64,
     credentials: Vec<Credential>,
     /// The storage's items, one per data type.
     data: Vec<Item>,
@@ -540,8 +561,44 @@ impl Credentials {
         if variable == TIME_SINCE_BOOT {
             return Ok(self.now.to_le_bytes().to_vec());
         }
+        if variable == POOL_STATISTICS {
+            return Ok(self.pool_statistics());
+        }
         let answer = self.variables.get(variable);
         answer.map_err(|refused| self.environment_refused(refused))
+    }
+
+    /// The pool's statistics (variable 69), which LocalAuthentication reads
+    /// whenever it makes a context: with no answer it takes the pool for
+    /// full and deletes the caller's own earlier context for the new one.
+    /// The sets in use, those auto-disposable and not, then by age
+    /// (milliseconds since made): at least 7 days, 1 day, 12 hours, 1 hour,
+    /// 30 minutes, 10 minutes, 61 seconds, and the rest.
+    fn pool_statistics(&self) -> Vec<u8> {
+        let pinned = self
+            .sets
+            .iter()
+            .filter(|set| set.non_auto_disposable)
+            .count();
+        let mut counts = [0u16; 11];
+        counts[0] = self.sets.len() as u16;
+        counts[1] = (self.sets.len() - pinned) as u16;
+        counts[2] = pinned as u16;
+        for set in &self.sets {
+            let age = self.now.saturating_sub(set.created);
+            let bucket = POOL_AGE_LIMITS
+                .iter()
+                .position(|&limit| age >= limit)
+                .unwrap_or(POOL_AGE_LIMITS.len());
+            counts[3 + bucket] += 1;
+        }
+        let mut answer = Vec::with_capacity(26);
+        answer.extend_from_slice(&(SETS as u16).to_le_bytes());
+        answer.extend_from_slice(&(NON_AUTO_DISPOSABLE_SETS as u16).to_le_bytes());
+        for count in counts {
+            answer.extend_from_slice(&count.to_le_bytes());
+        }
+        answer
     }
 
     /// SetEnvironmentVariable (`Exec_ACMSetEnvironmentVariable`
@@ -672,6 +729,7 @@ impl Credentials {
             non_auto_disposable,
             externalized: false,
             used: self.uses,
+            created: self.now,
             credentials: Vec::new(),
             data: Vec::new(),
             seeded: false,
@@ -1029,11 +1087,17 @@ impl Link for Credentials {
                 credential.data[8..8 + length as usize].to_vec(),
             ));
         }
-        // The passphrase the password sheet sets as context data.
+        // The passphrase the password sheet sets as context data, or its
+        // extractable password when it sets that alone.
         let item = set
             .data
             .iter()
             .find(|item| item.kind == PASSPHRASE)
+            .or_else(|| {
+                set.data
+                    .iter()
+                    .find(|item| item.kind == EXTRACTABLE_PASSWORD)
+            })
             .ok_or(refuse!(
                 "SEP keybag verify's ACM context holds no entered passphrase"
             ))?;

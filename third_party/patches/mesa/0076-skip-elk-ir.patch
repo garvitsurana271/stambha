@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 02:16:54 +0000
+Subject: [PATCH] Revert "elk/stela: skip ELK IR optimization for the fixed
+ fragment"
+
+This reverts commit 0e4cbf5a447f9e5be11380ffdeb1c40cdcbe283a.
+---
+ src/intel/compiler/elk/elk_fs.cpp | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 7e5ae836d8a67239bd5c764c81b26b8ee6a2df99..8fac484aeec6c530de4aaf1222da99e295176d1a 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -5587,9 +5587,6 @@ elk_fs_visitor::optimize()
+ 
+    OPT(remove_extra_rounding_modes);
+ 
+-   /* Stela: the generic Vfx fixed-fragment shader spends a minute in these
+-    * optimizations; the unoptimized ELK IR still lowers and allocates. */
+-   if (!is_fixed_frag) {
+    do {
+       progress = false;
+       pass_num = 0;
+@@ -5612,7 +5609,6 @@ elk_fs_visitor::optimize()
+ 
+       OPT(compact_virtual_grfs);
+    } while (progress && iteration < (is_fixed_frag ? 2 : 8));
+-   }
+ 
+    progress = false;
+    pass_num = 0;

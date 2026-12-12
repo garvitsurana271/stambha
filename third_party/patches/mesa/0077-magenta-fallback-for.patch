@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 03:18:37 +0000
+Subject: [PATCH] elk/stela: magenta fallback for the generic Vfx fragment
+ shader
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 8fac484aeec6c530de4aaf1222da99e295176d1a..e2346319abb36834136c8861e7aea3e72d635c37 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6619,6 +6619,21 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
++   /* Stela: Core Animation's generic Vfx fragment shader is ~42k
++    * instructions and ELK takes minutes to compile it on Haswell. A solid
++    * magenta fill keeps the pipeline and display path alive for bring-up. */
++   if (fixed_frag) {
++      nir_builder b = nir_builder_init_simple_shader(
++         MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");
++      const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
++      nir_variable *out_var =
++         nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
++      out_var->data.location = FRAG_RESULT_DATA0;
++      nir_def *color = nir_imm_vec4(&b, 1.0f, 0.0f, 1.0f, 1.0f);
++      nir_store_var(&b, out_var, color, 0xf);
++      nir = b.shader;
++   }
++
+    prog_data->base.stage = MESA_SHADER_FRAGMENT;
+    prog_data->base.total_scratch = 0;
+ 

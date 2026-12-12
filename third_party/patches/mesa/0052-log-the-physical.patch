@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:45:46 +0000
+Subject: [PATCH] hasvk: log the physical device's relocation decision and the
+ BO flags it hands the kernel
+
+---
+ src/intel/vulkan_hasvk/anv_allocator.c | 9 +++++++++
+ src/intel/vulkan_hasvk/anv_device.c    | 2 ++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index f7436edeee655b0299240b8a8f6970780c8a86a4..75cfea86931eb5f6904f4dc159e529c84ba7bb52 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include <stdatomic.h>
+ #include <unistd.h>
+ #include <limits.h>
+ #include <assert.h>
+@@ -1538,6 +1539,14 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+    if (!anv_use_relocations(pdevice))
+       bo_flags |= EXEC_OBJECT_PINNED;
+ 
++   {
++      static atomic_int traced;
++      if (atomic_load(&traced) < 24 &&
++          atomic_fetch_add(&traced, 1) < 24)
++         fprintf(stderr, "HASVK BO flags=%#llx relocations=%d size_flags=%#x\n",
++                 (unsigned long long) bo_flags, anv_use_relocations(pdevice),
++                 (unsigned) alloc_flags);
++   }
+    return bo_flags;
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 6b11e6bf8208c7b9cc3b71b6f7a090a5aef04ddb..c0da470c6d69615db45bf933421f54a771bf9de7 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1761,6 +1761,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
+     * softpin need not agree. */
+    device->use_softpin = !device->use_relocations;
++   fprintf(stderr, "HASVK DEV use_relocations=%d use_softpin=%d ver=%d\n",
++           device->use_relocations, device->use_softpin, device->info.ver);
+ 
+    device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
+    assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);

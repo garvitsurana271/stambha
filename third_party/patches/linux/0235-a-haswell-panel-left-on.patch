@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyler Smith <74526874+tylertms@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH] fix(i915): skip every PPS status wait when the sequencer was
+ left on without PP_READY by the OS before Stela
+
+PP_ON stays set while PP_READY is clear, so no idle state is ever reported.
+The timeout during panel-off/power-cycle then tears the device down with
+-ENOMEM and no GPU starts. The PP_CONTROL write has already requested the
+transition.
+---
+ drivers/gpu/drm/i915/display/intel_pps.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_pps.c b/drivers/gpu/drm/i915/display/intel_pps.c
+index d4c98b150fa2b7c9736cf5071e67ac55d73f17cb..2b28815041e615b1f86f2ab558eb6d865c356f68 100644
+--- a/drivers/gpu/drm/i915/display/intel_pps.c
++++ b/drivers/gpu/drm/i915/display/intel_pps.c
+@@ -618,6 +618,19 @@ static void wait_panel_status(struct intel_dp *intel_dp,
+ 	pp_stat_reg = _pp_stat_reg(intel_dp);
+ 	pp_ctrl_reg = _pp_ctrl_reg(intel_dp);
+ 
++#ifdef CONFIG_STELA
++	/*
++	 * A previous OS can leave the panel on with PP_ON set but PP_READY
++	 * clear. Such a sequencer never reaches any idle state, so every PPS
++	 * status wait times out and the failed teardown takes the probe down
++	 * with -ENOMEM. The PP_CONTROL write has already asked for the
++	 * transition; accept that instead of waiting for a status that cannot
++	 * arrive.
++	 */
++	if (!(intel_de_read(display, pp_stat_reg) & PP_READY))
++		return;
++#endif
++
+ 	drm_dbg_kms(display->drm,
+ 		    "[ENCODER:%d:%s] %s mask: 0x%08x value: 0x%08x PP_STATUS: 0x%08x PP_CONTROL: 0x%08x\n",
+ 		    dig_port->base.base.base.id, dig_port->base.base.name,

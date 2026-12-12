@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 03:50:09 +0000
+Subject: [PATCH] hasvk/stela: dump bind states and state base address
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 36 ++++++++++++++++++++++++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index c2fa2499d991f4114f960be1d991cba428ca3009..c5ee81711d10a58e70f60705282983b2b0a39aff 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -351,6 +351,42 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                       copy_dst[i], copy_dst[i+1], copy_dst[i+2],
+                       copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
+                       copy_dst[i+6]);
++            /* v14: for the btcount=3 (fullscreen) pipeline, also dump
++             * the WM/CLIP/SF/SBE/BTP blocks from the copy. */
++            if (((src[i + 2] >> 18) & 0xff) == 3) {
++               static bool states_logged;
++               if (!states_logged) {
++                  states_logged = true;
++                  for (uint32_t j = 0; j < nsrc; j++) {
++                     uint32_t hv = copy_dst[j];
++                     if ((hv >> 29) != 3 || ((hv >> 24) & 0x7) != 0)
++                        continue;
++                     uint32_t sub = (hv >> 16) & 0xff;
++                     uint32_t ln = hv & 0xff;
++                     if (sub != 20 && sub != 18 && sub != 19 &&
++                         sub != 31 && sub != 42)
++                        continue;
++                     if (ln > 12)
++                        ln = 12;
++                     {
++                        /* Bound reads by both packet length and the
++                         * remaining copied data. */
++                        uint32_t show = MIN2(ln + 2, nsrc - j);
++                        uint32_t buf[14] = { 0 };
++                        if (show > 14)
++                           show = 14;
++                        memcpy(buf, &copy_dst[j], show * 4);
++                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
++                                  "%08x %08x %08x %08x %08x %08x %08x %08x "
++                                  "%08x %08x %08x %08x %08x %08x",
++                                  sub, j * 4,
++                                  buf[0], buf[1], buf[2], buf[3], buf[4],
++                                  buf[5], buf[6], buf[7], buf[8], buf[9],
++                                  buf[10], buf[11], buf[12], buf[13]);
++                     }
++                  }
++               }
++            }
+             break;
+          }
+       }
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 8fb85aea01f3998e4302b7967c883035fa06c11f..034de796a91133ffe139c607d296d8b614c7237d 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -111,6 +111,11 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+       anv_debug_dump_pc(pc);
+    }
+ 
++   /* Stela diagnostic (v14): remember where STATE_BASE_ADDRESS lands
++    * so its dwords can be logged once after the emit. */
++   int64_t sba_off = (char *)cmd_buffer->batch.next -
++                     (char *)cmd_buffer->batch.start;
++
+    anv_batch_emit(&cmd_buffer->batch, GENX(STATE_BASE_ADDRESS), sba) {
+       sba.GeneralStateBaseAddress = (struct anv_address) { NULL, 0 };
+       sba.GeneralStateMOCS = mocs;
+@@ -178,6 +183,20 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+ #  endif
+    }
+ 
++   /* Stela diagnostic (v14): log STATE_BASE_ADDRESS dwords once. */
++   {
++      static bool sba_logged;
++      if (!sba_logged) {
++         const uint32_t *dws = (const uint32_t *)(
++            (const char *)cmd_buffer->batch.start + sba_off);
++         sba_logged = true;
++         mesa_logw("STELA SBA (v14): %08x %08x %08x %08x %08x "
++                   "%08x %08x %08x %08x %08x",
++                   dws[0], dws[1], dws[2], dws[3], dws[4],
++                   dws[5], dws[6], dws[7], dws[8], dws[9]);
++      }
++   }
++
+    /* After re-setting the surface state base address, we have to do some
+     * cache flushing so that the sampler engine will pick up the new
+     * SURFACE_STATE objects and binding tables. From the Broadwell PRM,

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 02:30:51 +0000
+Subject: [PATCH] hasvk/stela: dump packed PS dwords at pipeline creation
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c |  6 +++---
+ src/intel/vulkan_hasvk/genX_pipeline.c   | 15 +++++++++++++++
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 20365321949f2b24a56eaa96d77b99c098d6fe31..70f71abd321ffc2c727d262605a7b920df6d1a72 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -2164,7 +2164,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+     * expat), so dump raw dwords instead. */
+    {
+       static unsigned batch_dumped;
+-      if (batch_dumped < 4 && cmd_buffer_count &&
++      if (batch_dumped < 1 && cmd_buffer_count &&
+           execbuf.execbuf.batch_len > 0x2000) {
+          batch_dumped++;
+          fprintf(stderr, "STELA BATCHDUMP (v10) #%u len=0x%x\n",
+@@ -2174,8 +2174,8 @@ anv_queue_exec_locked(struct anv_queue *queue,
+                u_vector_tail(&cmd_buffers[i]->seen_bbos);
+             const uint32_t *dws = (const uint32_t *)(*bo)->bo->map;
+             uint32_t nbytes = (*bo)->bo->size;
+-            if (nbytes > 0x8000)
+-               nbytes = 0x8000;
++            if (nbytes > 0x1000)
++               nbytes = 0x1000;
+             fprintf(stderr, "STELA BATCHDUMP BO #%u addr=0x%" PRIx64
+                     " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
+                     (*bo)->bo->offset, nbytes, (*bo)->bo->size);
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index 5cd1f57cd3d76e2360909fb62afcb229a25c01ae..8842715ad0edcda140b4113fd89923b79ec7e78d 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -1696,6 +1696,14 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+    }
+ #endif
+ 
++   int64_t ps_pack_off = -1;
++   if (fs_prog_data->num_varying_inputs > 0) {
++      /* Stela diagnostic (v11): remember where the PS pack lands in
++       * the pipeline batch so it can be dumped after the emit. */
++      ps_pack_off = (char *)pipeline->base.batch.next -
++                    (char *)pipeline->base.batch.start;
++   }
++
+    anv_batch_emit(&pipeline->base.batch, GENX(3DSTATE_PS), ps) {
+       intel_set_ps_dispatch_state(&ps, devinfo, fs_prog_data,
+                                   ms != NULL ? ms->rasterization_samples : 1,
+@@ -1767,6 +1775,13 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+                    fs_prog_data->prog_offset_16);
+       }
+    }
++
++   if (ps_pack_off >= 0) {
++      const uint32_t *dws = (const uint32_t *)(
++         (const char *)pipeline->base.batch.start + ps_pack_off);
++      mesa_logw("STELA PSPACK (v11): %08x %08x %08x %08x %08x %08x %08x",
++                dws[0], dws[1], dws[2], dws[3], dws[4], dws[5], dws[6]);
++   }
+ }
+ 
+ #if GFX_VER >= 8

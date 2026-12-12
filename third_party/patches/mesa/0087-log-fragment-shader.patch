@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 14:07:31 +0000
+Subject: [PATCH] stela: log fragment shader names and the storage image format
+ hasvk refuses
+
+---
+ src/intel/compiler/elk/elk_fs.cpp        | 8 ++++++++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 5 ++++-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 2bc5c8ef352203b01dd7c2e9d978b94d920ef5dd..036aaa57b57ab64c897c73ff39bac7e65f35b7dd 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6636,6 +6636,14 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * seconds in ELK on Haswell and trips the guest's watchdog; set it aside
+     * with a solid fill while every smaller shader compiles as written. */
+    const bool oversized = stela_oversized(nir, 12000);
++   /* Stela diagnostic: name the first 64 fragment shaders compiled. */
++   {
++      static unsigned logged;
++      if (nir->info.name && logged < 64) {
++         mesa_logw("ELK FS name %s", nir->info.name);
++         logged++;
++      }
++   }
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 534671976ec73adb76ed3f694c0ca0698451e83d..2bcda443a6933367dd116ff85bac856bc940ca33 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2302,7 +2302,10 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                   mesa_loge("Bound a image to a descriptor where the "
+                             "descriptor does not have NonReadable "
+                             "set and the image does not have a "
+-                            "corresponding SPIR-V format enum.");
++                            "corresponding SPIR-V format enum "
++                            "(format %d, lowered %d).",
++                            (int)desc->image_view->vk.format,
++                            (int)binding->lowered_storage_surface);
+                   struct vk_instance *instance =
+                      &cmd_buffer->device->physical->instance->vk;
+                   vk_debug_report(&instance->debug_report,

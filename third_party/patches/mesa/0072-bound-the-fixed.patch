@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 00:19:30 +0000
+Subject: [PATCH] elk/stela: bound the fixed-fragment backend compile and time
+ it
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 26 ++++++++++++++++++++++++--
+ src/intel/compiler/elk/elk_fs.h   |  3 +++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 133272d123571ae03ab42dc0dfaef1bc9338d82f..40273a8bdad8d7225e2e2e986ae0eae5b2449973 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -25,6 +25,8 @@
+ #include "dev/intel_wa.h"
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir_builder.h"
++#include "util/log.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ 
+ #include <memory>
+@@ -5606,7 +5608,7 @@ elk_fs_visitor::optimize()
+       OPT(eliminate_find_live_channel);
+ 
+       OPT(compact_virtual_grfs);
+-   } while (progress);
++   } while (progress && iteration < 8);
+ 
+    progress = false;
+    pass_num = 0;
+@@ -5815,7 +5817,13 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+     * allocate without spilling.  They should be ordered by decreasing
+     * performance but increasing likelihood of allocating.
+     */
+-   for (unsigned i = 0; i < ARRAY_SIZE(pre_modes); i++) {
++   /* Stela: the generic Vfx fixed-fragment shader takes four scheduling and
++    * register-allocation attempts; one is enough for bring-up and keeps a
++    * pipeline's creation inside WindowServer's wait. */
++   const unsigned first_mode = is_fixed_frag ? 2 : 0;
++   const unsigned mode_count =
++      is_fixed_frag ? 1 : (unsigned)ARRAY_SIZE(pre_modes);
++   for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
+       enum instruction_scheduler_mode sched_mode = pre_modes[i];
+ 
+       schedule_instructions_pre_ra(sched, sched_mode);
+@@ -6595,6 +6603,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
++   const int64_t started = os_time_get_nano();
++   int64_t postprocess_done = 0, v8_done = 0;
+ 
+    prog_data->base.stage = MESA_SHADER_FRAGMENT;
+    prog_data->base.total_scratch = 0;
+@@ -6625,6 +6635,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    NIR_PASS(_, nir, elk_nir_move_interpolation_to_top);
+    elk_postprocess_nir(nir, compiler, debug_enabled,
+                        key->base.robust_flags);
++   postprocess_done = os_time_get_nano();
+ 
+    elk_nir_populate_fs_prog_data(nir, compiler->devinfo, key, prog_data);
+ 
+@@ -6637,6 +6648,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                                      prog_data, nir, 8,
+                                      params->base.stats != NULL,
+                                      debug_enabled);
++   v8->is_fixed_frag = fixed_frag;
+    if (!v8->run_fs(allow_spilling, false /* do_rep_send */)) {
+       params->base.error_str = ralloc_strdup(params->base.mem_ctx,
+                                              v8->fail_msg);
+@@ -6653,6 +6665,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+       has_spilled = v8->spilled_any_registers;
+       allow_spilling = false;
+    }
++   v8_done = os_time_get_nano();
+ 
+    /* Limit dispatch width to simd8 with dual source blending on gfx8.
+     * See: https://gitlab.freedesktop.org/mesa/mesa/-/issues/1917
+@@ -6812,6 +6825,15 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    for (struct elk_compile_stats *s = params->base.stats; s != NULL && s != stats; s++)
+       s->max_dispatch_width = max_dispatch_width;
+ 
++   const int64_t finished = os_time_get_nano();
++   if (fixed_frag && finished - started > 2000000000LL) {
++      mesa_logw("ELK FS %s took %lld ms (postprocess %lld, v8 %lld)",
++                nir->info.name,
++                (long long)((finished - started) / 1000000),
++                (long long)((postprocess_done - started) / 1000000),
++                (long long)((v8_done - postprocess_done) / 1000000));
++   }
++
+    g.add_const_data(nir->constant_data, nir->constant_data_size);
+    return g.get_assembly();
+ }
+diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
+index c67cf576156c8b0791a93731bf363c0b298bff2d..6632584a52a1b55002b0023d6d328e7b37ff6126 100644
+--- a/src/intel/compiler/elk/elk_fs.h
++++ b/src/intel/compiler/elk/elk_fs.h
+@@ -190,6 +190,9 @@ public:
+    bool run_tes();
+    bool run_gs();
+    bool run_cs(bool allow_spilling);
++
++   /** The generic Vfx fixed-fragment shader: compile fast, not well. */
++   bool is_fixed_frag = false;
+    void optimize();
+    void allocate_registers(bool allow_spilling);
+    uint32_t compute_max_register_pressure();

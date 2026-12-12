@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 07:49:01 +0000
+Subject: [PATCH] elk/stela: log EOT pin, re-enable whole-shader gradient
+
+---
+ src/intel/compiler/elk/elk_fs.cpp              |  2 +-
+ src/intel/compiler/elk/elk_fs_reg_allocate.cpp | 15 ++++++++++++++-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 27109a6766fa669845dda44fda7140fabd118eb2..265d452b6c9398852a747f9e33349095d76dcf14 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6643,7 +6643,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * path: the guest presented and the scanout read the gradient back
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+-   const bool gradient_all = false;
++   const bool gradient_all = true;
+    /* Stela diagnostic: dump sends of the texture-reading shaders (the
+     * assembly printer is filtered to sends in elk_disasm_info.c) to
+     * compare their message descriptors with the binding table hasvk
+diff --git a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+index 931bd26704ebbdea9b5c5767df701a585ad3d5ec..72fc66cdd39ebd07212766511372f7221cb20481 100644
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+@@ -50,12 +50,25 @@ elk_fs_visitor::assign_regs_trivial()
+       if (!inst->eot)
+          continue;
+       const int src = inst->opcode == ELK_SHADER_OPCODE_SEND ? 1 : 0;
+-      if (inst->sources <= src || inst->src[src].file != VGRF)
++      static bool pin_logged;
++      if (inst->sources <= src || inst->src[src].file != VGRF) {
++         if (!pin_logged) {
++            pin_logged = true;
++            mesa_logw("STELA EOT pin skipped: opcode=%d sources=%d src%d file=%d",
++                      (int)inst->opcode, inst->sources, src,
++                      inst->sources > src ? (int)inst->src[src].file : -1);
++         }
+          continue;
++      }
+       const int vgrf = inst->src[src].nr;
+       const int size = DIV_ROUND_UP(this->alloc.sizes[vgrf],
+                                     reg_unit(devinfo));
+       const int reg = (int)ELK_MAX_GRF - size;
++      if (!pin_logged) {
++         pin_logged = true;
++         mesa_logw("STELA EOT pin: opcode=%d vgrf=%d size=%d reg=%d seq=%u",
++                   (int)inst->opcode, vgrf, size, reg, sequential_used);
++      }
+       if (reg >= 112 && (unsigned)reg >= sequential_used) {
+          hw_reg_mapping[vgrf] = reg;
+          this->grf_used = MAX2(this->grf_used, (unsigned)(reg + size));

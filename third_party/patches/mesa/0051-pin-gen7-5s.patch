@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:33:01 +0000
+Subject: [PATCH] hasvk: pin Gen7.5's softpinned BOs and keep their 32-bit
+ addresses raw, so the kernel's 32-bit PPGTT accepts the init execbuf
+
+---
+ src/intel/vulkan_hasvk/anv_allocator.c | 10 ++++++++--
+ src/intel/vulkan_hasvk/anv_device.c    |  5 +++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index a50abd2bae784982e26a90a9f303f84fb7d4f3d6..f7436edeee655b0299240b8a8f6970780c8a86a4 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -378,7 +378,11 @@ anv_block_pool_init(struct anv_block_pool *pool,
+    pool->nbos = 0;
+    pool->size = 0;
+    pool->center_bo_offset = 0;
+-   pool->start_address = intel_canonical_address(start_address);
++   /* Stela: a Gen7.5 block pool softpins raw 32-bit addresses; the kernel's
++    * 32-bit PPGTT refuses the sign-extended canonical form. */
++   pool->start_address = device->physical->info.ver < 8
++      ? start_address
++      : intel_canonical_address(start_address);
+    pool->map = NULL;
+ 
+    if (!pool->use_relocations) {
+@@ -1529,7 +1533,9 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+    if (!(alloc_flags & ANV_BO_ALLOC_IMPLICIT_SYNC))
+       bo_flags |= EXEC_OBJECT_ASYNC;
+ 
+-   if (pdevice->use_softpin)
++   /* Stela: Haswell softpins 32-bit addresses, so its BOs are pinned too;
++    * the physical device's use_softpin is not set for Gen7.5's usual path. */
++   if (!anv_use_relocations(pdevice))
+       bo_flags |= EXEC_OBJECT_PINNED;
+ 
+    return bo_flags;
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 2bb0b7f54f9a3570771f694a92ad8360674dfed0..6b11e6bf8208c7b9cc3b71b6f7a090a5aef04ddb 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2931,6 +2931,11 @@ done:
+    pthread_mutex_unlock(&device->vma_mutex);
+ 
+    assert(addr == intel_48b_address(addr));
++   /* Stela: Gen7.5 softpins 32-bit addresses. Its PPGTT is 32 bits wide, and
++    * the kernel matches exec_object.offset against the VMA's own 32-bit
++    * address, so a canonical (sign-extended) 64-bit form is refused. */
++   if (device->info->ver < 8)
++      return addr;
+    return intel_canonical_address(addr);
+ }
+ 

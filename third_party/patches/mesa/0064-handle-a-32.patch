@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 3 Dec 2026 02:54:47 +0000
+Subject: [PATCH] elk: handle a 32-bit integer cast in the vec4 backend
+
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 9baf0025fcb3bb7d743b343a104047bc42654745..2db3ba629736e13bac24cb0a8eca16376efcdfa0 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1112,6 +1112,13 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       inst = emit(MOV(dst, op[0]));
+       break;
+ 
++   case nir_op_i2i32:
++   case nir_op_u2u32:
++      /* A 32-bit integer cast keeps the same 32-bit value, as the FS
++       * backend handles it (elk_fs_nir.cpp): the move is the cast. */
++      inst = emit(MOV(dst, op[0]));
++      break;
++
+    case nir_op_f2f16:
+    case nir_op_f2f16_rtne:
+    case nir_op_f2f16_rtz:

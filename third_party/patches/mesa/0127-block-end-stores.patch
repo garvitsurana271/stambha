@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 04:45:53 +0000
+Subject: [PATCH] elk/hasvk/stela: block-end stores everywhere, BINDSTATE on
+ big kernel
+
+---
+ src/intel/compiler/elk/elk_fs.cpp        | 26 ++++++++++++++++--------
+ src/intel/vulkan_hasvk/anv_batch_chain.c |  8 ++++----
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 0621f8fa4310208d6cc351afbcd5f791d5e7ccb9..9bf30ef2d95213a31b3f44950d6b4a0893778a28 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6678,16 +6678,26 @@ elk_compile_fs(const struct elk_compiler *compiler,
+             }
+          }
+          static bool end_logged;
+-         if (!end_logged) {
+-            end_logged = true;
+-            mesa_logw("STELA end-store green %s",
+-                      out ? "inserted at fixed_frag end (v5)"
+-                          : "NOT inserted (no DATA0 output) (v5)");
+-         }
++         unsigned inserted = 0;
+          if (out) {
++            /* v16: store at the end of every block (v5's
++             * nir_impl_last_block placement missed the exit block
++             * for some CF shapes). The last store executed on any
++             * path wins, so the output is green whenever the
++             * fragment thread runs to a block end. */
+             nir_builder b = nir_builder_create(impl);
+-            b.cursor = nir_after_block_before_jump(nir_impl_last_block(impl));
+-            nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
++            nir_foreach_block(block, impl) {
++               b.cursor = nir_after_block_before_jump(block);
++               nir_store_var(&b, out,
++                             nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
++               inserted++;
++            }
++         }
++         if (!end_logged) {
++            end_logged = true;
++            mesa_logw("STELA end-store green %s (%u blocks, v16)",
++                      out ? "inserted at every block end"
++                          : "NOT inserted (no DATA0 output)", inserted);
+          }
+       }
+    }
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 5bc2e99feca5a583a7476947684d4a00629c1eab..023c3a726f3e7c08bca39cf17f19fcbabeb2d54e 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -353,9 +353,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                          copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
+                          copy_dst[i+6]);
+             }
+-            /* v14: for the btcount=3 (fullscreen) pipeline, also dump
+-             * the WM/CLIP/SF/SBE/BTP blocks from the copy. */
+-            if (((src[i + 2] >> 18) & 0xff) == 3) {
++            /* v16: for the big fullscreen pipeline (ksp0=0x80000),
++             * also dump the WM/CLIP/SF/SBE/BTP blocks from the copy. */
++            if (src[i + 1] == 0x00080000) {
+                static bool states_logged;
+                if (!states_logged) {
+                   states_logged = true;
+@@ -378,7 +378,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                         if (show > 14)
+                            show = 14;
+                         memcpy(buf, &copy_dst[j], show * 4);
+-                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
++                        mesa_logw("STELA BINDSTATE (v16): sub=%u at=%u: "
+                                   "%08x %08x %08x %08x %08x %08x %08x %08x "
+                                   "%08x %08x %08x %08x %08x %08x",
+                                   sub, j * 4,

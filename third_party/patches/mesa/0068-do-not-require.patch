@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 3 Dec 2026 12:22:55 +0000
+Subject: [PATCH] hasvk: do not require bindless samplers on gfx7
+
+---
+ src/intel/vulkan_hasvk/anv_descriptor_set.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index fbe0b32c5e6aca0d00e02618d43f37a2ea032025..d6f2b64fe25c058c84538e1a825b354ca0aa93c7 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -271,6 +271,14 @@ anv_descriptor_requires_bindless(const struct anv_physical_device *pdevice,
+    if (pdevice->always_use_bindless)
+       return anv_descriptor_supports_bindless(pdevice, binding, sampler);
+ 
++   /* gfx7 has no bindless samplers wired up.  A descriptor layout may still
++    * carry UPDATE_AFTER_BIND or PARTIALLY_BOUND (Metal does), but the shader
++    * must then use the binding table: an a0 bindless send would address a
++    * sampler table the device does not have and hang the pipeline.
++    */
++   if (!pdevice->has_bindless_samplers)
++      return false;
++
+    static const VkDescriptorBindingFlagBits flags_requiring_bindless =
+       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 06:53:41 +0000
+Subject: [PATCH] hasvk: log the device's BO-cache, state-pool and scratch-pool
+ allocations, to name the step a creation stops in
+
+---
+ src/intel/vulkan_hasvk/anv_device.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 0990e5b6c7dc1776c1b24fc17f773344d37b4ae3..3d29667299b9e3775ff0f3d3fa793dc3a4e1b5b2 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2578,7 +2578,9 @@ VkResult anv_CreateDevice(
+       goto fail_vmas;
+    }
+ 
++   fprintf(stderr, "HASVK DEV bo_cache_init\n");
+    result = anv_bo_cache_init(&device->bo_cache, device);
++   fprintf(stderr, "HASVK DEV bo_cache_init %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_mutex;
+ 
+@@ -2588,12 +2590,14 @@ VkResult anv_CreateDevice(
+     * the base address 0 and start the pool memory at an offset.  This way we
+     * get the correct offsets in the anv_states that get allocated from it.
+     */
++   fprintf(stderr, "HASVK DEV general_state_pool\n");
+    result = anv_state_pool_init(&device->general_state_pool, device,
+                                 "general pool",
+                                 0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384);
+    if (result != VK_SUCCESS)
+       goto fail_batch_bo_pool;
+ 
++   fprintf(stderr, "HASVK DEV dynamic_state_pool\n");
+    result = anv_state_pool_init(&device->dynamic_state_pool, device,
+                                 "dynamic pool",
+                                 DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384);
+@@ -2613,12 +2617,14 @@ VkResult anv_CreateDevice(
+                                    sizeof(struct gfx8_border_color), 64);
+    }
+ 
++   fprintf(stderr, "HASVK DEV instruction_state_pool\n");
+    result = anv_state_pool_init(&device->instruction_state_pool, device,
+                                 "instruction pool",
+                                 INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384);
+    if (result != VK_SUCCESS)
+       goto fail_dynamic_state_pool;
+ 
++   fprintf(stderr, "HASVK DEV surface_state_pool\n");
+    result = anv_state_pool_init(&device->surface_state_pool, device,
+                                 "surface state pool",
+                                 SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096);
+@@ -2638,6 +2644,7 @@ VkResult anv_CreateDevice(
+    if (result != VK_SUCCESS)
+       goto fail_surface_state_pool;
+ 
++   fprintf(stderr, "HASVK DEV workaround_bo\n");
+    result = anv_device_alloc_bo(device, "workaround", 4096,
+                                 ANV_BO_ALLOC_CAPTURE |
+                                 ANV_BO_ALLOC_MAPPED,
+@@ -2677,6 +2684,7 @@ VkResult anv_CreateDevice(
+                        .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
+    assert(device->null_surface_state.offset == 0);
+ 
++   fprintf(stderr, "HASVK DEV scratch_pool\n");
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
+    fprintf(stderr, "HASVK DEV init_device_state\n");

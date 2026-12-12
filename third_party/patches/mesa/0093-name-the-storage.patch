@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 23:56:53 +0000
+Subject: [PATCH] hasvk: name the storage image's format and report a refused
+ binding's image
+
+A formatless storage image that a shader reads has no surface on
+Haswell (shaderStorageImageReadWithoutFormat is false), so Stela's AIR
+translator now names the raw 32-bit format its storage descriptors
+hold instead of PIPE_FORMAT_NONE. The error line also names the view,
+image format, extent, usages and binding, to identify a refused one.
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 2bcda443a6933367dd116ff85bac856bc940ca33..eac3c1ea133fa8dc67bafdb08644a7710dfd326c 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2303,9 +2303,19 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                             "descriptor does not have NonReadable "
+                             "set and the image does not have a "
+                             "corresponding SPIR-V format enum "
+-                            "(format %d, lowered %d).",
++                            "(format %d, lowered %d, view %d, image format %d, "
++                            "%ux%ux%u, image usage %#llx, view usage %#llx, "
++                            "set %u index %u plane %u).",
+                             (int)desc->image_view->vk.format,
+-                            (int)binding->lowered_storage_surface);
++                            (int)binding->lowered_storage_surface,
++                            (int)desc->image_view->vk.view_type,
++                            (int)desc->image_view->image->vk.format,
++                            desc->image_view->image->vk.extent.width,
++                            desc->image_view->image->vk.extent.height,
++                            desc->image_view->image->vk.extent.depth,
++                            (unsigned long long)desc->image_view->image->vk.usage,
++                            (unsigned long long)desc->image_view->vk.usage,
++                            binding->set, binding->index, binding->plane);
+                   struct vk_instance *instance =
+                      &cmd_buffer->device->physical->instance->vk;
+                   vk_debug_report(&instance->debug_report,

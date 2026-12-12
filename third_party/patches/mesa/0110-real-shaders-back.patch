@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 08:40:03 +0000
+Subject: [PATCH] elk/stela: real shaders back on, log green square insertion
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 265d452b6c9398852a747f9e33349095d76dcf14..abf5ceab9afd4d2a328f6973b122206a01e1eb21 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6643,7 +6643,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * path: the guest presented and the scanout read the gradient back
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+-   const bool gradient_all = true;
++   const bool gradient_all = false;
+    /* Stela diagnostic: dump sends of the texture-reading shaders (the
+     * assembly printer is filtered to sends in elk_disasm_info.c) to
+     * compare their message descriptors with the binding table hasvk
+@@ -6674,6 +6674,13 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                break;
+             }
+          }
++         static bool square_logged;
++         if (!square_logged) {
++            square_logged = true;
++            mesa_logw("STELA green square %s",
++                      out ? "inserted at fixed_frag entry"
++                          : "NOT inserted (no DATA0 output)");
++         }
+          if (out) {
+             nir_def *coord = nir_build_frag_coord(&b, 2);
+             nir_def *inside =

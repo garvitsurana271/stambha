@@ -9,13 +9,13 @@ kind, which needs an address range the size of the memory. When the address
 space or the allocator has no such range, the image's plane now takes a
 range of its own, as it does once the memory maps no more kinds, rather than
 failing the bind. A failure to bind the alias still fails it.
-
 ---
  src/nouveau/vulkan/nvk_device_memory.c | 7 ++++++-
  src/nouveau/vulkan/nvk_device_memory.h | 3 ++-
  2 files changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index d0c2a74918621784d6d7a256069cb29562043e35..6bdd1714fa875a5667d5399daef823a24a5330b6 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
 @@ -377,8 +377,13 @@ nvk_device_memory_kind_addr(struct nvk_device *dev,
@@ -30,15 +30,16 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_dev
 +         result = VK_SUCCESS;
        goto out;
 +   }
-
+ 
     result = nvkmd_va_bind_mem(va, &mem->vk.base, 0, mem->mem, 0,
                                mem->mem->size_B);
 diff --git a/src/nouveau/vulkan/nvk_device_memory.h b/src/nouveau/vulkan/nvk_device_memory.h
+index d7f2ffb84a412540b026d9549ff06f152fa3ae6c..2c3e6c8236303bedb615c460642d3900fb6a0bc3 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.h
 +++ b/src/nouveau/vulkan/nvk_device_memory.h
 @@ -45,7 +45,8 @@ struct nvk_device_memory {
  };
-
+ 
  /* The address of mem mapped whole with pte_kind, or 0 when mem maps no more
 - * kinds and the image needs a range of its own.
 + * kinds or no address range fits the whole of it, and the image needs a
@@ -46,6 +47,3 @@ diff --git a/src/nouveau/vulkan/nvk_device_memory.h b/src/nouveau/vulkan/nvk_dev
   */
  VkResult nvk_device_memory_kind_addr(struct nvk_device *dev,
                                       struct nvk_device_memory *mem,
---
-2.43.0
-

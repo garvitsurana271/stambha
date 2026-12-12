@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 10:30:21 +0000
+Subject: [PATCH] hasvk: log every execbuf object and the kernel's aperture, to
+ name the pin that runs out of space
+
+---
+ src/intel/vulkan_hasvk/anv_device.c | 14 ++++++++++++--
+ src/intel/vulkan_hasvk/anv_gem.c    | 15 ++++++++-------
+ 2 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 7dfb0984ba821f7b7357da74c30673e04e72e070..4d774a2163fcccda259cd2b0f012b035eab313ee 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1761,8 +1761,18 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
+     * softpin need not agree. */
+    device->use_softpin = !device->use_relocations;
+-   fprintf(stderr, "HASVK DEV use_relocations=%d use_softpin=%d ver=%d\n",
+-           device->use_relocations, device->use_softpin, device->info.ver);
++   {
++      struct drm_i915_gem_get_aperture aperture = { 0 };
++      int ap = intel_ioctl(fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &aperture);
++      uint64_t param_gtt = 0;
++      intel_gem_get_param(fd, I915_PARAM_APERTURE_SIZE, &param_gtt);
++      fprintf(stderr, "HASVK DEV use_relocations=%d use_softpin=%d ver=%d "
++                      "gtt=%#llx aperture=%d size=%#llx avail=%#llx\n",
++              device->use_relocations, device->use_softpin, device->info.ver,
++              (unsigned long long) device->gtt_size, ap,
++              (unsigned long long) aperture.aper_size,
++              (unsigned long long) aperture.aper_available_size);
++   }
+ 
+    device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
+    assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);
+diff --git a/src/intel/vulkan_hasvk/anv_gem.c b/src/intel/vulkan_hasvk/anv_gem.c
+index 1585a0c3084e1bf7a019602336b8637f4409d31c..c904de19f63e2732ee3bc93d1a926b6413b3a7bd 100644
+--- a/src/intel/vulkan_hasvk/anv_gem.c
++++ b/src/intel/vulkan_hasvk/anv_gem.c
+@@ -204,15 +204,16 @@ anv_gem_execbuffer(struct anv_device *device,
+        atomic_fetch_add(&trace_count, 1) < 16) {
+       struct drm_i915_gem_exec_object2 *objects =
+          (struct drm_i915_gem_exec_object2 *)(uintptr_t)execbuf->buffers_ptr;
+-      fprintf(stderr, "HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u"
+-                      " obj0 h=%u off=%#llx fl=%#llx reloc=%u\n",
++      fprintf(stderr, "HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u\n",
+               (unsigned long long)execbuf->flags,
+               (unsigned long long)execbuf->rsvd1, execbuf->buffer_count,
+-              execbuf->batch_start_offset, execbuf->batch_len,
+-              execbuf->buffer_count ? objects[0].handle : 0,
+-              execbuf->buffer_count ? (unsigned long long)objects[0].offset : 0,
+-              execbuf->buffer_count ? (unsigned long long)objects[0].flags : 0,
+-              execbuf->buffer_count ? objects[0].relocation_count : 0);
++              execbuf->batch_start_offset, execbuf->batch_len);
++      for (unsigned o = 0; o < execbuf->buffer_count && o < 16; o++) {
++         fprintf(stderr, "HASVK EXEC obj%u h=%u off=%#llx fl=%#llx reloc=%u\n",
++                 o, objects[o].handle, (unsigned long long)objects[o].offset,
++                 (unsigned long long)objects[o].flags,
++                 objects[o].relocation_count);
++      }
+    }
+    if (execbuf->flags & I915_EXEC_FENCE_OUT)
+       return intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2_WR, execbuf);

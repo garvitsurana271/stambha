@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 3 Dec 2026 10:15:04 +0000
+Subject: [PATCH] hasvk: log a binding's surface and sampler offsets
+
+---
+ src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 75d495b967975375d9fa30f3883bb1da63657c66..ecd41b389d7e08f976cc81b34469624c143b09ec 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1341,10 +1341,13 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+          static int traced;
+          if (traced++ < 48)
+             fprintf(stderr, "HASVK LAYOUT set=%u bind=%u count=%u array=%u data=%#x "
+-                            "bindings=%u sets=%u surplus=%u\n",
++                            "bindings=%u sets=%u surplus=%u surface=%u sampler=%u "
++                            "bindless=%d\n",
+                     set, b, map->surface_count, array_size, binding->data,
+                     layout->set[set].layout->binding_count, layout->num_sets,
+-                    set >= layout->num_sets || b >= layout->set[set].layout->binding_count);
++                    set >= layout->num_sets || b >= layout->set[set].layout->binding_count,
++                    map->surface_count, map->sampler_count,
++                    anv_descriptor_supports_bindless(pdevice, binding, true));
+       }
+ 
+       if (binding->dynamic_offset_index >= 0)

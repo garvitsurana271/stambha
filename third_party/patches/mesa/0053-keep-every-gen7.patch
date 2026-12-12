@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:53:33 +0000
+Subject: [PATCH] hasvk: keep every Gen7.5 softpinned address inside the 32-bit
+ PPGTT, so the high and client-visible heaps are never used
+
+---
+ src/intel/vulkan_hasvk/anv_device.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index c0da470c6d69615db45bf933421f54a771bf9de7..79f290570eb61c206ccc930d7db7ff2e08b35767 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2908,6 +2908,14 @@ anv_vma_alloc(struct anv_device *device,
+ 
+    uint64_t addr = 0;
+ 
++   /* Stela: a Gen7.5 GPU softpins within its 32-bit PPGTT, so no BO may
++    * take an address above it: the high and client-visible heaps are past
++    * 4 GiB, and the kernel refuses such an exec_object.offset. */
++   if (device->info->ver < 8) {
++      addr = util_vma_heap_alloc(&device->vma_lo, size, align);
++      goto done;
++   }
++
+    if (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) {
+       if (client_address) {
+          if (util_vma_heap_alloc_addr(&device->vma_cva,

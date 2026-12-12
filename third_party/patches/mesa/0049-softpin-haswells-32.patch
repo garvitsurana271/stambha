@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:08:24 +0000
+Subject: [PATCH] hasvk: softpin Haswell's 32-bit addresses, so its block pools
+ need no memfd plus I915_GEM_USERPTR import
+
+---
+ src/intel/vulkan_hasvk/anv_device.c  |  8 +++++---
+ src/intel/vulkan_hasvk/anv_private.h | 15 +++++----------
+ 2 files changed, 10 insertions(+), 13 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 3d29667299b9e3775ff0f3d3fa793dc3a4e1b5b2..950c45f53d93b6061d3165bec840d536658510f0 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1691,8 +1691,9 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+       goto fail_base;
+    }
+ 
+-   device->use_relocations = device->info.ver < 8 ||
+-                             device->info.platform == INTEL_PLATFORM_CHV;
++   /* Stela: Haswell softpins 32-bit addresses too, as its block pools must
++    * not take the relocation path (memfd + I915_GEM_USERPTR). */
++   device->use_relocations = false;
+ 
+    if (!device->use_relocations &&
+        (!intel_gem_get_param(fd, I915_PARAM_HAS_EXEC_SOFTPIN, &val) || !val)) {
+@@ -1757,7 +1758,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    if (result != VK_SUCCESS)
+       goto fail_base;
+ 
+-   assert(device->supports_48bit_addresses == !device->use_relocations);
++   /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
++    * softpin need not agree. */
+    device->use_softpin = !device->use_relocations;
+ 
+    device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 07996caaceb00815acbb90dfda6226d502c82287..2b3c3d8519437163657115c8e651d896d87e2af5 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1074,17 +1074,12 @@ struct anv_device {
+ static inline bool
+ anv_use_relocations(const struct anv_physical_device *pdevice)
+ {
+-#if defined(GFX_VERx10) && GFX_VERx10 < 80
+-   /* Haswell and earlier never use softpin */
+-   assert(pdevice->use_relocations);
+-   return true;
+-#else
+-   /* If we don't have a GFX_VERx10 #define, we need to look at the physical
+-    * device.  Also, for GFX version 8, we need to look at the physical
+-    * device because Broadwell softpins but Cherryview doesn't.
+-    */
++   /* Stela: Haswell can softpin 32-bit addresses too, which the block pools
++    * need (their relocation path imports a host pointer through
++    * I915_GEM_USERPTR, which Stela's i915 does not serve). The physical
++    * device decides, as for Gen8: Broadwell softpins but Cherryview does
++    * not. */
+    return pdevice->use_relocations;
+-#endif
+ }
+ 
+ static inline struct anv_state_pool *

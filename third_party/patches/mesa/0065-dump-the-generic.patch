@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 3 Dec 2026 04:05:07 +0000
+Subject: [PATCH] elk: dump the generic Vfx fragment shader's assembly
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index cbf7be883dd7546acad6bae6959007610287dcde..5251f17f88cd3cf4826065b67693f793d575bcf0 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -28,6 +28,7 @@
+ #include "util/u_math.h"
+ 
+ #include <memory>
++#include <string.h>
+ 
+ using namespace elk;
+ 
+@@ -6590,6 +6591,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    struct elk_fs_prog_data *prog_data = params->prog_data;
+    bool allow_spilling = params->allow_spilling;
+    const bool debug_enabled =
++      (nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL) ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+ 

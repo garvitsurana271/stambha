@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 14:32:40 +0000
+Subject: [PATCH] hasvk/stela: log PS/WM state and binding table head
+
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 16 +++++++++++++++
+ src/intel/vulkan_hasvk/genX_pipeline.c   | 26 ++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 8364d0f5fb862d4fb8e2badfd5f33d6b33ad5953..8fb85aea01f3998e4302b7967c883035fa06c11f 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2452,6 +2452,22 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+       }
+    }
+ 
++   /* Stela diagnostic (v7): head of the FS binding table actually
++    * recorded for this draw (RT entries first). */
++   if (shader->stage == MESA_SHADER_FRAGMENT && map->surface_count > 3) {
++      static unsigned bt_logged;
++      if (bt_logged < 3) {
++         bt_logged++;
++         mesa_logw("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
++                   "set0=%u idx0=%u set1=%u idx1=%u",
++                   map->surface_count, bt_map[0], bt_map[1],
++                   map->surface_to_descriptor[0].set,
++                   map->surface_to_descriptor[0].index,
++                   map->surface_to_descriptor[1].set,
++                   map->surface_to_descriptor[1].index);
++      }
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index f727f1c3089bdca7563df59867f6684a0b8344dc..5cd1f57cd3d76e2360909fb62afcb229a25c01ae 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -1602,6 +1602,13 @@ emit_3dstate_wm(struct anv_graphics_pipeline *pipeline,
+       wm.BarycentricInterpolationMode =
+          elk_fs_prog_data_barycentric_modes(fs_prog_data, 0);
+ 
++      if (fs_prog_data->num_varying_inputs > 0) {
++         mesa_logw("STELA WMSTATE (v7): barymode=%u early=%u varying=%u",
++                   wm.BarycentricInterpolationMode,
++                   wm.EarlyDepthStencilControl,
++                   fs_prog_data->num_varying_inputs);
++      }
++
+ #if GFX_VER < 8
+       wm.PixelShaderComputedDepthMode  = fs_prog_data->computed_depth_mode;
+       wm.PixelShaderUsesSourceDepth    = fs_prog_data->uses_src_depth;
+@@ -1740,6 +1747,25 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+       ps.PerThreadScratchSpace   = get_scratch_space(fs_bin);
+       ps.ScratchSpaceBasePointer =
+          get_scratch_address(&pipeline->base, MESA_SHADER_FRAGMENT, fs_bin);
++
++      if (fs_prog_data->num_varying_inputs > 0) {
++         mesa_logw("STELA PSSTATE (v7): ksp0=0x%" PRIx64 " ksp1=0x%" PRIx64
++                   " ksp2=0x%" PRIx64 " disp8=%u disp16=%u attr=%u "
++                   "btcount=%u samp=%u grf0=%u grf1=%u grf2=%u kspoff16=%u",
++                   ps.KernelStartPointer0, ps.KernelStartPointer1,
++                   ps.KernelStartPointer2, ps._8PixelDispatchEnable,
++                   ps._16PixelDispatchEnable,
++#if GFX_VER < 8
++                   ps.AttributeEnable,
++#else
++                   0,
++#endif
++                   ps.BindingTableEntryCount, ps.SamplerCount,
++                   ps.DispatchGRFStartRegisterForConstantSetupData0,
++                   ps.DispatchGRFStartRegisterForConstantSetupData1,
++                   ps.DispatchGRFStartRegisterForConstantSetupData2,
++                   fs_prog_data->prog_offset_16);
++      }
+    }
+ }
+ 

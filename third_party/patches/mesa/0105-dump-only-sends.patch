@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 16:26:05 +0000
+Subject: [PATCH] elk/stela: dump only sends of the texture-reading shaders
+
+---
+ src/intel/compiler/elk/elk_disasm_info.c    | 28 +++++++++++++++++++++
+ src/intel/compiler/elk/elk_disasm_info.h    |  6 +++++
+ src/intel/compiler/elk/elk_fs.cpp           | 11 +++++++-
+ src/intel/compiler/elk/elk_fs.h             |  2 ++
+ src/intel/compiler/elk/elk_fs_generator.cpp |  1 +
+ 5 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_disasm_info.c b/src/intel/compiler/elk/elk_disasm_info.c
+index 59a9d1878bb1924e719a1149c18bb2457835c67c..fa94ddaf54e2ad9ca486ad528fddd7e34bbc213b 100644
+--- a/src/intel/compiler/elk/elk_disasm_info.c
++++ b/src/intel/compiler/elk/elk_disasm_info.c
+@@ -33,6 +33,27 @@ elk_dump_assembly(void *assembly, int start_offset, int end_offset,
+       int start_offset = group->offset;
+       int end_offset = next->offset;
+ 
++      /* Stela diagnostic: only sends (texture/storage/RT messages) are
++       * dumped, to keep bring-up logs readable on the huge fixed shader.
++       * Walk every instruction in the group (compacted: 8 bytes,
++       * otherwise 16) so sends after the first instruction are kept.
++       * Only applied in sends-only mode; ordinary dumps stay complete. */
++      if (disasm->sends_only) {
++         bool has_send = false;
++         for (int off = start_offset; off < end_offset;) {
++            const struct elk_inst *inst =
++               (const struct elk_inst *)((const char *)assembly + off);
++            enum elk_opcode opcode = elk_inst_opcode(isa, inst);
++            if (opcode == ELK_OPCODE_SEND || opcode == ELK_OPCODE_SENDC) {
++               has_send = true;
++               break;
++            }
++            off += elk_inst_cmpt_control(isa->devinfo, inst) ? 8 : 16;
++         }
++         if (!has_send)
++            continue;
++      }
++
+       if (group->block_start) {
+          fprintf(stderr, "   START B%d", group->block_start->num);
+          brw_foreach_list_typed(struct elk_bblock_link, predecessor_link, link,
+@@ -93,9 +114,16 @@ elk_disasm_initialize(const struct elk_isa_info *isa,
+    disasm->cfg = cfg;
+    disasm->cur_block = 0;
+    disasm->use_tail = false;
++   disasm->sends_only = false;
+    return disasm;
+ }
+ 
++void
++elk_disasm_set_sends_only(struct elk_disasm_info *disasm, bool sends_only)
++{
++   disasm->sends_only = sends_only;
++}
++
+ struct inst_group *
+ elk_disasm_new_inst_group(struct elk_disasm_info *disasm, unsigned next_inst_offset)
+ {
+diff --git a/src/intel/compiler/elk/elk_disasm_info.h b/src/intel/compiler/elk/elk_disasm_info.h
+index 53bf9f382cd805967aec06c2eb33f3a00e2a2797..45baa583ab69a4f5ad8cd739362a17402531927f 100644
+--- a/src/intel/compiler/elk/elk_disasm_info.h
++++ b/src/intel/compiler/elk/elk_disasm_info.h
+@@ -43,6 +43,9 @@ struct elk_disasm_info {
+    /** Block index in the cfg. */
+    int cur_block;
+    bool use_tail;
++   /* Stela diagnostic: when true, elk_dump_assembly prints only
++    * groups containing a SEND/SENDC (see elk_compile_fs). */
++   bool sends_only;
+ };
+ 
+ void
+@@ -53,6 +56,9 @@ struct elk_disasm_info *
+ elk_disasm_initialize(const struct elk_isa_info *isa,
+                   const struct elk_cfg_t *cfg);
+ 
++void
++elk_disasm_set_sends_only(struct elk_disasm_info *disasm, bool sends_only);
++
+ struct inst_group *
+ elk_disasm_new_inst_group(struct elk_disasm_info *disasm, unsigned offset);
+ 
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 41d4cb3093d1e19845b18dfb2a6f4a077a0987f0..98c99cccf35f8eadd7104864311088aa9057c5f5 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6644,7 +6644,15 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+    const bool gradient_all = false;
+-   const bool debug_enabled =
++   /* Stela diagnostic: dump sends of the texture-reading shaders (the
++    * assembly printer is filtered to sends in elk_disasm_info.c) to
++    * compare their message descriptors with the binding table hasvk
++    * records (boots 237-255: real shaders output black although every
++    * recorded surface is sane). */
++   const bool dump_sends =
++      nir->info.name && (strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL ||
++                         strstr(nir->info.name, "SimpleTextureFragment") != NULL);
++   const bool debug_enabled = dump_sends ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+@@ -6874,6 +6882,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                                         nir->info.label : "unnamed",
+                                      nir->info.name));
+    }
++   g.set_sends_only(dump_sends);
+ 
+    struct elk_compile_stats *stats = params->base.stats;
+    uint32_t max_dispatch_width = 0;
+diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
+index 6632584a52a1b55002b0023d6d328e7b37ff6126..3f6675acb6e61dd2bac4c828926a0b5b1792d13a 100644
+--- a/src/intel/compiler/elk/elk_fs.h
++++ b/src/intel/compiler/elk/elk_fs.h
+@@ -428,6 +428,7 @@ public:
+    ~elk_fs_generator();
+ 
+    void enable_debug(const char *shader_name);
++   void set_sends_only(bool v) { sends_only = v; }
+    int generate_code(const elk_cfg_t *cfg, int dispatch_width,
+                      struct elk_shader_stats shader_stats,
+                      const elk::performance &perf,
+@@ -503,6 +504,7 @@ private:
+    brw_exec_list discard_halt_patches;
+    bool runtime_check_aads_emit;
+    bool debug_flag;
++   bool sends_only = false;
+    const char *shader_name;
+    mesa_shader_stage stage;
+    void *mem_ctx;
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index b1bbe8a433cf49ed0f9a2317a37b93a825663f2a..289ac70a884f96ce492a24ede120d6cc090af75e 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -1512,6 +1512,7 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+    bool is_accum_used = false;
+ 
+    struct elk_disasm_info *elk_disasm_info = elk_disasm_initialize(p->isa, cfg);
++   elk_disasm_set_sends_only(elk_disasm_info, sends_only);
+ 
+    foreach_block_and_inst (block, elk_fs_inst, inst, cfg) {
+       if (inst->opcode == ELK_SHADER_OPCODE_UNDEF)

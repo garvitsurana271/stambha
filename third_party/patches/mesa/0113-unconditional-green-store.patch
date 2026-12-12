@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 11:39:19 +0000
+Subject: [PATCH] elk/stela: unconditional green store, force uses_discard off
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index eeec23fa5e127b521693165fa89eae0c6f2ec992..32682a615d3ae7893746c8ca792006502e11ff93 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6679,18 +6679,16 @@ elk_compile_fs(const struct elk_compiler *compiler,
+          if (!square_logged) {
+             square_logged = true;
+             mesa_logw("STELA green square %s",
+-                      out ? "inserted at fixed_frag entry (v2)"
+-                          : "NOT inserted (no DATA0 output) (v2)");
++                      out ? "UNCONDITIONAL at fixed_frag entry (v4)"
++                          : "NOT inserted (no DATA0 output) (v4)");
+          }
+          if (out) {
+-            nir_def *coord = nir_build_frag_coord(&b, 2);
+-            nir_def *inside =
+-               nir_iand(&b, nir_ilt_imm(&b, nir_channel(&b, coord, 0), 128),
+-                        nir_ilt_imm(&b, nir_channel(&b, coord, 1), 128));
+-            nir_push_if(&b, inside);
++            /* v4 diagnostic (boots 281-284 black with the conditional
++             * square): store green unconditionally, no frag_coord
++             * load, so the test does not depend on pixel coordinates
++             * or the kill mask reaching the FB write. */
+             nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+             nir_jump(&b, nir_jump_return);
+-            nir_pop_if(&b, NULL);
+             /* The ELK visitor cannot emit a raw jump_return (it aborts,
+              * boot 280); lower it to predicated control flow instead. */
+             nir_lower_returns(nir);
+@@ -6727,8 +6725,10 @@ elk_compile_fs(const struct elk_compiler *compiler,
+             }
+          }
+       }
++      /* v4: clear uses_discard unconditionally for fixed_frag (v3 only
++       * cleared it when that compile removed a discard). */
++      nir->info.fs.uses_discard = false;
+       if (removed) {
+-         nir->info.fs.uses_discard = false;
+          static bool strip_logged;
+          if (!strip_logged) {
+             strip_logged = true;

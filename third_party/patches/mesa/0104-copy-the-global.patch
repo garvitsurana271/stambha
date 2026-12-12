@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 12:50:50 +0000
+Subject: [PATCH] hasvk/stela: copy the global surface into the binding table
+ block
+
+---
+ src/intel/compiler/elk/elk_fs.cpp        | 14 +-------------
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++++----
+ 2 files changed, 16 insertions(+), 17 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 14d422f6fe040586528e84a2da56fd3fd1657757..41d4cb3093d1e19845b18dfb2a6f4a077a0987f0 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6644,19 +6644,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+    const bool gradient_all = false;
+-   /* Stela diagnostic: dump ELK assembly for the small clear shader to
+-    * compare its texture/storage message descriptors with the binding
+-    * table hasvk records (boots 237-248: real shaders' writes never
+-    * reach the working image although surfaces record correctly). */
+-   const bool dump_clear =
+-      nir->info.name && strstr(nir->info.name, "SimpleTextureFragment") != NULL;
+-   static bool dumped_fixed;
+-   const bool dump_fixed =
+-      nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL &&
+-      !dumped_fixed;
+-   if (dump_fixed)
+-      dumped_fixed = true;
+-   const bool debug_enabled = dump_clear || dump_fixed ||
++   const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 4bcda93c88f0c237235a50347bf622d6688dbcef..8364d0f5fb862d4fb8e2badfd5f33d6b33ad5953 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2161,11 +2161,22 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          bt_map[s] = 0;
+          break;
+ 
+-      case ANV_DESCRIPTOR_SET_GLOBAL:
+-         /* Stela: the device's base-0 surface covering the whole PPGTT. */
+-         bt_map[s] = cmd_buffer->device->global_surface_state.offset +
+-                     state_offset;
++      case ANV_DESCRIPTOR_SET_GLOBAL: {
++         /* Stela: the device's base-0 surface covering the whole PPGTT.
++          * Copy it into this binding table block like every other surface
++          * state instead of pointing the entry at the device pool by
++          * offset arithmetic (boots 241-251: argument-table reads through
++          * it returned nothing and every texture argument resolved to
++          * slot 0). Its base stays 0, so no relocation patches it. */
++         struct anv_state global_copy =
++            anv_cmd_buffer_alloc_surface_state(cmd_buffer);
++         if (global_copy.map == NULL)
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         memcpy(global_copy.map, cmd_buffer->device->global_surface_state.map,
++                cmd_buffer->device->isl_dev.ss.size);
++         bt_map[s] = global_copy.offset + state_offset;
+          break;
++      }
+ 
+       case ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS:
+          /* Color attachment binding */

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 12:03:09 +0000
+Subject: [PATCH] elk/stela: dump the texture blit assembly instead
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 90a6cff50c1e9bfefa3f59bbf4fb4d3ac17506c8..a8879f92f8b45000b0ec08b0a7f4f1065df14d2e 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6649,7 +6649,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * table hasvk records (boots 237-248: real shaders' writes never
+     * reach the working image although surfaces record correctly). */
+    const bool dump_clear =
+-      nir->info.name && strstr(nir->info.name, "attachment_clear") != NULL;
++      nir->info.name && strstr(nir->info.name, "SimpleTextureFragment") != NULL;
+    const bool debug_enabled = dump_clear ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);

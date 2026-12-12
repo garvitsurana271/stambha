@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 04:15:26 +0000
+Subject: [PATCH] hasvk/stela: decouple BINDSTATE gate from EMITBATCH counter
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 24 +++++++++++++-----------
+ 1 file changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index c5ee81711d10a58e70f60705282983b2b0a39aff..5bc2e99feca5a583a7476947684d4a00629c1eab 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -338,19 +338,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+       static unsigned emitbatch_logged;
+       const uint32_t *src = (const uint32_t *)other->start;
+       uint32_t nsrc = size / 4;
+-      for (uint32_t i = 0; i + 6 < nsrc && emitbatch_logged < 3; i++) {
++      for (uint32_t i = 0; i + 6 < nsrc; i++) {
+          uint32_t v = src[i];
+          if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
+              ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
+-            emitbatch_logged++;
+-            mesa_logw("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
+-                      "%08x %08x %08x %08x | dst: %08x %08x %08x %08x "
+-                      "%08x %08x %08x", i * 4,
+-                      src[i], src[i+1], src[i+2], src[i+3], src[i+4],
+-                      src[i+5], src[i+6],
+-                      copy_dst[i], copy_dst[i+1], copy_dst[i+2],
+-                      copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
+-                      copy_dst[i+6]);
++            if (emitbatch_logged < 3) {
++               emitbatch_logged++;
++               mesa_logw("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
++                         "%08x %08x %08x %08x | dst: %08x %08x %08x %08x "
++                         "%08x %08x %08x", i * 4,
++                         src[i], src[i+1], src[i+2], src[i+3], src[i+4],
++                         src[i+5], src[i+6],
++                         copy_dst[i], copy_dst[i+1], copy_dst[i+2],
++                         copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
++                         copy_dst[i+6]);
++            }
+             /* v14: for the btcount=3 (fullscreen) pipeline, also dump
+              * the WM/CLIP/SF/SBE/BTP blocks from the copy. */
+             if (((src[i + 2] >> 18) & 0xff) == 3) {
+@@ -376,7 +378,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                         if (show > 14)
+                            show = 14;
+                         memcpy(buf, &copy_dst[j], show * 4);
+-                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
++                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
+                                   "%08x %08x %08x %08x %08x %08x %08x %08x "
+                                   "%08x %08x %08x %08x %08x %08x",
+                                   sub, j * 4,

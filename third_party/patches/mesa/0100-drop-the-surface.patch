@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 10:48:51 +0000
+Subject: [PATCH] hasvk/stela: drop the surface-state log (states were sane)
+
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 26 ------------------------
+ 1 file changed, 26 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 84fd55f2cc52a130c6d119a6f3ace88274196029..4bcda93c88f0c237235a50347bf622d6688dbcef 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2311,32 +2311,6 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                }
+                surface_state = sstate.state;
+                assert(surface_state.alloc_size);
+-               /* Stela diagnostic (Haswell bring-up): the chosen surface
+-                * state's address and first words, rate-limited, to split
+-                * a bad state fill from a bad shader access. */
+-               {
+-                  static unsigned logged = 0;
+-                  if (logged < 24 && sstate.state.map) {
+-                     const uint64_t *words = sstate.state.map;
+-                     logged++;
+-                     mesa_logw("STELA surf index=%u format=%d lowered=%d off=%u "
+-                               "addr_off=%lld bo=%p words=%#llx %#llx %#llx %#llx extent=%ux%u",
+-                               binding->index,
+-                               (int)desc->image_view->vk.format,
+-                               (int)binding->lowered_storage_surface,
+-                               surface_state.offset,
+-                               (long long)sstate.address.offset,
+-                               (void *)sstate.address.bo,
+-                               (unsigned long long)words[0],
+-                               (unsigned long long)words[1],
+-                               (unsigned long long)words[2],
+-                               (unsigned long long)words[3],
+-                               desc->image_view->image ?
+-                                  desc->image_view->image->vk.extent.width : 0,
+-                               desc->image_view->image ?
+-                                  desc->image_view->image->vk.extent.height : 0);
+-                  }
+-               }
+                if (surface_state.offset == 0) {
+                   mesa_loge("Bound a image to a descriptor where the "
+                             "descriptor does not have NonReadable "

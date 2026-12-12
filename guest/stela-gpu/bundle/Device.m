@@ -1110,6 +1110,14 @@ static BOOL claims(const StelaBlock *capabilities, NSInteger family)
 
 - (BOOL)supportsFamily:(NSInteger)family
 {
+	/* macOS 27's QuartzCore and MPSCore ask for Apple9/Apple10 and the
+	 * Common families (negative codes). The device claims Apple7's feature
+	 * set; those later families add no capability this device uses, so
+	 * answer them from the same table rather than refuse the client. */
+	if ((family < 0 || family >= MTLGPUFamilyApple8)
+	    && claims(_capabilities, MTLGPUFamilyApple7)) {
+		return YES;
+	}
 	BOOL claimed = claims(_capabilities, family);
 	if (!claimed) {
 		report_unclaimed("GPU family", family, __builtin_return_address(0));

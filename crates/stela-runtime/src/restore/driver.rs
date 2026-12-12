@@ -15,6 +15,14 @@ use core::task::Poll;
 use stela_contracts::refuse;
 use stela_formats::payload::ReadAt;
 
+/// Whether `error` is a USB detach that invalidated the mux's stream handles.
+/// The control path reports it as `Transport`; a data projection that fails
+/// mid-transfer wraps it in `Refused`, so the message identifies both.
+fn stale_stream(error: &Error) -> bool {
+    matches!(error, Error::Transport(_) | Error::Refused { .. })
+        && error.summary().contains("stale usbmux stream")
+}
+
 /// Handles identify owned streams, including ones still connecting. A Pending
 /// open must not allocate a stream. A successful close releases the handle.
 /// Zero-byte reads mean EOF, not an empty receive window.
@@ -66,6 +74,8 @@ pub struct Driver<R, H> {
     starting: bool,
     failure: Option<Error>,
     complete: bool,
+    /// How many stale-stream restarts this driver has made.
+    retries: u32,
     /// The job [`Self::prefetch`] reads for first: the one a call left
     /// unread when its time was over.
     prefetch_next: usize,
@@ -88,9 +98,15 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             starting: false,
             failure: None,
             complete: false,
+            retries: 0,
             prefetch_next: 0,
         })
     }
+    /// How many stale-stream restarts were made, for a refusal report.
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
     /// One bounded framing operation and at most one operation per scheduled
     /// job, answering a control message as it arrives. There is no polling
     /// loop waiting for guest execution or mux I/O. Failures are terminal and
@@ -128,6 +144,33 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         }
         let result = self.step(ports, read_ahead_only);
         if let Poll::Ready(Err(error)) = &result {
+            // A USB detach resets the mux and invalidates every stream handle.
+            // This happens late in the restore, after the GPU has started, so
+            // restart only the protocol here: drop the old handles, open a new
+            // control stream on the next poll and repeat the handshake.
+            // A data projection that failed mid-transfer wraps the same
+            // error as `Refused`, so the message, not the variant, is what
+            // identifies an invalidated handle.
+            if stale_stream(error) {
+                // A stale close after the last acknowledgement is only the
+                // cleanup of an invalidated handle: the restore completed,
+                // and restarting would hand the protocol a second session.
+                if self.session.phase() == Phase::Complete {
+                    self.control = None;
+                    self.complete = true;
+                    return Poll::Ready(Ok(()));
+                }
+                self.retries += 1;
+                self.control = None;
+                self.jobs.clear();
+                self.received = None;
+                self.starting = false;
+                self.handshake = Handshake::Type;
+                self.frame = Framed::new(Endian::Big, Limits::default());
+                self.session.restart_preserving_ledger();
+                self.prefetch_next = 0;
+                return Poll::Pending;
+            }
             self.failure = Some(error.clone());
         }
         result

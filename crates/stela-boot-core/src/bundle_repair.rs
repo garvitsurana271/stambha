@@ -419,6 +419,20 @@ pub fn steps() -> Vec<Step> {
         required: false,
     };
     Vec::from([
+        // Guest-side diagnostics, before the repair changes anything. All
+        // optional: a command that is unavailable in single-user mode does
+        // not stop the repair. Markers bound each block in boot.log.
+        optional("/bin/echo STELA-DIAG-BEGIN".into(), 5),
+        optional("/sbin/nvram boot-args".into(), 10),
+        optional("/usr/bin/log show --last 2m --style compact | /usr/bin/tail -100".into(), 90),
+        optional("/usr/sbin/ioreg -r -c IOAccelerator | /usr/bin/tail -60".into(), 30),
+        optional("/usr/sbin/system_profiler SPDisplaysDataType".into(), 60),
+        optional("/bin/ls -laR /Library/GPUBundles".into(), 20),
+        // Repair the Data volume after the host-side crash: replay its
+        // journal and fix any metadata the interrupted guest writes left.
+        optional("/sbin/fsck_apfs -y /dev/disk3s5".into(), 300),
+        optional("/bin/echo STELA-FSCK-DONE".into(), 5),
+        optional("/bin/echo STELA-DIAG-END".into(), 5),
         // The Data volume, as the single-user banner says for a machine
         // with a SEP.
         step("/sbin/mount -P 1".into(), 120),
@@ -620,6 +634,10 @@ pub enum Event {
         index: usize,
         status: u32,
     },
+    /// An optional step printed no exit status in time; the repair goes on.
+    TimedOut {
+        index: usize,
+    },
     /// The restart was typed; `repaired` when every required step passed.
     Rebooting {
         repaired: bool,
@@ -815,7 +833,15 @@ impl Driver {
             State::Banner { deadline } if now >= deadline => self.fail(Failure::NoShell),
             State::Prompt { deadline } if now >= deadline => self.fail(Failure::NoPrompt),
             State::Step { index, deadline } if now >= deadline => {
-                self.fail(Failure::Timeout { index })
+                if self.steps[index].required {
+                    self.fail(Failure::Timeout { index })
+                } else {
+                    // An optional diagnostic that overruns its deadline is
+                    // skipped (status 0: no exit status was reported); the
+                    // repair itself goes on.
+                    self.events.push(Event::TimedOut { index });
+                    self.advance(index + 1, now);
+                }
             }
             State::Rebooting { quiet, .. } if now >= quiet => self.fail(Failure::NoRestart),
             _ => {}
@@ -874,6 +900,10 @@ pub fn describe(event: &Event) -> String {
         Event::Passed { index } => format!("BUNDLE REPAIR step {} ok", index + 1),
         Event::Skipped { index, status } => format!(
             "BUNDLE REPAIR step {} exited with status {status}; optional, going on",
+            index + 1
+        ),
+        Event::TimedOut { index } => format!(
+            "BUNDLE REPAIR step {} printed no exit status in time; optional, going on",
             index + 1
         ),
         Event::Rebooting { repaired: true } => {

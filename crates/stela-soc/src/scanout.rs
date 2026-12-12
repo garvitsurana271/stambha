@@ -97,7 +97,7 @@ static XR10_PIXEL: [[u32; 1024]; 3] = {
 /// with no arithmetic on the codes (about three times faster than
 /// computing the clamps, with or without vector units).
 #[inline(never)]
-fn xr10_row(row: &mut [u8]) {
+pub fn xr10_row(row: &mut [u8]) {
     let [blue, green, red] = &XR10_PIXEL;
     for pixel in row.as_chunks_mut::<4>().0 {
         let word = u32::from_le_bytes(*pixel);
@@ -261,9 +261,14 @@ pub trait Scanout {
 
     /// Run the monitor at `millihertz`, one of [`Self::refresh_rates`], as
     /// the AP's mode set asks; the model paces at it from then on. A sink
-    /// with one rate refuses.
-    fn set_refresh(&mut self, _millihertz: u32) -> Result<()> {
-        Err(refuse!("the host scanout runs one refresh rate"))
+    /// with one rate accepts reapplication of its current rate (the mode
+    /// set also re-lights the panel) and refuses any other.
+    fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        if self.refresh_rates().contains(&millihertz) {
+            Ok(())
+        } else {
+            Err(refuse!("the host scanout runs one refresh rate"))
+        }
     }
 
     /// How long ago, in nanoseconds, the monitor's last vertical blank
@@ -1121,10 +1126,12 @@ pub(crate) fn present(
         return Ok(());
     }
     let mut rows = Rows::new(layers, mode)?;
-    // A premultiplied bottom layer read whole shows over black whatever
-    // its alpha, which it does not read.
+    // A bottom layer read whole shows over black whatever its alpha, which it
+    // does not read: the screen's own surface covers every pixel. A Metal
+    // two-plane surface whose alpha plane no GPU work reached read as fully
+    // transparent and blacked the desktop; its color plane is what shows.
     let direct_base = rows.direct_base;
-    let alpha = |index: usize| !(index == 0 && direct_base && layers[0].premultiplied);
+    let alpha = |index: usize| !(index == 0 && direct_base);
     let damage = match refine(layers, mode, damage, alpha, &mut read, composed) {
         Ok(damage) => damage,
         Err(error) => {
@@ -1284,7 +1291,9 @@ impl<'a> Rows<'a> {
             red,
             blue,
             format: mode.format,
-            direct_base: layers.first().is_some_and(|layer| layer.covers_mode(mode)),
+            direct_base: layers
+                .first()
+                .is_some_and(|layer| layer.premultiplied && layer.covers_mode(mode)),
             drawn: Vec::new(),
             scratch: Vec::new(),
             columns,
@@ -1325,8 +1334,12 @@ impl<'a> Rows<'a> {
             let out = &mut out[xs[0] * 4..xs[1] * 4];
             let read = &mut |iova: u64, bytes: &mut [u8]| read(index, iova, bytes);
             if index == 0 && self.direct_base {
-                layer.read_row(from_y, 0, out, read, layer.premultiplied)?;
-                make_opaque(out, layer.premultiplied);
+                // The bottom layer covers the screen: its alpha plane says
+                // nothing about the pixels shown over black. Take its color
+                // plane as opaque; a GPU that did not write a two-plane
+                // surface's alpha otherwise blacks the desktop.
+                layer.read_row(from_y, 0, out, read, true)?;
+                make_opaque(out, true);
                 continue;
             }
             let mut columns = &self.columns[index][..];
@@ -1942,11 +1955,16 @@ mod tests {
             })
             .unwrap();
             // The overlay's one on-screen pixel is all of it that is read.
-            assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
-            assert_eq!(
-                outputs[..2],
-                [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
-            );
+            // A premultiplied full base takes the direct path (reads into
+            // the frame rows); a straight base blends over black through
+            // scratch instead, checked by the reference comparison below.
+            if premultiplied {
+                assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
+                assert_eq!(
+                    outputs[..2],
+                    [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
+                );
+            }
             assert_eq!(frame, reference(&layers, MODE, &memory));
         }
 

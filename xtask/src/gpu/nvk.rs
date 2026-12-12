@@ -89,6 +89,9 @@ pub(super) struct Driver {
     /// it to its GPUs (`stela-driver-gpu/src/stack.rs`), as an image
     /// without it then draws nothing on them. Change both together.
     released: bool,
+    /// Whether the build is opted in with `STELA_VULKAN_<NAME>=1`. Used for
+    /// experimental drivers that must not change the default image.
+    opt_in: bool,
     /// One of its own units, whose flags its stand-ins compile with.
     pub(super) model: &'static str,
     /// Its stand-ins and driver-internal calls, under `compat/mesa`.
@@ -171,6 +174,7 @@ const NVK: Driver = Driver {
     options: &[],
     host_tools: false,
     released: true,
+    opt_in: false,
     model: "nvk_query_pool.c",
     stand_ins: &[
         "nvkcl",
@@ -186,6 +190,8 @@ const NVK: Driver = Driver {
 /// The Meson options only ANV reads, which the host test (`anv.rs`) builds
 /// with too.
 pub(super) const ANV_OPTIONS: [&str; 2] = ["-Dintel-rt=disabled", "-Dintel-elk=false"];
+/// hasvk is for Gen8 and older; it requires ELK, so it must NOT disable it.
+pub(super) const HASVK_OPTIONS: [&str; 2] = ["-Dintel-rt=disabled", "-Dintel-elk=true"];
 /// ANV, with BRW, for Intel GPUs from Gen9. Ray tracing is left out: no
 /// Metal path the image serves builds acceleration structures, and NVK has
 /// none either. ELK compiles for Gen8 and older, which only hasvk drives.
@@ -198,8 +204,10 @@ const ANV: Driver = Driver {
     renamed: &[],
     options: &ANV_OPTIONS,
     host_tools: true,
-    // A release image holds no Intel port.
+    // A release image holds no Intel port. Opt-in because it and hasvk
+    // both define `anv_icdGetInstanceProcAddr`.
     released: false,
+    opt_in: true,
     model: "anv_util.c",
     stand_ins: &["anv_nir_options"],
     libraries: &[],
@@ -230,12 +238,64 @@ pub(super) const RADV: Driver = Driver {
     host_tools: true,
     // A release image holds no amdgpu, so none of its GPUs asks for RADV.
     released: false,
+    // Opt-in: pulling RADV in also links its libdrm stand-in, which clashes
+    // with gallium's handle table when lavapipe is built too. Only AMD GPUs
+    // need it, so it is off unless `STELA_VULKAN_AMD=1`.
+    opt_in: true,
     model: "radv_query.c",
     stand_ins: &["radv_nir_options", "radv_submit"],
     libraries: &[&LIBDRM_AMDGPU],
 };
+/// lavapipe (Mesa's `swrast` Vulkan driver), a CPU rasterizer with no PCI
+/// function. Opt in with `STELA_VULKAN_SWRAST=1`: it brings gallium's
+/// llvmpipe and its LLVM code generator into the image, and its device is
+/// selected by driver id rather than by the GPU's PCI address. This is a
+/// prototype for a Haswell GPU whose own Vulkan driver cannot serve Metal.
+const SWRAST: Driver = Driver {
+    name: "swrast",
+    target: "src/gallium/targets/lavapipe/libvulkan_lvp.so",
+    objects: "src/gallium/frontends/lavapipe/",
+    whole: &[
+        "liblavapipe_st",
+        "libpipe_loader_static",
+        "libgallium",
+        "libwsw",
+        "libswdri",
+        "libws_null",
+        "libswkmsdri",
+        "libllvmpipe",
+    ],
+    entry: "lvp_icdGetInstanceProcAddr",
+    renamed: &[],
+    options: &[],
+    host_tools: false,
+    released: false,
+    opt_in: true,
+    model: "lvp_device.c",
+    stand_ins: &["lvp_nir_options", "lp_disassemble"],
+    libraries: &[],
+};
+/// hasvk, the Intel Vulkan driver for Gen7.5 and older (Haswell), which
+/// drives the panel on this laptop. ANV leaves these generations to hasvk;
+/// its ELK shader compiler is the hardware path for them. Opt-in so a
+/// release image is unchanged until this port is proven.
+const HASVK: Driver = Driver {
+    name: "intel_hasvk",
+    target: "src/intel/vulkan_hasvk/libvulkan_intel_hasvk.so",
+    objects: "src/intel/vulkan_hasvk/",
+    whole: &["libanv_hasvk_common_a", "libanv_hasvk_per_hw_ver"],
+    entry: "anv_icdGetInstanceProcAddr",
+    renamed: &[],
+    options: &HASVK_OPTIONS,
+    host_tools: true,
+    released: false,
+    opt_in: true,
+    model: "anv_device.c",
+    stand_ins: &["anv_nir_options"],
+    libraries: &[],
+};
 /// Every driver the image may link, the first keeping Mesa's entry name.
-pub(super) const DRIVERS: [&Driver; 3] = [&NVK, &ANV, &RADV];
+pub(super) const DRIVERS: [&Driver; 5] = [&NVK, &ANV, &HASVK, &RADV, &SWRAST];
 /// Where the build lists the drivers it linked, beside the archives, for the
 /// crates that name their entries.
 pub(super) const LINKED: &str = "vulkan-drivers";
@@ -277,7 +337,7 @@ const WHOLE_RUNTIME: [&str; 3] = [
 
 /// Units not built, by a part of their source path: each either has a stand-in
 /// in `compat/mesa`, or needs what the image lacks and nothing here calls it.
-const SKIPPED: [&str; 12] = [
+const SKIPPED: [&str; 14] = [
     "nvkcl",
     "build_id",
     "nv_cubin.c",
@@ -290,6 +350,10 @@ const SKIPPED: [&str; 12] = [
     "wsi_common_display",
     "ac_rtld",
     "ac_rgp_elf_object_pack",
+    // gallium's on-screen display and LLVM's C++ debug stream need the
+    // host's libc; lavapipe reaches neither from the Metal device.
+    "hud/hud_context.c",
+    "gallivm/lp_bld_debug.cpp",
 ];
 /// The Metal compiler service, under `compiler`, built with the first
 /// driver's model unit's flags.
@@ -454,11 +518,26 @@ impl Choice {
 
     /// Every driver of `drivers`, or without the host tools those that need
     /// none: the reason each is left out is printed once. A release build
-    /// fails instead when one left out is [`Driver::released`].
+    /// fails instead when one left out is [`Driver::released`]. An opt-in
+    /// driver is included when `enabled` accepts it.
     fn of(
         drivers: &[&'static Driver],
         tools: std::result::Result<super::clc::Tools, String>,
         release: bool,
+    ) -> Result<Self> {
+        Self::of_with(drivers, tools, release, |driver| {
+            std::env::var_os(format!("STELA_VULKAN_{}", driver.name.to_uppercase())).is_some()
+        })
+    }
+
+    /// [`Self::of`], with the opt-in choice given explicitly instead of read
+    /// from the environment: tests use this so they never change the
+    /// process environment other tests read.
+    fn of_with(
+        drivers: &[&'static Driver],
+        tools: std::result::Result<super::clc::Tools, String>,
+        release: bool,
+        enabled: impl Fn(&Driver) -> bool,
     ) -> Result<Self> {
         let tools = match tools {
             Ok(tools) => Some(tools),
@@ -488,6 +567,7 @@ impl Choice {
             .iter()
             .copied()
             .filter(|driver| tools.is_some() || !driver.host_tools)
+            .filter(|driver| !driver.opt_in || enabled(driver))
             .collect();
         Ok(Self { drivers, tools })
     }
@@ -496,6 +576,23 @@ impl Choice {
     fn arguments(&self) -> Vec<String> {
         let names: Vec<&str> = self.drivers.iter().map(|driver| driver.name).collect();
         let mut arguments: Vec<String> = OPTIONS.map(str::to_owned).into();
+        if names.contains(&"swrast") {
+            // lavapipe is gallium's llvmpipe Vulkan frontend and needs LLVM
+            // and the software gallium driver, both off in the default image.
+            let enabled = |argument: &mut String| {
+                if *argument == "-Dllvm=disabled" {
+                    *argument = "-Dllvm=enabled".to_owned();
+                }
+                if *argument == "-Dgallium-drivers=" {
+                    *argument = "-Dgallium-drivers=llvmpipe".to_owned();
+                }
+                if *argument == "-Dcpp_rtti=false" {
+                    // The system LLVM llvmpipe needs was built with RTTI.
+                    *argument = "-Dcpp_rtti=true".to_owned();
+                }
+            };
+            arguments.iter_mut().for_each(enabled);
+        }
         arguments.push(format!("-Dvulkan-drivers={}", names.join(",")));
         for driver in &self.drivers {
             arguments.extend(driver.options.iter().map(|option| (*option).to_owned()));
@@ -575,6 +672,42 @@ fn configured(
         && recorded(CONFIGURATION, arguments)
 }
 
+/// The ASCII path to the vendored libdrm headers: pkgconf escapes
+/// non-ASCII path bytes as `\xx`, which Meson cannot decode, so the
+/// headers are reached through an ASCII symlink in the temp directory.
+/// (Re)created on every setup, including cached-configuration returns:
+/// the temp directory may have been cleaned since it was made.
+/// The alias this checkout reaches the vendored libdrm headers through.
+///
+/// pkgconf escapes non-ASCII path bytes as `\xx`, which Meson cannot
+/// decode, so the headers are reached through an ASCII symlink in the temp
+/// directory. The name is specific to this checkout, so concurrent builds
+/// of two checkouts cannot replace each other's target.
+fn libdrm_alias() -> String {
+    // FNV-1a over the checkout's path.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tools::root().as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("stela-libdrm-src-{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
+fn ensure_libdrm_link() -> Result<PathBuf> {
+    let libdrm = third_party("libdrm");
+    let linked = std::env::temp_dir().join(libdrm_alias());
+    #[cfg(unix)]
+    {
+        if linked.is_symlink() || linked.is_file() {
+            fs::remove_file(&linked)?;
+        }
+        std::os::unix::fs::symlink(&libdrm, &linked)?;
+    }
+    #[cfg(not(unix))]
+    let linked = libdrm.clone();
+    Ok(linked)
+}
+
 fn setup(
     toolchain: &Toolchain,
     sysroot: &Sysroot,
@@ -586,7 +719,11 @@ fn setup(
     let packages = directory.join("pkgconfig");
     let machine = directory.join("machine.ini");
     let description = sysroot.machine_file(toolchain, &packages)?;
-    let record = choice.record();
+    // The full alias path is part of the configuration record, so a change
+    // of temp directory or checkout reconfigures Mesa and rewrites the .pc
+    // files instead of reusing paths that no longer exist.
+    let linked = ensure_libdrm_link()?;
+    let record = format!("{}\nlibdrm_alias {}\n", choice.record(), linked.display());
     if configured(directory, build, &sysroot.libc(), &description, &record) {
         return Ok(());
     }
@@ -626,13 +763,12 @@ fn setup(
         }
     }
     fs::create_dir_all(&packages)?;
-    let libdrm = third_party("libdrm");
     fs::write(
         packages.join("libdrm.pc"),
         format!(
             "Name: libdrm\nDescription: vendored headers\nVersion: {LIBDRM_VERSION}\n\
              Cflags: -I{0} -I{0}/include/drm\n",
-            slashed(&libdrm)
+            slashed(&linked)
         ),
     )?;
     fs::write(
@@ -640,7 +776,7 @@ fn setup(
         format!(
             "Name: libdrm_amdgpu\nDescription: built from its sources\nVersion: {LIBDRM_VERSION}\n\
              Cflags: -I{0} -I{0}/amdgpu -I{0}/include/drm\n",
-            slashed(&libdrm)
+            slashed(&linked)
         ),
     )?;
     fs::write(
@@ -1303,9 +1439,10 @@ pub fn build(jobs: u16) -> Result<()> {
     let build = directory.join("build");
     let (_, path, host) = paths(&directory)?;
     fs::create_dir_all(&directory)?;
-    // The list names what the archives hold, so it goes until they are made.
+    // The list names what the archives hold. `stela-driver-gpu`'s build
+    // script watches it, so an identical rewrite would rebuild every Linux C
+    // unit of the image; leave the old list until the names really change.
     let linked = directory.join(LINKED);
-    let _ = fs::remove_file(&linked);
     super::llvm::build(&toolchain, jobs, false)?;
     let sysroot = Sysroot::build(&toolchain, &directory, jobs)?;
     let choice = Choice::new(
@@ -1354,7 +1491,10 @@ pub fn build(jobs: u16) -> Result<()> {
         )?;
     }
     let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
-    fs::write(&linked, names.join("\n") + "\n")?;
+    let list = names.join("\n") + "\n";
+    if fs::read_to_string(&linked).ok().as_deref() != Some(list.as_str()) {
+        fs::write(&linked, list)?;
+    }
     println!(
         "{} objects of Vulkan drivers {} in {}",
         units.len(),
@@ -1485,7 +1625,12 @@ mod tests {
             programs: vec!["/build/mesa_clc".into(), "/build/vtn_bindgen2".into()],
             glslang: ("/usr/bin/glslangValidator".into(), "16.2.0".to_owned()),
         };
-        let with = Choice::new(Ok(tools), false).unwrap();
+        // The opt-in choice is given explicitly, so this test never
+        // changes the process environment other tests read.
+        let with = Choice::of_with(&DRIVERS, Ok(tools), false, |driver| {
+            matches!(driver.name, "intel" | "amd")
+        })
+        .unwrap();
         assert_eq!(
             with.drivers
                 .iter()
@@ -1597,12 +1742,15 @@ mod tests {
             error.contains("define no anv_icdGetInstanceProcAddr"),
             "{error}"
         );
-        let choice = Choice::new(
+        // See the_drivers_follow_the_host_tools: explicit opt-in, no env.
+        let choice = Choice::of_with(
+            &DRIVERS,
             Ok(super::super::clc::Tools {
                 programs: Vec::new(),
                 glslang: ("glslangValidator".into(), "16.2.0".to_owned()),
             }),
             false,
+            |driver| matches!(driver.name, "intel" | "amd"),
         )
         .unwrap();
         let object = Path::new("/o/src_intel_vulkan_libanv_common_a_p_anv_instance_c_o.o");

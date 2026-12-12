@@ -153,13 +153,13 @@ const SLOTS: [Option<Slot>; 0x4f] = [
     slot(false, 0x20, u64::MAX, 0x0, PROVIDER), // 66
     slot(false, 0x4, u64::MAX, 0xffff_ffff, 0), // 67
     slot(false, 0x8, 0x2000_0000_0000_0000, 0x0800_0000_ff00_0000, MAX_AGE), // 68
-    slot(false, 0x20, u64::MAX, 0x0, PROVIDER), // 69
+    slot(false, 0x0, u64::MAX, 0x0, 0), // 69: context-pool statistics, held as plain data
     slot(false, 0x2, u64::MAX, 0x2_0900_0000_0000, 0), // 70
     slot(false, 0x20, u64::MAX, 0x0, PROVIDER), // 71
     slot(false, 0xe, 0xf_ffff, 0xf_ffff, 0), // 72
     slot(true, 0x14, u64::MAX, 0xf_ffff, POLICY | POLICY_SET), // 73
     slot(true, 0x14, u64::MAX, 0xf_ffff, POLICY | DEFAULT), // 74
-    slot(false, 0x20, u64::MAX, 0x0, PROVIDER), // 75
+    slot(false, 0x0, u64::MAX, 0x0, 0), // 75: resource usage, held as plain data
     None, // 76
     None, // 77
     slot(false, 0x2, u64::MAX, 0x2000_0000_0000_0000, VALIDATE), // 78

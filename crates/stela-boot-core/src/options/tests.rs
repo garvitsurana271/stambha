@@ -501,9 +501,10 @@ fn an_install_a_restore_a_staged_update_a_recovery_os_and_a_repair_get_no_batter
         UPGRADE_OPTION,
     };
     let withheld = |line: &str| round_trip(line).battery_withheld(false);
-    // The installed macOS takes the battery, in single-user and safe mode
-    // too.
-    for flag in ["", SINGLE_USER, SAFE_BOOT_OPTION] {
+    // The installed macOS takes the battery, in safe mode too. (Plain
+    // `--single-user` selects the bundle-repair driver, below, and is
+    // withheld with it as a repair.)
+    for flag in ["", SAFE_BOOT_OPTION] {
         let line = format!("--system --battery --preboot {DISK} {flag}");
         assert_eq!(withheld(&line), None, "{line}");
     }
@@ -514,6 +515,7 @@ fn an_install_a_restore_a_staged_update_a_recovery_os_and_a_repair_get_no_batter
         (PAIRED_RECOVERY_OPTION, "recoveryOS"),
         (SYSTEM_RECOVERY_OPTION, "recoveryOS"),
         (BUNDLE_REPAIR_OPTION, "the Metal plugin repair"),
+        (SINGLE_USER, "the Metal plugin repair"),
     ] {
         let line = format!("--system --battery --preboot {DISK} {flag}");
         assert_eq!(withheld(&line), Some(boot), "{line}");

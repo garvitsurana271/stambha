@@ -103,6 +103,17 @@ impl Console {
         self.changes
     }
 
+    /// Whether a GPU client (WindowServer or a Core Image/Graphics agent)
+    /// crashed: the crash that leaves the screen black, not a background
+    /// process such as airportd or a Bluetooth serial driver.
+    pub fn crashed_gpu_client(&self) -> bool {
+        self.crashes.iter().any(|(name, _)| {
+            name.contains("WindowServer")
+                || name.contains("iconservices")
+                || name.contains("StelaGPU")
+        })
+    }
+
     /// The display's last client closed it: WindowServer exited, whether it
     /// crashed, was stopped (a watchdog's kill leaves no core dump line) or
     /// the user logged out.

@@ -472,6 +472,16 @@ const MAX_FILE_NAME: usize = 48;
 const BOOT_ARGS_FILE: &str = "bootargs.bin";
 const CL4_DUMMY_PAGE_FILE: &str = "cl4-dummypage.bin";
 
+/// Whether this boot cleared the kernel's kIOWaitQuietPanics default.
+pub static IOKIT_DEBUG_PATCHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Whether `_gIOKitDebug` was found in the boot kernel's symbol table.
+pub static IOKIT_SYMBOL_FOUND: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// The eight bytes read at the symbol, for the boot log.
+pub static IOKIT_DEBUG_VALUE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 struct LoadedImage {
     name: &'static str,
     file: &'static str,
@@ -505,10 +515,63 @@ impl LoadedImage {
         bytes: Cow<'_, [u8]>,
         splits: &[Split],
     ) -> Result<Self> {
-        let (memory, kept_input) = match bytes {
+        /*
+         * XNU's IOKitDebug.cpp initializes gIOKitDebug with
+         * kIOWaitQuietPanics, which makes IOService::waitQuietWithOptions
+         * panic when a service the guest cannot finish holds the registry
+         * root busy. A native guest boot has no IOKit daemon that could
+         * clear the wait; keep the wait but not the panic by clearing that
+         * one bit in the kernel's own data. The symbol's value is checked
+         * against the default before writing, so a different kernel or a
+         * build without the global is left untouched.
+         */
+        let iokit_debug = (name == "BootKC").then(|| {
+            // IOKitDebug.cpp defines this in C++: the variable is
+            // mangled unless the declaration reached it under
+            // `extern "C"`, so try both spellings.
+            ["_gIOKitDebug", "_Z11gIOKitDebug", "gIOKitDebug"]
+                .into_iter()
+                .find_map(|symbol| {
+                    collection
+                        .symbol_value(&bytes, "com.apple.kernel", symbol)
+                        .ok()
+                        .flatten()
+                        .map(|va| (va - collection.vm_base) as usize)
+                })
+                .or_else(|| {
+                    // An installed BootKC need not export the global even
+                    // though the matching restore KC does. This build
+                    // places it at this offset into __DATA; the value
+                    // check below still guards the write, so a different
+                    // layout simply leaves the kernel alone. Scoped to
+                    // BootKC only: AuxKC/SPTM/TXM must stay untouched.
+                    collection.segment("__DATA").map(|data| {
+                        (data.vm_address - collection.vm_base + 0xa0518) as usize
+                    })
+                })
+        }).flatten();
+        let (mut memory, kept_input) = match bytes {
             Cow::Owned(bytes) if collection.file_is_memory_image(bytes.len()) => (bytes, true),
             bytes => (collection.memory_image(&bytes)?, false),
         };
+        let quiet_panics = [0, 0, 0x80, 0, 0, 0, 0, 0];
+        IOKIT_SYMBOL_FOUND.store(iokit_debug.is_some(), core::sync::atomic::Ordering::Relaxed);
+        let patched = iokit_debug
+            .filter(|&at| {
+                let found = memory
+                    .get(at..at + 8)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(u64::from_le_bytes)
+                    .unwrap_or(0);
+                IOKIT_DEBUG_VALUE.store(found, core::sync::atomic::Ordering::Relaxed);
+                found == u64::from_le_bytes(quiet_panics)
+            })
+            .is_some_and(|at| {
+                memory[at..at + 8].fill(0);
+                IOKIT_DEBUG_PATCHED.store(true, core::sync::atomic::Ordering::Relaxed);
+                true
+            });
+        let kept_input = if patched { false } else { kept_input };
         let mut pieces = vec![];
         for split in splits {
             let start = resolve(&collection, split.start)?;

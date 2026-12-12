@@ -23,7 +23,85 @@ use crate::Result;
 use crate::handoff::Handoff;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use stela_contracts::dma::{DmaError, Memory};
+
+/// Stela: the last present's main layer, its I/O address resolved to a
+/// physical one, and the first word read there. The GPU wrote the plane at
+/// its own address and the panel stayed black: this says whether the CPU
+/// composes from the same memory. Taken by the boot's report.
+static RES_IOVA: AtomicU64 = AtomicU64::new(0);
+static RES_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
+static RES_REACHED: AtomicU64 = AtomicU64::new(0);
+static RES_VALID: AtomicU64 = AtomicU64::new(0);
+static RES_SAMPLED: AtomicU64 = AtomicU64::new(0);
+static RES_NONZERO: AtomicU64 = AtomicU64::new(0);
+static RES_SURFACE: AtomicU64 = AtomicU64::new(0);
+static RES_WIDTH: AtomicU64 = AtomicU64::new(0);
+static RES_HEIGHT: AtomicU64 = AtomicU64::new(0);
+static RES_STRIDE: AtomicU64 = AtomicU64::new(0);
+static RES_WORDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// Notes where the main layer's first word resolved and what it held, the
+/// first words after it, the plane's geometry, and how many of a grid of its
+/// color words were not zero, and the IOSurface ID the layer named.
+#[allow(clippy::too_many_arguments)]
+fn note_resolution(
+    iova: u64,
+    physical: Option<u64>,
+    reached: bool,
+    words: [u32; 4],
+    width: u32,
+    height: u32,
+    stride: u32,
+    sampled: u32,
+    nonzero: u32,
+    surface: u32,
+) {
+    RES_IOVA.store(iova, Ordering::Relaxed);
+    RES_PHYSICAL.store(physical.unwrap_or(u64::MAX), Ordering::Relaxed);
+    for (word, at) in words.iter().zip(&RES_WORDS) {
+        at.store(*word, Ordering::Relaxed);
+    }
+    RES_REACHED.store(u64::from(reached), Ordering::Relaxed);
+    RES_WIDTH.store(u64::from(width), Ordering::Relaxed);
+    RES_HEIGHT.store(u64::from(height), Ordering::Relaxed);
+    RES_STRIDE.store(u64::from(stride), Ordering::Relaxed);
+    RES_SAMPLED.store(u64::from(sampled), Ordering::Relaxed);
+    RES_NONZERO.store(u64::from(nonzero), Ordering::Relaxed);
+    RES_SURFACE.store(u64::from(surface), Ordering::Relaxed);
+    RES_VALID.store(1, Ordering::Relaxed);
+}
+
+/// The main layer's resolution since the last call, or the empty string.
+pub fn take_resolution_line() -> alloc::string::String {
+    if RES_VALID.swap(0, Ordering::Relaxed) == 0 {
+        return alloc::string::String::new();
+    }
+    let physical = RES_PHYSICAL.load(Ordering::Relaxed);
+    let physical = if physical == u64::MAX {
+        alloc::string::String::from("none")
+    } else {
+        alloc::format!("{physical:#x}")
+    };
+    let words = RES_WORDS.each_ref().map(|word| word.load(Ordering::Relaxed));
+    alloc::format!(
+        "surface={} iova={:#x} physical={physical} reached={} \
+         words=[{:#010x},{:#010x},{:#010x},{:#010x}] size={}x{} stride={} nonzero={}/{}",
+        RES_SURFACE.load(Ordering::Relaxed),
+        RES_IOVA.load(Ordering::Relaxed),
+        RES_REACHED.load(Ordering::Relaxed) != 0,
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+        RES_WIDTH.load(Ordering::Relaxed),
+        RES_HEIGHT.load(Ordering::Relaxed),
+        RES_STRIDE.load(Ordering::Relaxed),
+        RES_NONZERO.load(Ordering::Relaxed),
+        RES_SAMPLED.load(Ordering::Relaxed),
+    )
+}
 
 /// The physical address of every page a present's layers can read, from
 /// the DART of the display pipe, by I/O address.
@@ -189,6 +267,56 @@ impl Compose {
             pages,
             done,
         } = self;
+        // Stela: the main layer's first word as the CPU sees it, against the
+        // address the GPU wrote, before the compose takes the pages.
+        if let Some(layer) = layers.first() {
+            let iova = layer.surface.iova;
+            let physical = pages.physical(iova);
+            let mut words = [0u32; 4];
+            let mut reached = false;
+            for (index, word) in words.iter_mut().enumerate() {
+                let mut pixel = [0u8; 4];
+                let ok = matches!(
+                    pages.read(memory, iova + index as u64 * 4, &mut pixel),
+                    Ok(true)
+                );
+                if index == 0 {
+                    reached = ok;
+                }
+                if ok {
+                    *word = u32::from_le_bytes(pixel);
+                }
+            }
+            let mut sampled = 0u32;
+            let mut nonzero = 0u32;
+            let stride = u64::from(layer.surface.stride);
+            let width = u64::from(layer.surface.width);
+            let height = u64::from(layer.surface.height);
+            for gy in 0..16u64 {
+                for gx in 0..16u64 {
+                    let at = iova + (gy * height / 16) * stride + (gx * width / 16) * 4;
+                    let mut pixel = [0u8; 4];
+                    if matches!(pages.read(memory, at, &mut pixel), Ok(true)) {
+                        sampled += 1;
+                        if u32::from_le_bytes(pixel) != 0 {
+                            nonzero += 1;
+                        }
+                    }
+                }
+            }
+            note_resolution(
+                iova,
+                physical,
+                reached,
+                words,
+                layer.surface.width,
+                layer.surface.height,
+                layer.surface.stride,
+                sampled,
+                nonzero,
+                layer.id,
+            );
+        }
         let mut missed = false;
         let read = |iova: u64, bytes: &mut [u8]| match pages.read(memory, iova, bytes) {
             Ok(reached) => reached,

@@ -51,6 +51,7 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            STOP_ON_CRASH => options.stop_on_crash = true,
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,
@@ -177,7 +178,13 @@ impl ParseState<'_> {
             "--intel-wifi-wide" => options.intel_wifi_wide = true,
             NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
-            SINGLE_USER => options.single_user = true,
+            SINGLE_USER => {
+                options.single_user = true;
+                // A plain single-user boot leaves the shell unanswered (no
+                // COM1 on this PC) and spins. Run the maintenance driver so
+                // diagnostic commands are typed and the shell reboots cleanly.
+                options.bundle_repair = true;
+            }
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
@@ -346,6 +353,8 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            NO_GUEST_HID => options.guest_hid = false,
+            NO_GUEST_GPU_KEXT => options.guest_gpu_kext = false,
             BATTERY => {
                 if options.battery.replace(Battery::Host).is_some() {
                     return Err(Error::DuplicateBattery);

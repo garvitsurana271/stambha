@@ -342,8 +342,9 @@ fn a_boot_that_withholds_the_battery_does_not_take_it() {
         // The other features stay.
         assert_eq!(options.lid(), Lid::Method, "{line}");
     }
-    // The installed macOS takes it, in single-user and safe mode too.
-    for flag in ["", " --single-user", " --safe-boot"] {
+    // The installed macOS takes it, in safe mode too. (Plain single-user
+    // selects the repair driver and is withheld with it, above.)
+    for flag in ["", " --safe-boot"] {
         let options = System::parse(&alloc::format!(
             "--system --input --acpi-hardware --preboot {DISK}{flag}"
         ))
@@ -516,7 +517,10 @@ fn the_laptop_path_calls_acpica_only_in_its_continuation() {
         // `hardware_active` reads a flag the activation set, no ACPICA.
         assert!(
             call.starts_with("acpi.attach_brightness_keys()")
-                || call.starts_with("acpi.hardware_active()"),
+                || call.starts_with("acpi.hardware_active()")
+                || call.starts_with(
+                    "acpi.is_some_and(super::aml::HostAcpi::hardware_active)"
+                ),
             "take_laptop_features reaches the AML host unchecked: {}",
             &call[..call.find('\n').unwrap_or(call.len())]
         );

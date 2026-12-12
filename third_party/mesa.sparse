@@ -54,7 +54,8 @@
 !/src/gallium/winsys/rocket/
 !/src/gallium/winsys/v3d/
 !/src/gallium/winsys/radeon/
-!/src/gallium/targets/
+# lavapipe's ICD target lives under src/gallium/targets/lavapipe/ and its
+# meson.build is named unconditionally when swrast's Vulkan driver is built.
 !/src/amd/ci/
 !/src/intel/ci/
 !/src/nouveau/ci/

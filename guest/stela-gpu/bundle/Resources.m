@@ -1157,7 +1157,11 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 	uint64_t offset = (uint64_t)bytes - base;
 	uint64_t memory = [self importAddress:(void *)base length:page_aligned(offset + length) failure:&failure];
 	if (memory == 0) {
-		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu", bytes, length] UTF8String],
+		/* The guest kernel could not wire the client's pages. Sharing
+		 * cannot be preserved with a copied snapshot (later caller
+		 * writes would not reach the buffer, and GPU writes would not
+		 * reach the original allocation), so fail instead. */
+		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu (copying)", bytes, length] UTF8String],
 			     &failure);
 		return nil;
 	}

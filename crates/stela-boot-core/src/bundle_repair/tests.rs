@@ -102,14 +102,22 @@ fn the_record_round_trips_through_nvram() {
 fn the_steps_create_the_directories_the_manual_remedy_does() {
     let steps = steps();
     let commands: Vec<&str> = steps.iter().map(|step| step.command.as_str()).collect();
+    // The optional guest diagnostics run first; the required repair steps
+    // follow in remedy order.
+    let required: Vec<&str> = steps
+        .iter()
+        .filter(|step| step.required)
+        .map(|step| step.command.as_str())
+        .collect();
     assert_eq!(
-        &commands[..3],
+        &required[..3],
         [
             "/sbin/mount -P 1",
             "/usr/libexec/init_data_protection",
             "/sbin/mount -P 2"
         ]
     );
+    assert!(commands[..9].iter().all(|command| !required.contains(command)));
     let all = "/System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle \
                /System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle/Contents \
                /System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle/Contents/MacOS";
@@ -126,17 +134,20 @@ fn the_steps_create_the_directories_the_manual_remedy_does() {
     assert!(!commands.iter().any(|command| command.contains("xattr")));
     let chflags = format!("/usr/bin/chflags restricted {all}");
     assert!(commands.contains(&chflags.as_str()));
-    // Only the restricted flag and the read-only remount after the sync are
-    // optional.
+    // Only the guest diagnostics, the restricted flag and the read-only
+    // remount after the sync are optional; every repair step is required.
     let remount = "/sbin/mount -u -r /System/Volumes/Data";
-    for step in &steps {
-        assert_eq!(
-            step.required,
-            step.command != chflags && step.command != remount,
-            "{}",
-            step.command
-        );
-    }
+    let mkdir = format!("/bin/mkdir -p -m 0755 {PLUGINS} {all}");
+    let chown = format!("/usr/sbin/chown root:wheel {all}");
+    let expected_required = vec![
+        "/sbin/mount -P 1",
+        "/usr/libexec/init_data_protection",
+        "/sbin/mount -P 2",
+        mkdir.as_str(),
+        chown.as_str(),
+        "/bin/sync",
+    ];
+    assert_eq!(required, expected_required);
     assert_eq!(&commands[commands.len() - 2..], ["/bin/sync", remount]);
     // The restart skips the unmount walk that stalled; the sync stays.
     assert_eq!(REBOOT, "/sbin/reboot -q");
@@ -144,7 +155,7 @@ fn the_steps_create_the_directories_the_manual_remedy_does() {
     assert!(
         steps
             .iter()
-            .all(|step| step.seconds > 0 && step.seconds <= 180)
+            .all(|step| step.seconds > 0 && step.seconds <= 300)
     );
 }
 
@@ -274,11 +285,15 @@ fn a_failing_required_step_syncs_and_restarts_without_the_rest() {
     pump(&mut driver, &mut console, &mut now, &status);
     // The guest restarts itself, so the engine need not.
     assert!(!driver.failed());
-    assert_eq!(console.lines.len(), 4);
-    assert_eq!(console.lines[3], SYNC_AND_REBOOT);
+    let mount2 = steps()
+        .iter()
+        .position(|step| step.command == "/sbin/mount -P 2")
+        .unwrap();
+    assert_eq!(console.lines.len(), mount2 + 2);
+    assert_eq!(console.lines.last().map(String::as_str), Some(SYNC_AND_REBOOT));
     let events = driver.take_events();
     assert!(events.contains(&Event::Failed(Failure::Exit {
-        index: 2,
+        index: mount2,
         status: 66
     })));
     assert_eq!(events.last(), Some(&Event::Rebooting { repaired: false }));
@@ -383,7 +398,7 @@ fn the_repair_creates_the_plugins_parent_when_the_data_volume_lacks_it() {
             !driver
                 .take_events()
                 .iter()
-                .any(|event| matches!(event, Event::Skipped { .. } | Event::Failed(_)))
+                .any(|event| matches!(event, Event::Failed(_)))
         );
     }
 }
@@ -430,7 +445,10 @@ fn a_failing_optional_step_is_logged_and_the_repair_goes_on() {
     let status = |command: &str| Some(u32::from(command.starts_with("/usr/bin/chflags")));
     pump(&mut driver, &mut console, &mut now, &status);
     assert!(!driver.failed());
-    let chflags = steps().iter().position(|step| !step.required).unwrap();
+    let chflags = steps()
+        .iter()
+        .position(|step| step.command.starts_with("/usr/bin/chflags"))
+        .unwrap();
     let events = driver.take_events();
     assert!(events.contains(&Event::Skipped {
         index: chflags,
@@ -463,11 +481,33 @@ fn no_banner_and_a_silent_step_time_out() {
     assert!(!driver.failed());
     driver.tick(now + 180 * 1000);
     assert!(driver.failed());
+    let initdp = steps()
+        .iter()
+        .position(|step| step.command == "/usr/libexec/init_data_protection")
+        .unwrap();
     assert!(
         driver
             .take_events()
-            .contains(&Event::Failed(Failure::Timeout { index: 1 }))
+            .contains(&Event::Failed(Failure::Timeout { index: initdp }))
     );
+}
+
+#[test]
+fn an_optional_step_that_outruns_its_deadline_is_skipped_and_the_repair_goes_on() {
+    let mut now = 0;
+    let mut driver = Driver::new(steps(), now);
+    let mut console = Console::new();
+    start(&mut driver, &mut now);
+    // The first diagnostic prints no status; its deadline passes.
+    driver.tick(now + steps()[0].seconds * 1000 + 1);
+    let events = driver.take_events();
+    assert!(events.contains(&Event::TimedOut { index: 0 }), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Sent { index: 1, .. })),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(event, Event::Failed(_))));
+    let _ = console;
 }
 
 #[test]
@@ -601,7 +641,7 @@ fn a_prompt_before_the_banner_or_in_the_middle_of_a_line_types_nothing() {
             Event::Prompt,
             Event::Sent {
                 index: 0,
-                command: "/sbin/mount -P 1".into()
+                command: steps()[0].command.clone()
             }
         ]
     );
@@ -658,7 +698,13 @@ fn no_prompt_in_time_is_unanswered_and_a_shell_lost_mid_step_is_not() {
         "com.apple.xpc.launchd <Notice>: Single-user shell exited with status 1",
         now,
     );
-    let failure = Failure::ShellLeft { index: Some(2) };
+    let mount2 = steps()
+        .iter()
+        .position(|step| step.command == "/sbin/mount -P 2")
+        .unwrap();
+    let failure = Failure::ShellLeft {
+        index: Some(mount2),
+    };
     assert_eq!(driver.failure(), Some(&failure));
     assert!(!failure.unanswered());
     // Neither are a missing banner, a silent step or a failed one.
@@ -785,8 +831,12 @@ fn the_driver_keeps_the_first_failure_or_the_end_for_the_stop() {
     assert_eq!(driver.outcome(), None);
     let status = |command: &str| Some(u32::from(command.starts_with("/sbin/mount -P 2")) * 66);
     pump(&mut driver, &mut console, &mut now, &status);
+    let mount2 = steps()
+        .iter()
+        .position(|step| step.command == "/sbin/mount -P 2")
+        .unwrap();
     let exit = Outcome::Failed(Failure::Exit {
-        index: 2,
+        index: mount2,
         status: 66,
     });
     assert!(!driver.failed());
@@ -795,18 +845,28 @@ fn the_driver_keeps_the_first_failure_or_the_end_for_the_stop() {
     assert_eq!(driver.outcome(), Some(&exit));
     assert_eq!(
         exit.text(&steps()),
-        "step 3 (/sbin/mount -P 2) exited with status 66"
+        format!("step {} (/sbin/mount -P 2) exited with status 66", mount2 + 1)
     );
-    // A step that never answers.
+    // A required step that never answers.
     let mut driver = Driver::new(steps(), 0);
     let mut now = 0;
+    let mut console = Console::new();
     start(&mut driver, &mut now);
-    driver.tick(now + 120 * 1000);
-    let timeout = Outcome::Failed(Failure::Timeout { index: 0 });
+    let status = |command: &str| (command != "/sbin/mount -P 1").then_some(0);
+    pump(&mut driver, &mut console, &mut now, &status);
+    driver.tick(now + 121 * 1000);
+    let mount1 = steps()
+        .iter()
+        .position(|step| step.command == "/sbin/mount -P 1")
+        .unwrap();
+    let timeout = Outcome::Failed(Failure::Timeout { index: mount1 });
     assert_eq!(driver.outcome(), Some(&timeout));
     assert_eq!(
         timeout.text(&steps()),
-        "step 1 (/sbin/mount -P 1) printed no exit status in time"
+        format!(
+            "step {} (/sbin/mount -P 1) printed no exit status in time",
+            mount1 + 1
+        )
     );
     // A step naming the plugin's paths is named by its command alone.
     let mkdir = steps()

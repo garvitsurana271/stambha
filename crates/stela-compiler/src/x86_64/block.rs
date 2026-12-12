@@ -677,6 +677,10 @@ fn emit_selected(
             .iter()
             .enumerate()
             .filter_map(|(at, to)| Some((at, (*to)?)))
+            // Only forward edges skip instructions. A region's backward
+            // edges are handled as side exits by its reach map, and taking
+            // one here would underflow the skipped-instruction count.
+            .filter(|&(at, to)| to > at)
             .collect::<Vec<_>>()
     });
     let joins = match self_loop {
@@ -1446,7 +1450,8 @@ fn emit_selected(
                     // Both copies' jumps go to one exit, which settles first.
                     let rows = block.source_map.len() - loop_exits.first_rows * copy;
                     if let Some(&(at, to)) = joins.iter().find(|&&(at, _)| at == cursor) {
-                        let skipped = u8::try_from(to - at - 1).expect("bounded body");
+                        let skipped =
+                            u8::try_from(to.saturating_sub(at).saturating_sub(1)).expect("bounded body");
                         loop_exits.joins.push((jump, copy, to, skipped, pending));
                         loop_exits.side.push((None, target, rows, dirty, None));
                     } else {
@@ -1621,8 +1626,11 @@ fn emit_selected(
             // `GuestState::UNREACHABLE` after a mispredicted check.
             if copy == 0 {
                 // The shortest iteration skips every join's instructions.
-                let skipped: usize = joins.iter().map(|&(at, to)| to - at - 1).sum();
-                let shortest = (usize::from(self_loop.instructions) - skipped).max(1);
+                let skipped: usize = joins
+                    .iter()
+                    .map(|&(at, to)| to.saturating_sub(at).saturating_sub(1))
+                    .sum();
+                let shortest = usize::from(self_loop.instructions).saturating_sub(skipped).max(1);
                 let iterations = i64::from(SelfLoop::LIMIT) / shortest as i64 + 1;
                 carried = if reuse_bases && emitted_alone {
                     bases.carriers()

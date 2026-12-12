@@ -22,10 +22,11 @@ pub enum HostCall {
     Seek = 12,
     BacklightInfo = 13,
     BacklightSet = 14,
+    BacklightPower = 15,
 }
 
 impl HostCall {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Open,
         Self::Close,
         Self::Duplicate,
@@ -40,6 +41,7 @@ impl HostCall {
         Self::Seek,
         Self::BacklightInfo,
         Self::BacklightSet,
+        Self::BacklightPower,
     ];
 
     pub const fn code(self) -> u32 {
@@ -62,6 +64,7 @@ impl HostCall {
             Self::Seek => "seek",
             Self::BacklightInfo => "backlight-info",
             Self::BacklightSet => "backlight-set",
+            Self::BacklightPower => "backlight-power",
         }
     }
 }

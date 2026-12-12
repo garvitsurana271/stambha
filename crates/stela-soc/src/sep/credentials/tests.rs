@@ -268,18 +268,16 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
         ask(&mut credentials, &mut counter(), 25, &[7, 0]),
         (-5i32 as u32, Vec::new())
     );
-    // Variables answered by data providers (69, the context pool's
-    // statistics; 75, resource usage) are named once each.
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &75u32.to_le_bytes());
-    let notes: Vec<_> = credentials.diagnostics().collect();
+    // The context pool's statistics (69) and resource usage (75) answer as
+    // empty data, so AppleCredentialManager can read them without the data
+    // provider this model does not have.
     assert_eq!(
-        notes,
-        [
-            "SEP credential manager: environment variable 69 needs its data provider, which is not modeled",
-            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled",
-        ]
+        ask(&mut credentials, &mut counter(), 25, &69u32.to_le_bytes()),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut counter(), 25, &75u32.to_le_bytes()),
+        (0, Vec::new())
     );
 }
 

@@ -556,3 +556,20 @@ fn nor_data_from_a_slow_stick_reaches_the_guest_whole_in_bounded_turns() {
         );
     }
 }
+
+#[test]
+fn a_stale_mux_stream_is_recognised_however_it_is_wrapped() {
+    use crate::restore::refuse;
+    // The control path reports the detach as a transport failure.
+    let transport = Error::Transport("unknown or stale usbmux stream".into());
+    assert!(super::stale_stream(&transport), "{transport:?}");
+    // A data projection wraps it in a refusal around the request.
+    let refused = refuse(
+        refuse!("transfer failed: {e}", e = ?transport),
+        &Value::Integer(0),
+    );
+    assert!(super::stale_stream(&refused), "{refused:?}");
+    // Any other failure stays terminal.
+    assert!(!super::stale_stream(&Error::Transport("injected write failure".into())));
+    assert!(!super::stale_stream(&Error::Invalid("duplicate open")));
+}

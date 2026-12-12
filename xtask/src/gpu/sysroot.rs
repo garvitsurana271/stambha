@@ -139,12 +139,49 @@ impl Sysroot {
         let mut link_cxx = link.clone();
         link.push("-lc".to_owned());
         link_cxx.extend(["-lc++".to_owned(), "-lc".to_owned()]);
+        // lavapipe needs LLVM's code generator; Meson's LLVM dependency in a
+        // cross build looks for llvm-config, and expects the shared library
+        // its `--link-shared` reports to exist. Distributions keep that one
+        // beside /usr/bin while the toolchain's own static release has none.
+        let candidates = [
+            toolchain.clang.parent().map(|dir| dir.join("llvm-config")),
+            Some(std::path::PathBuf::from(format!(
+                "/usr/bin/llvm-config-{}",
+                toolchain.version.major
+            ))),
+            Some(std::path::PathBuf::from("/usr/bin/llvm-config")),
+        ];
+        let llvm_config = candidates
+            .into_iter()
+            .flatten()
+            .find(|path| {
+                path.is_file()
+                    && std::process::Command::new(path)
+                        .arg("--libdir")
+                        .output()
+                        .ok()
+                        .is_some_and(|out| {
+                            out.status.success()
+                                && std::fs::read_dir(String::from_utf8_lossy(&out.stdout).trim())
+                                    .is_ok_and(|entries| {
+                                        entries.filter_map(Result::ok).any(|entry| {
+                                            let name = entry.file_name();
+                                            let name = name.to_string_lossy();
+                                            name.starts_with("libLLVM") && name.contains(".so")
+                                        })
+                                    })
+                        })
+            })
+            .map_or(String::new(), |path| {
+                format!("llvm-config = '{}'\n", slashed(&path))
+            });
         Ok(format!(
             "[binaries]\n\
              c = '{clang}'\n\
              cpp = '{clangxx}'\n\
              ar = '{archiver}'\n\
              nm = '{symbols}'\n\
+             {llvm_config}\
              rust = ['rustc', '--target', '{RUST_TARGET}', '-C', 'link-arg={TARGET}', \
              '-C', 'link-arg=--ld-path={linker}']\n\
              pkg-config = '{pkg_config}'\n\
@@ -165,6 +202,7 @@ impl Sysroot {
             clangxx = slashed(&toolchain.clangxx),
             archiver = slashed(&toolchain.archiver),
             symbols = slashed(&toolchain.symbols),
+            llvm_config = llvm_config,
             linker = slashed(&toolchain.linker),
             pkg_config = super::toolchain::pkg_config()?,
             compile = list(&self.compile),

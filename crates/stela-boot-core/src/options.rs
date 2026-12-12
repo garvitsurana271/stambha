@@ -39,6 +39,14 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Leave the guest's modeled keyboard and pointer unplugged from the native
+/// hub (`--no-guest-hid`), so macOS cannot bind a DriverKit HID driver to
+/// its three `IOUSBHostInterface`s.
+pub const NO_GUEST_HID: &str = "--no-guest-hid";
+/// Do not link the StelaGPU kext into the guest's auxiliary kernel
+/// collection (`--no-guest-gpu-kext`), so `/arm-io/stela-gpu0` has no client
+/// holding the IORegistry root busy.
+pub const NO_GUEST_GPU_KEXT: &str = "--no-guest-gpu-kext";
 pub const NATIVE_CORES: &str = "--native-cores";
 pub const GUEST_PES: &str = "--guest-pes";
 /// The board's code window in MiB (`--code-window MIB`), in place of the
@@ -455,6 +463,12 @@ pub const HOST_CORE: &str = "--host-core";
 /// hand-written opt-in for debugging that setup never writes, so the
 /// options revision stays 13.
 pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
+
+/// Stops the run at the first crash (`--stop-on-crash`): a guest process
+/// the session reports crashed, or a GPU device that was lost. A
+/// hand-written opt-in for debugging that setup never writes, so the
+/// options revision stays 13.
+pub const STOP_ON_CRASH: &str = "--stop-on-crash";
 /// Keep the ITLB's lookup contexts across a TLBI of everything and verify
 /// each entry against the tables before any lookup uses it again, instead
 /// of forgetting them all (`--tlbi-keep on|off`, off unless given). A
@@ -897,6 +911,8 @@ pub struct System {
     pub host_core: Option<bool>,
     /// Run on after a guest kernel panic ([`KEEP_RUNNING_ON_PANIC`]).
     pub keep_running_on_panic: bool,
+    /// Stop at the first crash ([`STOP_ON_CRASH`]).
+    pub stop_on_crash: bool,
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
@@ -989,6 +1005,12 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Cable the guest's modeled keyboard and pointer to the native hub
+    /// (`--no-guest-hid` leaves that port disconnected).
+    pub guest_hid: bool,
+    /// Whether the guest links the StelaGPU kext (`--no-guest-gpu-kext`
+    /// leaves that IORegistry node without a client).
+    pub guest_gpu_kext: bool,
     /// Give the guest's SMC a battery and AC adapter: the host's
     /// (`--battery`) or a synthetic one (`--test-battery PERCENT,STATE`).
     /// Without either the SMC answers as the Mac mini's.
@@ -1101,6 +1123,7 @@ impl Default for System {
             no_acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
+            stop_on_crash: false,
             tlbi_keep: None,
             i915_guc: None,
             tlbi_verify_check: false,
@@ -1131,6 +1154,8 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            guest_hid: true,
+            guest_gpu_kext: true,
             battery: None,
             ssid: None,
             wifi_key: None,
@@ -1474,7 +1499,9 @@ impl System {
     /// plugin repair mend the installed system: none needs a battery, and a
     /// battery macOS read as empty or critical, which it shuts down at, or
     /// whose `lpem` powers the laptop off, would cut that work short. The
-    /// installed macOS takes one, in single-user and safe mode too.
+    /// installed macOS takes one, in safe mode too; a plain `--single-user`
+    /// boot selects the repair driver (see the parser) and is withheld
+    /// with it, as a repair.
     pub fn battery_withheld(&self, restoring: bool) -> Option<&'static str> {
         if restoring || self.install.is_some() || self.restore {
             Some("the macOS installer")
@@ -1734,6 +1761,8 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(NO_GUEST_HID, !self.guest_hid)?;
+        line.flag(NO_GUEST_GPU_KEXT, !self.guest_gpu_kext)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
         line.value(
             TEST_BATTERY,
@@ -1795,6 +1824,7 @@ impl fmt::Display for System {
             self.host_core.map(|on| if on { "on" } else { "off" }),
         )?;
         line.flag(KEEP_RUNNING_ON_PANIC, self.keep_running_on_panic)?;
+        line.flag(STOP_ON_CRASH, self.stop_on_crash)?;
         line.value(
             TLBI_KEEP,
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),

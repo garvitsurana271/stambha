@@ -475,6 +475,50 @@ impl<D: BlockDevice> ReadAt for Bytes<D> {
     }
 }
 
+/// Byte-addressed reads over a borrowed block device: the store file's
+/// partition stays in the boot while its FAT is read, so an open that
+/// fails leaves it in place.
+pub(crate) struct BytesRef<'a> {
+    device: &'a mut dyn BlockDevice,
+    block: Vec<u8>,
+}
+
+impl<'a> BytesRef<'a> {
+    pub(crate) fn new(device: &'a mut dyn BlockDevice) -> Self {
+        let block = vec![0; device.identity().block_size as usize];
+        Self { device, block }
+    }
+}
+
+impl ReadAt for BytesRef<'_> {
+    type Error = BlockError;
+
+    fn len(&self) -> u64 {
+        self.device.identity().bytes()
+    }
+
+    fn read_at(&mut self, mut offset: u64, mut buffer: &mut [u8]) -> Result<(), BlockError> {
+        let size = self.block.len() as u64;
+        while !buffer.is_empty() {
+            let lba = offset / size;
+            let within = (offset % size) as usize;
+            let whole = buffer.len().min(TRANSFER_BYTES) / size as usize * size as usize;
+            let done = if within == 0 && whole > 0 {
+                self.device.read(lba, &mut buffer[..whole])?;
+                whole
+            } else {
+                self.device.read(lba, &mut self.block)?;
+                let count = buffer.len().min(self.block.len() - within);
+                buffer[..count].copy_from_slice(&self.block[within..within + count]);
+                count
+            };
+            offset += done as u64;
+            buffer = &mut buffer[done..];
+        }
+        Ok(())
+    }
+}
+
 /// A boot bundle's files by name, `bundle.json` first.
 pub type Files = Vec<(String, Vec<u8>)>;
 

@@ -768,6 +768,22 @@ fn texture_buffers_are_bounded_texel_views() {
     );
 }
 
+/// An implicitly writable texture, which Core Animation's compute passes
+/// write at level 0, takes one storage descriptor; an explicitly writable
+/// one keeps a view per level for the mip levels shaders may write.
+#[test]
+fn an_implicitly_writable_texture_takes_only_the_base_storage_level() {
+    let mut descriptor = descriptor(TextureType::D2, PixelFormat::Bgra8Unorm);
+    descriptor.mipmap_level_count = 4;
+    descriptor.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+    let plan = texture(&capabilities(), &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
+    assert_eq!(plan.image.mip_levels, 4, "the image keeps every level");
+    descriptor.usage |= TextureUsage::SHADER_WRITE;
+    let plan = texture(&capabilities(), &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+}
+
 /// A render target is storage, for framebuffer reads and kernels' writes,
 /// and so are its views; a multisampled one only on a device with
 /// multisampled storage images, which ANV is not, where Vulkan refuses a

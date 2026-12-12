@@ -47,24 +47,35 @@ const INTEL_BSM_MASK: u32 = 0xfff0_0000;
 
 /// The stolen memory of the device whose early-quirk method is `method`
 /// (the `*_early_ops` name without the suffix), read through `read`: the
-/// two methods of the graphics the boot hands a driver, Skylake's (`gen9`)
-/// and Ice Lake's (`gen11`, which Tiger Lake to Raptor Lake share). Both take the size from the GMCH control register
-/// (`gen9_stolen_size`); the base is the 32-bit BSM register on Skylake
-/// (`gen3_stolen_base`) and the 64-bit one from Ice Lake on
+/// three methods of the graphics the boot hands a driver, Haswell's (`gen6`,
+/// which Sandy Bridge and Ivy Bridge share), Skylake's (`gen9`) and Ice
+/// Lake's (`gen11`, which Tiger Lake to Raptor Lake share). All take the
+/// size from the GMCH control register and the base from a BSM register:
+/// `gen6_stolen_size` reads GMS from bits 7:3 of its low byte (32 MiB
+/// steps), `gen8_stolen_size` reads bits 15:8 (32 MiB steps below 0xf0,
+/// 4 MiB steps above), while the base is the 32-bit BSM on gen6 and gen9
+/// (`gen3_stolen_base`) and the 64-bit one from gen11 on
 /// (`gen11_stolen_base`).
 pub fn find(method: &str, read: Read) -> Result<Stolen, Absent> {
     let wide = match method {
-        "gen9" => false,
+        "gen6" | "gen9" => false,
         "gen11" => true,
         _ => return Err(Absent::NoMethod),
     };
     let mut dword = |offset: u16| read(offset).ok_or(Absent::Unreadable(offset));
-    // GMS, bits 15:8 of the control word.
-    let gms = u64::from((dword(SNB_GMCH_CTRL)? >> 8) & 0xff);
-    let size = if gms < 0xf0 {
-        gms * 32 * MB
-    } else {
-        (gms - 0xf0) * 4 * MB + 4 * MB
+    let control = dword(SNB_GMCH_CTRL)?;
+    let size = match method {
+        // SNB_GMCH_GMS_SHIFT 3, SNB_GMCH_GMS_MASK 0x1f (`i915_drm.h`).
+        "gen6" => u64::from((control >> 3) & 0x1f) * 32 * MB,
+        _ => {
+            // GMS, bits 15:8 of the control word.
+            let gms = u64::from((control >> 8) & 0xff);
+            if gms < 0xf0 {
+                gms * 32 * MB
+            } else {
+                (gms - 0xf0) * 4 * MB + 4 * MB
+            }
+        }
     };
     let base = if wide {
         u64::from(dword(INTEL_GEN11_BSM_DW0)? & INTEL_BSM_MASK)
@@ -177,6 +188,8 @@ mod tests {
     fn methods_are_linuxs_by_device() {
         assert!(STOLEN.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for (device, expected) in [
+            (0x0416, "gen6"),
+            (0x0a16, "gen6"),
             (0x1916, "gen9"),
             (0x5a85, "gen9"),
             (0x3185, "gen9"),
@@ -206,7 +219,7 @@ mod tests {
             };
             if crate::i915::handed(device).is_some_and(|platform| !own(&platform)) {
                 assert!(
-                    matches!(method(device), Some("gen9" | "gen11")),
+                    matches!(method(device), Some("gen6" | "gen9" | "gen11")),
                     "{device:04x}"
                 );
             }
@@ -227,6 +240,20 @@ mod tests {
         // GMS 0xf1: 4 MiB steps from 4 MiB.
         let mut small = space(&[(0x51, 0xf1), (0x5f, 0x7b)]);
         assert_eq!(find("gen9", &mut small).unwrap().size, 8 * MB);
+    }
+
+    #[test]
+    fn haswell_takes_gms_in_32_mib_steps_from_bits_7_to_3() {
+        // GMS 2 in bits 7:3 of the control word's low byte (0x10), BSM
+        // 0x7b80_0001 masked to 1 MiB.
+        let mut read = space(&[(0x50, 0x10), (0x5c, 0x01), (0x5e, 0x80), (0x5f, 0x7b)]);
+        assert_eq!(
+            find("gen6", &mut read),
+            Ok(Stolen {
+                base: 0x7b80_0000,
+                size: 64 * MB
+            })
+        );
     }
 
     #[test]
@@ -319,9 +346,9 @@ mod tests {
         assert_eq!(find("gen9", &mut read), Err(Absent::None));
         let mut none = |_: u16| None;
         assert_eq!(find("gen9", &mut none), Err(Absent::Unreadable(0x50)));
-        // Broadwell's and Sandy Bridge's methods, whose graphics the boot
-        // does not hand i915, and a name Linux does not have.
-        for method in ["gen8", "gen6", "gen12"] {
+        // Broadwell's method, whose graphics the boot does not hand i915,
+        // and a name Linux does not have. Haswell's gen6 is handed to i915.
+        for method in ["gen8", "gen12"] {
             assert_eq!(find(method, &mut space(&[])), Err(Absent::NoMethod));
         }
     }

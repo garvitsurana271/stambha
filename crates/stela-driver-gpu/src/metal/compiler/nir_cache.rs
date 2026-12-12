@@ -10,7 +10,17 @@
 use super::{Provenance, Reflection};
 use crate::metal::{shader::CompiledShader, vulkan::object::ShaderCode};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Parks a waiting processor on the lock word, set by the platform: zero
+/// spins. A park wakes when the word changes or an interrupt comes.
+static PARK: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets how a processor waits for the lock: it parks on the lock word
+/// instead of spinning, so the boot processor keeps its guest and store.
+pub fn set_park(hook: fn(*const AtomicBool)) {
+    PARK.store(hook as usize, Ordering::Release);
+}
 
 /// The most reflections kept; past it, the oldest go.
 const REFLECTIONS: usize = 4096;
@@ -303,8 +313,22 @@ impl CompileLock {
             .is_err()
         {
             relax();
+            let park = PARK.load(Ordering::Relaxed);
+            if park != 0 {
+                // SAFETY: only `set_park` stores a nonzero value, a
+                // `fn(*const AtomicBool)`.
+                let park: fn(*const AtomicBool) =
+                    unsafe { core::mem::transmute::<usize, fn(*const AtomicBool)>(park) };
+                park(&self.held);
+            }
         }
         CompileGuard(self)
+    }
+
+    /// Whether some compilation holds the lock now: a job may be stuck in
+    /// it, which a report names.
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// Holds the lock unless another holds it. The guard is made only on

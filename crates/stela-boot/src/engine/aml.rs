@@ -740,10 +740,17 @@ unsafe extern "C" fn remove_interrupt(context: *mut c_void, _: u32, _: Interrupt
 unsafe extern "C" fn thread_id(context: *mut c_void) -> u64 {
     // SAFETY: this Session keeps its provider and real affine work owner.
     let provider = unsafe { provider(context) };
-    provider
-        .executor
-        .current_id()
-        .unwrap_or_else(|_| output::fatal("ACPICA called outside its owned native continuation"))
+    match provider.executor.current_id() {
+        Ok(id) => id,
+        Err(_) if !ACPI_HARDWARE.load(Ordering::Acquire) => {
+            // Only namespace reads happen in this mode, from the boot's own
+            // device-start continuation. There is no concurrent AML work to
+            // distinguish, so a single synthetic thread id is enough for
+            // ACPICA's mutexes. Hardware mode keeps the strict check below.
+            1
+        }
+        Err(_) => output::fatal("ACPICA called outside its owned native continuation"),
+    }
 }
 
 unsafe extern "C" fn execute(
@@ -1251,6 +1258,10 @@ pub struct HostAcpi {
     /// ([`hardware_mode::Overruns`]).
     deferred_overruns: Cell<hardware_mode::Overruns>,
 }
+/// Whether ACPICA's hardware mode is active. In namespace-only mode its
+/// mutexes are taken from the boot's device-start continuation, which does
+/// not own the executor; no deferred AML runs then.
+static ACPI_HARDWARE: AtomicBool = AtomicBool::new(false);
 static EC_EVENT: AtomicBool = AtomicBool::new(false);
 static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A timed reading of the batteries' state and the AC adapter is due.
@@ -1640,6 +1651,7 @@ impl HostAcpi {
         match self.session.enable_hardware() {
             Ok(()) => {
                 self.hardware.store(true, Ordering::Release);
+                ACPI_HARDWARE.store(true, Ordering::Release);
                 if let Some(binding) = self.ec.borrow().as_ref() {
                     match stela_drivers::platform::ec::capability::Installed::from_binding(binding)
                     {

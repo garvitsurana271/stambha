@@ -142,6 +142,7 @@ fn shared_quiesce_uses_the_serialized_service_stack() {
                 call();
             },
             report: |_| {},
+            trace: |_| {},
             note: |_| {},
             ticks: || 0,
             served: |_| {},
@@ -349,6 +350,7 @@ fn connections_report_why_the_lost_device_did_not_reopen() {
                     REPORTED.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            trace: |_| {},
             note: |_| {},
             ticks: || 0,
             served: |_| {},

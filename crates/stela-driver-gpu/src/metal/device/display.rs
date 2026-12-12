@@ -12,15 +12,19 @@
 //! itself, whose planes it keeps a device copy of, is composed from the
 //! copy instead: a WindowServer framebuffer's rows then never cross the bus
 //! twice.
+use super::resources::{ReadBack, Strides};
 use super::{Device, pins::Scope};
 use crate::metal::{
     binding::{ComposeArguments, ComposeFormat, ComposeLayer},
+    command_buffer::{BufferRef, blit::Region},
     error::{Error, Result, ensure},
+    pixel_format::PixelFormat,
+    resource::TextureDescriptor,
     shader::Compiler,
     vulkan::{
-        BufferCreate, BufferUsage,
+        BufferCreate, BufferUsage, MemoryProperties,
         backend::{Backend, Object},
-        object::{Buffer, BufferInfo, Memory},
+        object::{Buffer, BufferInfo, Image, Memory, MemoryRequest},
     },
 };
 use alloc::{format, vec::Vec};
@@ -43,6 +47,11 @@ pub struct ScanoutBuffer {
     buffer: Buffer,
     address: u64,
     bytes: u64,
+    /// A buffer in the device's own memory that the compose kernel writes,
+    /// which the copy engine then moves into the imported buffer. A shader's
+    /// raw stores reach the device's memory but not every imported dma-buf,
+    /// while the copy engine reaches both.
+    native: Option<(Memory, Buffer)>,
 }
 
 impl ScanoutBuffer {
@@ -98,6 +107,34 @@ struct Imported {
     buffer: Buffer,
 }
 
+/// One texture over an IOSurface, for the display probe: how many
+/// attachment views the passes made, how many tested color copies and
+/// working images it keeps, and its format and extent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceTexture {
+    pub id: u32,
+    pub views: u32,
+    pub colors: u32,
+    pub working: u32,
+    pub pixel_format: crate::metal::pixel_format::PixelFormat,
+    pub extent: [u32; 2],
+}
+
+/// What an IOSurface's working image holds, for the display's probe: the
+/// texture over the surface, the formats the surface and the image use, and
+/// the image's rendered array layers and extent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayImageInfo {
+    pub texture: u32,
+    pub attachment_views: u32,
+    pub surface_textures: Vec<SurfaceTexture>,
+    pub pixel_format: crate::metal::pixel_format::PixelFormat,
+    pub working_format: Option<crate::metal::vulkan::Format>,
+    pub base_layer: u32,
+    pub layers: u32,
+    pub extent: [u32; 2],
+}
+
 impl<B: Backend, C: Compiler> Device<B, C> {
     /// Takes the count of display layers composed from a device copy of
     /// their planes since the last call.
@@ -112,21 +149,58 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.ensure_admission()?;
         let memory = self.backend.import_dma_buf(fd, bytes)?;
         self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
-        let (buffer, address) = self.addressed(memory, bytes)?;
+        let (buffer, imported_address) = self.addressed(memory, bytes)?;
+        // The compose kernel writes a buffer of the device's own memory, and
+        // the copy engine moves those rows into the imported buffer. Without
+        // the memory to spare, compositions write the import directly, which
+        // some drivers drop.
+        let info = BufferInfo {
+            size: bytes,
+            usage: ADDRESSED
+                | BufferUsage::TRANSFER_SRC
+                | BufferUsage::TRANSFER_DST,
+            flags: BufferCreate::EMPTY,
+        };
+        let request = MemoryRequest {
+            required: MemoryProperties::DEVICE_LOCAL,
+            preferred: MemoryProperties::EMPTY,
+            mapped: false,
+        };
+        let (address, native) = match self.make_buffer(&info, request) {
+            Ok(allocation) => (
+                allocation.address,
+                Some((allocation.memory, allocation.buffer)),
+            ),
+            Err(Error::OutOfMemory) => (imported_address, None),
+            Err(error) => {
+                self.release_imported(Imported { memory, buffer });
+                return Err(error);
+            }
+        };
         Ok(ScanoutBuffer {
             memory,
             buffer,
             address,
             bytes,
+            native,
         })
     }
 
     /// Frees `scanout` once no composition writes it.
     pub fn release_scanout(&mut self, scanout: ScanoutBuffer) {
-        self.release_imported(Imported {
-            memory: scanout.memory,
-            buffer: scanout.buffer,
-        });
+        let ScanoutBuffer {
+            memory,
+            buffer,
+            native,
+            ..
+        } = scanout;
+        if let Some((native_memory, native_buffer)) = native {
+            self.release_for(Scope::DEVICE, |device| {
+                device.defer(Object::Buffer(native_buffer));
+                device.release_memory(native_memory, 0);
+            });
+        }
+        self.release_imported(Imported { memory, buffer });
     }
 
     /// Commits the composition of `frame` into `scanout`, answering the
@@ -158,6 +232,191 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.release_imported(plane);
         }
         made
+    }
+
+    /// Copies the two-plane surface of `frame`'s bottom layer into
+    /// `scanout` with the copy engine, which a GPU without device addresses
+    /// reaches, and answers the command buffer's serial, the color plane's
+    /// bytes per row and the surface's height. The CPU decodes the copy.
+    pub fn gather_display(
+        &mut self,
+        scanout: &ScanoutBuffer,
+        frame: &DisplayFrame,
+    ) -> Result<(u64, u32, u32)> {
+        self.ensure_admission()?;
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| {
+                matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0
+            })
+            .ok_or(Error::Unsupported(
+                "a display frame without a two-plane surface",
+            ))?;
+        let (source, color_offset, bytes_per_row, height) = self
+            .display_copy(layer.surface)
+            .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
+        let color_bytes = u64::from(bytes_per_row) * u64::from(height);
+        ensure(
+            color_bytes <= scanout.bytes,
+            "the surface's color plane fits the scanout buffer",
+        )?;
+        let destination = BufferRef {
+            buffer: scanout.buffer,
+            offset: 0,
+            address: scanout.address,
+            length: scanout.bytes,
+        };
+        let mut commands = self.new_command_buffer();
+        let recorded = commands
+            .begin_blit()
+            .and_then(|()| commands.copy_buffer(source, color_offset, destination, 0, color_bytes))
+            .and_then(|()| commands.end_encoding(&mut self.resolver()));
+        match recorded {
+            Ok(()) => {
+                let serial = self.commit_on(0, DISPLAY_QUEUE, commands)?;
+                Ok((serial, bytes_per_row as u32, height))
+            }
+            Err(error) => {
+                self.discard(commands);
+                Err(error)
+            }
+        }
+    }
+
+    /// IOSurface `surface`'s working-image layers: the texture over it, the
+    /// first rendered layer, how many layers the passes rendered, the image's
+    /// extent, and the surface's and image's formats. The layer after the
+    /// rendered ones mirrors the encoded planes.
+    pub fn display_image_info(&self, surface: u32) -> Option<DisplayImageInfo> {
+        self.display_image(surface).map(
+            |(texture, attachment_views, working_format, _, descriptor, base_layer, layers, extent)| {
+                DisplayImageInfo {
+                    texture,
+                    attachment_views,
+                    surface_textures: self.surface_textures(surface),
+                    pixel_format: descriptor.pixel_format,
+                    working_format,
+                    base_layer: base_layer as u32,
+                    layers,
+                    extent,
+                }
+            },
+        )
+    }
+
+    /// Starts the read of the working image of `frame`'s bottom two-plane
+    /// surface, as its passes rendered it, into host-cached memory by a GPU
+    /// copy that connection `key` commits on its read-back queue. The read is
+    /// the same one `getBytes` takes for a texture, which does not hang on a
+    /// device without buffer device addresses, and the CPU converts its
+    /// texels to BGRA once it completes. Answers the read, the row's bytes,
+    /// the image's height, the bytes of one of its texels and its texture.
+    pub fn begin_display_read_back(
+        &mut self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+            .display_image(surface)
+            .ok_or(Error::Unsupported("the surface keeps no working image"))?;
+        self.begin_working_read_back(
+            key,
+            texture,
+            working_format,
+            image,
+            descriptor,
+            base_layer,
+            layers,
+            extent,
+        )
+    }
+
+    /// [`Self::begin_display_read_back`] for texture `texture` over the
+    /// surface, whether or not the last encode named it.
+    pub fn begin_display_read_back_of(
+        &mut self,
+        key: u64,
+        surface: u32,
+        texture: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+            .display_image_of(surface, texture)
+            .ok_or(Error::Unsupported("the texture keeps no working image"))?;
+        self.begin_working_read_back(
+            key,
+            texture,
+            working_format,
+            image,
+            descriptor,
+            base_layer,
+            layers,
+            extent,
+        )
+    }
+
+    fn begin_working_read_back(
+        &mut self,
+        key: u64,
+        texture: u32,
+        working_format: Option<crate::metal::vulkan::Format>,
+        image: Image,
+        mut descriptor: TextureDescriptor,
+        base_layer: u64,
+        layers: u32,
+        extent: [u32; 2],
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        self.ensure_admission()?;
+        let [width, height] = extent;
+        // The working image holds its texels in the format it was made with,
+        // in `layers + 2` array layers.
+        let (pixel_format, texel) = match working_format {
+            Some(crate::metal::vulkan::Format::R32G32B32A32Sfloat) => {
+                (PixelFormat::Rgba32Float, 16u64)
+            }
+            _ => (PixelFormat::Rgba16Float, 8u64),
+        };
+        descriptor.pixel_format = pixel_format;
+        descriptor.array_length = u64::from(layers) + 2;
+        let bytes_per_row = u64::from(width) * texel;
+        let region = Region {
+            slice: base_layer,
+            level: 0,
+            origin: [0, 0, 0],
+            size: [u64::from(width), u64::from(height), 1],
+        };
+        let strides = Strides {
+            bytes_per_row,
+            bytes_per_image: 0,
+        };
+        let length = usize::try_from(bytes_per_row * u64::from(height))
+            .map_err(|_| Error::Unsupported("a working image larger than the address space"))?;
+        let read_back =
+            self.begin_image_read_back(key, image, &descriptor, &region, strides, length)?;
+        Ok((
+            read_back,
+            bytes_per_row as u32,
+            height,
+            texel as u32,
+            texture,
+        ))
+    }
+
+    /// Starts the read of the device copy of `surface`'s color plane — the
+    /// codes its encode wrote, which the host cannot reach through the guest
+    /// planes on a GPU without device addresses — into host-cached memory.
+    /// Answers the read, the codes' bytes per row and the plane's height.
+    pub fn begin_display_planes_read_back(
+        &mut self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32)> {
+        self.ensure_admission()?;
+        let (source, offset, bytes_per_row, height) = self
+            .display_copy(surface)
+            .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
+        let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
+        Ok((read, bytes_per_row, height))
     }
 
     fn compose_layers(
@@ -227,10 +486,46 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             count,
             layers,
         };
+        let native = scanout.native.as_ref().map(|(_, buffer)| *buffer);
+        let bytes = scanout.bytes;
+        let rows = frame.rows.clone();
+        let pitch = u64::from(frame.pitch);
+        let imported_ref = || BufferRef {
+            buffer: scanout.buffer,
+            offset: 0,
+            address: 0,
+            length: bytes,
+        };
+        let native_ref = |native| BufferRef {
+            buffer: native,
+            offset: 0,
+            address: 0,
+            length: bytes,
+        };
         let mut commands = self.new_command_buffer();
         let recorded = commands
             .begin_blit()
+            .and_then(|()| {
+                // Seed the device's buffer from the imported one, which holds
+                // the previous frame (and, on the first one, a sentinel the
+                // CPU wrote): a compose that writes none of it then leaves
+                // the sentinel for the copy back, not a guess at zero memory.
+                let Some(native) = native else {
+                    return Ok(());
+                };
+                commands.copy_buffer(imported_ref(), 0, native_ref(native), 0, bytes)
+            })
             .and_then(|()| commands.compose(&mut self.resolver(), &arguments))
+            .and_then(|()| {
+                // The rows the compose kernel wrote in the device's memory
+                // move into the imported buffer, which the CPU reads.
+                let Some(native) = native else {
+                    return Ok(());
+                };
+                let offset = u64::from(rows.start) * pitch;
+                let size = u64::from(rows.end.saturating_sub(rows.start)) * pitch;
+                commands.copy_buffer(native_ref(native), offset, imported_ref(), offset, size)
+            })
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         match recorded {
             Ok(()) => self.commit_on(0, DISPLAY_QUEUE, commands),
@@ -275,7 +570,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn addressed(&mut self, memory: Memory, bytes: u64) -> Result<(Buffer, u64)> {
         let info = BufferInfo {
             size: bytes,
-            usage: ADDRESSED,
+            // The copy engine moves a display's rows in and out of it.
+            usage: ADDRESSED | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST,
             flags: BufferCreate::EMPTY,
         };
         self.backend

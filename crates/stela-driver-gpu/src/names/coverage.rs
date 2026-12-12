@@ -384,9 +384,9 @@ fn every_intel_gpu_the_stacks_are_handed_has_a_market_name() {
             );
         }
     }
-    // Skylake to Panther Lake: 256 devices, 47 of them sold as Intel
-    // Graphics.
-    assert_eq!((walk.assert(&[]), generic), (256, 47));
+    // Haswell and Skylake to Panther Lake: 316 devices, 47 of them sold as
+    // Intel Graphics.
+    assert_eq!((walk.assert(&[]), generic), (316, 47));
 }
 
 #[test]

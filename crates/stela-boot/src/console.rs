@@ -255,6 +255,14 @@ impl Framebuffer {
         }
     }
 
+    /// The same frame reached without the firmware-access gate. Used when a
+    /// bound GPU retired GOP but never showed a display: the panel is still
+    /// mapped and nothing draws on it, so Stela's text stays there.
+    pub fn unfenced(mut self) -> Self {
+        self.firmware = false;
+        self
+    }
+
     /// The same mode reached at another address (the engine's physmap,
     /// which moves its flip registers by as much).
     pub fn relocated(self, base: usize) -> Self {
@@ -935,6 +943,39 @@ pub fn room_below(rows: usize) {
 /// Whether text reaches the screen.
 pub fn active() -> bool {
     with(|_| ()).is_some()
+}
+
+/// Bring the parked text back on the same GOP frame after a GPU claimed it
+/// without ever showing a display. The GPU's retirement ends firmware
+/// access, but the frame is still mapped and no guest frame reaches it, so
+/// text can go on drawing there without the gate.
+pub fn reclaim_after_retirement() -> bool {
+    with_consoles(|active, parked| {
+        if active.is_some() {
+            return false;
+        }
+        let Some(mut text) = parked.take() else {
+            return false;
+        };
+        text.screen = text.screen.unfenced();
+        text.screen.clear();
+        text.shown.fill(BLANK);
+        text.present();
+        *active = Some(text);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Draw raw guest console bytes at the cursor, including bytes that end no
+/// line, such as a shell prompt. A no-op when no screen shows text.
+pub fn guest(bytes: &[u8]) {
+    with(|text| {
+        for &byte in bytes {
+            text.put(byte, Color::Text);
+        }
+        text.present();
+    });
 }
 
 /// Write `segments` at the cursor.

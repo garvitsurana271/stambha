@@ -182,6 +182,11 @@ struct translator {
    unsigned storage_attachments;
    nir_variable *attachment_heaps[AIR_MAX_RENDER_TARGETS];
    nir_def *attachment_indices[AIR_MAX_RENDER_TARGETS];
+   /* The attachment's sampled heap image and index, through which its reads
+    * go: the storage image stays for writes, where Haswell cannot read an
+    * 8-bit format. NULL where the slot has no sampled view. */
+   nir_variable *attachment_sampled_heaps[AIR_MAX_RENDER_TARGETS];
+   nir_def *attachment_sampled_indices[AIR_MAX_RENDER_TARGETS];
    nir_variable *attachment_outputs[AIR_MAX_RENDER_TARGETS];
    /* Storage attachment 0's second blend source, color(0) index(1). */
    nir_variable *attachment_source1;
@@ -3421,11 +3426,17 @@ load_plane(struct translator *t, unsigned n, unsigned plane, enum pipe_format fo
    nir_def *coord, *sample;
    attachment_texel(t, &coord, &sample);
    bool multisample = t->stage_options->samples > 1;
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
-                                         nir_imm_int(b, 0),
-                                         .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
-                                         .image_array = true, .format = PIPE_FORMAT_NONE,
-                                         .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): fetch through the storage image, not the sampled
+    * view. Attachment IDs carry a null sampled descriptor
+    * (attachment_storage binds sampled = NULL_DESCRIPTOR), so the sampled
+    * fetch always returned zero; with the heap format unset the typed
+    * raw surface serves the load. */
+   texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
+                                nir_imm_int(b, 0),
+                                .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
+                                .image_array = true, .format = PIPE_FORMAT_NONE,
+                                .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -4518,6 +4529,20 @@ attachment_binding(struct translator *t, unsigned n, bool multisample)
       return fail(t, STELA_AIR_ARGUMENT, "render target %u is not a heap image", n);
    t->attachment_heaps[n] = parent->var;
    t->attachment_indices[n] = image->arr.index.ssa;
+   /* The same attachment through its sampled view, for reads. The slot may
+    * have no sampled descriptor (its low half is null), in which case reads
+    * see zero rather than a refused storage image. */
+   const struct glsl_type *sampled_type =
+      glsl_texture_type(multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, true, GLSL_TYPE_UINT);
+   nir_deref_instr *sampled =
+      t->options->bind_attachment(&t->b, n, sampled_type, t->options->binding_data);
+   nir_deref_instr *sampled_parent = sampled && sampled->deref_type == nir_deref_type_array ?
+      nir_deref_instr_parent(sampled) : NULL;
+   if (sampled_parent && sampled_parent->deref_type == nir_deref_type_var &&
+       glsl_type_is_texture(sampled->type)) {
+      t->attachment_sampled_heaps[n] = sampled_parent->var;
+      t->attachment_sampled_indices[n] = sampled->arr.index.ssa;
+   }
    return true;
 }
 
@@ -5633,10 +5658,12 @@ tile_load(struct translator *t, unsigned n, nir_deref_instr *image, nir_def *coo
 {
    nir_builder *b = &t->b;
    enum pipe_format format = t->options->tile->formats[n];
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
-                                         .image_dim = tile_dim(t), .image_array = true,
-                                         .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
-                                         .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): storage fetch, as in load_plane above. */
+   texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
+                                .image_dim = tile_dim(t), .image_array = true,
+                                .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
+                                .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -10134,6 +10161,14 @@ translate(const void *bitcode, size_t size, const char *entry,
       }
    }
 
+   /* A storage image the function only writes takes hasvk's raw storage
+    * surface, which needs no SPIR-V format (and Haswell cannot read a
+    * formatless one).  The pass names that access after the uses; the heap
+    * variables start read-write for every texture. */
+   {
+      const nir_opt_access_options access_options = {.is_vulkan = true};
+      nir_opt_access(t.b.shader, &access_options);
+   }
    if (stage || t.shared_resources || t.shared_barriers)
       nir_shader_gather_info(t.b.shader, nir_shader_get_entrypoint(t.b.shader));
    nir_validate_shader(t.b.shader, stage ? "AIR bounded render translation" : "AIR bounded compute translation");

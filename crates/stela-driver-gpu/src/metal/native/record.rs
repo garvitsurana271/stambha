@@ -475,12 +475,18 @@ impl Recorder<'_> {
                     slope,
                 } => {
                     device.cmd_set_depth_bias_enable(buffer, enable);
-                    let info = vk::DepthBiasInfoEXT::default()
-                        .depth_bias_constant_factor(constant)
-                        .depth_bias_clamp(clamp)
-                        .depth_bias_slope_factor(slope);
-                    let bias = unsupported(fns.depth_bias.as_ref(), "dynamic depth bias")?;
-                    (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    if let Some(bias) = fns.depth_bias.as_ref() {
+                        let info = vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope);
+                        (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    } else {
+                        // Gen7.5 has no VK_EXT_depth_bias_control. The core
+                        // call carries the same constant, clamp and slope,
+                        // with the default representation.
+                        device.cmd_set_depth_bias(buffer, constant, clamp, slope);
+                    }
                 }
                 Command::SetBlendConstants(constants) => {
                     device.cmd_set_blend_constants(buffer, constants);
@@ -507,38 +513,51 @@ impl Recorder<'_> {
                     device.cmd_set_rasterizer_discard_enable(buffer, enable);
                 }
                 Command::SetPolygonMode(mode) => {
-                    unsupported(fns.dynamic_state3.as_ref(), "dynamic polygon mode")?
-                        .cmd_set_polygon_mode(buffer, vk::PolygonMode::from_raw(mode.raw() as i32));
+                    // Gen7.5 has no VK_EXT_extended_dynamic_state3. The
+                    // pipeline's rasterizer state already names its polygon
+                    // mode, so a dynamic line mode is a hint this device drops
+                    // rather than a reason to refuse the whole command buffer.
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        state3.cmd_set_polygon_mode(
+                            buffer,
+                            vk::PolygonMode::from_raw(mode.raw() as i32),
+                        );
+                    }
                 }
                 &Command::SetDepthClamp(clamp) => {
-                    let state3 = unsupported(fns.dynamic_state3.as_ref(), "dynamic depth clamp")?;
-                    // Metal clamps every fragment's depth, a shader's output
-                    // too, to the viewport's range in both clip modes, which
-                    // Vulkan does only with depth clamp on; the mode only
-                    // chooses whether primitives are also clipped.
-                    state3.cmd_set_depth_clamp_enable(buffer, true);
-                    state3.cmd_set_depth_clip_enable(buffer, !clamp);
+                    // Same extension: without it the pipeline's static depth
+                    // clamp and clip state stands; Metal's clamp-everything
+                    // rule cannot be applied dynamically.
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        // Metal clamps every fragment's depth, a shader's output
+                        // too, to the viewport's range in both clip modes, which
+                        // Vulkan does only with depth clamp on; the mode only
+                        // chooses whether primitives are also clipped.
+                        state3.cmd_set_depth_clamp_enable(buffer, true);
+                        state3.cmd_set_depth_clip_enable(buffer, !clamp);
+                    }
                 }
                 Command::SetSampleLocations { samples, locations } => {
-                    let state3 =
-                        unsupported(fns.dynamic_state3.as_ref(), "dynamic sample locations")?;
-                    state3.cmd_set_sample_locations_enable(buffer, !locations.is_empty());
-                    if !locations.is_empty() {
-                        let locations: Vec<_> = locations
-                            .iter()
-                            .map(|&[x, y]| vk::SampleLocationEXT { x, y })
-                            .collect();
-                        let info = vk::SampleLocationsInfoEXT::default()
-                            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
-                                samples.bits(),
-                            ))
-                            .sample_location_grid_size(vk::Extent2D {
-                                width: 1,
-                                height: 1,
-                            })
-                            .sample_locations(&locations);
-                        unsupported(fns.sample_locations.as_ref(), "sample locations")?
-                            .cmd_set_sample_locations(buffer, &info);
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        state3.cmd_set_sample_locations_enable(buffer, !locations.is_empty());
+                        if !locations.is_empty() {
+                            if let Some(sample_locations) = fns.sample_locations.as_ref() {
+                                let locations: Vec<_> = locations
+                                    .iter()
+                                    .map(|&[x, y]| vk::SampleLocationEXT { x, y })
+                                    .collect();
+                                let info = vk::SampleLocationsInfoEXT::default()
+                                    .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
+                                        samples.bits(),
+                                    ))
+                                    .sample_location_grid_size(vk::Extent2D {
+                                        width: 1,
+                                        height: 1,
+                                    })
+                                    .sample_locations(&locations);
+                                sample_locations.cmd_set_sample_locations(buffer, &info);
+                            }
+                        }
                     }
                 }
                 Command::BindVertexBuffers { first, buffers } => {

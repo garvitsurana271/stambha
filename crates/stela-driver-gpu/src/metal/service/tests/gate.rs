@@ -205,6 +205,7 @@ const HOST: ServiceHost = ServiceHost {
     stack: 0x4000,
     run: |_, call| call(),
     report: |_| {},
+    trace: |_| {},
     note: |_| {},
     ticks: || 0,
     served: |_| {},
@@ -904,6 +905,7 @@ fn an_import_made_outside_for_a_closed_connection_is_freed() {
         ServiceHost {
             relax: std::thread::yield_now,
             report: |_| {},
+            trace: |_| {},
             ..HOST
         },
     ));

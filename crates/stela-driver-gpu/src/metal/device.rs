@@ -14,8 +14,10 @@ use super::{
     timing::{CallPhases, Recorder},
     vulkan::{
         BufferCreate, BufferUsage, MemoryProperties,
-        backend::{Backend, Descriptor, Object, requirements},
-        object::{Buffer, BufferInfo, Memory, MemoryRequest, Semaphore},
+        backend::{Backend, Descriptor, Emulations, Object, requirements},
+        object::{
+            Buffer, BufferInfo, BufferView, ImageView, Memory, MemoryRequest, Semaphore,
+        },
     },
 };
 use alloc::{collections::VecDeque, vec::Vec};
@@ -368,9 +370,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Opens the device, refusing Vulkan devices that lack a feature the
     /// binding ABI or command model relies on.
-    pub fn new(mut backend: B, compiler: C, platform: &Platform) -> Result<Self> {
+    pub fn new(
+        mut backend: B,
+        compiler: C,
+        platform: &Platform,
+        emulations: Emulations,
+    ) -> Result<Self> {
         let physical = backend.physical_device();
-        if let Some(missing) = requirements(&physical.features)
+        if let Some(missing) = requirements(&physical.features, emulations)
             .iter()
             .find(|requirement| !requirement.present)
         {
@@ -591,6 +598,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let runs = [(id.low(), low_length), (id.high_index(), id.high_count())];
         for ((first, length), array) in runs.into_iter().zip(arrays) {
             if first != super::binding::NULL_DESCRIPTOR {
+                for index in first..first.saturating_add(length) {
+                    self.null_descriptor(array, index);
+                }
                 let release = self.release_now();
                 self.descriptors
                     .release_run_for(array, first, length, release);
@@ -601,8 +611,31 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Frees one descriptor once no command buffer that may read it is in
     /// flight.
     fn release_descriptor(&mut self, array: HeapArray, index: u32) {
+        self.null_descriptor(array, index);
         let release = self.release_now();
         self.descriptors.release_run_for(array, index, 1, release);
+    }
+
+    /// Writes the null descriptor for a freed heap slot, so a pipeline
+    /// recorded later reads a null surface for it instead of the destroyed
+    /// view the slot held (boots 237-239: hasvk recording dereferenced a
+    /// freed view's image for a reused slot and faulted in the system
+    /// engine). Samplers keep theirs: the backend's null sampler handle is
+    /// its own. Already-recorded work copied its surface states when it
+    /// recorded, so this cannot reach it.
+    fn null_descriptor(&mut self, array: HeapArray, index: u32) {
+        let descriptor = match array {
+            HeapArray::SampledImages => Descriptor::SampledImage(ImageView(0)),
+            HeapArray::StorageImages => Descriptor::StorageImage(ImageView(0)),
+            HeapArray::UniformTexelBuffers => {
+                Descriptor::UniformTexelBuffer(BufferView(0))
+            }
+            HeapArray::StorageTexelBuffers => {
+                Descriptor::StorageTexelBuffer(BufferView(0))
+            }
+            HeapArray::Samplers => return,
+        };
+        self.backend.write_descriptor(index, descriptor);
     }
 
     fn release_memory(&mut self, memory: Memory, bytes: u64) {

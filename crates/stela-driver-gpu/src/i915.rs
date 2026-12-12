@@ -39,17 +39,23 @@ pub fn platform(device: u16) -> Option<Platform> {
 }
 
 /// Whether i915 is handed the adapter: its table holds the device without a
-/// force-probe mark and ANV opens the device ([`crate::anv::opens`]), which
-/// leaves Skylake to Meteor Lake, DG1 and DG2 (Gen9 to Gen12.71). These are
-/// the devices upstream Linux binds to i915 by default: xe's table marks
-/// Tiger Lake to Meteor Lake and DG2 for force probe, and holds none of the
-/// older ones. i915 registers before xe (`build/i915.rs`), so it binds them
-/// first and xe, which probes every device of its table here, binds one
-/// whose i915 probe fails. Stela keeps Linux's default of no force probe
-/// for i915 (`CONFIG_DRM_I915_FORCE_PROBE`), so `i915_pci_probe` refuses a
-/// marked device (the Data Center GPU Flex), which xe then binds. A GPU not
-/// handed over is not claimed, keeps the firmware's screen and is reported
-/// as any GPU without a driver is.
+/// force-probe mark and either ANV opens it ([`crate::anv::opens`]), which
+/// leaves Skylake to Meteor Lake, DG1 and DG2 (Gen9 to Gen12.71), or it is a
+/// Haswell GPU (Gen7.5). Linux 7.2's i915 still carries Haswell's display and
+/// command engines, and Stela's i915 build includes their units; Haswell is
+/// admitted so i915 can drive its panel. ANV has no device for it: an image
+/// that holds hasvk as well as ANV serves macOS's Metal device there, while
+/// one that holds only ANV starts i915 with no Metal device and stops as any
+/// GPU without a drawing driver does. These are the devices upstream Linux
+/// binds to i915 by default: xe's table marks Tiger Lake to Meteor Lake and
+/// DG2 for force probe, and holds none of the older ones. i915 registers
+/// before xe (`build/i915.rs`), so it binds them first and xe, which probes
+/// every device of its table here, binds one whose i915 probe fails. Stela
+/// keeps Linux's default of no force probe for i915
+/// (`CONFIG_DRM_I915_FORCE_PROBE`), so `i915_pci_probe` refuses a marked
+/// device (the Data Center GPU Flex), which xe then binds. A GPU not handed
+/// over is not claimed, keeps the firmware's screen and is reported as any
+/// GPU without a driver is.
 pub fn admits(adapter: &Adapter) -> Result<(), &'static str> {
     handed(adapter.device)
         .map(|_| ())
@@ -58,7 +64,9 @@ pub fn admits(adapter: &Adapter) -> Result<(), &'static str> {
 
 /// What i915's table says of `device`, if i915 is handed it ([`admits`]).
 pub fn handed(device: u16) -> Option<Platform> {
-    platform(device).filter(|platform| !platform.forced && crate::anv::opens(device))
+    platform(device).filter(|platform| {
+        !platform.forced && (platform.name == "HASWELL" || crate::anv::opens(device))
+    })
 }
 
 /// The DMA mask i915 sets on the adapter. One outside its table is never
@@ -298,10 +306,11 @@ mod tests {
         assert_eq!(platform(0xe20b), None);
     }
 
-    /// The devices i915 is handed are exactly the devices of its table ANV
-    /// opens that upstream binds to i915 by default, each with its files
-    /// pinned: the older platforms' display program under i915's name, and
-    /// from Tiger Lake on the files of xe's platform, which serve both
+    /// The devices i915 is handed are the devices of its table ANV opens that
+    /// upstream binds to i915 by default, and Haswell's Gen7.5 GPUs, plus
+    /// each one's files pinned where it needs any: the older platforms'
+    /// display program under i915's name, Haswell needing no display program,
+    /// and from Tiger Lake on the files of xe's platform, which serve both
     /// drivers as xe is i915's fallback there.
     #[test]
     fn i915_is_handed_the_devices_anv_opens_and_each_has_its_firmware_recipe() {
@@ -335,9 +344,14 @@ mod tests {
                 continue;
             };
             handed += 1;
-            assert!(!forced && (9..=12).contains(&version), "{device:04x}");
-            // Mesa's version of the device is i915's.
-            assert_eq!(crate::anv::version(device), Some(version), "{device:04x}");
+            assert!(!forced && (7..=12).contains(&version), "{device:04x}");
+            // Haswell is Mesa's hasvk device, not ANV's; every other device
+            // i915 is handed has the version ANV reports.
+            if name == "HASWELL" {
+                assert_eq!(crate::anv::version(device), None, "{device:04x}");
+            } else {
+                assert_eq!(crate::anv::version(device), Some(version), "{device:04x}");
+            }
             if older {
                 assert!(version < 12, "{device:04x}");
                 assert_eq!(i915_platform(device).unwrap().0, name, "{device:04x}");
@@ -345,24 +359,23 @@ mod tests {
                 gen12 += 1;
             }
         }
-        // Skylake, Broxton, Gemini Lake, Kaby Lake, Coffee Lake, Comet Lake,
-        // Ice Lake, Elkhart Lake and Jasper Lake; then Tiger Lake, Rocket
-        // Lake, Alder Lake S, P and N, Raptor Lake S, P and U, DG1, DG2,
-        // Meteor Lake and Arrow Lake.
-        assert_eq!((handed - gen12, gen12), (118, 105));
+        // Haswell (Gen7.5), Skylake, Broxton, Gemini Lake, Kaby Lake, Coffee
+        // Lake, Comet Lake, Ice Lake, Elkhart Lake and Jasper Lake; then Tiger
+        // Lake, Rocket Lake, Alder Lake S, P and N, Raptor Lake S, P and U,
+        // DG1, DG2, Meteor Lake and Arrow Lake.
+        assert_eq!((handed - gen12, gen12), (178, 105));
         for device in [
-            0x1916, 0x5a85, 0x3185, 0x5916, 0x3e92, 0x9bc5, 0x8a52, 0x4571, 0x4e71, 0x9a49, 0x4c8a,
-            0x4680, 0x46a6, 0x46d1, 0xa7a0, 0x4905, 0x56a0, 0x7d55, 0x7d67,
+            0x0416, 0x0a16, 0x1916, 0x5a85, 0x3185, 0x5916, 0x3e92, 0x9bc5, 0x8a52, 0x4571, 0x4e71,
+            0x9a49, 0x4c8a, 0x4680, 0x46a6, 0x46d1, 0xa7a0, 0x4905, 0x56a0, 0x7d55, 0x7d67,
         ] {
             assert_eq!(admits(&adapter(device)), Ok(()), "{device:04x}");
         }
-        // Not handed over, as ANV opens none of them: Broadwell and Cherry Trail
-        // (Gen8), Haswell, Bay Trail, Ivy Bridge, Sandy Bridge, Ironlake,
-        // GM45, i915G and i830, and the IDs of Ice Lake and Rocket Lake Mesa
-        // leaves out.
+        // Not handed over, as neither ANV nor Haswell's i915 path opens them:
+        // Broadwell and Cherry Trail (Gen8), Bay Trail, Ivy Bridge, Sandy
+        // Bridge, Ironlake, GM45, i915G and i830, and the IDs of Ice Lake and
+        // Rocket Lake Mesa leaves out.
         for device in [
-            0x1616, 0x22b0, 0x0416, 0x0f31, 0x0166, 0x0126, 0x0046, 0x2a42, 0x2582, 0x3577, 0x8a70,
-            0x4c80,
+            0x1616, 0x22b0, 0x0f31, 0x0166, 0x0126, 0x0046, 0x2a42, 0x2582, 0x3577, 0x8a70, 0x4c80,
         ] {
             assert!(admits(&adapter(device)).is_err(), "{device:04x}");
             assert!(!crate::anv::opens(device), "{device:04x}");

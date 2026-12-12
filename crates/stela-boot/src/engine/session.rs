@@ -4,11 +4,38 @@
 //! the guest's console as the home PE writes it; the frames from the display
 //! model's pacing reports; the input from what the guest's devices took.
 use crate::output;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use stela_boot_core::{
     guest_session::{Console, Minute, Schedule},
     screen::Exclusive,
 };
+
+/// Whether the boot stops at the first crash (`--stop-on-crash`).
+static STOP_ON_CRASH: AtomicBool = AtomicBool::new(false);
+/// A crash seen since the last look.
+static CRASHED: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether a crash stops the boot.
+pub(super) fn stop_on_crash(stop: bool) {
+    STOP_ON_CRASH.store(stop, Ordering::Relaxed);
+}
+
+/// Notes a crash: a guest process the session saw, or a lost GPU.
+pub(super) fn note_crash() {
+    if STOP_ON_CRASH.load(Ordering::Relaxed) {
+        CRASHED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a crash stops the boot.
+pub(super) fn stops_on_crash() -> bool {
+    STOP_ON_CRASH.load(Ordering::Relaxed)
+}
+
+/// Whether a crash happened since the last look.
+pub(super) fn crashed() -> bool {
+    CRASHED.load(Ordering::Relaxed)
+}
 
 /// The console's processes and the lines' schedule, which the home PE
 /// alone reaches.
@@ -32,7 +59,12 @@ pub(super) fn begin() {
 
 /// A line of the guest's console.
 pub(super) fn console_line(text: &str) {
-    SESSION.try_with(|(console, _)| console.line(text));
+    SESSION.try_with(|(console, _)| {
+        console.line(text);
+        if console.crashed_gpu_client() {
+            note_crash();
+        }
+    });
 }
 
 /// The display's last client closed it: WindowServer exited. Counted here

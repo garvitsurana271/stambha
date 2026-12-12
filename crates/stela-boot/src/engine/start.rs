@@ -66,9 +66,14 @@ fn from_disk(
     let mut defaults = boot_bundle::Options {
         ecid: options.ecid,
         boot_command: options.boot_command,
+        // XNU's IOKitDebug.cpp reads `io` into gIOKitDebug, whose default
+        // kIOWaitQuietPanics makes IOService::waitForBusyState panic when a
+        // service the guest cannot finish leaves the registry root busy.
+        // A guest boot has no IOKit daemon to quiet it; keep the wait but
+        // not the panic so a single-user boot reaches its shell.
         boot_args: format!(
             "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1 \
-             bcom.feature.flags=0x4",
+             io=0 watchdog=0 bcom.feature.flags=0x4",
             stela_boot_core::guest_timeouts::picoseconds(DEBUG_ACK_SECONDS)
         ),
         ..boot_bundle::Options::default()
@@ -82,6 +87,18 @@ fn from_disk(
                 value: 0u32.to_le_bytes().to_vec(),
             });
     }
+    // ACMTRM reads `hidrm_enabled`/`hidrm_default` and /defaults/hidrm-enabled.
+    // An erase install asks for HIDRM enrollment this image cannot complete,
+    // leaving its DriverKit HID server waiting and the IOKit registry busy.
+    // Keep HIDRM explicitly off so no enrollment is pending.
+    defaults
+        .boot_args
+        .push_str(" hidrm_enabled=0 hidrm_default=0");
+    defaults.overlay.push(stela_formats::boot_bundle::schema::OverlayProperty {
+        path: "/defaults".into(),
+        property: "hidrm-enabled".into(),
+        value: 0u32.to_le_bytes().to_vec(),
+    });
     defaults
         .boot_args
         .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
@@ -122,7 +139,11 @@ fn from_disk(
     } else if let Some(kind) = options.recovery {
         bundle::recovery_from_disk(partition, kind, options.boot_volume, &defaults)
     } else {
-        let kexts = gpu::kexts();
+        let kexts = if options.guest_gpu_kext {
+            gpu::kexts()
+        } else {
+            alloc::vec::Vec::new()
+        };
         let request = installed::Request {
             volume: options.boot_volume,
             kexts: &kexts,
@@ -138,6 +159,12 @@ fn from_disk(
             files
         })
     };
+    output::arguments(format_args!(
+        "IOKIT DEBUG PATCH applied={} symbol={} value={:#x}\n",
+        stela_loader::boot_bundle::IOKIT_DEBUG_PATCHED.load(core::sync::atomic::Ordering::Relaxed),
+        stela_loader::boot_bundle::IOKIT_SYMBOL_FOUND.load(core::sync::atomic::Ordering::Relaxed),
+        stela_loader::boot_bundle::IOKIT_DEBUG_VALUE.load(core::sync::atomic::Ordering::Relaxed)
+    ));
     if ecid != options.ecid {
         output::arguments(format_args!(
             "IDENTITY the installed macOS's boot ticket names another ECID than this USB's \
@@ -461,6 +488,10 @@ fn open_host(
         // region is the store's for the rest of the boot.
         .and_then(|file| translations::install(unsafe { bundle::contents_mut(file) }))
         .filter(|_| handoff.storage.present);
+    // The volume the store lives on and whether this boot's pack is
+    // written: the pipeline store beside the pack is written either way.
+    let store_partition = translation_store.as_ref().and_then(|store| store.partition);
+    let store_writable = translation_store.as_ref().is_some_and(|store| store.writable);
     // The previous translator's pack, which a first boot refills from.
     if let Some(file) = handoff.files[..handoff.file_count]
         .iter()
@@ -545,7 +576,8 @@ fn open_host(
             firmware: host_firmware.clone(),
             processors: native_processors,
             targets: &targets,
-            store: translation_store,
+            store: store_partition,
+            store_writable,
             fdr: fdr_partition,
             network: wants_network,
         },
@@ -1986,19 +2018,30 @@ fn place_devices(
     };
     // `copied`: a bound GPU draws the frames, with no display of its own.
     let firmware_scanout = |copied: bool| {
-        handoff
-            .screen
-            .filter(|screen| screen.available())
-            .map(|screen| {
-                let screen = screen.relocated(layout::physical(screen.base as u64) as usize);
-                let scanout = display::GopScanout::new(screen, options.scanout_mirror);
-                let scanout = match copied {
-                    true => scanout.copying_gpu_frames(),
-                    false => scanout,
-                };
-                alloc::boxed::Box::new(scanout)
-                    as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
-            })
+        handoff.screen.map(|screen| {
+            let screen = screen.relocated(layout::physical(screen.base as u64) as usize);
+            // A firmware screen a GPU's claim retired is still the panel
+            // while Stela's text shows on it (`console::reclaim_after_retirement`
+            // rebinds it): present the guest's frames there instead of
+            // leaving them to a GPU display that never comes. `unfenced`
+            // drops the firmware access fence that retirement sets.
+            let screen = if screen.available() {
+                screen
+            } else {
+                // The console's text kept the retired screen: reclaim it so
+                // Stela's status lines keep drawing there until the guest's
+                // first frame takes the screen.
+                crate::console::reclaim_after_retirement();
+                screen.unfenced()
+            };
+            let scanout = display::GopScanout::new(screen, options.scanout_mirror, handoff.tsc_hz);
+            let scanout = match copied {
+                true => scanout.copying_gpu_frames(),
+                false => scanout,
+            };
+            alloc::boxed::Box::new(scanout)
+                as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
+        })
     };
     // amdgpu retired the firmware's screen to claim its GPU and gave no
     // display in its place; the Mac keeps a monitor at that screen's mode.
@@ -2070,6 +2113,7 @@ fn place_devices(
                 network: placement.guest_mac,
                 bluetooth: placement.guest_bluetooth,
                 system_control: options.lid_sleep,
+                hide_input: !options.guest_hid,
                 trackpad: placement.guest_trackpad,
                 audio: options.audio,
             },
@@ -3520,6 +3564,9 @@ struct Wanted<'a> {
     processors: Option<&'static crate::native_smp::firmware::Capture>,
     targets: &'a [&'a Target],
     store: Option<Guid>,
+    /// Whether this boot's translation pack is written; the store's
+    /// volume is opened either way.
+    store_writable: bool,
     fdr: Option<Guid>,
     /// Whether the mount's own network is needed.
     network: bool,
@@ -3582,7 +3629,19 @@ fn take_laptop_features(
             options,
         ),
     };
-    let plan = laptop::plan(options, facts);
+    let mut plan = laptop::plan(options, facts);
+    // Auto-taking a battery, lid method or brightness keys makes the guest
+    // call ACPICA. Without the hardware mode ACPICA has no owned native
+    // continuation here, and the call stops the boot; keep those features
+    // opt-in instead. What the option line gave still stands.
+    if !host_acpi.is_some_and(super::aml::HostAcpi::hardware_active) {
+        let skip = laptop::Choice::Skipped("no ACPI hardware mode");
+        for choice in [&mut plan.battery, &mut plan.lid, &mut plan.brightness_keys] {
+            if *choice == laptop::Choice::Taken {
+                *choice = skip;
+            }
+        }
+    }
     plan.apply(options);
     output::arguments(format_args!("{}", plan.line()));
     super::lid::configure(
@@ -3611,6 +3670,7 @@ fn start_devices(
         processors: native_processors,
         targets,
         store: translation_store,
+        store_writable,
         fdr: fdr_partition,
         network: wants_network,
     } = wanted;
@@ -3887,7 +3947,7 @@ fn start_devices(
             }
             disks.profile_callbacks(options.profile);
             if let Some(store) = store {
-                translations::set_partition(store);
+                translations::set_partition(store, store_writable);
                 #[cfg(feature = "nvk")]
                 super::pipelines::prepare();
             }

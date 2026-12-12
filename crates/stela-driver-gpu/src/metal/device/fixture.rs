@@ -1211,7 +1211,13 @@ pub(crate) fn device_on(backend: MockBackend) -> TestDevice {
         external: false,
         location_number: 0,
     });
-    let mut device = Device::new(backend, MockCompiler::default(), &platform).unwrap();
+    let mut device = Device::new(
+        backend,
+        MockCompiler::default(),
+        &platform,
+        crate::metal::vulkan::backend::Emulations::EMPTY,
+    )
+    .unwrap();
     assert_eq!(device.new_library(fixture(false)), Ok(LIBRARY));
     device
 }

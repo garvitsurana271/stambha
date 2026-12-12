@@ -36,7 +36,7 @@ pub(crate) mod install;
 mod install_progress;
 pub(crate) mod interrupts;
 mod kernel_work;
-mod large_blocks;
+pub(crate) mod large_blocks;
 mod lid;
 pub(crate) use kernel_work::FirmwareContext;
 mod network;
@@ -670,6 +670,7 @@ impl ConsoleSink for GuestConsole {
 
     fn transmit(&mut self, byte: u8) -> Result<(), ConsoleBusy> {
         // Each byte, for the shell's prompt, which ends no line.
+        crate::console::guest(&[byte]);
         if let Some(driver) = self.repair() {
             driver.output(byte, Self::millis());
             self.report_repair();
@@ -1116,11 +1117,33 @@ fn keep_running_on_panic(keep: bool) {
 /// guest's first frame is named once a stretch.
 pub(super) fn watch_guest() -> Option<Stop> {
     use guest_watch::Event;
+    // A dev boot that stops at the first crash (`--stop-on-crash`) does so
+    // before the guest or the GPU work that follows it hides the reason.
+    if session::crashed() {
+        output::arguments(format_args!("STOP first crash (--stop-on-crash)\n"));
+        return Some(Stop::Reset(Reset {
+            transition: Transition::Halt,
+            reason: String::from("stela: stopped at the first crash (--stop-on-crash)"),
+        }));
+    }
     let now = watch_millis();
     let event = GUEST_WATCH.try_with(|watch| watch.poll(now, display::guest_shown()))??;
     match event {
         Event::Panicked { line, keep_running } => {
             let line = stela_contracts::masked::mask_line(&line);
+            // A dev boot stops at the panic's first line (`--stop-on-crash`),
+            // before the 30 s hold or macOS's own reset hides the state.
+            if !keep_running && session::stops_on_crash() {
+                output::arguments(format_args!(
+                    "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
+                ));
+                PANIC_SHOWN.store(true, Ordering::Relaxed);
+                output::store_soon();
+                return Some(Stop::Reset(Reset {
+                    transition: Transition::Halt,
+                    reason: String::from(PANIC_STOP),
+                }));
+            }
             if keep_running {
                 output::arguments(format_args!(
                     "GUEST PANIC seen: {line}; --keep-running-on-panic: the run goes on\n"
@@ -1529,6 +1552,7 @@ fn run_machine<H: Host>(
         install_progress::begin();
     }
     session::begin();
+    session::stop_on_crash(options.stop_on_crash);
     keep_running_on_panic(options.keep_running_on_panic);
     service::install(service::Service::new(
         machine.devices.worker(),
@@ -1697,13 +1721,15 @@ fn finish<H: Host>(
             if machine.step_timing().is_none() && machine.hle_enabled() {
                 run::hle_report(machine);
             }
-            // The run is over: its blocks' memory goes to proving the new
-            // ones.
-            machine.discard_every_block();
+            // The run is over. Its pipelines are written while the store's
+            // partition is still open: discarding the blocks below closes
+            // it, and a stop that reaches them after cannot write them.
             let started = output::now();
             #[cfg(feature = "nvk")]
             pipelines::write();
             let pipelines = output::millis_since(started);
+            // Its blocks' memory goes to proving the new ones.
+            machine.discard_every_block();
             let started = output::now();
             translations::write();
             let translations = output::millis_since(started);

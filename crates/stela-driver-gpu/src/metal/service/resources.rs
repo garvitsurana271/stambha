@@ -163,9 +163,35 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     pub(super) fn new_texture(&mut self, call: &mut Call) -> Result<(), Fault> {
         self.device.timing().begin(Timed::NewTexture);
         let descriptor = texture_descriptor(&call.request()?)?;
-        let texture = self.device.new_texture(&descriptor)?;
-        let response = self.adopt_texture(call.connection, texture)?;
-        call.reply(&response)
+        // The request as the platform's log names it, for any step's
+        // failure: the descriptor and the step, which the device's own
+        // refusal line cannot know after the image was made.
+        let what = alloc::format!(
+            "{:?} {}x{}x{} levels={} layers={} samples={} usage={:#x} options={:?}",
+            descriptor.pixel_format,
+            descriptor.width,
+            descriptor.height,
+            descriptor.depth,
+            descriptor.mipmap_level_count,
+            descriptor.sample_count,
+            descriptor.array_length,
+            descriptor.usage.bits(),
+            descriptor.options,
+        );
+        let texture = match self.device.new_texture(&descriptor) {
+            Ok(texture) => texture,
+            Err(error) => {
+                self.noted = Some(alloc::format!("new texture {what}: {error:?}"));
+                return Err(error.into());
+            }
+        };
+        match self.adopt_texture(call.connection, texture) {
+            Ok(response) => call.reply(&response),
+            Err(fault) => {
+                self.noted = Some(alloc::format!("new texture {what}: adoption: {fault}"));
+                Err(fault)
+            }
+        }
     }
 
     pub(super) fn new_texture_view(&mut self, call: &mut Call) -> Result<(), Fault> {
@@ -201,14 +227,20 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 )
                 .into());
             }
-            self.device.new_extended_plane_texture(
+            let texture = self.device.new_extended_plane_texture(
                 buffer,
                 &descriptor,
                 [
                     plane(request.offset, request.bytes_per_row),
                     plane(request.second_offset, request.second_bytes_per_row),
                 ],
-            )?
+            )?;
+            if let (Some(imported), Ok(buffer)) =
+                (self.device.buffer_imported(buffer), self.device.buffer(buffer))
+            {
+                crate::metal::device::pass_times::note_buffer(imported, buffer.length);
+            }
+            texture
         } else if descriptor.pixel_format.planes().is_some() {
             if request.second_bytes_per_row == 0 {
                 return Err(Fault::malformed(

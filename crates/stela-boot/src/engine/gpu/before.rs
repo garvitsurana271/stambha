@@ -138,7 +138,7 @@ static NOUVEAU: Before = Before {
         stela_loader::host_firmware::recipes::require_gsp(&mut inventory, &name)
             .map_err(|_| ServiceError::Refused("the GPU has no pinned GSP recipe"))?;
         Ok(Identified {
-            firmware: select_firmware(&inventory, &name, catalog, None)?,
+            firmware: select_firmware(&inventory, &name, catalog, None, None)?,
             identity: Some(boot0),
             chip: Some(chip.name),
             parameters: None,
@@ -195,7 +195,7 @@ static AMDGPU: Before = Before {
             amdgpu_files(adapter.device)?
         };
         Ok(Identified {
-            firmware: select_firmware(&inventory, &name, catalog, None)?,
+            firmware: select_firmware(&inventory, &name, catalog, None, None)?,
             identity: None,
             chip: recipes::amd_gpu_family(adapter.device),
             parameters: None,
@@ -554,17 +554,37 @@ fn select_firmware(
     name: &str,
     catalog: Arc<Catalog>,
     read: Option<(Image<'static>, &str)>,
+    fallback: Option<firmware::Target<'static>>,
 ) -> Result<PciFirmware, ServiceError> {
     use stela_loader::host_firmware::recipes;
     let mut names = Vec::new();
-    let request = inventory.requests().first().ok_or(ServiceError::Refused(
-        "the GPU has no pinned firmware recipe",
-    ))?;
+    // A driver that needs no downloaded file (Haswell's i915 needs no DMC)
+    // has an empty inventory: its target still names where the boot-read
+    // Video BIOS Table is bound.
+    let (driver, hardware, revision, board) = match inventory.requests().first() {
+        Some(request) => (
+            request.target.driver.as_str(),
+            request.target.hardware.as_str(),
+            request.target.revision.as_str(),
+            request.target.board.as_deref(),
+        ),
+        None => {
+            let target = fallback
+                .ok_or(ServiceError::Refused("the GPU has no pinned firmware recipe"))?;
+            (target.driver, target.hardware, target.revision, target.board)
+        }
+    };
+    let from = firmware::Target {
+        driver,
+        hardware,
+        revision,
+        board,
+    };
     let target = FirmwareTarget::new(
-        request.target.driver.clone(),
-        request.target.hardware.clone(),
-        request.target.revision.clone(),
-        request.target.board.clone(),
+        String::from(from.driver),
+        String::from(from.hardware),
+        String::from(from.revision),
+        from.board.map(String::from),
     )
     .map_err(|_| ServiceError::Refused("the GPU firmware target is invalid"))?;
     let plan = recipes::Plan::select(inventory)
@@ -658,8 +678,7 @@ fn select_firmware(
                 (*image, view.name, view.target)
             })
             .chain(
-                read.iter()
-                    .map(|(image, name)| (*image, *name, request.view().target)),
+                read.iter().map(|(image, name)| (*image, *name, from)),
             ),
     )
     .map_err(|_| ServiceError::Refused("the GPU firmware cannot be bound to its requests"))?;

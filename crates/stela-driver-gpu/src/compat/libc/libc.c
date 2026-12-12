@@ -1324,9 +1324,15 @@ size_t regerror(int code, const regex_t *regex, char *buffer, size_t size)
 
 void *dlopen(const char *file, int flags)
 {
-	(void)file;
 	(void)flags;
-	return NULL;
+	/* The image is linked whole: no shared object can be opened. LLVM's
+	 * DynamicLibrary nonetheless asks for a handle to the main program
+	 * with dlopen(NULL, ...) before it creates a JIT, and treats NULL as
+	 * a refusal that makes EngineBuilder::create() return no engine. Hand
+	 * it a non-NULL process handle; named libraries still have none.
+	 */
+	static char process_handle;
+	return file == NULL ? &process_handle : NULL;
 }
 
 void *dlsym(void *handle, const char *name)

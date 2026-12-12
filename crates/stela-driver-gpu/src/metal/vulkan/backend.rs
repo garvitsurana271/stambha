@@ -558,11 +558,44 @@ pub trait Backend {
     }
 }
 
+option_set! {
+    /// Vulkan features the Metal layer supplies itself instead of asking the
+    /// driver for them. A feature is accepted when the driver offers it or
+    /// the layer declares a substitute for it; the substitute's implementation
+    /// is the driver backend's and the Metal layer's responsibility, not a
+    /// promise that an arbitrary driver can run every guest shader.
+    pub struct Emulations: u16 {
+        /// Unused render-pass attachments get a real dummy view and format
+        /// instead of `VK_NULL_HANDLE`/`VK_FORMAT_UNDEFINED`.
+        const UNUSED_ATTACHMENTS = 1 << 0;
+        /// Storage images carry their Metal pixel format in the view rather
+        /// than relying on shader storage images without a format.
+        const STORAGE_IMAGE_FORMAT = 1 << 1;
+        /// FP32 denormals flush to zero in the compiler where preservation is
+        /// unavailable (a semantic loss for the guest).
+        const FP32_FTZ = 1 << 2;
+        /// 16-bit shader operations are lowered to 32-bit.
+        const FLOAT16_LOWERING = 1 << 3;
+        /// Array image indexing by a dynamically uniform value is lowered to
+        /// a loop over uniform indices.
+        const UNIFORM_IMAGE_INDEXING = 1 << 4;
+        /// Bindless resources are rebuilt by the layer where the driver has
+        /// no descriptor indexing or update-after-bind.
+        const DESCRIPTORS = 1 << 5;
+        /// Buffers are addressed as buffer-and-offset pairs, without device
+        /// addresses.
+        const BUFFER_ADDRESSES = 1 << 6;
+        /// Framebuffer reads are composed through image copies.
+        const FRAMEBUFFER_READS = 1 << 7;
+    }
+}
+
 /// Every requirement `device` lacks, in [`requirements`]' order, then
 /// importing guest memory as dma-bufs (`VK_EXT_external_memory_dma_buf`):
-/// the device is refused for the first. Empty when it meets them all.
-pub fn unmet(device: &PhysicalDevice) -> Vec<&'static str> {
-    requirements(&device.features)
+/// the device is refused for the first. Features the layer substitutes
+/// ([`Emulations`]) count as supplied. Empty when it meets them all.
+pub fn unmet(device: &PhysicalDevice, emulations: Emulations) -> Vec<&'static str> {
+    requirements(&device.features, emulations)
         .iter()
         .filter(|requirement| !requirement.present)
         .map(|requirement| requirement.name)
@@ -594,34 +627,55 @@ pub struct Requirement {
 /// ([`RenderPipelinePlan::topology_variants`]).
 ///
 /// [`RenderPipelinePlan::topology_variants`]: crate::metal::pipeline::RenderPipelinePlan::topology_variants
-pub fn requirements(features: &Features) -> [Requirement; 18] {
+pub fn requirements(features: &Features, emulations: Emulations) -> [Requirement; 18] {
     let requirement = |name, present| Requirement { name, present };
+    // A feature the layer substitutes counts as present, so a driver that
+    // does not offer it can still open a device. The substitute itself is
+    // declared by the stack's Metal admission.
+    let substituted = |name, present, emulation| {
+        requirement(
+            name,
+            present || emulations.contains(emulation),
+        )
+    };
     [
-        requirement("bufferDeviceAddress", features.buffer_device_address),
+        substituted(
+            "bufferDeviceAddress",
+            features.buffer_device_address,
+            Emulations::BUFFER_ADDRESSES,
+        ),
         requirement("timelineSemaphore", features.timeline_semaphore),
         requirement("synchronization2", features.synchronization2),
-        requirement("shaderFloat16", features.shader_float16),
+        substituted(
+            "shaderFloat16",
+            features.shader_float16,
+            Emulations::FLOAT16_LOWERING,
+        ),
         requirement("dynamicRendering", features.dynamic_rendering),
-        requirement(
+        substituted(
             "descriptorIndexing",
             features.descriptor_indexing && features.runtime_descriptor_array,
+            Emulations::DESCRIPTORS,
         ),
-        requirement(
+        substituted(
             "descriptorBindingPartiallyBound",
             features.descriptor_binding_partially_bound,
+            Emulations::DESCRIPTORS,
         ),
-        requirement(
+        substituted(
             "descriptorBindingUpdateAfterBind",
             features.descriptor_binding_sampled_image_update_after_bind
                 && features.descriptor_binding_storage_image_update_after_bind
                 && features.descriptor_binding_uniform_texel_buffer_update_after_bind
                 && features.descriptor_binding_storage_texel_buffer_update_after_bind
                 && features.descriptor_binding_update_unused_while_pending,
+            Emulations::DESCRIPTORS,
         ),
-        requirement(
+        substituted(
             "shaderImageArrayNonUniformIndexing",
             features.shader_sampled_image_array_non_uniform_indexing
                 && features.shader_storage_image_array_non_uniform_indexing,
+            Emulations::UNIFORM_IMAGE_INDEXING,
         ),
         requirement(
             "extendedDynamicState",
@@ -632,17 +686,19 @@ pub fn requirements(features: &Features) -> [Requirement; 18] {
             features.maintenance4 && features.maintenance5,
         ),
         requirement("vulkanMemoryModel", features.vulkan_memory_model),
-        requirement(
+        substituted(
             "storageImageWithoutFormat",
             features.shader_storage_image_read_without_format
                 && features.shader_storage_image_write_without_format,
+            Emulations::STORAGE_IMAGE_FORMAT,
         ),
         requirement("independentBlend", features.independent_blend),
         requirement("nullDescriptor", features.null_descriptor),
         requirement("conditionalRendering", features.conditional_rendering),
-        requirement(
+        substituted(
             "dynamicRenderingUnusedAttachments",
             features.dynamic_rendering_unused_attachments,
+            Emulations::UNUSED_ATTACHMENTS,
         ),
         requirement("hostQueryReset", features.host_query_reset),
     ]

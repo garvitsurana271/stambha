@@ -227,6 +227,28 @@ int stela_libc_file_munmap(void *address, size_t size)
 	return address == (void *)0x1000;
 }
 
+/* The test host runs no JIT code; it only has to answer the links of LLVM's
+ * mapped-memory stand-in. The arena's blocks stand in for code pages. */
+void *stela_libc_code_alloc(size_t size)
+{
+	return stela_libc_allocate(size, 4096);
+}
+
+int stela_libc_code_release(void *address, size_t size)
+{
+	stela_libc_release(address, size, 4096);
+	return 0;
+}
+
+int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
+{
+	(void)address;
+	(void)size;
+	(void)executable;
+	(void)writable;
+	return 0;
+}
+
 /* Inject the real host ABI's recognized-mapping result without freeing the
  * test's allocator backing, which lets the fixture detect an incorrect free. */
 void *drm_unmap_address;

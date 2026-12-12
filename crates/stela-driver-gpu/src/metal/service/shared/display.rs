@@ -9,7 +9,10 @@
 //! device lost or replaced since the buffers were shared refuses them.
 use super::SharedService;
 use crate::metal::{
-    device::display::{DisplayFrame, ScanoutBuffer},
+    device::{
+        display::{DisplayFrame, DisplayImageInfo, ScanoutBuffer},
+        resources::ReadBack,
+    },
     error::{Error, Result},
     service::Service,
     shader::Compiler,
@@ -112,6 +115,84 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             let serial = device.compose_display(scanout, frame)?;
             Ok((serial, device.take_display_copies()))
         })?
+    }
+
+    /// Copies `frame`'s bottom two-plane surface into `target`'s buffer
+    /// `index` with the copy engine, for a CPU that decodes it, answering
+    /// the command buffer's serial, the color plane's bytes per row and the
+    /// surface's height.
+    pub fn gather_display(
+        &self,
+        target: &DisplayTarget,
+        index: usize,
+        frame: &DisplayFrame,
+    ) -> Result<(u64, u32, u32)> {
+        let scanout = target.scanouts.get(index).ok_or(Error::Invalid(
+            "a display gather names a shared buffer",
+        ))?;
+        self.in_turn(|service| {
+            if target.epoch != self.read_backs.generation.current() {
+                return Err(Error::DeviceLost);
+            }
+            service.device().gather_display(scanout, frame)
+        })?
+    }
+
+    /// The layers, extent and formats of `surface`'s working image, for a
+    /// probe's log.
+    pub fn display_image_info(&self, surface: u32) -> Result<Option<DisplayImageInfo>> {
+        self.in_turn(|service| service.device().display_image_info(surface))
+    }
+
+    /// Starts a read of `surface`'s working image, as the GPU rendered it,
+    /// into host-cached memory by the read-back path a managed texture's
+    /// `getBytes` takes, and answers it with the color plane's bytes per row
+    /// and the surface's height.
+    pub fn begin_display_read_back(
+        &self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        self.in_turn(|service| service.device().begin_display_read_back(key, surface))?
+    }
+
+    /// [`Self::begin_display_read_back`] for texture `texture` over the
+    /// surface, whether or not the last encode named it.
+    pub fn begin_display_read_back_of(
+        &self,
+        key: u64,
+        surface: u32,
+        texture: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        self.in_turn(|service| {
+            service
+                .device()
+                .begin_display_read_back_of(key, surface, texture)
+        })?
+    }
+
+    /// Starts the read of the device copy of `surface`'s color plane, whose
+    /// codes the host cannot reach through the guest planes.
+    pub fn begin_display_planes_read_back(
+        &self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32)> {
+        self.in_turn(|service| service.device().begin_display_planes_read_back(key, surface))?
+    }
+
+    /// Whether display read-back `read_back` of the device of generation
+    /// `epoch` completed; `None` once that device was lost or replaced.
+    pub fn display_read_back_complete(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
+        self.serial_done(epoch, read_back.serial())
+    }
+
+    /// Frees `read_back`'s memory in the next turn, unless its device was
+    /// lost or replaced, which took the memory with it.
+    pub fn release_display_read_back(&self, epoch: u64, read_back: ReadBack) {
+        if epoch == self.read_backs.generation.current() {
+            self.retire_read_back(epoch, read_back);
+        }
     }
 
     /// Whether composition `serial` into `target` completed; `None` once

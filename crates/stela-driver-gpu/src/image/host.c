@@ -26,6 +26,7 @@
 
 #define LINUX_WRITE 1
 #define LINUX_MMAP 9
+#define LINUX_MPROTECT 10
 #define LINUX_MUNMAP 11
 #define LINUX_CLOSE 3
 #define LINUX_CLONE 56
@@ -282,7 +283,9 @@ int stela_libc_file_resize(int fd, uint64_t size)
 }
 
 #define PROT_READ_WRITE 3
+#define PROT_READ_WRITE_EXEC 7
 #define MAP_SHARED_ 0x01
+#define MAP_PRIVATE_ 0x02
 #define MAP_FIXED_ 0x10
 #define MAP_ANONYMOUS_ 0x20
 
@@ -296,6 +299,25 @@ void *stela_libc_file_mmap(int fd, uint64_t offset, size_t size, void *address)
 	if (!address)
 		keep_mapping((uintptr_t)mapped, size);
 	return (void *)mapped;
+}
+
+/* A JIT's mapped memory, on the host where the image test runs as a normal
+ * Linux process. The image itself answers these from its GPU page window. */
+void *stela_libc_code_alloc(size_t size)
+{
+	return (void *)linux_call(LINUX_MMAP, 0, (long)size, PROT_READ_WRITE_EXEC,
+				  MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
+}
+
+int stela_libc_code_release(void *address, size_t size)
+{
+	return (int)linux_call(LINUX_MUNMAP, (long)address, (long)size, 0, 0, 0, 0);
+}
+
+int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
+{
+	long protection = executable ? (writable ? PROT_READ_WRITE_EXEC : 5) : PROT_READ_WRITE;
+	return (int)linux_call(LINUX_MPROTECT, (long)address, (long)size, protection, 0, 0, 0);
 }
 
 /* Linux's munmap of any run: a mapping's record goes once nothing of it is

@@ -61,8 +61,12 @@ const BUDGET_MOST: u64 = 64 << 20;
 const PIECE_BYTES: u64 = 1 << 20;
 /// How long after an update the next may start: new pipelines come in
 /// bursts, and each update of the cache rewrites it whole (tens of MB on a
-/// USB stick), so a crash loses at most this much of them.
-const QUIET_MILLIS: u64 = 30_000;
+/// USB stick), so a crash loses at most this much of them. A heavy compile
+/// that finishes just before a watchdog reset must reach the file: at 30 s
+/// a compile 9 s before the reset was lost (`PIPELINES not written: the
+/// store's partition is not open`), and the next boot compiled it again.
+/// Three seconds still batches a burst and reaches the file first.
+const QUIET_MILLIS: u64 = 3_000;
 
 /// The pipelines the store's volume holds, as the handoff file's pages:
 /// run before boot services end. `None` without a store or its file.

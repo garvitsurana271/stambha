@@ -101,7 +101,12 @@ fn devices_missing_a_required_feature_are_refused() {
         external: false,
         location_number: 0,
     });
-    let device = Device::new(backend, MockCompiler::default(), &platform);
+    let device = Device::new(
+        backend,
+        MockCompiler::default(),
+        &platform,
+        crate::metal::vulkan::backend::Emulations::EMPTY,
+    );
     assert!(matches!(device, Err(Error::Unsupported("nullDescriptor"))));
 }
 

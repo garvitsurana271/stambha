@@ -25,17 +25,291 @@ use super::client;
 use crate::console::{self, Framebuffer};
 use crate::engine::host;
 use crate::{Result, output};
+use alloc::sync::Arc;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
 use stela_contracts::refuse;
+use stela_drivers::gpu::metal::binding::ComposeFormat;
+use stela_drivers::gpu::metal::error::Error;
 use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
 pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
+
+/// The GPU's read of the guest's rendered surface into memory it owns: the
+/// service that started it, the device generation then, and the read the CPU
+/// has yet to decode.
+///
+/// Haswell has no device addresses, so the compose kernel's raw-address
+/// writes reach nothing. The guest's rendered surface, though, lives in a
+/// working image the copy engine reaches: the display reads it with the same
+/// GPU copy a managed texture's `getBytes` takes, which does not hang on this
+/// device, then decodes it to BGRA and hands the rows to the firmware
+/// framebuffer.
+pub(in crate::engine) struct GpuScanout {
+    service: &'static Arc<super::gate::Shared>,
+    epoch: u64,
+    pending: Option<DisplayRead>,
+    /// The two-plane IOSurfaces the last frame's layers named, whose working
+    /// images later probes read.
+    surfaces: Vec<u32>,
+    /// The surface whose working image the next probe reads, and the texture
+    /// over it; both are tried in turn.
+    next_surface: usize,
+    next_texture: usize,
+    /// TSC ticks before the first probe; zero starts at once. Set to hold
+    /// probes back while a long shader compile runs.
+    start_after: u64,
+    /// Probes waited on the pending read without it completing. A read
+    /// whose copy never signals (boots 241-253: completes stop after the
+    /// first few, and every later present shows the zero planes) is given
+    /// up after this many probes and reissued, instead of blocking every
+    /// later working-image read for the rest of the boot.
+    pending_age: u32,
+}
+
+/// A display read whose command buffer's completion makes its rows readable:
+/// the read-back, the color plane's bytes per row, the surface's height, and
+/// whether the rows are decoded into the screen or only logged.
+pub(in crate::engine) struct DisplayRead {
+    pub(in crate::engine) read_back: stela_drivers::gpu::metal::device::resources::ReadBack,
+    pub(in crate::engine) bytes_per_row: u32,
+    pub(in crate::engine) height: u32,
+    /// The bytes of one texel of the working image.
+    pub(in crate::engine) texel: u32,
+    /// The surface and the texture over it that this read's image belongs to.
+    pub(in crate::engine) surface: u32,
+    pub(in crate::engine) texture: u32,
+    /// The read is of the device copy's XR10 codes, not of a working image's
+    /// texels.
+    pub(in crate::engine) codes: bool,
+    pub(in crate::engine) present: bool,
+}
+
+impl GpuScanout {
+    /// The read still waiting for the CPU's decode: its command buffer's
+    /// serial, the row's bytes and the surface's height.
+    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32)> {
+        self.pending
+            .as_ref()
+            .map(|read| (read.read_back.serial(), read.bytes_per_row, read.height))
+    }
+
+    /// Whether the pending read completed: `None` once the device that made
+    /// it was lost or replaced.
+    pub(in crate::engine) fn completed(&self) -> Option<bool> {
+        self.pending.as_ref().and_then(|read| {
+            self.service
+                .display_read_back_complete(self.epoch, &read.read_back)
+        })
+    }
+
+    /// Takes the completed read for the CPU to decode.
+    pub(in crate::engine) fn take(&mut self) -> Option<DisplayRead> {
+        self.pending.take()
+    }
+
+    /// Frees `read`'s staging memory once nothing reads it.
+    pub(in crate::engine) fn release(&self, read: DisplayRead) {
+        self.service
+            .release_display_read_back(self.epoch, read.read_back);
+    }
+
+    /// Whether a probe can start now: none is pending and a two-plane
+    /// surface is known.
+    pub(in crate::engine) fn can_probe(&self) -> bool {
+        self.pending.is_none() && !self.surfaces.is_empty()
+    }
+
+    /// Starts a read of the known surface's working image; `present` decodes
+    /// it into the screen, else it is only logged.
+    pub(in crate::engine) fn start_probe(
+        &mut self,
+        present: bool,
+    ) -> core::result::Result<(), &'static str> {
+        if self.pending.is_some() {
+            self.pending_age += 1;
+            if self.pending_age < 300 {
+                return Ok(());
+            }
+            // The pending copy never signalled: release it and issue a
+            // fresh read below instead of probing planes forever.
+            self.pending_age = 0;
+            if let Some(read) = self.pending.take() {
+                let service = self.service.clone();
+                let epoch = self.epoch;
+                service.release_display_read_back(epoch, read.read_back);
+            }
+        }
+        if host::rdtsc() < self.start_after {
+            return Ok(());
+        }
+        if self.surfaces.is_empty() {
+            return Err("no two-plane surface is known");
+        }
+        let mut last = None;
+        // Try every surface and every texture over it in turn: WindowServer
+        // may render into one while the last encode names another.
+        for _ in 0..self.surfaces.len() {
+            let at = self.next_surface % self.surfaces.len();
+            self.next_surface = self.next_surface.wrapping_add(1);
+            let surface = self.surfaces[at];
+            let candidates: Vec<u32> = match self.service.display_image_info(surface) {
+                Ok(Some(info)) => info
+                    .surface_textures
+                    .iter()
+                    .filter(|texture| texture.working != 0)
+                    .map(|texture| texture.id)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let chosen = if candidates.is_empty() {
+                None
+            } else {
+                let at = self.next_texture % candidates.len();
+                self.next_texture = self.next_texture.wrapping_add(1);
+                Some(candidates[at])
+            };
+            let started = match chosen {
+                Some(texture) => self.service.begin_display_read_back_of(0, surface, texture),
+                None => self.service.begin_display_read_back(0, surface),
+            };
+            match started {
+                Ok((read_back, bytes_per_row, height, texel, texture)) => {
+                    self.pending = Some(DisplayRead {
+                        read_back,
+                        bytes_per_row,
+                        height,
+                        texel,
+                        surface,
+                        texture,
+                        codes: false,
+                        present,
+                    });
+                    self.pending_age = 0;
+                    return Ok(());
+                }
+                Err(error) => {
+                    // A busy service turn is transient (a compile holds
+                    // the service) and the image is still there to read:
+                    // retry the working image at the next present instead
+                    // of settling for the device copy's codes, which the
+                    // encode never fills on this device (boots 241-246:
+                    // one busy refusal at the first present kept every
+                    // later present on the zero planes).
+                    if matches!(&error, Error::Unsupported(m) if m.contains("busy GPU service")) {
+                        last = Some(error);
+                        continue;
+                    }
+                    // The device copy holds the codes the encode wrote; on
+                    // this GPU the guest planes the CPU can reach stay zero.
+                    if let Ok((read_back, bytes_per_row, height)) =
+                        self.service.begin_display_planes_read_back(0, surface)
+                    {
+                        self.pending = Some(DisplayRead {
+                            read_back,
+                            bytes_per_row,
+                            height,
+                            texel: 4,
+                            surface,
+                            texture: 0,
+                            codes: true,
+                            present,
+                        });
+                        self.pending_age = 0;
+                        return Ok(());
+                    }
+                    last = Some(error);
+                }
+            }
+        }
+        if let Some(error) = last {
+            static REFUSED: AtomicU32 = AtomicU32::new(0);
+            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                output::arguments(format_args!("GPU READ refused: {error:?}\n"));
+            }
+        }
+        Err("the GPU refused the display read")
+    }
+}
+
+/// Notes `layers`' bottom two-plane surface, and, when `start`, starts a read
+/// of its working image into host-cached memory by the GPU's read-back path.
+/// The read is asynchronous: the caller decodes its rows once
+/// [`GpuScanout::completed`] shows it complete, and presents them only when
+/// `present`, else logs them and leaves the CPU's frame on screen.
+pub(in crate::engine) fn compose_framebuffer(
+    state: &mut Option<GpuScanout>,
+    layers: &[Layer],
+    physical: &dyn Fn(u64) -> Option<u64>,
+    present: bool,
+    start: bool,
+) -> core::result::Result<(), &'static str> {
+    let layers = composition::display_layers(layers, physical, true)?;
+    // Every two-plane surface the frame's layers name; the window and the
+    // cursor may sit on different surfaces, and the display surface itself
+    // can stay black while a window's holds the content.
+    let mut surfaces: Vec<u32> = Vec::new();
+    for layer in &layers {
+        if matches!(layer.format, ComposeFormat::Xr10A8)
+            && layer.surface != 0
+            && !surfaces.contains(&layer.surface)
+        {
+            surfaces.push(layer.surface);
+        }
+    }
+    let surface = *surfaces
+        .first()
+        .ok_or("the display frame has no two-plane surface")?;
+    if state.is_none() {
+        let service = super::gate::shared().first().ok_or("no GPU service")?;
+        output::arguments(format_args!(
+            "GPU READ read-back host-cached generation={} surface={surface} surfaces={surfaces:?}\n",
+            service.generation()
+        ));
+        match service.display_image_info(surface) {
+            Ok(Some(info)) => output::arguments(format_args!(
+                "GPU READ surface={surface} texture={} views={} pixel_format={:?} working={:?} \
+                 base_layer={} layers={} extent={}x{} textures={:?}\n",
+                info.texture,
+                info.attachment_views,
+                info.pixel_format,
+                info.working_format,
+                info.base_layer,
+                info.layers,
+                info.extent[0],
+                info.extent[1],
+                info.surface_textures
+            )),
+            Ok(None) => output::arguments(format_args!(
+                "GPU READ surface={surface} has no working image\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "GPU READ surface={surface} info refused: {error:?}\n"
+            )),
+        }
+        *state = Some(GpuScanout {
+            service,
+            epoch: service.generation(),
+            pending: None,
+            surfaces: surfaces.clone(),
+            next_surface: 0,
+            next_texture: 0,
+            start_after: 0,
+            pending_age: 0,
+        });
+    }
+    let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
+    gpu.surfaces = surfaces;
+    match start {
+        true => gpu.start_probe(present),
+        false => Ok(()),
+    }
+}
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
@@ -206,8 +480,16 @@ impl Scanout for KmsScanout {
     /// Where a request must wait, the next flush on the boot CPU sets the
     /// mode; the vblanks take the new period at once.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        let lit = self.panel.lit();
         let Some((_, display)) = &mut self.display else {
-            return Err(refuse!("no GPU display runs the guest's mode"));
+            // No GPU output runs the guest's mode: the firmware copy path
+            // does. Accept the refresh and ask the pump to restore the
+            // panel's backlight, rather than refusing every mode set.
+            self.refresh_millihertz = millihertz;
+            if lit {
+                request_relight();
+            }
+            return Ok(());
         };
         display.set_refresh(millihertz).map_err(|error| {
             refuse!(
@@ -215,6 +497,16 @@ impl Scanout for KmsScanout {
                 error = format!("{error:?}")
             )
         })?;
+        if lit {
+            // The mode set can leave the panel's outputs and PWM off; the
+            // guest asked the display on, so light it again.
+            if let Err(error) = display.set_power(true) {
+                output::arguments(format_args!(
+                    "GPU display refused to turn its outputs on after a mode set: {error:?}\n"
+                ));
+            }
+            request_relight();
+        }
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
         self.vblank_tsc = None;
@@ -276,7 +568,11 @@ impl Scanout for KmsScanout {
                 state = if lit { "on" } else { "off" },
                 error = format!("{error:?}")
             )
-        })
+        })?;
+        if lit {
+            request_relight();
+        }
+        Ok(())
     }
 }
 
@@ -320,7 +616,12 @@ impl KmsScanout {
             }
         };
         match display.set_power(lit) {
-            Ok(()) => output::arguments(format_args!("GPU {name}: lid: {what}\n")),
+            Ok(()) => {
+                if lit {
+                    request_relight();
+                }
+                output::arguments(format_args!("GPU {name}: lid: {what}\n"));
+            }
             Err(error) => output::arguments(format_args!(
                 "GPU {name}: lid: the display refused to turn its outputs {}: {error:?}\n",
                 if lit { "on" } else { "off" }
@@ -484,6 +785,19 @@ impl KmsScanout {
                         false => crate::status::take_screen(Some(screen)),
                     }
                     self.blank = self.presented;
+                    // The guest may have asked its display on before this
+                    // scanout took one; a display taken now starts as the
+                    // panel power says, and its mode set may have left the
+                    // backlight off.
+                    let lit = self.panel.lit();
+                    if let Err(error) = display.set_power(lit) {
+                        output::arguments(format_args!(
+                            "GPU {name}: display refused to turn its outputs {}: {error:?}\n",
+                            if lit { "on" } else { "off" }
+                        ));
+                    } else if lit {
+                        request_relight();
+                    }
                     let (name, _) = self.waiting.swap_remove(index);
                     for (_, fd) in self.waiting.drain(..) {
                         client::close_descriptor(fd);
@@ -601,6 +915,49 @@ pub(in crate::engine) fn has_drm_backlight() -> bool {
 /// Queue a brightness-key notification for [`KmsScanout::flush`].
 pub(in crate::engine) fn request_brightness(event: u32) {
     BRIGHTNESS_EVENT.store(event, Ordering::Release);
+}
+
+/// Re-apply the Linux `BACKLIGHT_RAW` device's full level after a display
+/// mode or power change. A KMS mode set can leave the panel's PWM off even
+/// though the connector still shows the picture; the boot set it to its
+/// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
+pub(crate) fn relight_panel() {
+    // Route the power request through the guest/client operation, as the
+    // brightness already is: its handler runs in a Linux task, where
+    // stela_linux_current() is valid. Calling the host driver directly from
+    // the GPU pump hits stela_linux_current()'s ud2.
+    match client::backlight_info() {
+        Ok((_, max)) => {
+            let _ = client::backlight_power(true);
+            match client::backlight_set(max) {
+                Ok(()) => output::arguments(format_args!(
+                    "GPU panel backlight: re-applied {max} of {max}\n"
+                )),
+                Err(error) => output::arguments(format_args!(
+                    "GPU panel backlight: re-apply of {max} refused ({error})\n"
+                )),
+            }
+        }
+        Err(error) => output::arguments(format_args!(
+            "GPU panel backlight: query refused ({error})\n"
+        )),
+    }
+}
+
+static RELIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Request a backlight re-apply from a DCP call. The `BACKLIGHT_RAW`
+/// operation waits for the GPU service's turn, which a guest's display call
+/// must not: the request is applied on the next GPU pump.
+pub(crate) fn request_relight() {
+    RELIGHT.store(true, Ordering::Release);
+}
+
+/// Apply a requested backlight re-apply on the GPU pump.
+pub(crate) fn apply_relight() {
+    if RELIGHT.swap(false, Ordering::AcqRel) {
+        relight_panel();
+    }
 }
 
 /// The connectors `display` shows on, the one that paces it first, which
@@ -986,5 +1343,8 @@ pub(in crate::engine) fn awaited(screen: Option<Framebuffer>) -> Option<Box<dyn 
     output::arguments(format_args!(
         "DISPLAY no GPU display yet: looking for one in {width}x{height} once a second\n"
     ));
+    // No GPU output shows a display, so the retired GOP frame is still the
+    // only panel. Keep Stela's text there for the guest's console.
+    crate::console::reclaim_after_retirement();
     Some(Box::new(scanout))
 }

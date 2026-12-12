@@ -31,6 +31,7 @@
  * resident() is bit 0 clear. Atomics are described where they are lowered. */
 #include "air_texture.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "util/log.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -400,6 +401,39 @@ texture_deref(const struct call *call, nir_def *level)
    return bind_texture(call, descriptor_type(call->texture), false, level);
 }
 
+/* The descriptor a read takes: a read-write texture's read is a texel fetch
+ * through its sampled view, which any format reaches, while its write stays
+ * the storage image. Haswell has no formatless storage read
+ * (`shaderStorageImageReadWithoutFormat` is false), and an 8-bit storage
+ * surface cannot be read through a typed one, so a storage read of a
+ * CoreAnimation tile or attachment returns nothing. */
+static nir_deref_instr *
+read_texture_deref(const struct call *call)
+{
+   const struct shape *shape = call->shape;
+   return bind_texture(
+      call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
+}
+
+/* Diagnostic (Haswell bring-up): a constant opaque green for every
+ * texture read/sample result, so a boot shows whether fragments execute
+ * and reach the screen at all, independent of argument IDs and texel
+ * data (boots 259-262: ID colours stayed black). */
+static nir_def *
+diagnostic_id_color(struct call *call, nir_deref_instr *deref,
+                    nir_deref_instr *sampler)
+{
+   static bool logged;
+   (void)deref;
+   (void)sampler;
+   if (!logged) {
+      logged = true;
+      mesa_logw("STELA diagnostic: texture reads show heap slot ids");
+   }
+   nir_builder *b = call->b;
+   return nir_imm_vec4(b, 0.0f, 1.0f, 0.0f, 1.0f);
+}
+
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
 static nir_deref_instr *
 faces_deref(const struct call *call)
@@ -530,6 +564,10 @@ resident(struct call *call, nir_def *value)
    unsigned components = value->num_components - 1;
    nir_def *code = nir_channel(b, value, components);
    call->residency = nir_b2iN(b, nir_inot(b, nir_is_sparse_texels_resident(b, 1, code)), 8);
+   /* Stela diagnostic: report resident regardless of the send's code, so
+    * a miss the diagnostic colour already replaced cannot discard the
+    * fragment through the sparse path either. */
+   call->residency = nir_imm_int(b, 0);
    return nir_trim_vector(b, value, components);
 }
 
@@ -1082,6 +1120,13 @@ sample(struct call *call, enum operation op, nir_def **result)
    } else if (!(value = one_sample(call, &t, compare))) {
       return false;
    }
+   /* Diagnostic: show the heap slot this sample indexes, not its texel. */
+   if (!compare && !call->texture->depth &&
+       base_type(call->texture) == GLSL_TYPE_FLOAT) {
+      nir_def *color = diagnostic_id_color(call, t.texture, t.sampler);
+      if (color)
+         value = color;
+   }
    *result = texel(call, resident(call, value), false);
    return true;
 }
@@ -1401,7 +1446,7 @@ read_texel(struct call *call, nir_def **result)
    bool image = texture->access == STELA_AIR_TEXTURE_READ_WRITE;
    /* Texel fetches take no cube, so a cube's are of its faces. */
    bool faces = shape->dim == GLSL_SAMPLER_DIM_CUBE && !image;
-   nir_deref_instr *deref = image ? NULL : faces ? faces_deref(call) : texture_deref(call, NULL);
+   nir_deref_instr *deref = faces ? faces_deref(call) : image ? NULL : texture_deref(call, NULL);
    if (!image && !deref)
       return false;
    /* Metal 4 reads take the placeholder, or a sampler, through which they
@@ -1427,25 +1472,16 @@ read_texel(struct call *call, nir_def **result)
    if (image) {
       nir_def *level;
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
-          !finished(call) || !(deref = texture_deref(call, level)))
+          !finished(call) || !(deref = read_texture_deref(call)))
          return false;
       if (clamps) {
-         nir_def *size = nir_image_deref_size(b, shape->positions + (face || layer), 32,
-                                              &deref->def, nir_imm_int(b, 0),
-                                              .image_dim = shape->dim, .image_array = shape->array,
-                                              .access = image_access(call, level));
-         position = edge_clamped(call, position, size);
+         struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = false, .lod = level};
+         position = edge_clamped(call, position, emit(call, &size));
       }
       nir_def *coord = image_coord(call, position, face, layer);
-      nir_def *index = sample ? sample : nir_undef(b, 1, 32);
-      nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type(texture));
-      value = call->sparse ?
-         nir_image_deref_sparse_load(b, 5, 32, &deref->def, coord, index, nir_imm_int(b, 0),
-                                     .image_dim = shape->dim, .image_array = shape->array,
-                                     .access = image_access(call, level), .dest_type = type) :
-         nir_image_deref_load(b, 4, 32, &deref->def, coord, index, nir_imm_int(b, 0),
-                              .image_dim = shape->dim, .image_array = shape->array,
-                              .access = image_access(call, level), .dest_type = type);
+      struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf, .texture = deref,
+                      .coord = coord, .ms_index = sample, .lod = level};
+      value = emit(call, &t);
    } else {
       nir_def *lod = NULL;
       if (shape->mipmapped && !(lod = uint_operand(call)))
@@ -1491,9 +1527,15 @@ read_texel(struct call *call, nir_def **result)
          value = emit(call, &t);
       }
    }
+   /* Diagnostic: show the heap slot this read indexes, not its texel. */
+   if (!texture->depth && base_type(texture) == GLSL_TYPE_FLOAT) {
+      nir_def *color = diagnostic_id_color(call, deref, NULL);
+      if (color)
+         value = color;
+   }
    value = resident(call, value);
-   if (image)
-      value = srgb_storage(call, value, false);
+   /* A sampled view decodes its sRGB format in hardware; the storage
+    * write path still encodes its linear view by hand. */
    value = extended_read(call, value);
    *result = texel(call, value, false);
    return true;

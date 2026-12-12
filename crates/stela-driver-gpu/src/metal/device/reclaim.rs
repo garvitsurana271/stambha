@@ -115,6 +115,10 @@ pub(super) struct Shortage {
     retiring: bool,
     next_step: u64,
     notes: VecDeque<String>,
+    /// The last allocation that ran out of memory and the numbers that
+    /// refused it, which the service shows in its refusal line even when
+    /// the host call withdrew before [`Self::notes`] was taken.
+    refused_allocation: Option<String>,
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
@@ -183,7 +187,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
+        let over = self.over_cap();
+        let share = self.share_refuses(bytes);
+        let first = if over || share {
             Err(Error::OutOfMemory)
         } else {
             make(&mut self.backend)
@@ -217,11 +223,51 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return made;
         }
         let what = what();
+        if matches!(made, Err(Error::OutOfMemory)) {
+            // Kept for the service's refusal line: a withdrawn host call
+            // never takes `shortage.notes`.
+            let mut detail = format!(
+                "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
+                bytes >> 20
+            );
+            if let Some(budget) = self.share
+                && let Some(base) = budget.base
+                && let Some(state) = (budget.probe)()
+            {
+                detail.push_str("; share ");
+                detail.push_str(&super::share::refusal(
+                    state,
+                    base,
+                    self.guest_bytes(),
+                    bytes,
+                ));
+            }
+            detail.push_str(&format!("; {}", self.driver_heaps()));
+            self.shortage.refused_allocation = Some(detail);
+        } else {
+            self.shortage.refused_allocation = None;
+        }
         match saved {
             true => self.note_saved(&what, reclaimed),
             false => self.note_shortage(&what, reclaimed, made.is_ok()),
         }
         made
+    }
+
+    /// The allocation that last ran out of memory and why, for the
+    /// service's refusal line. Taken once; `None` when the last allocation
+    /// succeeded.
+    pub fn take_allocation_refusal(&mut self) -> Option<String> {
+        self.shortage.refused_allocation.take()
+    }
+
+    /// Names the step a texture's creation failed at, when no allocation
+    /// refusal is recorded, for the service's refusal line: views,
+    /// descriptors and the object table report none of their own.
+    pub fn note_refusal(&mut self, text: String) {
+        if self.shortage.refused_allocation.is_none() {
+            self.shortage.refused_allocation = Some(text);
+        }
     }
 
     /// Whether neither a test build's cap nor the share refuses an

@@ -63,7 +63,7 @@ use super::{
     },
     stitching::{StitchedGraph, StitchedNode},
     vertex::{Attribute, STRIDE_DYNAMIC, StageInputDescriptor, VertexDescriptor, VertexFormat},
-    vulkan::{object::ShaderCode, physical::PhysicalDevice},
+    vulkan::{DriverId, object::ShaderCode, physical::PhysicalDevice},
 };
 use alloc::{
     borrow::Cow,
@@ -81,7 +81,7 @@ use core::{
 use triomphe::Arc;
 
 use library_cache::{LoadedLibrary, ModuleSource, Selected};
-pub use nir_cache::{CompileGuard, CompileLock, SharedHold};
+pub use nir_cache::{CompileGuard, CompileLock, SharedHold, set_park};
 use nir_cache::{NirCache, ReflectionCache, ReflectionKey, Returned};
 pub use pins::{PinnedNir, pin_nir};
 
@@ -330,6 +330,9 @@ pub struct AirCompiler {
     deferred: Vec<CompileJob>,
     /// A reflection the cache missed, deferred as a compilation is.
     reflecting: Option<ReflectJob>,
+    /// The entry of the last deferred reflection, for the report while it
+    /// runs: a stuck one names itself.
+    deferred_entry: Option<String>,
     /// A stitched library deferred as a compilation is, what such jobs
     /// made for their calls' next runs, and the functions of the AIR the
     /// last one taken stitched, for its library's listing.
@@ -417,6 +420,12 @@ impl AirCompiler {
     pub unsafe fn new(service: Service, device: &PhysicalDevice) -> Self {
         let limits = &device.limits;
         let mesh = limits.mesh;
+        // Haswell's hasvk has no fragment shader interlock, so it reports no
+        // raster order groups; ELK's FS backend still lowers the interlock
+        // intrinsics with its software fence. Let the AIR translator use that
+        // path for the storage-attachment shaders WindowServer needs.
+        let hasvk = device.identity.driver_id == DriverId::IntelOpenSourceMesa
+            && !device.features.descriptor_indexing;
         let varying_components = limits
             .max_vertex_output_components
             .min(limits.max_fragment_input_components);
@@ -437,7 +446,8 @@ impl AirCompiler {
             max_mesh_vertices: mesh.map_or(0, |mesh| mesh.max_mesh_output_vertices),
             max_mesh_primitives: mesh.map_or(0, |mesh| mesh.max_mesh_output_primitives),
             stencil_export: limits.stencil_export.into(),
-            raster_order_groups: device.features.fragment_shader_pixel_interlock.into(),
+            raster_order_groups: (device.features.fragment_shader_pixel_interlock || hasvk)
+                .into(),
             fragment_tests: super::capabilities::fragment_tests(device).into(),
             // Metal's atomic_float adds on device and threadgroup memory;
             // a device without Vulkan's adds there (ANV before LSC) takes
@@ -480,6 +490,7 @@ impl AirCompiler {
             deferring: false,
             deferred: Vec::new(),
             reflecting: None,
+            deferred_entry: None,
             stitching: None,
             stitched: Kept::new(STITCHED),
             listed: None,
@@ -695,6 +706,7 @@ impl AirCompiler {
             result,
             packed,
         } = reflected;
+        self.deferred_entry = None;
         self.keep_serialized(&digest, packed.as_deref());
         match (result, self.reflections.as_mut()) {
             (Some((reflection, provenance)), Some(cache)) => {
@@ -750,7 +762,7 @@ impl AirCompiler {
                     nir.evictions,
                 )
             });
-        alloc::format!(
+        let mut line = alloc::format!(
             "GPU COMPILER reflected={} reflections={} reflections_restored={} nir_hits={hits} \
              nir_misses={misses} compiled={} restored={}/{} deferred={} nir={entries}/{}M \
              evicted={evicted} recalled={} recompiled={}",
@@ -764,7 +776,11 @@ impl AirCompiler {
             bytes >> 20,
             self.recalled,
             self.recompiled,
-        )
+        );
+        if let Some(entry) = &self.deferred_entry {
+            line.push_str(&alloc::format!(" entry={entry:?}"));
+        }
+        line
     }
 
     /// The reflection of `entry` of `library` with function constant
@@ -807,6 +823,7 @@ impl AirCompiler {
                     .ok_or(Error::Invalid("unknown library"))?
                     .clone();
                 self.deferrals += 1;
+                self.deferred_entry = Some(String::from(entry));
                 self.reflecting = Some(ReflectJob {
                     service: self.service,
                     library,

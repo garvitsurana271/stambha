@@ -1134,9 +1134,12 @@ pub(super) fn run<H: Host>(
                 machine.exclude_host_time(|_| service::serve(true, false, &watch));
             }
             // A GPU compilation no other PE took (`gate::run_job`), while
-            // this PE's guest waits, so the count need not wait for it.
+            // this PE's guest waits, so the count need not wait for it. A
+            // call parked on a job is the guest's answer: take one even
+            // when this PE's guest is busy, or a job no processor picked
+            // up leaves the guest stopped.
             #[cfg(feature = "nvk")]
-            if idle {
+            if idle || super::gpu::gate::job_parked() {
                 super::gpu::gate::run_job(super::gpu::gate::Taker::Boot);
             }
             service.parts.lap(ServiceParts::SERVICE, host::rdtsc());

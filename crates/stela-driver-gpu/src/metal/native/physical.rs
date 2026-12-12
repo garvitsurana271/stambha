@@ -70,13 +70,15 @@ impl Default for UnifiedImageLayoutsFeatures {
 
 /// Extensions the device enables when the driver offers them. The
 /// requirements decide which absences refuse the device.
-const ENABLED: [&CStr; 33] = [
+const ENABLED: [&CStr; 35] = [
     khr::pipeline_executable_properties::NAME,
     UNIFIED_IMAGE_LAYOUTS,
     MAINTENANCE8,
     device_generated::NAME,
     ext::robustness2::NAME,
     ext::dynamic_rendering_unused_attachments::NAME,
+    ext::extended_dynamic_state::NAME,
+    ext::extended_dynamic_state2::NAME,
     ext::extended_dynamic_state3::NAME,
     khr::maintenance5::NAME,
     ext::conditional_rendering::NAME,
@@ -165,6 +167,8 @@ pub(super) struct FeatureChain {
     unified: UnifiedImageLayoutsFeatures,
     robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
     unused_attachments: vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT<'static>,
+    dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+    dynamic_state2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
     dynamic_state3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
     conditional: vk::PhysicalDeviceConditionalRenderingFeaturesEXT<'static>,
     host_image_copy: vk::PhysicalDeviceHostImageCopyFeaturesEXT<'static>,
@@ -205,9 +209,14 @@ macro_rules! link {
 impl FeatureChain {
     /// A chain of the structures the driver supports, all members false;
     /// `probe` also links the structures of probed-only extensions.
-    pub(super) fn new(extensions: &Extensions, probe: bool) -> Box<Self> {
+    /// `api_version` decides which extension structures to link: Vulkan 1.3
+    /// carries `extendedDynamicState` and `extendedDynamicState2` as core
+    /// features, and the spec forbids repeating them as their `EXT`
+    /// structures in the same chain.
+    pub(super) fn new(extensions: &Extensions, probe: bool, api_version: u32) -> Box<Self> {
         let mut chain = Box::<Self>::default();
         let this = &mut *chain;
+        let below_1_3 = api_version < vk::API_VERSION_1_3;
         let mut tail: *mut *mut c_void = ptr::addr_of_mut!(this.core.p_next);
         link!(this, tail,
             v11 if true;
@@ -218,6 +227,8 @@ impl FeatureChain {
             unified if extensions.has(UNIFIED_IMAGE_LAYOUTS);
             robustness2 if extensions.has(ext::robustness2::NAME);
             unused_attachments if extensions.has(ext::dynamic_rendering_unused_attachments::NAME);
+            dynamic_state if below_1_3 && extensions.has(ext::extended_dynamic_state::NAME);
+            dynamic_state2 if below_1_3 && extensions.has(ext::extended_dynamic_state2::NAME);
             dynamic_state3 if extensions.has(ext::extended_dynamic_state3::NAME);
             conditional if extensions.has(ext::conditional_rendering::NAME);
             host_image_copy if extensions.has(ext::host_image_copy::NAME);
@@ -381,9 +392,15 @@ impl FeatureChain {
             maintenance5: on(self.maintenance5.maintenance5),
             maintenance8: on(self.maintenance8.maintenance8),
             host_image_copy: on(self.host_image_copy.host_image_copy),
-            // Core, without feature bits, in Vulkan 1.3.
-            extended_dynamic_state: vulkan_1_3,
-            extended_dynamic_state2: vulkan_1_3,
+            // Core in Vulkan 1.3; below it the driver offers them through
+            // `VK_EXT_extended_dynamic_state(2)`, whose feature structures
+            // the chain reads. Reading the API version alone refused a
+            // Vulkan 1.2 device that advertises both extensions, such as
+            // Haswell's hasvk.
+            extended_dynamic_state: vulkan_1_3
+                || on(self.dynamic_state.extended_dynamic_state),
+            extended_dynamic_state2: vulkan_1_3
+                || on(self.dynamic_state2.extended_dynamic_state2),
             extended_dynamic_state3_polygon_mode: on(
                 dynamic_state3.extended_dynamic_state3_polygon_mode
             ),
@@ -477,7 +494,7 @@ pub(super) fn probe(
     unsafe { instance.get_physical_device_properties2(device, &mut properties) };
     let core = properties.properties;
 
-    let mut chain = FeatureChain::new(extensions, true);
+    let mut chain = FeatureChain::new(extensions, true, core.api_version);
     // SAFETY: as above; the boxed chain links only supported structures.
     unsafe { instance.get_physical_device_features2(device, &mut chain.core) };
     let mut features = chain.features(extensions, core.api_version);

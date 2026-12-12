@@ -142,6 +142,9 @@ struct BufferObject {
     length: u64,
     options: ResourceOptions,
     backing: Backing,
+    /// Stela: whether the buffer is the guest's imported memory (a
+    /// `newBufferWithBytesNoCopy:`), not an allocation of the device's own.
+    imported: bool,
     /// Textures over this buffer, which keep it alive.
     dependents: u32,
 }
@@ -186,6 +189,11 @@ struct TestedCopyObject {
     view: AttachmentView<()>,
     aspect: ImageAspects,
     copy: TestedCopy,
+    /// Whether `copy` is a working image a render pass attached, rather than
+    /// a copy of an attachment's raw texels taken for a framebuffer read.
+    working: bool,
+    /// The format the working image was created with.
+    working_format: Option<crate::metal::vulkan::Format>,
     memory: Memory,
     bytes: u64,
     image_view: ImageView,
@@ -462,6 +470,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         );
         self.book
             .describe(memory, format!("imported buffer of {length} bytes"));
+        self.resources.buffers.get_mut(buffer.0)?.imported = true;
         Ok(buffer)
     }
 
@@ -527,6 +536,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length,
             options,
             backing: Backing::Owned(bytes),
+            imported: true,
             dependents: 0,
         })))
     }
@@ -554,6 +564,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length,
             options,
             backing: Backing::Owned(allocation.allocated),
+            imported: false,
             dependents: 0,
         }))
     }
@@ -582,6 +593,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             address: buffer.address,
             length: buffer.length,
         })
+    }
+
+    /// Stela: whether `id` is the guest's imported memory, not an allocation
+    /// of the device's own.
+    pub fn buffer_imported(&self, id: BufferId) -> Option<bool> {
+        self.resources
+            .buffers
+            .get(id.0)
+            .ok()
+            .map(|buffer| buffer.imported)
     }
 
     /// The `VkBuffer` of a buffer that starts it, for the textures made over
@@ -717,6 +738,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Backing::Owned(bytes),
             Some(memory),
         )
+        .inspect_err(|error| {
+            self.note_refusal(format!(
+                "texture {}x{} {:?} views/descriptors: {error:?}",
+                descriptor.width, descriptor.height, descriptor.pixel_format
+            ));
+        })
     }
 
     /// What a timed `newTextureWithDescriptor:` makes.
@@ -899,9 +926,33 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let sampled_run = sampled_views.len() as u32;
         let sampled = match sampled_run {
             0 => NULL_DESCRIPTOR,
-            run => self
-                .descriptors
-                .allocate_run(HeapArray::SampledImages, run)?,
+            run => {
+                let mut allocated = self.descriptors.allocate_run(HeapArray::SampledImages, run);
+                if allocated.is_err() {
+                    // Descriptors released earlier wait only for the GPU (or
+                    // for a held command buffer to be submitted), and
+                    // destroyed textures kept for reuse still hold theirs. A
+                    // call that needs one now must not fail while either
+                    // could return: ask the queue and empty the recycle
+                    // cache, which costs only recreating a texture, then
+                    // retry as a commit would.
+                    let _ = self.poll();
+                    let _ = self.trim_recycled(0, 0);
+                    let _ = self.poll();
+                    allocated = self.descriptors.allocate_run(HeapArray::SampledImages, run);
+                }
+                match allocated {
+                    Ok(index) => index,
+                    Err(error) => {
+                        let in_use = self.descriptors.in_use(HeapArray::SampledImages);
+                        let count = self.descriptors.layout().count(HeapArray::SampledImages);
+                        self.note_refusal(format!(
+                            "sampled image descriptors asked={run} in_use={in_use} count={count}: {error:?}"
+                        ));
+                        return Err(error);
+                    }
+                }
+            }
         };
         for (index, view) in (sampled..).zip(sampled_views) {
             self.backend
@@ -911,12 +962,30 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return Ok(ResourceId::new(sampled, NULL_DESCRIPTOR));
         }
         let levels = storage.len() as u32;
-        let first = match self
+        let mut first = self
             .descriptors
-            .allocate_run(HeapArray::StorageImages, levels)
-        {
+            .allocate_run(HeapArray::StorageImages, levels);
+        if first.is_err() {
+            // As for sampled images: a descriptor released earlier may
+            // already be free on the GPU, or its held command buffer may be
+            // ready, and only a queue poll retires it. Destroyed textures
+            // kept for reuse hold theirs too. Poll, empty the recycle cache
+            // (which costs only recreating a texture), poll again, and retry
+            // instead of refusing a texture the next commit would have
+            // allowed.
+            let _ = self.poll();
+            let _ = self.trim_recycled(0, 0);
+            let _ = self.poll();
+            first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
+        }
+        let first = match first {
             Ok(first) => first,
             Err(error) => {
+                let in_use = self.descriptors.in_use(HeapArray::StorageImages);
+                let count = self.descriptors.layout().count(HeapArray::StorageImages);
+                self.note_refusal(format!(
+                    "storage image descriptors asked={levels} in_use={in_use} count={count}: {error:?}"
+                ));
                 self.release_id(
                     ResourceId::new(sampled, NULL_DESCRIPTOR),
                     TEXTURE_ARRAYS,
@@ -1690,6 +1759,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 view,
                 aspect,
                 copy,
+                working: false,
+                working_format: None,
                 memory,
                 bytes,
                 image_view,
@@ -1858,6 +1929,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         length: usize,
     ) -> Result<(BufferImageCopy, CpuRows)> {
         let descriptor = &self.resources.textures.get(id.0)?.descriptor;
+        self.image_region(descriptor, region, strides, length)
+    }
+
+    /// The copy of `region` of an image described by `descriptor`, of its
+    /// color aspect, and the ranges of its rows in `length` bytes laid out
+    /// by `strides`: a working image no texture object owns is read by the
+    /// same path as one that is ([`Self::begin_image_read_back`]).
+    fn image_region(
+        &self,
+        descriptor: &TextureDescriptor,
+        region: &Region,
+        strides: Strides,
+        length: usize,
+    ) -> Result<(BufferImageCopy, CpuRows)> {
         let shape = RowShape::of(descriptor, region, strides)?;
         let aspect = cpu_aspect(descriptor.pixel_format.describe())?;
         let (subresource, offset, extent) = region.resolve(descriptor, aspect)?;
@@ -2782,6 +2867,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length,
             options,
             backing,
+            imported: false,
             dependents: 0,
         })))
     }

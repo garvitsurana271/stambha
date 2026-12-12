@@ -100,7 +100,10 @@ impl Chip {
 
 /// The NVIDIA stack's admission: nouveau's chipset must be one of [`CHIPS`]
 /// and the Vulkan device NVK's.
-pub const ADMISSION: Admission = Admission { admit };
+pub const ADMISSION: Admission = Admission {
+    admit,
+    emulations: |_| crate::metal::vulkan::backend::Emulations::EMPTY,
+};
 
 fn admit(
     identity: &Identity,
@@ -153,6 +156,7 @@ pub const DRIVER: super::native::Driver = {
         // (`compat/libc/libc.c`).
         system_memory: Some(stela_nvk_place_in_system_memory),
         check_first_submission: false,
+        software: false,
     }
 };
 

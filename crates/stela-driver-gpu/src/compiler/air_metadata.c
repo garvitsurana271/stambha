@@ -3092,6 +3092,12 @@ stitched_arguments(struct stela_air_metadata *m, LLVMValueRef fn,
    return true;
 }
 
+/* A stage reflection of a large library reads only its entry's manifest;
+ * the compile that follows verifies the module and inlines the entry again.
+ * Doing both here costs minutes on a library of tens of megabytes, while the
+ * guest waits for a screen. */
+#define AIR_REFLECT_LAZY_BYTES (8u * 1024u * 1024u)
+
 static bool
 inspect(const void *bitcode, size_t size, const struct stela_air_constants *constants,
         unsigned max_entries,
@@ -3144,8 +3150,9 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       stage = (enum stela_air_stage)*listed_stage;
    }
    m.render = stage != 0;
+   bool lazy = m.render && entry_name && size > AIR_REFLECT_LAZY_BYTES;
    char *verification = NULL;
-   if (LLVMVerifyModule(m.module, LLVMReturnStatusAction, &verification)) {
+   if (!lazy && LLVMVerifyModule(m.module, LLVMReturnStatusAction, &verification)) {
       fail(&m, STELA_AIR_VERIFY, "%s", verification ? verification : "invalid LLVM module");
       LLVMDisposeMessage(verification);
       goto done;
@@ -3162,7 +3169,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
    if (!stela_air_metadata_layout(&m) || !stela_air_metadata_validate(&m))
       goto done;
    bool ready = constants && stela_air_prepare_constants(&m, constants, &prepared);
-   if (!stela_air_inline_calls(&m, NULL, 0, 0))
+   if (!lazy && !stela_air_inline_calls(&m, NULL, 0, 0))
       goto done;
    if (!stela_air_metadata_target(&m, target)) {
       fail(&m, STELA_AIR_TARGET, "AIR version and target triple disagree");

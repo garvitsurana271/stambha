@@ -1,0 +1,810 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 06:16:15 +0000
+Subject: [PATCH] stela: MCJIT and X86 passes for the freestanding image's
+ llvmpipe JIT (object loading, relocation, pass registry, raw_ostream)
+
+---
+ llvm/include/llvm/Object/ELFObjectFile.h      |  33 ++++-
+ llvm/lib/ExecutionEngine/MCJIT/MCJIT.cpp      | 133 ++++++++++++++++++
+ .../RuntimeDyld/RuntimeDyld.cpp               | 118 +++++++++++++---
+ .../RuntimeDyld/RuntimeDyldELF.cpp            |  25 +++-
+ llvm/lib/IR/LegacyPassManager.cpp             |  23 +--
+ llvm/lib/IR/PassRegistry.cpp                  |   9 +-
+ llvm/lib/Object/ELFObjectFile.cpp             |  25 +++-
+ llvm/lib/Support/raw_ostream.cpp              |   4 +
+ llvm/lib/Target/X86/X86ISelDAGToDAG.cpp       |  11 +-
+ 9 files changed, 340 insertions(+), 41 deletions(-)
+
+diff --git a/llvm/include/llvm/Object/ELFObjectFile.h b/llvm/include/llvm/Object/ELFObjectFile.h
+index 6d72741c3bde056a73724f2eb1ca4fed1e7f4ce9..8d135389a23bbbf5f73ac9658f2c9c68c625f1f5 100644
+--- a/llvm/include/llvm/Object/ELFObjectFile.h
++++ b/llvm/include/llvm/Object/ELFObjectFile.h
+@@ -28,6 +28,9 @@
+ #include "llvm/Object/SymbolicFile.h"
+ #include "llvm/Support/Casting.h"
+ #include "llvm/Support/Compiler.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
+ #include "llvm/Support/ELFAttributeParser.h"
+ #include "llvm/Support/ELFAttributes.h"
+ #include "llvm/Support/Error.h"
+@@ -39,6 +42,9 @@
+ #include <cassert>
+ #include <cstdint>
+ 
++/* Stela host log (for the getRela diagnostic below). */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
+ namespace llvm {
+ 
+ template <typename T> class SmallVectorImpl;
+@@ -1181,8 +1187,14 @@ const typename ELFObjectFile<ELFT>::Elf_Rela *
+ ELFObjectFile<ELFT>::getRela(DataRefImpl Rela) const {
+   assert(getRelSection(Rela)->sh_type == ELF::SHT_RELA);
+   auto Ret = EF.template getEntry<Elf_Rela>(Rela.d.a, Rela.d.b);
+-  if (!Ret)
+-    report_fatal_error(Twine(errorToErrorCode(Ret.takeError()).message()));
++  if (!Ret) {
++    /* Stela: show the real error before errorToErrorCode masks its text. */
++    std::string Msg = toString(Ret.takeError());
++    stela_libc_log("ELF getRela failed: ", 20);
++    stela_libc_log(Msg.c_str(), Msg.size());
++    stela_libc_log("\n", 1);
++    report_fatal_error(Twine(Msg));
++  }
+   return *Ret;
+ }
+ 
+@@ -1203,9 +1215,13 @@ ELFObjectFile<ELFT>::create(MemoryBufferRef Object, bool InitContent) {
+ 
+   ELFObjectFile<ELFT> Obj = {Object, std::move(*EFOrErr), nullptr, nullptr,
+                              nullptr};
++  stela_libc_log(Obj.getData().empty() ? "createObj EMPTY\n" : "createObj OK\n",
++                 Obj.getData().empty() ? 16 : 13);
+   if (InitContent)
+     if (Error E = Obj.initContent())
+       return std::move(E);
++  stela_libc_log(Obj.getData().empty() ? "createInit EMPTY\n" : "createInit OK\n",
++                 Obj.getData().empty() ? 17 : 14);
+   return std::move(Obj);
+ }
+ 
+@@ -1218,12 +1234,21 @@ ELFObjectFile<ELFT>::ELFObjectFile(MemoryBufferRef Object, ELFFile<ELFT> EF,
+                                    ELFT::Is64Bits),
+                         Object),
+       EF(std::move(EF)), DotDynSymSec(DotDynSymSec), DotSymtabSec(DotSymtabSec),
+-      DotSymtabShndxSec(DotSymtabShndx) {}
++      DotSymtabShndxSec(DotSymtabShndx) {
++  Data = Object;
++  stela_libc_log(getData().empty() ? "privCtor data EMPTY\n"
++                                   : "privCtor data OK\n",
++                 getData().empty() ? 20 : 17);
++}
+ 
+ template <class ELFT>
+ ELFObjectFile<ELFT>::ELFObjectFile(ELFObjectFile<ELFT> &&Other)
+     : ELFObjectFile(Other.Data, std::move(Other.EF), Other.DotDynSymSec,
+-                    Other.DotSymtabSec, Other.DotSymtabShndxSec) {}
++                    Other.DotSymtabSec, Other.DotSymtabShndxSec) {
++  Data = Other.Data;
++  stela_libc_log(getData().empty() ? "moveCtor EMPTY\n" : "moveCtor OK\n",
++                 getData().empty() ? 15 : 12);
++}
+ 
+ template <class ELFT>
+ basic_symbol_iterator ELFObjectFile<ELFT>::symbol_begin() const {
+diff --git a/llvm/lib/ExecutionEngine/MCJIT/MCJIT.cpp b/llvm/lib/ExecutionEngine/MCJIT/MCJIT.cpp
+index 5f3067b2a97eac9e7b1a1a30698f3b5bbc3c380a..bc518a0c9806e53e44f3d2bcc27b069c2deb3a01 100644
+--- a/llvm/lib/ExecutionEngine/MCJIT/MCJIT.cpp
++++ b/llvm/lib/ExecutionEngine/MCJIT/MCJIT.cpp
+@@ -8,6 +8,9 @@
+ 
+ #include "MCJIT.h"
+ #include "llvm/ADT/STLExtras.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
+ #include "llvm/ExecutionEngine/GenericValue.h"
+ #include "llvm/ExecutionEngine/JITEventListener.h"
+ #include "llvm/ExecutionEngine/MCJIT.h"
+@@ -170,6 +173,101 @@ std::unique_ptr<MemoryBuffer> MCJIT::emitObject(Module *M) {
+   PM.run(*M);
+   // Flush the output buffer to get the generated code into memory
+ 
++  /* Stela: report the generated object size; an empty or truncated buffer
++   * makes createObjectFile report unexpected_eof with no other clue. */
++  {
++    stela_libc_log("MCJIT object size: ", 19);
++    char digits[24]; int n = 0;
++    unsigned long long v = ObjBufferSV.size();
++    unsigned long long t = v, d[20], k = 0;
++    do { d[k++] = t % 10; t /= 10; } while (t);
++    if (!k) d[k++] = 0;
++    while (k) digits[n++] = '0' + d[--k];
++    digits[n++] = '\n';
++    stela_libc_log(digits, n);
++    if (ObjBufferSV.size() >= 4) {
++      const unsigned char *p =
++          reinterpret_cast<const unsigned char *>(ObjBufferSV.data());
++      char h[16]; int m = 0;
++      const char *hex = "0123456789abcdef";
++      for (int b = 0; b < 4; ++b) {
++        h[m++] = hex[p[b] >> 4];
++        h[m++] = hex[p[b] & 0xf];
++      }
++      h[m++] = '\n';
++      stela_libc_log("MCJIT magic: ", 13);
++      stela_libc_log(h, m);
++      /* ELF64 header: e_shoff @40 (8), e_shentsize @58 (2), e_shnum @60 (2). */
++      uint64_t shoff = 0;
++      for (int b = 0; b < 8; ++b)
++        shoff |= (uint64_t)p[40 + b] << (8 * b);
++      unsigned shentsize = p[58] | (p[59] << 8);
++      unsigned shnum = p[60] | (p[61] << 8);
++      stela_libc_log("MCJIT shoff=", 12);
++      char hh[48]; int j = 0;
++      uint64_t vals[3] = {shoff, shentsize, shnum};
++      for (int q = 0; q < 3; ++q) {
++        uint64_t t = vals[q], d2[20], k2 = 0;
++        do { d2[k2++] = t % 10; t /= 10; } while (t);
++        if (!k2) d2[k2++] = 0;
++        while (k2) hh[j++] = '0' + d2[--k2];
++        hh[j++] = q == 2 ? '\n' : '/';
++      }
++      stela_libc_log(hh, j);
++      /* Dump each section header's offset/size (ELF64: sh_offset +24, sh_size +32). */
++      const unsigned char *sh = p + 392;
++      for (unsigned s = 0; s < 8; ++s) {
++        uint64_t off = 0, sz = 0;
++        unsigned info = 0, styp = 0;
++        for (int b = 0; b < 8; ++b) {
++          off |= (uint64_t)sh[24 + b] << (8 * b);
++          sz  |= (uint64_t)sh[32 + b] << (8 * b);
++        }
++        info = sh[44] | (sh[45] << 8);
++        styp = sh[4] | (sh[5] << 8);
++        if (styp == 4) {
++          uint64_t entsz = 0;
++          for (int b = 0; b < 8; ++b)
++            entsz |= (uint64_t)sh[56 + b] << (8 * b);
++          stela_libc_log("RELA link/entsize: ", 19);
++          char rb[32]; int rk = 0;
++          uint64_t rv[2] = {(uint64_t)(sh[40] | (sh[41] << 8)), entsz};
++          for (int q = 0; q < 2; ++q) {
++            uint64_t t2 = rv[q], dd[20], kk = 0;
++            do { dd[kk++] = t2 % 10; t2 /= 10; } while (t2);
++            if (!kk) dd[kk++] = 0;
++            while (kk) rb[rk++] = '0' + dd[--kk];
++            rb[rk++] = q == 0 ? '/' : '\n';
++          }
++          stela_libc_log(rb, rk);
++        }
++        stela_libc_log(" sec type/info: ", 16);
++        char ib[24]; int ik = 0;
++        unsigned iv[2] = {styp, info};
++        for (int q = 0; q < 2; ++q) {
++          unsigned t = iv[q], dd[12], kk = 0;
++          do { dd[kk++] = t % 10; t /= 10; } while (t);
++          if (!kk) dd[kk++] = 0;
++          while (kk) ib[ik++] = '0' + dd[--kk];
++          ib[ik++] = q == 0 ? '/' : '\n';
++        }
++        stela_libc_log(ib, ik);
++        stela_libc_log("MCJIT sec: ", 11);
++        char shb[48]; int sk = 0;
++        uint64_t vv[2] = {off, sz};
++        for (int q = 0; q < 2; ++q) {
++          uint64_t t = vv[q], dd[20], kk = 0;
++          do { dd[kk++] = t % 10; t /= 10; } while (t);
++          if (!kk) dd[kk++] = 0;
++          while (kk) shb[sk++] = '0' + dd[--kk];
++          shb[sk++] = q == 0 ? '/' : '\n';
++        }
++        stela_libc_log(shb, sk);
++        sh += 64;
++      }
++    }
++  }
++
+   auto CompiledObjBuffer = std::make_unique<SmallVectorMemoryBuffer>(
+       std::move(ObjBufferSV), /*RequiresNullTerminator=*/false);
+ 
+@@ -212,21 +310,56 @@ void MCJIT::generateCodeForModule(Module *M) {
+ 
+   // Load the object into the dynamic linker.
+   // MCJIT now owns the ObjectImage pointer (via its LoadedObjects list).
++  {
++    stela_libc_log("MCJIT createObjectFile buf=", 27);
++    char bb[24]; int nn = 0;
++    unsigned long long vv2 = ObjectToLoad->getBufferSize();
++    unsigned long long t2 = vv2, d2[20], k2 = 0;
++    do { d2[k2++] = t2 % 10; t2 /= 10; } while (t2);
++    if (!k2) d2[k2++] = 0;
++    while (k2) bb[nn++] = '0' + d2[--k2];
++    bb[nn++] = '\n';
++    stela_libc_log(bb, nn);
++    stela_libc_log("MCJIT magic id=", 15);
++    unsigned mid = (unsigned)llvm::identify_magic(ObjectToLoad->getBuffer());
++    char mb[12]; int mn = 0;
++    unsigned mt = mid, mdig[12], mk = 0;
++    do { mdig[mk++] = mt % 10; mt /= 10; } while (mt);
++    while (mk) mb[mn++] = '0' + mdig[--mk];
++    mb[mn++] = '\n';
++    stela_libc_log(mb, mn);
++  }
++  if (ObjectToLoad->getMemBufferRef().getBufferSize() == 0)
++    stela_libc_log("MCJIT input mbr EMPTY\n", 22);
++  else
++    stela_libc_log("MCJIT input mbr OK\n", 19);
+   Expected<std::unique_ptr<object::ObjectFile>> LoadedObject =
+     object::ObjectFile::createObjectFile(ObjectToLoad->getMemBufferRef());
+   if (!LoadedObject) {
+     std::string Buf;
+     raw_string_ostream OS(Buf);
+     logAllUnhandledErrors(LoadedObject.takeError(), OS);
++    /* Stela: report the exact error text through the host log.  The usual
++     * report_fatal_error below is swallowed when Mesa aborts right after. */
++    stela_libc_log("MCJIT createObjectFile error: ", 30);
++    stela_libc_log(Buf.c_str(), Buf.size());
++    stela_libc_log("\n", 1);
+     report_fatal_error(Twine(Buf));
+   }
++  if (LoadedObject.get()->getData().empty())
++    stela_libc_log("MCJIT loaded buf EMPTY\n", 23);
++  else
++    stela_libc_log("MCJIT loaded buf OK\n", 20);
++  stela_libc_log("MCJIT: object parsed, loading into Dyld\n", 40);
+   std::unique_ptr<RuntimeDyld::LoadedObjectInfo> L =
+     Dyld.loadObject(*LoadedObject.get());
+ 
++  stela_libc_log("MCJIT: Dyld load returned\n", 26);
+   if (Dyld.hasError())
+     report_fatal_error(Dyld.getErrorString());
+ 
+   notifyObjectLoaded(*LoadedObject.get(), *L);
++  stela_libc_log("MCJIT: notifyObjectLoaded done\n", 31);
+ 
+   Buffers.push_back(std::move(ObjectToLoad));
+   LoadedObjects.push_back(std::move(*LoadedObject));
+diff --git a/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyld.cpp b/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyld.cpp
+index 9f8c1dd87c76a99e335d95a66703a036d352406b..4b0678dfff199be50563e84d84e3142b8277f8cc 100644
+--- a/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyld.cpp
++++ b/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyld.cpp
+@@ -11,6 +11,20 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/ExecutionEngine/RuntimeDyld.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
++static void stela_log_u64(uint64_t v) {
++  char buf[24];
++  int n = 0;
++  uint64_t t = v, d[20], k = 0;
++  do { d[k++] = t % 10; t /= 10; } while (t);
++  if (!k) d[k++] = 0;
++  while (k) buf[n++] = '0' + d[--k];
++  stela_libc_log(buf, n);
++}
++
+ #include "RuntimeDyldCOFF.h"
+ #include "RuntimeDyldELF.h"
+ #include "RuntimeDyldImpl.h"
+@@ -120,6 +134,7 @@ static void dumpSectionMemory(const SectionEntry &S, StringRef State) {
+ // Resolve the relocations for all symbols we currently know about.
+ void RuntimeDyldImpl::resolveRelocations() {
+   std::lock_guard<sys::Mutex> locked(lock);
++  stela_libc_log("RDyld: resolveRelocations start\n", 32);
+ 
+   // Print out the sections prior to relocation.
+   LLVM_DEBUG({
+@@ -134,6 +149,7 @@ void RuntimeDyldImpl::resolveRelocations() {
+   }
+ 
+   resolveLocalRelocations();
++  stela_libc_log("RDyld: resolveRelocations done\n", 31);
+ 
+   // Print out sections after relocation.
+   LLVM_DEBUG({
+@@ -182,6 +198,10 @@ Expected<RuntimeDyldImpl::ObjSectionToIDMap>
+ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+   std::lock_guard<sys::Mutex> locked(lock);
+ 
++  stela_libc_log("RDyld: loadObjectImpl buf=", 26);
++  stela_log_u64(Obj.getData().size());
++  stela_libc_log("\n", 1);
++
+   // Save information about our target
+   Arch = Obj.getArch();
+   IsTargetLittleEndian = Obj.isLittleEndian();
+@@ -193,8 +213,10 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+     uint64_t CodeSize = 0, RODataSize = 0, RWDataSize = 0;
+     Align CodeAlign, RODataAlign, RWDataAlign;
+     if (auto Err = computeTotalAllocSize(Obj, CodeSize, CodeAlign, RODataSize,
+-                                         RODataAlign, RWDataSize, RWDataAlign))
++                                         RODataAlign, RWDataSize, RWDataAlign)) {
++      stela_libc_log("RDyld: computeTotalAllocSize failed\n", 36);
+       return std::move(Err);
++    }
+     MemMgr.reserveAllocationSpace(CodeSize, CodeAlign, RODataSize, RODataAlign,
+                                   RWDataSize, RWDataAlign);
+   }
+@@ -208,6 +230,7 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+   uint64_t CommonSize = 0;
+   uint32_t CommonAlign = 0;
+ 
++  stela_libc_log("RDyld: loadObjectImpl symbols start\n", 36);
+   // First, collect all weak and common symbols. We need to know if stronger
+   // definitions occur elsewhere.
+   JITSymbolResolver::LookupSet ResponsibilitySet;
+@@ -233,15 +256,17 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+     else
+       return ResultOrErr.takeError();
+   }
++  stela_libc_log("RDyld: responsibility set done\n", 31);
+ 
+   // Parse symbols
+   LLVM_DEBUG(dbgs() << "Parse symbols:\n");
+   for (symbol_iterator I = Obj.symbol_begin(), E = Obj.symbol_end(); I != E;
+        ++I) {
+     Expected<uint32_t> FlagsOrErr = I->getFlags();
+-    if (!FlagsOrErr)
+-      // TODO: Test this error.
++    if (!FlagsOrErr) {
++      stela_libc_log("RDyld: getFlags failed\n", 23);
+       return FlagsOrErr.takeError();
++    }
+ 
+     // Skip undefined symbols.
+     if (*FlagsOrErr & SymbolRef::SF_Undefined)
+@@ -251,20 +276,26 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+     object::SymbolRef::Type SymType;
+     if (auto SymTypeOrErr = I->getType())
+       SymType = *SymTypeOrErr;
+-    else
++    else {
++      stela_libc_log("RDyld: getType failed\n", 22);
+       return SymTypeOrErr.takeError();
++    }
+ 
+     // Get symbol name.
+     StringRef Name;
+     if (auto NameOrErr = I->getName())
+       Name = *NameOrErr;
+-    else
++    else {
++      stela_libc_log("RDyld: getName failed\n", 22);
+       return NameOrErr.takeError();
++    }
+ 
+     // Compute JIT symbol flags.
+     auto JITSymFlags = getJITSymbolFlags(*I);
+-    if (!JITSymFlags)
++    if (!JITSymFlags) {
++      stela_libc_log("RDyld: getJITSymbolFlags failed\n", 32);
+       return JITSymFlags.takeError();
++    }
+ 
+     // If this is a weak definition, check to see if there's a strong one.
+     // If there is, skip this symbol (we won't be providing it: the strong
+@@ -299,8 +330,10 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+       uint64_t Addr = 0;
+       if (auto AddrOrErr = I->getAddress())
+         Addr = *AddrOrErr;
+-      else
++      else {
++        stela_libc_log("RDyld: getAddress failed\n", 25);
+         return AddrOrErr.takeError();
++      }
+ 
+       unsigned SectionID = AbsoluteSymbolSection;
+ 
+@@ -322,24 +355,30 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+       section_iterator SI = Obj.section_end();
+       if (auto SIOrErr = I->getSection())
+         SI = *SIOrErr;
+-      else
++      else {
++        stela_libc_log("RDyld: getSection failed\n", 25);
+         return SIOrErr.takeError();
++      }
+ 
+       if (SI == Obj.section_end())
+         continue;
+ 
+       // Get symbol offset.
+       uint64_t SectOffset;
+-      if (auto Err = getOffset(*I, *SI, SectOffset))
++      if (auto Err = getOffset(*I, *SI, SectOffset)) {
++        stela_libc_log("RDyld: getOffset failed\n", 24);
+         return std::move(Err);
++      }
+ 
+       bool IsCode = SI->isText();
+       unsigned SectionID;
+       if (auto SectionIDOrErr =
+               findOrEmitSection(Obj, *SI, IsCode, LocalSections))
+         SectionID = *SectionIDOrErr;
+-      else
++      else {
++        stela_libc_log("RDyld: findOrEmitSection(sym) failed\n", 37);
+         return SectionIDOrErr.takeError();
++      }
+ 
+       LLVM_DEBUG(dbgs() << "\tType: " << SymType << " Name: " << Name
+                         << " SID: " << SectionID
+@@ -356,8 +395,10 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+ 
+   // Allocate common symbols
+   if (auto Err = emitCommonSymbols(Obj, CommonSymbolsToAllocate, CommonSize,
+-                                   CommonAlign))
++                                   CommonAlign)) {
++    stela_libc_log("RDyld: emitCommonSymbols failed\n", 32);
+     return std::move(Err);
++  }
+ 
+   // Parse and process relocations
+   LLVM_DEBUG(dbgs() << "Parse relocations:\n");
+@@ -366,8 +407,10 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+     StubMap Stubs;
+ 
+     Expected<section_iterator> RelSecOrErr = SI->getRelocatedSection();
+-    if (!RelSecOrErr)
++    if (!RelSecOrErr) {
++      stela_libc_log("RDyld: reloc section failed\n", 28);
+       return RelSecOrErr.takeError();
++    }
+ 
+     section_iterator RelocatedSection = *RelSecOrErr;
+     if (RelocatedSection == SE)
+@@ -384,16 +427,20 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+     if (auto SectionIDOrErr = findOrEmitSection(Obj, *RelocatedSection, IsCode,
+                                                 LocalSections))
+       SectionID = *SectionIDOrErr;
+-    else
++    else {
++      stela_libc_log("RDyld: findOrEmitSection(rel) failed\n", 37);
+       return SectionIDOrErr.takeError();
++    }
+ 
+     LLVM_DEBUG(dbgs() << "\tSectionID: " << SectionID << "\n");
+ 
+     for (; I != E;)
+       if (auto IOrErr = processRelocationRef(SectionID, I, Obj, LocalSections, Stubs))
+         I = *IOrErr;
+-      else
++      else {
++        stela_libc_log("RDyld: processRelocation failed\n", 32);
+         return IOrErr.takeError();
++      }
+ 
+     // If there is a NotifyStubEmitted callback set, call it to register any
+     // stubs created for this section.
+@@ -441,18 +488,23 @@ RuntimeDyldImpl::loadObjectImpl(const object::ObjectFile &Obj) {
+       if (auto SectionIDOrErr =
+               findOrEmitSection(Obj, *SI, IsCode, LocalSections))
+         LLVM_DEBUG(dbgs() << "\tSectionID: " << (*SectionIDOrErr) << "\n");
+-      else
++      else {
++        stela_libc_log("RDyld: findOrEmitSection(sec) failed\n", 37);
+         return SectionIDOrErr.takeError();
++      }
+     }
+   }
+ 
+   // Give the subclasses a chance to tie-up any loose ends.
+-  if (auto Err = finalizeLoad(Obj, LocalSections))
++  if (auto Err = finalizeLoad(Obj, LocalSections)) {
++    stela_libc_log("RDyld: finalizeLoad failed\n", 27);
+     return std::move(Err);
++  }
+ 
+ //   for (auto E : LocalSections)
+ //     llvm::dbgs() << "Added: " << E.first.getRawDataRefImpl() << " -> " << E.second << "\n";
+ 
++  stela_libc_log("RDyld: loadObjectImpl SUCCEEDED\n", 32);
+   return LocalSections;
+ }
+ 
+@@ -683,8 +735,11 @@ unsigned RuntimeDyldImpl::computeSectionStubBufSize(const ObjectFile &Obj,
+        SI != SE; ++SI) {
+ 
+     Expected<section_iterator> RelSecOrErr = SI->getRelocatedSection();
+-    if (!RelSecOrErr)
++    if (!RelSecOrErr) {
++      /* Stela: which section lookup failed inside RuntimeDyld. */
++      stela_libc_log("RDyld: getRelocatedSection failed\n", 34);
+       report_fatal_error(Twine(toString(RelSecOrErr.takeError())));
++    }
+ 
+     section_iterator RelSecI = *RelSecOrErr;
+     if (!(RelSecI == Section))
+@@ -817,8 +872,10 @@ RuntimeDyldImpl::emitSection(const ObjectFile &Obj,
+   uint64_t DataSize = Section.getSize();
+ 
+   Expected<StringRef> NameOrErr = Section.getName();
+-  if (!NameOrErr)
++  if (!NameOrErr) {
++    stela_libc_log("RDyld: emitSection getName failed\n", 34);
+     return NameOrErr.takeError();
++  }
+   StringRef Name = *NameOrErr;
+ 
+   StubBufSize = computeSectionStubBufSize(Obj, Section);
+@@ -842,8 +899,25 @@ RuntimeDyldImpl::emitSection(const ObjectFile &Obj,
+     // since we still process relocations for it even if we're not applying them.
+     if (Expected<StringRef> E = Section.getContents())
+       data = *E;
+-    else
++    else {
++      stela_libc_log("RDyld: emitSection getContents failed\n", 38);
++      stela_libc_log(Name.data(), Name.size());
++      stela_libc_log(" off=", 5);
++      if (isa<object::ELFObjectFileBase>(Obj))
++        stela_log_u64(object::ELFSectionRef(Section).getOffset());
++      else
++        stela_libc_log("?", 1);
++      stela_libc_log(" size=", 6);
++      stela_log_u64(Section.getSize());
++      stela_libc_log(" buf=", 5);
++      stela_log_u64(Obj.getData().size());
++      stela_libc_log(" mbuf=", 6);
++      stela_log_u64(Obj.getMemoryBufferRef().getBufferSize());
++      stela_libc_log(" const=", 7);
++      stela_log_u64(904);
++      stela_libc_log("\n", 1);
+       return E.takeError();
++    }
+     pData = data.data();
+   }
+ 
+@@ -1192,6 +1266,12 @@ Error RuntimeDyldImpl::resolveExternalSymbols() {
+ 
+       if (NewSymbols.empty())
+         break;
++      /* Stela: which external symbols can the JIT not resolve? */
++      for (const auto &Name : NewSymbols) {
++        stela_libc_log("RDyld lookup: ", 14);
++        stela_libc_log(Name.data(), Name.size());
++        stela_libc_log("\n", 1);
++      }
+ 
+ #ifdef _MSC_VER
+       using ExpectedLookupResult =
+diff --git a/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyldELF.cpp b/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyldELF.cpp
+index dd1b1d3b2e943e48f0a936273d2d70bb70fe8975..026dcf1f417b1a07cec6033cbc61e8410c0bcc8b 100644
+--- a/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyldELF.cpp
++++ b/llvm/lib/ExecutionEngine/RuntimeDyld/RuntimeDyldELF.cpp
+@@ -11,6 +11,10 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "RuntimeDyldELF.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
+ #include "Targets/RuntimeDyldELFMips.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/BinaryFormat/ELF.h"
+@@ -245,12 +249,23 @@ llvm::RuntimeDyldELF::create(Triple::ArchType Arch,
+ 
+ std::unique_ptr<RuntimeDyld::LoadedObjectInfo>
+ RuntimeDyldELF::loadObject(const object::ObjectFile &O) {
+-  if (auto ObjSectionToIDOrErr = loadObjectImpl(O))
++  if (O.getData().empty())
++    stela_libc_log("RDyldELF load buf EMPTY\n", 24);
++  else
++    stela_libc_log("RDyldELF load buf OK\n", 21);
++  if (auto ObjSectionToIDOrErr = loadObjectImpl(O)) {
++    stela_libc_log("RDyldELF: loadObjectImpl OK\n", 28);
+     return std::make_unique<LoadedELFObjectInfo>(*this, *ObjSectionToIDOrErr);
+-  else {
++  } else {
+     HasError = true;
++    /* Stela: log the original error text; logAllUnhandledErrors masks string
++     * errors as object_error::unexpected_eof. */
++    std::string Msg = toString(ObjSectionToIDOrErr.takeError());
++    stela_libc_log("RDyldELF loadObject error: ", 27);
++    stela_libc_log(Msg.c_str(), Msg.size());
++    stela_libc_log("\n", 1);
+     raw_string_ostream ErrStream(ErrorStr);
+-    logAllUnhandledErrors(ObjSectionToIDOrErr.takeError(), ErrStream);
++    ErrStream << Msg;
+     return nullptr;
+   }
+ }
+@@ -965,8 +980,10 @@ Error RuntimeDyldELF::findOPDEntrySection(const ELFObjectFileBase &Obj,
+        si != se; ++si) {
+ 
+     Expected<section_iterator> RelSecOrErr = si->getRelocatedSection();
+-    if (!RelSecOrErr)
++    if (!RelSecOrErr) {
++      stela_libc_log("RDyldELF: getRelocatedSection failed\n", 37);
+       report_fatal_error(Twine(toString(RelSecOrErr.takeError())));
++    }
+ 
+     section_iterator RelSecI = *RelSecOrErr;
+     if (RelSecI == Obj.section_end())
+diff --git a/llvm/lib/IR/LegacyPassManager.cpp b/llvm/lib/IR/LegacyPassManager.cpp
+index bbe75ab27509243dcbfe8091272ddc7964bd71fa..8794f4bb2b0abdeebbcdf8a4293ffeb9ac9acae6 100644
+--- a/llvm/lib/IR/LegacyPassManager.cpp
++++ b/llvm/lib/IR/LegacyPassManager.cpp
+@@ -11,6 +11,10 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/IR/LegacyPassManager.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
+ #include "llvm/ADT/MapVector.h"
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/IR/DiagnosticInfo.h"
+@@ -653,7 +657,6 @@ AnalysisUsage *PMTopLevelManager::findAnalysisUsage(Pass *P) {
+ /// P are run before P is run. Update analysis info maintained by
+ /// the manager. Remove dead passes. This is a recursive function.
+ void PMTopLevelManager::schedulePass(Pass *P) {
+-
+   // TODO : Allocate function manager for this pass, other wise required set
+   // may be inserted into previous function manager
+ 
+@@ -686,6 +689,9 @@ void PMTopLevelManager::schedulePass(Pass *P) {
+ 
+         if (!PI) {
+           // Pass P is not in the global PassRegistry
++          stela_libc_log("MISSING PASS: ", 13);
++          stela_libc_log(P->getPassName().data(), P->getPassName().size());
++          stela_libc_log("\n", 1);
+           dbgs() << "Pass '"  << P->getPassName() << "' is not initialized." << "\n";
+           dbgs() << "Verify if there is a pass dependency cycle." << "\n";
+           dbgs() << "Required Passes:" << "\n";
+@@ -696,6 +702,9 @@ void PMTopLevelManager::schedulePass(Pass *P) {
+             if (AnalysisPass2) {
+               dbgs() << "\t" << AnalysisPass2->getPassName() << "\n";
+             } else {
++              stela_libc_log("MISSING REQ: ", 13);
++              stela_libc_log(P->getPassName().data(), P->getPassName().size());
++              stela_libc_log("\n", 1);
+               dbgs() << "\t"   << "Error: Required pass not found! Possible causes:"  << "\n";
+               dbgs() << "\t\t" << "- Pass misconfiguration (e.g.: missing macros)"    << "\n";
+               dbgs() << "\t\t" << "- Corruption of the global PassRegistry"           << "\n";
+@@ -780,13 +789,11 @@ Pass *PMTopLevelManager::findAnalysisPass(AnalysisID AID) {
+ }
+ 
+ const PassInfo *PMTopLevelManager::findAnalysisPassInfo(AnalysisID AID) const {
+-  const PassInfo *&PI = AnalysisPassInfos[AID];
+-  if (!PI)
+-    PI = PassRegistry::getPassRegistry()->getPassInfo(AID);
+-  else
+-    assert(PI == PassRegistry::getPassRegistry()->getPassInfo(AID) &&
+-           "The pass info pointer changed for an analysis ID!");
+-
++  /* Stela: the image has no global constructors to populate the pass
++   * registry before this manager first asks.  A null cached here survives
++   * every later registration, so never trust the cache: ask the registry. */
++  const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(AID);
++  AnalysisPassInfos[AID] = PI;
+   return PI;
+ }
+ 
+diff --git a/llvm/lib/IR/PassRegistry.cpp b/llvm/lib/IR/PassRegistry.cpp
+index a91bb563af4bb97bafa186cb824316074bc5ca95..861525ca6512aaf6d388f12f5d1c8c75ca819880 100644
+--- a/llvm/lib/IR/PassRegistry.cpp
++++ b/llvm/lib/IR/PassRegistry.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "llvm/PassRegistry.h"
+ #include "llvm/ADT/STLExtras.h"
++
+ #include "llvm/Pass.h"
+ #include "llvm/PassInfo.h"
+ #include <cassert>
+@@ -20,9 +21,13 @@
+ 
+ using namespace llvm;
+ 
++/* Stela: a function-local static needs __cxa_guard_acquire, whose COMDAT
++ * guard the image does not initialize.  Use a namespace-scope object, whose
++ * zero initialization happens before any constructor runs. */
++static PassRegistry GlobalPassRegistry;
++
+ PassRegistry *PassRegistry::getPassRegistry() {
+-  static PassRegistry PassRegistryObj;
+-  return &PassRegistryObj;
++  return &GlobalPassRegistry;
+ }
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/lib/Object/ELFObjectFile.cpp b/llvm/lib/Object/ELFObjectFile.cpp
+index 2409a1b6fccef5c2601584a6e7dc86f1d7871a0f..bb4d3c1bffbb2abc779b041799ad2dab91ff25b7 100644
+--- a/llvm/lib/Object/ELFObjectFile.cpp
++++ b/llvm/lib/Object/ELFObjectFile.cpp
+@@ -11,6 +11,10 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "llvm/Object/ELFObjectFile.h"
++
++/* Stela host log */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/MC/MCInstrAnalysis.h"
+ #include "llvm/MC/TargetRegistry.h"
+@@ -66,9 +70,17 @@ ELFObjectFileBase::ELFObjectFileBase(unsigned int Type, MemoryBufferRef Source)
+ template <class ELFT>
+ static Expected<std::unique_ptr<ELFObjectFile<ELFT>>>
+ createPtr(MemoryBufferRef Object, bool InitContent) {
++  if (Object.getBufferSize() == 0)
++    stela_libc_log("createPtr in EMPTY\n", 19);
++  else
++    stela_libc_log("createPtr in OK\n", 16);
+   auto Ret = ELFObjectFile<ELFT>::create(Object, InitContent);
+   if (Error E = Ret.takeError())
+     return std::move(E);
++  if (Ret->getData().empty())
++    stela_libc_log("createPtr created EMPTY\n", 24);
++  else
++    stela_libc_log("createPtr created OK\n", 21);
+   return std::make_unique<ELFObjectFile<ELFT>>(std::move(*Ret));
+ }
+ 
+@@ -91,9 +103,16 @@ ObjectFile::createELFObjectFile(MemoryBufferRef Obj, bool InitContent) {
+     else
+       return createError("Invalid ELF data");
+   } else if (Ident.first == ELF::ELFCLASS64) {
+-    if (Ident.second == ELF::ELFDATA2LSB)
+-      return createPtr<ELF64LE>(Obj, InitContent);
+-    else if (Ident.second == ELF::ELFDATA2MSB)
++    if (Ident.second == ELF::ELFDATA2LSB) {
++      auto R = createPtr<ELF64LE>(Obj, InitContent);
++      if (R) {
++        if ((*R)->getData().empty())
++          stela_libc_log("createPtr64LE EMPTY\n", 20);
++        else
++          stela_libc_log("createPtr64LE OK\n", 17);
++      }
++      return std::move(R);
++    } else if (Ident.second == ELF::ELFDATA2MSB)
+       return createPtr<ELF64BE>(Obj, InitContent);
+     else
+       return createError("Invalid ELF data");
+diff --git a/llvm/lib/Support/raw_ostream.cpp b/llvm/lib/Support/raw_ostream.cpp
+index 341dd561092dabd39f3d066c5e599e6767b46c24..322c9e08c5a57f278e63ae6b62a3c2b1130f6f6d 100644
+--- a/llvm/lib/Support/raw_ostream.cpp
++++ b/llvm/lib/Support/raw_ostream.cpp
+@@ -957,6 +957,10 @@ void raw_svector_ostream::write_impl(const char *Ptr, size_t Size) {
+ 
+ void raw_svector_ostream::pwrite_impl(const char *Ptr, size_t Size,
+                                       uint64_t Offset) {
++  /* Stela: an elided assert let the ELF writer pwrite past the vector's
++   * current size; grow it instead of writing outside the allocation. */
++  if (Offset + Size > OS.size())
++    OS.resize(Offset + Size);
+   memcpy(OS.data() + Offset, Ptr, Size);
+ }
+ 
+diff --git a/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp b/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp
+index 9a0045367a8bf669a734165511078660e921eae2..ae54871dbf47decd69a00dbbc25668cfe3885e47 100644
+--- a/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp
++++ b/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp
+@@ -620,7 +620,16 @@ namespace {
+ 
+ char X86DAGToDAGISelLegacy::ID = 0;
+ 
+-INITIALIZE_PASS(X86DAGToDAGISelLegacy, DEBUG_TYPE, PASS_NAME, false, false)
++/* Stela: register on every call, not through a once_flag.  The image has no
++ * global constructors, so the first registration can happen before the pass
++ * registry the JIT uses exists; a later call must put the pass in that one. */
++void llvm::initializeX86DAGToDAGISelLegacyPass(PassRegistry &Registry) {
++  PassInfo *PI = new PassInfo(
++      PASS_NAME, DEBUG_TYPE, &X86DAGToDAGISelLegacy::ID,
++      PassInfo::NormalCtor_t(callDefaultCtor<X86DAGToDAGISelLegacy>), false,
++      false);
++  Registry.registerPass(*PI, true);
++}
+ 
+ // Returns true if this masked compare can be implemented legally with this
+ // type.

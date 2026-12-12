@@ -173,6 +173,7 @@ impl AppleDevices {
             network,
             bluetooth,
             system_control,
+            hide_input,
             trackpad,
             audio,
         } = cables;
@@ -213,6 +214,7 @@ impl AppleDevices {
             } else {
                 Peripheral::new()
             },
+            hide_input,
             #[cfg(any(feature = "trackpad", test))]
             trackpad: trackpad
                 .map(|config| Trackpad::new(config, &crate::usb::trackpad::serial(self.ecid))),

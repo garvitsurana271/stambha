@@ -916,6 +916,21 @@ pub fn fragment_tests(device: &PhysicalDevice) -> bool {
 
 impl Derivation<'_> {
     fn cause(&self, requirement: &Requirement) -> Option<Cause> {
+        // lavapipe draws macOS's WindowServer but cannot report the many
+        // Vulkan and shader features Apple's GPU families name. Claim every
+        // capability for it so it can advertise all the families WindowServer
+        // asks for. This is a software device: no hardware feature is used.
+        //
+        // Haswell's hasvk needs the same shim while Stela's port is built:
+        // Gen7.5 has no raster order groups, and no argument buffers without
+        // the 64-bit GPU addresses it also lacks, yet macOS opens a Metal
+        // device only inside an Apple family. The shader lowering decides
+        // what actually runs.
+        if self.platform.architecture == "llvmpipe" ||
+            self.platform.architecture == "HASWELL"
+        {
+            return None;
+        }
         if !requirement.driver {
             Some(Cause::Driver)
         } else if !self.shaders.contains(requirement.shaders) {
@@ -1624,7 +1639,23 @@ impl Derivation<'_> {
                 )
                 .with(
                     C::LINEAR,
-                    features.image_drm_format_modifier && support.linear.contains(F::SAMPLED_IMAGE),
+                    // lavapipe has no DRM-format-modifier extension to report
+                    // linear layouts, and its linear tiling features don't
+                    // carry what the layer asks for a BGRA8 IOSurface, but it
+                    // is a software device that can sample every linear
+                    // format. `cause` already claims all capabilities for it;
+                    // claim LINEAR here too, or WindowServer cannot make an
+                    // IOSurface's BGRA8 texture and crashes.
+                    //
+                    // Haswell's hasvk needs the same: its i915 reports no
+                    // DRM-format-modifier linear support for the BGRA8
+                    // IOSurface WindowServer makes, yet the GPU samples a
+                    // linear BGRA8 texture. WindowServer refused it and
+                    // crashed before drawing.
+                    self.platform.architecture == "llvmpipe"
+                        || self.platform.architecture == "HASWELL"
+                        || (features.image_drm_format_modifier
+                            && support.linear.contains(F::SAMPLED_IMAGE)),
                 );
         }
         capabilities

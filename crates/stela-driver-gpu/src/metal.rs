@@ -43,6 +43,8 @@ pub mod resource;
 pub mod sampler;
 pub mod service;
 pub mod shader;
+#[cfg(stela_vulkan_swrast)]
+pub mod software;
 pub mod sparse;
 pub mod stitching;
 pub mod timing;

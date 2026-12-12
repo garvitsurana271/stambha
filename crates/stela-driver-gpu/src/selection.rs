@@ -252,7 +252,11 @@ pub fn driven(
     told: Option<bool>,
 ) -> Driven {
     Driven {
-        draws: stack.draws(),
+        // A GPU whose own Vulkan driver cannot serve Metal may still draw on
+        // the lavapipe software stack, while its kernel driver shows the
+        // display (Haswell's i915). Count it as drawing so the census starts
+        // it and it gets a chance to open a Metal device.
+        draws: stack.draws() || crate::stack::software_for(u32::from(adapter.device)).is_some(),
         integrated: stack.kernel.table_integrated(adapter).or(told),
     }
 }

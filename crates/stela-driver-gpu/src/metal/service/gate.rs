@@ -133,7 +133,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     None if fault.status == Status::OutOfMemory => {
                         let device = self.device.memory();
                         let [sampled, storage, samplers, uniform, texel] = device.descriptors;
-                        format!(
+                        let mut text = format!(
                             "{fault} in operation {} with device allocated={}M deferred={}M \
                              pinned={}M in_flight={} connection={}M descriptors sampled={sampled} \
                              storage={storage} samplers={samplers} uniform_texel={uniform} \
@@ -146,7 +146,15 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                             self.connections
                                 .get(&connection)
                                 .map_or(0, |held| held.allocated >> 20),
-                        )
+                        );
+                        // The allocation and the numbers that refused it,
+                        // which the device keeps even when the call's host
+                        // call was withdrawn before its note came due.
+                        if let Some(refusal) = self.device.take_allocation_refusal() {
+                            text.push_str(": ");
+                            text.push_str(&refusal);
+                        }
+                        text
                     }
                     None => format!("{fault} in operation {}", call.operation),
                 });

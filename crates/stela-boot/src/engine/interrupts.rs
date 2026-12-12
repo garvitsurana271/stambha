@@ -943,6 +943,26 @@ pub fn fatal(frame: &Frame) -> ! {
     )) {
         output::fatal(reason)
     }
+    // What the faulting address belongs to, published without locks so the
+    // report stays safe when the fault came from inside one of them.
+    let place = if frame.vector == 14 { cr2() } else { frame.rip };
+    let code = super::gpu::code::fault_allocation(place)
+        .map(|(base, end)| alloc::format!("; fault in JIT code [{base:#x},{end:#x})"))
+        .unwrap_or_else(|| alloc::string::String::from("; fault not in JIT code"));
+    let heap = super::large_blocks::block_at(place)
+        .map(|(base, bytes, site)| {
+            alloc::format!("; fault in large heap [{base:#x},+{bytes:#x}) site=image+{site:#x}")
+        })
+        .unwrap_or_else(|| {
+            alloc::string::String::from("; fault not in a tracked large heap block")
+        });
+    let libc = super::gpu::client::fault_allocation(place)
+        .map(|(base, bytes, kind)| {
+            alloc::format!("; fault in libc alloc {base:#x} +{bytes:#x} ({kind})")
+        })
+        .unwrap_or_else(|| {
+            alloc::string::String::from("; fault not in a recorded libc allocation")
+        });
     // A Linux task check that failed stops on `ud2` after naming itself:
     // the reason leads the line, which the next start's screen shows the
     // start of, and the PC's firmware keeps when this is inside the host
@@ -962,7 +982,8 @@ pub fn fatal(frame: &Frame) -> ! {
     output::fatal(format_args!(
         "unexpected x86 exception in the system engine: vector={} error={:#x} rip={:#x} \
          (image+{:#x}) code={} rax={:#x} cr2={:#x} cr3={:#x} drivers={drivers} \
-         stack={callers}{machine_check}",
+         regs=rcx:{:#x} rsi:{:#x} r14:{:#x} r15:{:#x} \
+         stack={callers}{machine_check}{code}{heap}{libc}",
         frame.vector,
         frame.error,
         frame.rip,
@@ -970,7 +991,11 @@ pub fn fatal(frame: &Frame) -> ! {
         output::Code::at(frame.rip),
         frame.rax,
         cr2(),
-        cr3()
+        cr3(),
+        frame.rcx,
+        frame.rsi,
+        frame.r14,
+        frame.r15
     ))
 }
 

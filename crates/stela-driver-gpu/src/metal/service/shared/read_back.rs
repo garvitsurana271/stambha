@@ -258,7 +258,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
     }
 
-    fn retire_read_back(&self, epoch: u64, read_back: ReadBack) {
+    pub(super) fn retire_read_back(&self, epoch: u64, read_back: ReadBack) {
         self.read_backs
             .spent
             .with(|spent| spent.push((epoch, read_back)));

@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Sat, 12 Dec 2026 01:42:40 +0000
+Subject: [PATCH] hasvk/elk/stela: gate the bring-up diagnostics behind
+ STELA_TRACE
+
+The device, GEM, pipeline, batch and ELK diagnostics wrote to stderr (or
+mesa_logw) on every boot, so ordinary runs paid for them and their output
+could not be turned off. They now go through STELA_TRACE(...) /
+STELA_TRACE_LOG(...) (hasvk) and STELA_LOG(...) (ELK), which check
+debug_get_bool_option("STELA_TRACE", false); the sends-only assembly dump
+and the shader-name checks sit behind the same option. The two-second
+timing logs and the fixed_fragment reg dump are gated likewise.
+
+Also initialises anv_block_pool::grow_failed, which was read before any
+growth failure could set it.
+---
+ src/intel/compiler/elk/elk_fs.cpp             | 23 +++++++-----
+ .../compiler/elk/elk_fs_reg_allocate.cpp      | 11 ++++--
+ src/intel/vulkan_hasvk/anv_allocator.c        |  3 +-
+ src/intel/vulkan_hasvk/anv_batch_chain.c      | 16 ++++-----
+ src/intel/vulkan_hasvk/anv_device.c           | 36 +++++++++----------
+ src/intel/vulkan_hasvk/anv_gem.c              | 16 ++++-----
+ .../anv_nir_apply_pipeline_layout.c           |  4 +--
+ src/intel/vulkan_hasvk/anv_private.h          | 13 +++++++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  4 +--
+ src/intel/vulkan_hasvk/genX_pipeline.c        |  6 ++--
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c      |  2 +-
+ 11 files changed, 81 insertions(+), 53 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 9bf30ef2d95213a31b3f44950d6b4a0893778a28..3fd5572f148ef2c6836a3d2ddbac1b56d09c3306 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -28,6 +28,13 @@
+ #include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_debug.h"
++
++/* Stela: bring-up diagnostics, off unless STELA_TRACE=1. */
++#define STELA_LOG(...)                                                         \
++   do {                                                                       \
++      if (debug_get_bool_option("STELA_TRACE", false))                        \
++         mesa_logw(__VA_ARGS__);                                              \
++   } while (0)
+ #include "util/u_math.h"
+ 
+ #include <memory>
+@@ -5835,7 +5842,7 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+    if (is_fixed_frag) {
+       static bool logged;
+       if (!logged) {
+-         mesa_logw("ELK FS fixed_frag trivial %u/%u regs: %s", trivial_used,
++         STELA_LOG("ELK FS fixed_frag trivial %u/%u regs: %s", trivial_used,
+                    max_grf, trivial_fits ? "used" : "register allocation");
+          logged = true;
+       }
+@@ -6270,7 +6277,7 @@ elk_fs_visitor::run_fs(bool allow_spilling, bool do_rep_send)
+       allocate_registers(allow_spilling);
+       allocated = os_time_get_nano();
+       if (is_fixed_frag && allocated - started > 2000000000LL) {
+-         mesa_logw("ELK FS fixed run took %lld ms (nir_to_elk %lld, "
++         STELA_LOG("ELK FS fixed run took %lld ms (nir_to_elk %lld, "
+                    "optimize %lld, registers %lld)",
+                    (long long)((allocated - started) / 1000000),
+                    (long long)((converted - started) / 1000000),
+@@ -6650,7 +6657,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * compare their message descriptors with the binding table hasvk
+     * records (boots 237-255: real shaders output black although every
+     * recorded surface is sane). */
+-   const bool dump_sends =
++   const bool dump_sends = debug_get_bool_option("STELA_TRACE", false) &&
+       nir->info.name && (strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL ||
+                          strstr(nir->info.name, "SimpleTextureFragment") != NULL);
+    const bool debug_enabled = dump_sends ||
+@@ -6695,7 +6702,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+          }
+          if (!end_logged) {
+             end_logged = true;
+-            mesa_logw("STELA end-store green %s (%u blocks, v16)",
++            STELA_LOG("STELA end-store green %s (%u blocks, v16)",
+                       out ? "inserted at every block end"
+                           : "NOT inserted (no DATA0 output)", inserted);
+          }
+@@ -6736,7 +6743,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+          static bool strip_logged;
+          if (!strip_logged) {
+             strip_logged = true;
+-            mesa_logw("STELA discard strip: removed %u discards (v3)",
++            STELA_LOG("STELA discard strip: removed %u discards (v3)",
+                       removed);
+          }
+       }
+@@ -7004,7 +7011,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+ 
+    const int64_t finished = os_time_get_nano();
+    if (fixed_frag && finished - started > 2000000000LL) {
+-      mesa_logw("ELK FS %s took %lld ms (postprocess %lld, v8 %lld)",
++      STELA_LOG("ELK FS %s took %lld ms (postprocess %lld, v8 %lld)",
+                 nir->info.name,
+                 (long long)((finished - started) / 1000000),
+                 (long long)((postprocess_done - started) / 1000000),
+@@ -7014,7 +7021,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    /* Stela diagnostic (v6): dump the FS prog_data hasvk will emit
+     * 3DSTATE_PS/WM from, for the real fixed_frag variants. */
+    if (fixed_frag) {
+-      mesa_logw("STELA progdata (v6): varying_inputs=%u dispatch8=%d "
++      STELA_LOG("STELA progdata (v6): varying_inputs=%u dispatch8=%d "
+                 "dispatch16=%d kill=%d omask=%d vmask=%d srcdepth=%d "
+                 "srcw=%d samplemask=%d depthmode=%u earlytests=%d "
+                 "colorout=%u grfstart=%u bary=%u inputs_read=%llu "
+@@ -7048,7 +7055,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                off += n;
+             }
+          }
+-         mesa_logw("STELA VUEMAP (v9): slots=%u valid=0x%llx "
++         STELA_LOG("STELA VUEMAP (v9): slots=%u valid=0x%llx "
+                    "inputslots=0x%llx list=[%s]",
+                    params->vue_map ? params->vue_map->num_slots : 0,
+                    params->vue_map ?
+diff --git a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+index 72fc66cdd39ebd07212766511372f7221cb20481..7f1ea3cd5af57befa87039429b683534b622a115 100644
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+@@ -7,6 +7,13 @@
+ #include "elk_fs.h"
+ #include "elk_fs_builder.h"
+ #include "elk_cfg.h"
++
++/* Stela: bring-up diagnostics, off unless STELA_TRACE=1. */
++#define STELA_LOG(...)                                                         \
++   do {                                                                       \
++      if (debug_get_bool_option("STELA_TRACE", false))                        \
++         mesa_logw(__VA_ARGS__);                                              \
++   } while (0)
+ #include "util/set.h"
+ #include "util/register_allocate.h"
+ 
+@@ -54,7 +61,7 @@ elk_fs_visitor::assign_regs_trivial()
+       if (inst->sources <= src || inst->src[src].file != VGRF) {
+          if (!pin_logged) {
+             pin_logged = true;
+-            mesa_logw("STELA EOT pin skipped: opcode=%d sources=%d src%d file=%d",
++            STELA_LOG("STELA EOT pin skipped: opcode=%d sources=%d src%d file=%d",
+                       (int)inst->opcode, inst->sources, src,
+                       inst->sources > src ? (int)inst->src[src].file : -1);
+          }
+@@ -66,7 +73,7 @@ elk_fs_visitor::assign_regs_trivial()
+       const int reg = (int)ELK_MAX_GRF - size;
+       if (!pin_logged) {
+          pin_logged = true;
+-         mesa_logw("STELA EOT pin: opcode=%d vgrf=%d size=%d reg=%d seq=%u",
++         STELA_LOG("STELA EOT pin: opcode=%d vgrf=%d size=%d reg=%d seq=%u",
+                    (int)inst->opcode, vgrf, size, reg, sequential_used);
+       }
+       if (reg >= 112 && (unsigned)reg >= sequential_used) {
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index e8b4b92f4de4aeb511acc1ad3b7be7f70cf2dc81..0e6571eba6a3f306604cfb68705872f700537aab 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -380,6 +380,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
+    pool->nbos = 0;
+    pool->size = 0;
+    pool->center_bo_offset = 0;
++   pool->grow_failed = false;
+    /* Stela: a Gen7.5 block pool softpins raw 32-bit addresses; the kernel's
+     * 32-bit PPGTT refuses the sign-extended canonical form. */
+    pool->start_address = device->physical->info.ver < 8
+@@ -1586,7 +1587,7 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+       static atomic_int traced;
+       if (atomic_load(&traced) < 24 &&
+           atomic_fetch_add(&traced, 1) < 24)
+-         fprintf(stderr, "HASVK BO flags=%#llx relocations=%d size_flags=%#x\n",
++         STELA_TRACE("HASVK BO flags=%#llx relocations=%d size_flags=%#x\n",
+                  (unsigned long long) bo_flags, anv_use_relocations(pdevice),
+                  (unsigned) alloc_flags);
+    }
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673ad06b569 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -344,7 +344,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+              ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
+             if (emitbatch_logged < 3) {
+                emitbatch_logged++;
+-               mesa_logw("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
++               STELA_TRACE_LOG("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
+                          "%08x %08x %08x %08x | dst: %08x %08x %08x %08x "
+                          "%08x %08x %08x", i * 4,
+                          src[i], src[i+1], src[i+2], src[i+3], src[i+4],
+@@ -361,7 +361,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                if (!states_logged) {
+                   uint32_t nd = nsrc < 512 ? nsrc : 512;
+                   states_logged = true;
+-                  mesa_logw("STELA BINDSTATE (v17): copy %u dwords", nd);
++                  STELA_TRACE_LOG("STELA BINDSTATE (v17): copy %u dwords", nd);
+                   for (uint32_t j = 0; j + 8 <= nd; j += 8) {
+                      mesa_logw("BS %05x: %08x %08x %08x %08x "
+                                "%08x %08x %08x %08x", j * 4,
+@@ -1611,7 +1611,7 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
+                if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
+                    ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6 &&
+                    dws[i + 1] != 0) {
+-                  mesa_logw("STELA RELOCPS (v13): booff=0x%" PRIx64
++                  STELA_TRACE_LOG("STELA RELOCPS (v13): booff=0x%" PRIx64
+                             " at=%u: %08x %08x %08x %08x %08x %08x %08x",
+                             (*bbo)->bo->offset, i * 4,
+                             dws[i], dws[i+1], dws[i+2], dws[i+3],
+@@ -2246,7 +2246,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+       if (batch_dumped < 1 && cmd_buffer_count &&
+           execbuf.execbuf.batch_len > 0x2000) {
+          batch_dumped++;
+-         fprintf(stderr, "STELA BATCHDUMP (v10) #%u len=0x%x\n",
++         STELA_TRACE("STELA BATCHDUMP (v10) #%u len=0x%x\n",
+                  batch_dumped, execbuf.execbuf.batch_len);
+          for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+             struct anv_batch_bo **bo =
+@@ -2255,7 +2255,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+             uint32_t nbytes = (*bo)->bo->size;
+             if (nbytes > 0x1000)
+                nbytes = 0x1000;
+-            fprintf(stderr, "STELA BATCHDUMP BO #%u addr=0x%" PRIx64
++            STELA_TRACE("STELA BATCHDUMP BO #%u addr=0x%" PRIx64
+                     " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
+                     (*bo)->bo->offset, nbytes, (*bo)->bo->size);
+             for (uint32_t off = 0; off + 32 <= nbytes; off += 32) {
+@@ -2267,7 +2267,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+                        dws[off / 4 + 7]);
+             }
+          }
+-         fprintf(stderr, "STELA BATCHDUMP END (v10) #%u\n", batch_dumped);
++         STELA_TRACE("STELA BATCHDUMP END (v10) #%u\n", batch_dumped);
+       }
+    }
+ 
+@@ -2550,9 +2550,9 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
+    /* Stela: a hasvk device init batch is waited for with a bound, so a GPU
+     * that never signals it fails the device with a line instead of freezing
+     * the boot. Five seconds is far past any init batch. */
+-   fprintf(stderr, "HASVK INIT batch submitted, waiting\n");
++   STELA_TRACE("HASVK INIT batch submitted, waiting\n");
+    result = anv_device_wait(device, batch_bo, 5ull * 1000000000ull);
+-   fprintf(stderr, "HASVK INIT batch wait: %d\n", result);
++   STELA_TRACE("HASVK INIT batch wait: %d\n", result);
+    if (result != VK_SUCCESS) {
+       result = vk_device_set_lost(&device->vk,
+                                   "anv_device_wait failed: %m");
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index ee7e29526fefd102076863b2b56f2bb56d4813c8..c9cf3a857b47eede3b7c65bc1e72b5947b17526a 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1775,7 +1775,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
+     * softpin need not agree. */
+    device->use_softpin = !device->use_relocations;
+-   {
++   if (debug_get_bool_option("STELA_TRACE", false)) {
+       struct drm_i915_gem_get_aperture aperture = { 0 };
+       int ap = intel_ioctl(fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &aperture);
+       fprintf(stderr, "HASVK DEV use_relocations=%d use_softpin=%d ver=%d "
+@@ -2403,7 +2403,7 @@ anv_device_setup_context(struct anv_device *device,
+       assert(num_queues == 1);
+       if (!intel_gem_create_context(device->fd, &device->context_id))
+          result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+-      fprintf(stderr, "HASVK DEV context_id=%u engine_info=%p\n",
++      STELA_TRACE("HASVK DEV context_id=%u engine_info=%p\n",
+               device->context_id, (void *) device->physical->engine_info);
+    }
+ 
+@@ -2461,7 +2461,7 @@ VkResult anv_CreateDevice(
+    struct anv_device *device;
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+-   fprintf(stderr, "HASVK DEV enter\n");
++   STELA_TRACE("HASVK DEV enter\n");
+ 
+    /* Check requested queues and fail if we are requested to create any
+     * queues with flags we don't support.
+@@ -2496,7 +2496,7 @@ VkResult anv_CreateDevice(
+ 
+    result = vk_device_init(&device->vk, &physical_device->vk,
+                            &dispatch_table, pCreateInfo, pAllocator);
+-   fprintf(stderr, "HASVK DEV vk_device_init %d\n", result);
++   STELA_TRACE("HASVK DEV vk_device_init %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
+ 
+@@ -2535,7 +2535,7 @@ VkResult anv_CreateDevice(
+       num_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+ 
+    result = anv_device_setup_context(device, pCreateInfo, num_queues);
+-   fprintf(stderr, "HASVK DEV setup_context %d\n", result);
++   STELA_TRACE("HASVK DEV setup_context %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_fd;
+ 
+@@ -2562,7 +2562,7 @@ VkResult anv_CreateDevice(
+ 
+          result = anv_queue_init(device, &device->queues[device->queue_count],
+                                  exec_flags, queueCreateInfo, j);
+-         fprintf(stderr, "HASVK DEV queue %d\n", result);
++         STELA_TRACE("HASVK DEV queue %d\n", result);
+          if (result != VK_SUCCESS)
+             goto fail_queues;
+ 
+@@ -2606,9 +2606,9 @@ VkResult anv_CreateDevice(
+       goto fail_vmas;
+    }
+ 
+-   fprintf(stderr, "HASVK DEV bo_cache_init\n");
++   STELA_TRACE("HASVK DEV bo_cache_init\n");
+    result = anv_bo_cache_init(&device->bo_cache, device);
+-   fprintf(stderr, "HASVK DEV bo_cache_init %d\n", result);
++   STELA_TRACE("HASVK DEV bo_cache_init %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_mutex;
+ 
+@@ -2618,7 +2618,7 @@ VkResult anv_CreateDevice(
+     * the base address 0 and start the pool memory at an offset.  This way we
+     * get the correct offsets in the anv_states that get allocated from it.
+     */
+-   fprintf(stderr, "HASVK DEV general_state_pool\n");
++   STELA_TRACE("HASVK DEV general_state_pool\n");
+    result = anv_state_pool_init(&device->general_state_pool, device,
+                                 "general pool",
+                                 0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384,
+@@ -2626,7 +2626,7 @@ VkResult anv_CreateDevice(
+    if (result != VK_SUCCESS)
+       goto fail_batch_bo_pool;
+ 
+-   fprintf(stderr, "HASVK DEV dynamic_state_pool\n");
++   STELA_TRACE("HASVK DEV dynamic_state_pool\n");
+    result = anv_state_pool_init(&device->dynamic_state_pool, device,
+                                 "dynamic pool",
+                                 DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384,
+@@ -2647,7 +2647,7 @@ VkResult anv_CreateDevice(
+                                    sizeof(struct gfx8_border_color), 64);
+    }
+ 
+-   fprintf(stderr, "HASVK DEV instruction_state_pool\n");
++   STELA_TRACE("HASVK DEV instruction_state_pool\n");
+    result = anv_state_pool_init(&device->instruction_state_pool, device,
+                                 "instruction pool",
+                                 INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384,
+@@ -2655,7 +2655,7 @@ VkResult anv_CreateDevice(
+    if (result != VK_SUCCESS)
+       goto fail_dynamic_state_pool;
+ 
+-   fprintf(stderr, "HASVK DEV surface_state_pool\n");
++   STELA_TRACE("HASVK DEV surface_state_pool\n");
+    result = anv_state_pool_init(&device->surface_state_pool, device,
+                                 "surface state pool",
+                                 SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096,
+@@ -2677,7 +2677,7 @@ VkResult anv_CreateDevice(
+    if (result != VK_SUCCESS)
+       goto fail_surface_state_pool;
+ 
+-   fprintf(stderr, "HASVK DEV workaround_bo\n");
++   STELA_TRACE("HASVK DEV workaround_bo\n");
+    result = anv_device_alloc_bo(device, "workaround", 4096,
+                                 ANV_BO_ALLOC_CAPTURE |
+                                 ANV_BO_ALLOC_MAPPED,
+@@ -2700,7 +2700,7 @@ VkResult anv_CreateDevice(
+                                        device->workaround_bo->size,
+                                        INTEL_DEBUG_BLOCK_TYPE_FRAME);
+ 
+-   fprintf(stderr, "HASVK DEV trivial_batch\n");
++   STELA_TRACE("HASVK DEV trivial_batch\n");
+    result = anv_device_init_trivial_batch(device);
+    if (result != VK_SUCCESS)
+       goto fail_workaround_bo;
+@@ -2732,13 +2732,13 @@ VkResult anv_CreateDevice(
+       ISL_SWIZZLE_IDENTITY, ISL_SURF_USAGE_STORAGE_BIT,
+       (struct anv_address) { .bo = NULL, .offset = 0 },
+       0x7fffffff, 1);
+-   fprintf(stderr, "HASVK DEV global surface offset=%u\n",
++   STELA_TRACE("HASVK DEV global surface offset=%u\n",
+            device->global_surface_state.offset);
+ 
+-   fprintf(stderr, "HASVK DEV scratch_pool\n");
++   STELA_TRACE("HASVK DEV scratch_pool\n");
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
+-   fprintf(stderr, "HASVK DEV init_device_state\n");
++   STELA_TRACE("HASVK DEV init_device_state\n");
+    result = anv_genX(device->info, init_device_state)(device);
+    if (result != VK_SUCCESS)
+       goto fail_trivial_batch_bo_and_scratch_pool;
+@@ -2778,7 +2778,7 @@ VkResult anv_CreateDevice(
+ 
+    *pDevice = anv_device_to_handle(device);
+ 
+-   fprintf(stderr, "HASVK DEV created\n");
++   STELA_TRACE("HASVK DEV created\n");
+    return VK_SUCCESS;
+ 
+  fail_default_pipeline_cache:
+diff --git a/src/intel/vulkan_hasvk/anv_gem.c b/src/intel/vulkan_hasvk/anv_gem.c
+index c904de19f63e2732ee3bc93d1a926b6413b3a7bd..8782dc7fbc139e8c7ac1167703c5e0779bd4affa 100644
+--- a/src/intel/vulkan_hasvk/anv_gem.c
++++ b/src/intel/vulkan_hasvk/anv_gem.c
+@@ -47,9 +47,9 @@ anv_gem_create(struct anv_device *device, uint64_t size)
+       .size = size,
+    };
+ 
+-   fprintf(stderr, "HASVK GEM create size=%llu\n", (unsigned long long) size);
++   STELA_TRACE("HASVK GEM create size=%llu\n", (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_CREATE, &gem_create);
+-   fprintf(stderr, "HASVK GEM create ret=%d handle=%u\n", ret, gem_create.handle);
++   STELA_TRACE("HASVK GEM create ret=%d handle=%u\n", ret, gem_create.handle);
+    if (ret != 0) {
+       /* FIXME: What do we do if this fails? */
+       return 0;
+@@ -83,9 +83,9 @@ anv_gem_mmap_offset(struct anv_device *device, uint32_t gem_handle,
+    assert(offset == 0);
+ 
+    /* Get the fake offset back */
+-   fprintf(stderr, "HASVK GEM mmap_offset h=%u size=%llu\n", gem_handle, (unsigned long long) size);
++   STELA_TRACE("HASVK GEM mmap_offset h=%u size=%llu\n", gem_handle, (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &gem_mmap);
+-   fprintf(stderr, "HASVK GEM mmap_offset ret=%d off=%llu\n", ret, (unsigned long long) gem_mmap.offset);
++   STELA_TRACE("HASVK GEM mmap_offset ret=%d off=%llu\n", ret, (unsigned long long) gem_mmap.offset);
+    if (ret != 0)
+       return MAP_FAILED;
+ 
+@@ -108,9 +108,9 @@ anv_gem_mmap_legacy(struct anv_device *device, uint32_t gem_handle,
+       .flags = flags,
+    };
+ 
+-   fprintf(stderr, "HASVK GEM mmap_legacy h=%u size=%llu\n", gem_handle, (unsigned long long) size);
++   STELA_TRACE("HASVK GEM mmap_legacy h=%u size=%llu\n", gem_handle, (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_MMAP, &gem_mmap);
+-   fprintf(stderr, "HASVK GEM mmap_legacy ret=%d\n", ret);
++   STELA_TRACE("HASVK GEM mmap_legacy ret=%d\n", ret);
+    if (ret != 0)
+       return MAP_FAILED;
+ 
+@@ -204,12 +204,12 @@ anv_gem_execbuffer(struct anv_device *device,
+        atomic_fetch_add(&trace_count, 1) < 16) {
+       struct drm_i915_gem_exec_object2 *objects =
+          (struct drm_i915_gem_exec_object2 *)(uintptr_t)execbuf->buffers_ptr;
+-      fprintf(stderr, "HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u\n",
++      STELA_TRACE("HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u\n",
+               (unsigned long long)execbuf->flags,
+               (unsigned long long)execbuf->rsvd1, execbuf->buffer_count,
+               execbuf->batch_start_offset, execbuf->batch_len);
+       for (unsigned o = 0; o < execbuf->buffer_count && o < 16; o++) {
+-         fprintf(stderr, "HASVK EXEC obj%u h=%u off=%#llx fl=%#llx reloc=%u\n",
++         STELA_TRACE("HASVK EXEC obj%u h=%u off=%#llx fl=%#llx reloc=%u\n",
+                  o, objects[o].handle, (unsigned long long)objects[o].offset,
+                  (unsigned long long)objects[o].flags,
+                  objects[o].relocation_count);
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 1de9ec8955dc96a1511323704054d4e54a07b8f6..b61c68a9c77c6b71a978e7ea0ffd932b7f7415ae 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1409,7 +1409,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       {
+          static int traced;
+          if (traced++ < 48)
+-            fprintf(stderr, "HASVK LAYOUT set=%u bind=%u count=%u array=%u data=%#x "
++            STELA_TRACE("HASVK LAYOUT set=%u bind=%u count=%u array=%u data=%#x "
+                             "bindings=%u sets=%u surplus=%u surface=%u sampler=%u "
+                             "bindless=%d\n",
+                     set, b, map->surface_count, array_size, binding->data,
+@@ -1424,7 +1424,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+       if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
+          if (map->surface_count + array_size > MAX_BINDING_TABLE_SIZE) {
+-            fprintf(stderr, "HASVK LAYOUT OVERFLOW set=%u bind=%u count=%u array=%u max=%u "
++            STELA_TRACE("HASVK LAYOUT OVERFLOW set=%u bind=%u count=%u array=%u max=%u "
+                             "bindings=%u data=%#x\n",
+                     set, b, map->surface_count, array_size,
+                     MAX_BINDING_TABLE_SIZE,
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 1f3dc5f3fcd6b19f33f58134ee6030d251392428..afef2d2f99ccb48f93a6a161937330ee9e1c3ece 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -118,6 +118,19 @@ struct intel_perf_query_result;
+ #undef MESA_LOG_TAG
+ #define MESA_LOG_TAG "MESA-INTEL"
+ #include "util/log.h"
++#include "util/u_debug.h"
++
++/* Stela: bring-up diagnostics, off unless STELA_TRACE=1. */
++#define STELA_TRACE(...)                                                      \
++   do {                                                                       \
++      if (debug_get_bool_option("STELA_TRACE", false))                        \
++         fprintf(stderr, __VA_ARGS__);                                        \
++   } while (0)
++#define STELA_TRACE_LOG(...)                                                  \
++   do {                                                                       \
++      if (debug_get_bool_option("STELA_TRACE", false))                        \
++         mesa_logw(__VA_ARGS__);                                              \
++   } while (0)
+ #include "wsi_common.h"
+ 
+ #define NSEC_PER_SEC 1000000000ull
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 034de796a91133ffe139c607d296d8b614c7237d..ebf1d0441ae61f1a66e752e8bed92cf40ad4c532 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -190,7 +190,7 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+          const uint32_t *dws = (const uint32_t *)(
+             (const char *)cmd_buffer->batch.start + sba_off);
+          sba_logged = true;
+-         mesa_logw("STELA SBA (v14): %08x %08x %08x %08x %08x "
++         STELA_TRACE_LOG("STELA SBA (v14): %08x %08x %08x %08x %08x "
+                    "%08x %08x %08x %08x %08x",
+                    dws[0], dws[1], dws[2], dws[3], dws[4],
+                    dws[5], dws[6], dws[7], dws[8], dws[9]);
+@@ -2477,7 +2477,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+       static unsigned bt_logged;
+       if (bt_logged < 3) {
+          bt_logged++;
+-         mesa_logw("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
++         STELA_TRACE_LOG("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
+                    "set0=%u idx0=%u set1=%u idx1=%u",
+                    map->surface_count, bt_map[0], bt_map[1],
+                    map->surface_to_descriptor[0].set,
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index 8842715ad0edcda140b4113fd89923b79ec7e78d..6bf79e677700f7218d476ae258dbbbd07ab189f9 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -1603,7 +1603,7 @@ emit_3dstate_wm(struct anv_graphics_pipeline *pipeline,
+          elk_fs_prog_data_barycentric_modes(fs_prog_data, 0);
+ 
+       if (fs_prog_data->num_varying_inputs > 0) {
+-         mesa_logw("STELA WMSTATE (v7): barymode=%u early=%u varying=%u",
++         STELA_TRACE_LOG("STELA WMSTATE (v7): barymode=%u early=%u varying=%u",
+                    wm.BarycentricInterpolationMode,
+                    wm.EarlyDepthStencilControl,
+                    fs_prog_data->num_varying_inputs);
+@@ -1757,7 +1757,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+          get_scratch_address(&pipeline->base, MESA_SHADER_FRAGMENT, fs_bin);
+ 
+       if (fs_prog_data->num_varying_inputs > 0) {
+-         mesa_logw("STELA PSSTATE (v7): ksp0=0x%" PRIx64 " ksp1=0x%" PRIx64
++         STELA_TRACE_LOG("STELA PSSTATE (v7): ksp0=0x%" PRIx64 " ksp1=0x%" PRIx64
+                    " ksp2=0x%" PRIx64 " disp8=%u disp16=%u attr=%u "
+                    "btcount=%u samp=%u grf0=%u grf1=%u grf2=%u kspoff16=%u",
+                    ps.KernelStartPointer0, ps.KernelStartPointer1,
+@@ -1779,7 +1779,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+    if (ps_pack_off >= 0) {
+       const uint32_t *dws = (const uint32_t *)(
+          (const char *)pipeline->base.batch.start + ps_pack_off);
+-      mesa_logw("STELA PSPACK (v11): %08x %08x %08x %08x %08x %08x %08x",
++      STELA_TRACE_LOG("STELA PSPACK (v11): %08x %08x %08x %08x %08x %08x %08x",
+                 dws[0], dws[1], dws[2], dws[3], dws[4], dws[5], dws[6]);
+    }
+ }
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index ebd78fc4963cc769389ef87b146184195a2b8b6e..f471f7dd5697dd4654c87ecb54ca5f242241b824 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -256,7 +256,7 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+          static bool wm_logged;
+          if (!wm_logged) {
+             wm_logged = true;
+-            mesa_logw("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
++            STELA_TRACE_LOG("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
+                       "threaddispatch=%u force=%d",
+                       dwords[0] | pipeline->gfx7.wm[0],
+                       dwords[1] | pipeline->gfx7.wm[1],

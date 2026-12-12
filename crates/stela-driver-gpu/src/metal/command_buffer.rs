@@ -439,9 +439,34 @@ impl Bindings {
     /// left unbound would be read at address zero, which faults the device
     /// for every process.
     fn require_buffers(&self, interfaces: &[Interface]) -> Result<()> {
-        interfaces
+        interfaces.iter().try_for_each(|interface| {
+            self.require_buffers_of(interface.stage.into(), interface)?;
+            self.require_resources_of(interface.stage.into(), interface)
+        })
+    }
+
+    /// Refuses a draw whose function reads a texture or sampler that was
+    /// never bound. Metal would let the shader see a null descriptor, whose
+    /// JIT-generated code can dereference through a null table and fault the
+    /// host engine; skipping the draw keeps the engine alive.
+    fn require_resources_of(&self, slot: Slot, interface: &Interface) -> Result<()> {
+        let table = &self.tables[slot.index()].slots;
+        let null = super::binding::ResourceId::NULL;
+        if interface
+            .textures
             .iter()
-            .try_for_each(|interface| self.require_buffers_of(interface.stage.into(), interface))
+            .any(|use_| table.textures[use_.index as usize] == null)
+        {
+            return Err(Error::Unsupported("an unbound texture the function reads"));
+        }
+        if interface
+            .samplers
+            .iter()
+            .any(|&index| table.samplers[index as usize] == null)
+        {
+            return Err(Error::Unsupported("an unbound sampler the function reads"));
+        }
+        Ok(())
     }
 
     /// Fails unless each buffer `interface` accesses is bound in `slot`'s

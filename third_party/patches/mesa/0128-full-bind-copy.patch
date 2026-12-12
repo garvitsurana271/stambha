@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 05:24:59 +0000
+Subject: [PATCH] hasvk/stela: full bind copy dump and WM dispatch log
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 40 +++++++-----------------
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 15 +++++++++
+ 2 files changed, 26 insertions(+), 29 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 023c3a726f3e7c08bca39cf17f19fcbabeb2d54e..020b01afff664df6ea1b9bd5381eb70ddc2bd0b8 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -353,39 +353,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                          copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
+                          copy_dst[i+6]);
+             }
+-            /* v16: for the big fullscreen pipeline (ksp0=0x80000),
+-             * also dump the WM/CLIP/SF/SBE/BTP blocks from the copy. */
++            /* v17: for the big fullscreen pipeline (ksp0=0x80000),
++             * dump the whole copied pipeline batch (first 2 KiB) so
++             * every state block can be inspected. */
+             if (src[i + 1] == 0x00080000) {
+                static bool states_logged;
+                if (!states_logged) {
++                  uint32_t nd = nsrc < 512 ? nsrc : 512;
+                   states_logged = true;
+-                  for (uint32_t j = 0; j < nsrc; j++) {
+-                     uint32_t hv = copy_dst[j];
+-                     if ((hv >> 29) != 3 || ((hv >> 24) & 0x7) != 0)
+-                        continue;
+-                     uint32_t sub = (hv >> 16) & 0xff;
+-                     uint32_t ln = hv & 0xff;
+-                     if (sub != 20 && sub != 18 && sub != 19 &&
+-                         sub != 31 && sub != 42)
+-                        continue;
+-                     if (ln > 12)
+-                        ln = 12;
+-                     {
+-                        /* Bound reads by both packet length and the
+-                         * remaining copied data. */
+-                        uint32_t show = MIN2(ln + 2, nsrc - j);
+-                        uint32_t buf[14] = { 0 };
+-                        if (show > 14)
+-                           show = 14;
+-                        memcpy(buf, &copy_dst[j], show * 4);
+-                        mesa_logw("STELA BINDSTATE (v16): sub=%u at=%u: "
+-                                  "%08x %08x %08x %08x %08x %08x %08x %08x "
+-                                  "%08x %08x %08x %08x %08x %08x",
+-                                  sub, j * 4,
+-                                  buf[0], buf[1], buf[2], buf[3], buf[4],
+-                                  buf[5], buf[6], buf[7], buf[8], buf[9],
+-                                  buf[10], buf[11], buf[12], buf[13]);
+-                     }
++                  mesa_logw("STELA BINDSTATE (v17): copy %u dwords", nd);
++                  for (uint32_t j = 0; j + 8 <= nd; j += 8) {
++                     mesa_logw("BS %05x: %08x %08x %08x %08x "
++                               "%08x %08x %08x %08x", j * 4,
++                               copy_dst[j], copy_dst[j+1], copy_dst[j+2],
++                               copy_dst[j+3], copy_dst[j+4], copy_dst[j+5],
++                               copy_dst[j+6], copy_dst[j+7]);
+                   }
+                }
+             }
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index ef653ab9f24b01e4841b8a7b0bf7cba7bb63a618..ebd78fc4963cc769389ef87b146184195a2b8b6e 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -250,6 +250,21 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+       };
+       GENX(3DSTATE_WM_pack)(NULL, dwords, &wm);
+ 
++      /* Stela diagnostic (v17): log the WM as it is programmed (the
++       * dynamic dwords ORed with the pipeline's static ones), once. */
++      {
++         static bool wm_logged;
++         if (!wm_logged) {
++            wm_logged = true;
++            mesa_logw("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
++                      "threaddispatch=%u force=%d",
++                      dwords[0] | pipeline->gfx7.wm[0],
++                      dwords[1] | pipeline->gfx7.wm[1],
++                      wm.ThreadDispatchEnable,
++                      pipeline->force_fragment_thread_dispatch);
++         }
++      }
++
+       anv_batch_emit_merge(&cmd_buffer->batch, dwords, pipeline->gfx7.wm);
+    }
+ 

@@ -144,8 +144,21 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
    nir_variable *var = nir_variable_create(shader, mode, type, "stela_metal_heap");
    var->data.descriptor_set = STELA_METAL_HEAP_SET;
    var->data.binding = array;
-   if (mode == nir_var_image)
+   if (mode == nir_var_image) {
+      /* Stela (Haswell experiment, boot 242): leaving the format unset
+       * again. Naming the raw 32-bit format (0093) made every heap access
+       * a lowered one whose ELK image parameter (R32x4 float/uint) need
+       * not match the bound view's format (BGRA8 tiles, R32F working
+       * image), and no storage write reached the working image the host
+       * reads back (boots 237-241, gradient included), although hasvk
+       * recorded real surfaces for every binding (boot 238 bind log).
+       * Formatless, the variable is never lowered: writes take the bound
+       * view's own typed surface, as they do on ANV. Reads of storage
+       * images no longer exist on this path (sampled views above), and
+       * `nir_opt_access` marks the variable write-only besides. */
+      var->data.access |= ACCESS_RESTRICT;
       var->data.image.format = PIPE_FORMAT_NONE;
+   }
    return var;
 }
 
@@ -1774,11 +1787,12 @@ static void encode_planes_texel(nir_builder *b, const struct texels *t, nir_def 
                                           nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                           .image_array = true, .format = PIPE_FORMAT_NONE,
                                           .dest_type = nir_type_uint32);
-   nir_def *rg = nir_channel(b, stored, 0), *ba = nir_channel(b, stored, 1);
-   nir_def *r = nir_f2f32(b, nir_unpack_32_2x16_split_x(b, rg));
-   nir_def *g = nir_f2f32(b, nir_unpack_32_2x16_split_y(b, rg));
-   nir_def *bl = nir_f2f32(b, nir_unpack_32_2x16_split_x(b, ba));
-   nir_def *a = nir_f2f32(b, nir_unpack_32_2x16_split_y(b, ba));
+   /* The working image is full floats, so its texel's four 32-bit components
+    * are the channel values themselves. */
+   nir_def *r = nir_channel(b, stored, 0);
+   nir_def *g = nir_channel(b, stored, 1);
+   nir_def *bl = nir_channel(b, stored, 2);
+   nir_def *a = nir_channel(b, stored, 3);
    nir_def *word = nir_ior(b, nir_ior(b, xr_code(b, bl, srgb, 0, 1023),
                                       nir_ishl_imm(b, xr_code(b, g, srgb, 0, 1023), 10)),
                            nir_ishl_imm(b, xr_code(b, r, srgb, 0, 1023), 20));
@@ -1943,12 +1957,22 @@ nir_shader *stela_metal_load_texels_kernel(const nir_shader_compiler_options *op
       }
       nir_pop_if(&b, NULL);
    }
+   /* The planes' texture renders in a full-float working image, whose texel
+    * holds the four channel values as 32-bit components. */
+   nir_def *planar = nir_image_deref_load(&b, 4, 32, &t.image->def, t.coord, nir_undef(&b, 1, 32),
+                                          nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .image_array = true, .format = PIPE_FORMAT_NONE,
+                                          .dest_type = nir_type_uint32);
+   nir_def *pr = nir_channel(&b, planar, 0);
+   nir_def *pg = nir_channel(&b, planar, 1);
+   nir_def *pb = nir_channel(&b, planar, 2);
+   nir_def *pa = nir_channel(&b, planar, 3);
    for (unsigned e = STELA_METAL_TEXELS_XR10_PLANES; e <= STELA_METAL_TEXELS_XR10_PLANES_SRGB; e++) {
       bool srgb = e == STELA_METAL_TEXELS_XR10_PLANES_SRGB;
       nir_push_if(&b, nir_ieq_imm(&b, t.encoding, e));
-      nir_def *codes[3] = {xr_code(&b, bl, srgb, 0, 1023), xr_code(&b, g, srgb, 0, 1023),
-                           xr_code(&b, r, srgb, 0, 1023)};
-      nir_def *steps = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, a), 255.0));
+      nir_def *codes[3] = {xr_code(&b, pb, srgb, 0, 1023), xr_code(&b, pg, srgb, 0, 1023),
+                           xr_code(&b, pr, srgb, 0, 1023)};
+      nir_def *steps = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, pa), 255.0));
       /* Blue, green and red from bit 0; the top two bits are zero. */
       nir_def *word = nir_ior(&b, nir_ior(&b, codes[0], nir_ishl_imm(&b, codes[1], 10)),
                               nir_ishl_imm(&b, codes[2], 20));
@@ -1982,9 +2006,11 @@ nir_shader *stela_metal_load_texels_kernel(const nir_shader_compiler_options *op
       }
       nir_push_else(&b, NULL);
       {
-         /* The image's texels become the values they read. */
-         nir_def *value = halves(&b, xr_value(&b, codes[2], srgb), xr_value(&b, codes[1], srgb),
-                                 xr_value(&b, codes[0], srgb), nir_fmul_imm(&b, steps, 1.0 / 255.0));
+         /* The image's texels become the values they read: four full floats,
+          * whose bits the raw uint view stores as they are. */
+         nir_def *value = nir_vec4(&b, xr_value(&b, codes[2], srgb), xr_value(&b, codes[1], srgb),
+                                   xr_value(&b, codes[0], srgb),
+                                   nir_fmul_imm(&b, steps, 1.0 / 255.0));
          nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32), value,
                                nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                .image_array = true, .format = PIPE_FORMAT_NONE,
@@ -2238,6 +2264,12 @@ nir_shader *stela_metal_compose_kernel(const nir_shader_compiler_options *option
                         nir_ishl_imm(&b, dh, 1)));
             nir_def *pixel = compose_source(&b, layer, sx, sy);
             nir_def *alpha = nir_channel(&b, pixel, 3);
+            /* The bottom layer shows over black whatever its alpha: a Metal
+             * two-plane surface whose alpha plane no GPU work reached reads
+             * as fully transparent and would black the whole desktop. Its
+             * colour plane is what shows, as the display model composes it. */
+            alpha = nir_bcsel(&b, nir_ieq_imm(&b, nir_imm_int(&b, (int)i), 0),
+                              nir_imm_int(&b, 255), alpha);
             nir_def *premultiplied = nir_ine_imm(
                &b, nir_iand_imm(&b, load(&b, layer, STELA_METAL_COMPOSE_LAYER_FLAGS, 32),
                                 STELA_METAL_COMPOSE_PREMULTIPLIED),

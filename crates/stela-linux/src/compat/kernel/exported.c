@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/fcntl.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -76,9 +77,53 @@ static void release_exported(struct dma_buf *buffer)
 	kfree(buffer->priv);
 }
 
+/* The importer maps the descriptor itself, as lavapipe does for its buffers.
+ * The owner holds these pages, with no Linux struct page, so a fault inserts
+ * the runs' guest addresses directly (as i915's remap_io_sg does). Filling
+ * them here would need a fault in progress, which mmap setup does not have. */
+static vm_fault_t mmap_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	const struct exported *memory = vma->vm_private_data;
+	u64 within = vmf->pgoff << PAGE_SHIFT;
+	u64 physical = 0;
+
+	for (size_t index = 0; index < memory->count; index++) {
+		const struct stela_linux_run *run = &memory->runs[index];
+
+		if (within < run->bytes) {
+			physical = run->physical + within;
+			break;
+		}
+		within -= run->bytes;
+	}
+	if (!physical) {
+		pr_warn("exported mmap fault at %#lx past %zu runs\n", vmf->address, memory->count);
+		return VM_FAULT_SIGBUS;
+	}
+	return vmf_insert_pfn_prot(vma, vmf->address & PAGE_MASK, physical >> PAGE_SHIFT,
+				   pgprot_writecombine(vma->vm_page_prot));
+}
+
+static const struct vm_operations_struct exported_vm_ops = {
+	.fault = mmap_fault,
+};
+
+static int mmap_exported(struct dma_buf *buffer, struct vm_area_struct *vma)
+{
+	pr_warn("exported mmap pgoff=%lu pages=%lu size=%llu\n", vma->vm_pgoff, vma_pages(vma),
+		(unsigned long long)buffer->size);
+	if (vma->vm_pgoff + vma_pages(vma) > buffer->size >> PAGE_SHIFT)
+		return -EINVAL;
+	vma->vm_private_data = buffer->priv;
+	vma->vm_ops = &exported_vm_ops;
+	return 0;
+}
+
 static const struct dma_buf_ops exported_ops = {
 	.map_dma_buf = map_exported,
 	.unmap_dma_buf = unmap_exported,
+	.mmap = mmap_exported,
 	.release = release_exported,
 };
 

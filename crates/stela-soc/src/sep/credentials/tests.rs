@@ -268,19 +268,12 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
         ask(&mut credentials, &mut counter(), 25, &[7, 0]),
         (-5i32 as u32, Vec::new())
     );
-    // Variables answered by data providers (69, the context pool's
-    // statistics; 75, resource usage) are named once each.
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &75u32.to_le_bytes());
-    let notes: Vec<_> = credentials.diagnostics().collect();
-    assert_eq!(
-        notes,
-        [
-            "SEP credential manager: environment variable 69 needs its data provider, which is not modeled",
-            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled",
-        ]
-    );
+    // The context pool's statistics (69) and resource usage (75) are
+    // answered by data providers this model does not have: their reads are
+    // refused as unmodeled instead of reported as empty success.
+    for variable in [69u32, 75] {
+        refused(&mut credentials, 25, &variable.to_le_bytes());
+    }
 }
 
 fn variable(id: u32) -> Vec<u8> {

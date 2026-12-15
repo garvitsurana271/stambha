@@ -11,6 +11,7 @@ OSDefineMetaClassAndStructors(StelaGPU, IOAccelerator);
 bool
 StelaGPU::start(IOService *provider)
 {
+	IOLog("StelaGPU: start\n");
 	if (!IOAccelerator::start(provider)) {
 		return false;
 	}

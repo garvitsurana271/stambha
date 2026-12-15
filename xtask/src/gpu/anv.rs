@@ -582,12 +582,27 @@ mod tests {
                 })
                 .collect()
         };
-        let metal = names(
-            &read("crates/stela-driver-gpu/src/metal/vulkan/backend.rs"),
-            "pub fn requirements(",
-            "\n    ]\n}",
-            "requirement(",
-        );
+        // Metal's requirements list direct entries with `requirement(`
+        // and substituted ones with `substituted(`; collect both in
+        // declaration order.
+        let metal = {
+            let text = read("crates/stela-driver-gpu/src/metal/vulkan/backend.rs");
+            let body = &text[text.find("pub fn requirements(").expect("pub fn requirements(")
+                + "pub fn requirements(".len()..];
+            let body = &body[..body.find("\n    ]\n}").expect("\n    ]\n}")];
+            let body = &body[body.find("    [\n").expect("array")..];
+            let mut found: Vec<(usize, String)> = Vec::new();
+            for marker in ["requirement(", "substituted("] {
+                for (at, _) in body.match_indices(marker) {
+                    let rest = &body[at + marker.len()..];
+                    let start = rest.find('"').expect("a name");
+                    let end = rest[start + 1..].find('"').expect("a name") + start + 1;
+                    found.push((at, rest[start + 1..end].to_owned()));
+                }
+            }
+            found.sort_by_key(|(at, _)| *at);
+            found.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+        };
         assert_eq!(metal.len(), 18, "{metal:?}");
         let mut program = names(
             &read("crates/stela-driver-gpu/src/intel/tests/anv_device.c"),

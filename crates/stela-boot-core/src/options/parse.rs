@@ -51,6 +51,7 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            STOP_ON_CRASH => options.stop_on_crash = true,
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,
@@ -177,10 +178,20 @@ impl ParseState<'_> {
             "--intel-wifi-wide" => options.intel_wifi_wide = true,
             NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
-            SINGLE_USER => options.single_user = true,
+            SINGLE_USER => {
+                options.single_user = true;
+                // A plain single-user boot leaves the shell unanswered (no
+                // COM1 on this PC) and spins. Run the maintenance driver so
+                // diagnostic commands are typed and the shell reboots cleanly.
+                // This selects the driver only: filesystem protection stays
+                // on unless `--maintenance-write` (or `--bundle-repair`,
+                // below) asks it off.
+                options.bundle_repair = true;
+            }
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            STELA_TRACE => options.stela_trace = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
             "--native-shared-check" => flag(
@@ -346,6 +357,8 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            NO_GUEST_HID => options.guest_hid = false,
+            NO_GUEST_GPU_KEXT => options.guest_gpu_kext = false,
             BATTERY => {
                 if options.battery.replace(Battery::Host).is_some() {
                     return Err(Error::DuplicateBattery);
@@ -487,7 +500,15 @@ impl ParseState<'_> {
                 }
             }
             boot_selection::SAFE_BOOT_OPTION => options.safe_boot = true,
-            boot_selection::BUNDLE_REPAIR_OPTION => options.bundle_repair = true,
+            boot_selection::BUNDLE_REPAIR_OPTION => {
+                options.bundle_repair = true;
+                // The automatic repair's own trigger is a maintenance boot
+                // with filesystem protection off. Record that here, its
+                // parse-time provenance, so `maintenance_write` never has
+                // to be guessed from `bundle_repair` alone (`--single-user`
+                // sets that too, for the driver, with protection on).
+                options.maintenance_write = true;
+            }
             boot_selection::BOOT_COMMAND_OPTION => {
                 let value = number(value().ok_or(Error::MissingBootCommand)?)?;
                 let value = u8::try_from(value).map_err(|_| Error::BootCommandByte)?;

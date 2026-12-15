@@ -9,7 +9,10 @@
 use super::thread_state::{Arm64UnixThread, unix_thread};
 use crate::Result;
 use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
-use object::macho;
+use object::{
+    LittleEndian as LE, macho,
+    read::macho::{MachHeader, Nlist},
+};
 use serde::Serialize;
 use stela_contracts::{refuse, require};
 
@@ -237,6 +240,32 @@ impl KernelCollection {
 
     pub fn fileset_entry(&self, id: &str) -> Option<&FilesetEntry> {
         self.fileset_entries.iter().find(|e| e.id == id)
+    }
+
+    /// The unslid virtual address of a symbol defined by a fileset entry.
+    /// Only the boot kernel's symbol table is needed to find a global such as
+    /// `_gIOKitDebug`; a missing symbol or a malformed table is not an error
+    /// here, since callers only patch when the symbol is present.
+    pub fn symbol_value(&self, bytes: &[u8], entry: &str, name: &str) -> Result<Option<u64>> {
+        let Some(place) = self.fileset_entry(entry) else {
+            return Ok(None);
+        };
+        let Ok(header) = macho::MachHeader64::<LE>::parse(bytes, place.file_offset) else {
+            return Ok(None);
+        };
+        let Ok(mut commands) = header.load_commands(LE, bytes, place.file_offset) else {
+            return Ok(None);
+        };
+        while let Some(command) = commands.next()? {
+            let Some(symtab) = command.symtab()? else { continue };
+            let table = symtab.symbols::<macho::MachHeader64<LE>, _>(LE, bytes)?;
+            for nlist in table.iter() {
+                if nlist.name(LE, table.strings())? == name.as_bytes() {
+                    return Ok(Some(nlist.n_value(LE)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Bytes from the load base to the end of the highest segment.

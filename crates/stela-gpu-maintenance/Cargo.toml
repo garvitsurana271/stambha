@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 stela-loader.workspace = true
-stela-formats = { workspace = true, default-features = false }
+stela-formats = { path = "../stela-formats", default-features = false }
 anyhow.workspace = true
 clap.workspace = true
 serde = { workspace = true, features = ["std"] }

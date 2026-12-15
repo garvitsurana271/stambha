@@ -15,6 +15,14 @@ use core::task::Poll;
 use stela_contracts::refuse;
 use stela_formats::payload::ReadAt;
 
+/// Whether `error` is a USB detach that invalidated the mux's stream handles.
+/// The control path reports it as `Transport`; a data projection that fails
+/// mid-transfer wraps it in `Refused`, so the message identifies both.
+fn stale_stream(error: &Error) -> bool {
+    matches!(error, Error::Transport(_) | Error::Refused { .. })
+        && error.summary().contains("stale usbmux stream")
+}
+
 /// Handles identify owned streams, including ones still connecting. A Pending
 /// open must not allocate a stream. A successful close releases the handle.
 /// Zero-byte reads mean EOF, not an empty receive window.
@@ -44,6 +52,12 @@ struct Transfer<H> {
 }
 /// Leave capacity for the control stream and an independently owned proxy.
 const DATA_STREAMS: usize = 6;
+/// How long a restore waits for the guest to reconnect after its USB reset
+/// before the interruption is a failure: long enough for a detach and
+/// re-enumeration, short enough that a guest which never returns is told.
+const RECONNECT_SECONDS: u64 = 120;
+/// The same bound in polls, for a host without a wall clock.
+const RECONNECT_POLLS: u32 = 60_000;
 #[derive(Clone, Copy)]
 enum Handshake {
     Type,
@@ -66,6 +80,13 @@ pub struct Driver<R, H> {
     starting: bool,
     failure: Option<Error>,
     complete: bool,
+    /// How many stale-stream restarts this driver has made.
+    retries: u32,
+    /// After a stale-stream restart, the wall-clock second (and the polls
+    /// without a clock, [`RECONNECT_POLLS`]) past which the guest not
+    /// reconnecting is a failure instead of an endless wait.
+    reconnect_deadline: Option<u64>,
+    reconnect_polls: u32,
     /// The job [`Self::prefetch`] reads for first: the one a call left
     /// unread when its time was over.
     prefetch_next: usize,
@@ -88,9 +109,17 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             starting: false,
             failure: None,
             complete: false,
+            retries: 0,
+            reconnect_deadline: None,
+            reconnect_polls: 0,
             prefetch_next: 0,
         })
     }
+    /// How many stale-stream restarts were made, for a refusal report.
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
     /// One bounded framing operation and at most one operation per scheduled
     /// job, answering a control message as it arrives. There is no polling
     /// loop waiting for guest execution or mux I/O. Failures are terminal and
@@ -126,8 +155,72 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         if self.complete {
             return Poll::Ready(Ok(()));
         }
+        // A reply accepted in the previous poll's `work` leaves the
+        // handshake at Hardware/Started after `poll_inner` returned: the
+        // reconnect wait ended then, even if the clock crossed the deadline
+        // before this poll.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
+            self.reconnect_deadline = None;
+            self.reconnect_polls = 0;
+        }
+        // A guest that does not come back after the restore's USB reset must
+        // not leave the restore pending forever: after the restart, bound the
+        // wait with the host's wall clock (or, without one, a poll count).
+        if let Some(deadline) = self.reconnect_deadline {
+            let expired = match self.answers.clock.as_mut() {
+                Some(clock) => clock() >= deadline,
+                None => false,
+            };
+            if expired || self.reconnect_polls >= RECONNECT_POLLS {
+                let error =
+                    Error::Transport("the guest did not reconnect after the restore's USB reset".into());
+                self.failure = Some(error.clone());
+                self.reconnect_deadline = None;
+                return Poll::Ready(Err(error));
+            }
+            self.reconnect_polls = self.reconnect_polls.saturating_add(1);
+        }
         let result = self.step(ports, read_ahead_only);
+        // A handle alone is only a connecting stream: keep the reconnect
+        // deadline until the control session answers (the handshake leaves
+        // QueryType), so an unanswered SYN still reaches its bound.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
+            self.reconnect_deadline = None;
+            self.reconnect_polls = 0;
+        }
         if let Poll::Ready(Err(error)) = &result {
+            // A USB detach resets the mux and invalidates every stream handle.
+            // This happens late in the restore, after the GPU has started, so
+            // restart only the protocol here: drop the old handles, open a new
+            // control stream on the next poll and repeat the handshake.
+            // A data projection that failed mid-transfer wraps the same
+            // error as `Refused`, so the message, not the variant, is what
+            // identifies an invalidated handle.
+            if stale_stream(error) {
+                // A stale close after the last acknowledgement is only the
+                // cleanup of an invalidated handle: the restore completed,
+                // and restarting would hand the protocol a second session.
+                if self.session.phase() == Phase::Complete {
+                    self.control = None;
+                    self.complete = true;
+                    return Poll::Ready(Ok(()));
+                }
+                self.retries += 1;
+                self.reconnect_deadline = Some(match self.answers.clock.as_mut() {
+                    Some(clock) => clock().saturating_add(RECONNECT_SECONDS),
+                    None => u64::MAX,
+                });
+                self.reconnect_polls = 0;
+                self.control = None;
+                self.jobs.clear();
+                self.received = None;
+                self.starting = false;
+                self.handshake = Handshake::Type;
+                self.frame = Framed::new(Endian::Big, Limits::default());
+                self.session.restart_preserving_ledger();
+                self.prefetch_next = 0;
+                return Poll::Pending;
+            }
             self.failure = Some(error.clone());
         }
         result

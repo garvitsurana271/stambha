@@ -139,12 +139,90 @@ impl Sysroot {
         let mut link_cxx = link.clone();
         link.push("-lc".to_owned());
         link_cxx.extend(["-lc++".to_owned(), "-lc".to_owned()]);
+        // lavapipe needs LLVM's code generator; Meson's LLVM dependency in a
+        // cross build looks for llvm-config, and expects the shared libraries
+        // its `--link-shared --libfiles` names to exist in its libdir.
+        // Distributions keep them beside /usr/bin while the toolchain's own
+        // static release has none.
+        let candidates = [
+            toolchain.clang.parent().map(|dir| dir.join("llvm-config")),
+            Some(std::path::PathBuf::from(format!(
+                "/usr/bin/llvm-config-{}",
+                toolchain.version.major
+            ))),
+            Some(std::path::PathBuf::from("/usr/bin/llvm-config")),
+        ];
+        let llvm_config = candidates
+            .into_iter()
+            .flatten()
+            .find(|path| {
+                if !path.is_file() {
+                    return false;
+                }
+                let Ok(libdir) = std::process::Command::new(path).arg("--libdir").output()
+                else {
+                    return false;
+                };
+                if !libdir.status.success() {
+                    return false;
+                }
+                let libdir = String::from_utf8_lossy(&libdir.stdout).trim().to_owned();
+                let has_shared = std::fs::read_dir(&libdir).is_ok_and(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("libLLVM") && name.contains(".so")
+                    })
+                });
+                if !has_shared {
+                    return false;
+                }
+                // `--link-shared --libfiles` names the shared library paths
+                // Meson links; each must exist in the libdir this candidate
+                // reports, or another version's library would be selected
+                // beside it. `--quote-paths` quotes a path containing spaces;
+                // an older llvm-config without it falls back to the plain
+                // form.
+                let quoted = std::process::Command::new(path)
+                    .args(["--link-shared", "--libfiles", "--quote-paths"])
+                    .output();
+                let files = match quoted {
+                    Ok(output) if output.status.success() => output,
+                    _ => {
+                        let Ok(output) = std::process::Command::new(path)
+                            .args(["--link-shared", "--libfiles"])
+                            .output()
+                        else {
+                            return false;
+                        };
+                        output
+                    }
+                };
+                if !files.status.success() {
+                    return false;
+                }
+                let files = String::from_utf8_lossy(&files.stdout);
+                // `--libfiles` prints the paths as shell words: LLVM's
+                // shared component libraries can share one line.
+                let Some(words) = shlex::split(&files) else {
+                    return false;
+                };
+                !words.is_empty()
+                    && words.iter().all(|word| {
+                        let file = std::path::Path::new(word);
+                        file.is_file() && file.starts_with(&libdir)
+                    })
+            })
+            .map_or(String::new(), |path| {
+                format!("llvm-config = '{}'\n", slashed(&path))
+            });
         Ok(format!(
             "[binaries]\n\
              c = '{clang}'\n\
              cpp = '{clangxx}'\n\
              ar = '{archiver}'\n\
              nm = '{symbols}'\n\
+             {llvm_config}\
              rust = ['rustc', '--target', '{RUST_TARGET}', '-C', 'link-arg={TARGET}', \
              '-C', 'link-arg=--ld-path={linker}']\n\
              pkg-config = '{pkg_config}'\n\
@@ -165,6 +243,7 @@ impl Sysroot {
             clangxx = slashed(&toolchain.clangxx),
             archiver = slashed(&toolchain.archiver),
             symbols = slashed(&toolchain.symbols),
+            llvm_config = llvm_config,
             linker = slashed(&toolchain.linker),
             pkg_config = super::toolchain::pkg_config()?,
             compile = list(&self.compile),

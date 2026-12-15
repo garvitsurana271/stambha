@@ -51,6 +51,9 @@ pub struct Console {
     seen: Vec<Seen>,
     /// The times WindowServer closed the display as it exited.
     window_server_exits: u32,
+    /// A GPU client crashed, tracked apart from the capped crash list so a
+    /// later WindowServer crash still counts when that list is full.
+    gpu_crashed: bool,
     /// Processes not named for want of room in a list.
     unlisted: u32,
     /// How often any of the above changed.
@@ -92,6 +95,7 @@ impl Console {
             crashes: Vec::new(),
             seen: Vec::new(),
             window_server_exits: 0,
+            gpu_crashed: false,
             unlisted: 0,
             changes: 0,
         }
@@ -101,6 +105,15 @@ impl Console {
     /// WindowServer's exits.
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// Whether a GPU client (WindowServer or a Core Image/Graphics agent)
+    /// crashed: the crash that leaves the screen black, not a background
+    /// process such as airportd or a Bluetooth serial driver. Tracked at the
+    /// crash itself, so a WindowServer crash after the lists filled up still
+    /// counts.
+    pub fn crashed_gpu_client(&self) -> bool {
+        self.gpu_crashed
     }
 
     /// The display's last client closed it: WindowServer exited, whether it
@@ -143,6 +156,12 @@ impl Console {
 
     fn crashed(&mut self, name: &str) {
         self.changes += 1;
+        if name.contains("WindowServer")
+            || name.contains("iconservices")
+            || name.contains("StelaGPU")
+        {
+            self.gpu_crashed = true;
+        }
         if let Some((_, count)) = self.crashes.iter_mut().find(|(known, _)| known == name) {
             *count = count.saturating_add(1);
         } else if self.crashes.len() < NAMES {

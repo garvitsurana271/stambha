@@ -202,6 +202,9 @@ int stela_linux_map(int fd, void *space, unsigned long address, size_t size, u64
 		return -EBADF;
 	int error = stela_linux_mmap(file, space, address, size, offset, true, result);
 
+	if (error)
+		pr_warn("stela_linux_map fd=%u at=%#lx size=%zu off=%llu error=%d\n",
+			(unsigned)fd, address, size, (unsigned long long)offset, error);
 	fput(file);
 	if (error)
 		return error;

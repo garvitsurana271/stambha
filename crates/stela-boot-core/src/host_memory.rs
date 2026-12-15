@@ -672,8 +672,8 @@ impl GpuPlan {
 /// what the next boot needs first, while every PE is busy and none reads
 /// the stick for it; the reader goes on in that order on PEs whose guest
 /// waits.
-pub const PRELOAD_SHARE: u64 = 4;
-pub const PRELOAD_MOST: u64 = 256 * MIB;
+pub const PRELOAD_SHARE: u64 = 2;
+pub const PRELOAD_MOST: u64 = 1024 * MIB;
 /// The longest the loader reads ahead. Reading a whole 498 MB pack would
 /// hold the boot 14 s on a USB 2 stick (35 MB/s) and 5 s on a USB 3 one
 /// (100 MB/s); two seconds reads its first 70 or 200 MB, the boot's start.

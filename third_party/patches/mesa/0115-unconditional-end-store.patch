@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 13:15:49 +0000
+Subject: [PATCH] elk/stela: unconditional end-store green, trivial allocator
+ back
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 48 +++++++++++++------------------
+ 1 file changed, 20 insertions(+), 28 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 096152624a490652968846376c995646fd1d62e7..19404bd18295f59c7e0e7478264bc8f67dfeeb70 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -5831,10 +5831,7 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+    for (unsigned i = 0; i < this->alloc.count; i++) {
+       trivial_used += DIV_ROUND_UP(this->alloc.sizes[i], reg_unit(devinfo));
+    }
+-   /* Stela diagnostic (boots 281-286): force the scheduler's allocator
+-    * for fixed_frag instead of the trivial one, which skips the
+-    * scheduler path's flag-register and EOT handling. */
+-   const bool trivial_fits = false;
++   const bool trivial_fits = is_fixed_frag && trivial_used < max_grf;
+    if (is_fixed_frag) {
+       static bool logged;
+       if (!logged) {
+@@ -6662,15 +6659,17 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
+-   /* Stela diagnostic: a green square at the top-left of fixed_frag
+-    * output, written before the body runs, to tell fragment execution
+-    * apart from body discards (boots 237-271: real bodies output black
+-    * in every mode; the texture-free replacement reached the screen). */
+-   if (fixed_frag) {
++   /* Stela diagnostic (v5, boots 281-288 black with the entry square,
++    * EOT pin, texture-green, discard strip and both allocators):
++    * store opaque green to the color0 output at the very end of
++    * fixed_frag, unconditionally, overwriting whatever the body
++    * wrote. No frag_coord load, no early return. If the screen
++    * stays black, fragments never spawn for the real prog_data
++    * or the FB write never reaches the working image. */
++   if (fixed_frag &&
++       debug_get_bool_option("STELA_COLOR_OVERRIDE", false)) {
+       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+       if (impl) {
+-         nir_builder b = nir_builder_create(impl);
+-         b.cursor = nir_before_block(nir_start_block(impl));
+          nir_variable *out = NULL;
+          nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+             if (var->data.location == FRAG_RESULT_DATA0) {
+@@ -6678,25 +6677,17 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                break;
+             }
+          }
+-         static bool square_logged;
+-         if (!square_logged) {
+-            square_logged = true;
+-            mesa_logw("STELA green square %s",
+-                      out ? "inserted at fixed_frag entry (v2)"
+-                          : "NOT inserted (no DATA0 output) (v2)");
++         static bool end_logged;
++         if (!end_logged) {
++            end_logged = true;
++            mesa_logw("STELA end-store green %s",
++                      out ? "inserted at fixed_frag end (v5)"
++                          : "NOT inserted (no DATA0 output) (v5)");
+          }
+          if (out) {
+-            nir_def *coord = nir_build_frag_coord(&b, 2);
+-            nir_def *inside =
+-               nir_iand(&b, nir_ilt_imm(&b, nir_channel(&b, coord, 0), 128),
+-                        nir_ilt_imm(&b, nir_channel(&b, coord, 1), 128));
+-            nir_push_if(&b, inside);
++            nir_builder b = nir_builder_create(impl);
++            b.cursor = nir_after_block_before_jump(nir_impl_last_block(impl));
+             nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+-            nir_jump(&b, nir_jump_return);
+-            nir_pop_if(&b, NULL);
+-            /* The ELK visitor cannot emit a raw jump_return (it aborts,
+-             * boot 280); lower it to predicated control flow instead. */
+-            nir_lower_returns(nir);
+          }
+       }
+    }
+@@ -6730,8 +6721,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+             }
+          }
+       }
++      /* v5: clear uses_discard unconditionally for fixed_frag. */
++      nir->info.fs.uses_discard = false;
+       if (removed) {
+-         nir->info.fs.uses_discard = false;
+          static bool strip_logged;
+          if (!strip_logged) {
+             strip_logged = true;

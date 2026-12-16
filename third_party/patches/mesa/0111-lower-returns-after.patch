@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 10:00:50 +0000
+Subject: [PATCH] elk/stela: lower returns after the green square early-out
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index abf5ceab9afd4d2a328f6973b122206a01e1eb21..d0bac449f0bca4a1183aa850ae58481ac07ddfa4 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6678,8 +6678,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+          if (!square_logged) {
+             square_logged = true;
+             mesa_logw("STELA green square %s",
+-                      out ? "inserted at fixed_frag entry"
+-                          : "NOT inserted (no DATA0 output)");
++                      out ? "inserted at fixed_frag entry (v2)"
++                          : "NOT inserted (no DATA0 output) (v2)");
+          }
+          if (out) {
+             nir_def *coord = nir_build_frag_coord(&b, 2);
+@@ -6690,6 +6690,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+             nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+             nir_jump(&b, nir_jump_return);
+             nir_pop_if(&b, NULL);
++            /* The ELK visitor cannot emit a raw jump_return (it aborts,
++             * boot 280); lower it to predicated control flow instead. */
++            nir_lower_returns(nir);
+          }
+       }
+    }

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 23:47:11 +0000
+Subject: [PATCH] elk/stela: entry unconditional store with lower_returns (v8)
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 34 +++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 7f057dad64864c6f7f33568555bcf3efe8283522..892f5fc3add450a75b2d49094ec826b5edeba4a6 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6659,6 +6659,37 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
++   /* Stela diagnostic (v8): unconditional green store at fixed_frag
++    * entry with lower_returns predication of the body (v4-style),
++    * but uses_discard clearing stays conditional (v3-style) to
++    * isolate the v4 host fault. The v5 end-store below is kept. */
++   if (fixed_frag) {
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      if (impl) {
++         nir_variable *out = NULL;
++         nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++            if (var->data.location == FRAG_RESULT_DATA0) {
++               out = var;
++               break;
++            }
++         }
++         static bool entry_logged;
++         if (!entry_logged) {
++            entry_logged = true;
++            mesa_logw("STELA entry-store green %s",
++                      out ? "inserted at fixed_frag entry (v8)"
++                          : "NOT inserted (no DATA0 output) (v8)");
++         }
++         if (out) {
++            nir_builder b = nir_builder_create(impl);
++            b.cursor = nir_before_block(nir_start_block(impl));
++            nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
++            nir_jump(&b, nir_jump_return);
++            nir_lower_returns(nir);
++         }
++      }
++   }
++
+    /* Stela diagnostic (v5, boots 281-288 black with the entry square,
+     * EOT pin, texture-green, discard strip and both allocators):
+     * store opaque green to the color0 output at the very end of
+@@ -6721,9 +6752,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+             }
+          }
+       }
+-      /* v5: clear uses_discard unconditionally for fixed_frag. */
+-      nir->info.fs.uses_discard = false;
+       if (removed) {
++         nir->info.fs.uses_discard = false;
+          static bool strip_logged;
+          if (!strip_logged) {
+             strip_logged = true;

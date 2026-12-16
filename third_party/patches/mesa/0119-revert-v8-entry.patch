@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 01:14:03 +0000
+Subject: [PATCH] elk/stela: revert v8 entry store, log vue map (v9)
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 54 +++++++++++++------------------
+ 1 file changed, 23 insertions(+), 31 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 892f5fc3add450a75b2d49094ec826b5edeba4a6..0621f8fa4310208d6cc351afbcd5f791d5e7ccb9 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6659,37 +6659,6 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
+-   /* Stela diagnostic (v8): unconditional green store at fixed_frag
+-    * entry with lower_returns predication of the body (v4-style),
+-    * but uses_discard clearing stays conditional (v3-style) to
+-    * isolate the v4 host fault. The v5 end-store below is kept. */
+-   if (fixed_frag) {
+-      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+-      if (impl) {
+-         nir_variable *out = NULL;
+-         nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+-            if (var->data.location == FRAG_RESULT_DATA0) {
+-               out = var;
+-               break;
+-            }
+-         }
+-         static bool entry_logged;
+-         if (!entry_logged) {
+-            entry_logged = true;
+-            mesa_logw("STELA entry-store green %s",
+-                      out ? "inserted at fixed_frag entry (v8)"
+-                          : "NOT inserted (no DATA0 output) (v8)");
+-         }
+-         if (out) {
+-            nir_builder b = nir_builder_create(impl);
+-            b.cursor = nir_before_block(nir_start_block(impl));
+-            nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+-            nir_jump(&b, nir_jump_return);
+-            nir_lower_returns(nir);
+-         }
+-      }
+-   }
+-
+    /* Stela diagnostic (v5, boots 281-288 black with the entry square,
+     * EOT pin, texture-green, discard strip and both allocators):
+     * store opaque green to the color0 output at the very end of
+@@ -7053,6 +7022,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                 (unsigned long long)nir->info.inputs_read,
+                 (unsigned long long)nir->info.system_values_read[0],
+                 (unsigned long long)nir->info.outputs_written);
++      /* Stela diagnostic (v9): the VS->FS vue map hasvk linked for
++       * this pipeline, to compare against inputs_read above. */
++      {
++         char slots[160];
++         slots[0] = 0;
++         if (params->vue_map) {
++            size_t off = 0;
++            for (int s = 0; s < params->vue_map->num_slots && s < 32; s++) {
++               int n = snprintf(slots + off, sizeof(slots) - off, "%d%s",
++                                params->vue_map->slot_to_varying[s],
++                                s + 1 < params->vue_map->num_slots ? "," : "");
++               if (n < 0 || (size_t)n >= sizeof(slots) - off)
++                  break;
++               off += n;
++            }
++         }
++         mesa_logw("STELA VUEMAP (v9): slots=%u valid=0x%llx "
++                   "inputslots=0x%llx list=[%s]",
++                   params->vue_map ? params->vue_map->num_slots : 0,
++                   params->vue_map ?
++                      (unsigned long long)params->vue_map->slots_valid : 0,
++                   (unsigned long long)key->input_slots_valid, slots);
++      }
+    }
+ 
+    g.add_const_data(nir->constant_data, nir->constant_data_size);

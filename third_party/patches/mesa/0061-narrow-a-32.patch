@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 23:48:29 +0000
+Subject: [PATCH] elk: narrow a 32-bit integer to 16 bits in the vec4 backend
+
+macOS's Metal shaders narrow a 32-bit integer to 16 bits (i2i16) before
+storing it, and the vec4 backend (VS/GS/TES) fell into the 'Unimplemented
+ALU operation' trap. The boot log names the operation:
+
+  16    %457 = i2i16 %35
+
+The FS backend emits a MOV for i2i16/u2u16, keeping the 16-bit value in
+the low half of a 32-bit register. Do the same here, so the shader
+compiles and the system engine no longer stops in the trap.
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index c49cdb9a87228deea96b66a1e668b88e807b675d..2d5dc0c60513a4ae00599ab0f416e2223592a7fa 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1103,6 +1103,18 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       inst = emit(MOV(dst, op[0]));
+       break;
+ 
++   case nir_op_i2i16:
++   case nir_op_u2u16:
++      /* Gen7's vec4 backend keeps a 16-bit integer in the low 16 bits of a
++       * 32-bit register, as the FS backend does. A MOV into the 16-bit
++       * destination from the 32-bit source is invalid in ALIGN16 (the
++       * destination stride times its size, 1 * 2, must equal the execution
++       * size, 4), so mask into the destination typed as UD instead, as
++       * f2f16 below does for halves. Later 16-bit reads take the low word. */
++      inst = emit(AND(retype(dst, ELK_REGISTER_TYPE_UD), op[0],
++                      elk_imm_ud(0xffffu)));
++      break;
++
+    case nir_op_f2f16:
+    case nir_op_f2f16_rtne:
+    case nir_op_f2f16_rtz:

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 06:45:58 +0000
+Subject: [PATCH] hasvk: log anv_CreateDevice's steps, to name where a device
+ creation stops
+
+---
+ src/intel/vulkan_hasvk/anv_device.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 5c2eab038605c3b79d4c266d3cf80a855521ebf5..0990e5b6c7dc1776c1b24fc17f773344d37b4ae3 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -39,6 +39,7 @@
+ #include "drm-uapi/drm.h"
+ #include <xf86drm.h>
+ 
++#include <stdio.h>
+ #include "anv_private.h"
+ #include "anv_measure.h"
+ #include "util/u_debug.h"
+@@ -2432,6 +2433,7 @@ VkResult anv_CreateDevice(
+    struct anv_device *device;
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
++   fprintf(stderr, "HASVK DEV enter\n");
+ 
+    /* Check requested queues and fail if we are requested to create any
+     * queues with flags we don't support.
+@@ -2466,6 +2468,7 @@ VkResult anv_CreateDevice(
+ 
+    result = vk_device_init(&device->vk, &physical_device->vk,
+                            &dispatch_table, pCreateInfo, pAllocator);
++   fprintf(stderr, "HASVK DEV vk_device_init %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
+ 
+@@ -2504,6 +2507,7 @@ VkResult anv_CreateDevice(
+       num_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+ 
+    result = anv_device_setup_context(device, pCreateInfo, num_queues);
++   fprintf(stderr, "HASVK DEV setup_context %d\n", result);
+    if (result != VK_SUCCESS)
+       goto fail_fd;
+ 
+@@ -2530,6 +2534,7 @@ VkResult anv_CreateDevice(
+ 
+          result = anv_queue_init(device, &device->queues[device->queue_count],
+                                  exec_flags, queueCreateInfo, j);
++         fprintf(stderr, "HASVK DEV queue %d\n", result);
+          if (result != VK_SUCCESS)
+             goto fail_queues;
+ 
+@@ -2655,6 +2660,7 @@ VkResult anv_CreateDevice(
+                                        device->workaround_bo->size,
+                                        INTEL_DEBUG_BLOCK_TYPE_FRAME);
+ 
++   fprintf(stderr, "HASVK DEV trivial_batch\n");
+    result = anv_device_init_trivial_batch(device);
+    if (result != VK_SUCCESS)
+       goto fail_workaround_bo;
+@@ -2673,6 +2679,7 @@ VkResult anv_CreateDevice(
+ 
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
++   fprintf(stderr, "HASVK DEV init_device_state\n");
+    result = anv_genX(device->info, init_device_state)(device);
+    if (result != VK_SUCCESS)
+       goto fail_trivial_batch_bo_and_scratch_pool;
+@@ -2712,6 +2719,7 @@ VkResult anv_CreateDevice(
+ 
+    *pDevice = anv_device_to_handle(device);
+ 
++   fprintf(stderr, "HASVK DEV created\n");
+    return VK_SUCCESS;
+ 
+  fail_default_pipeline_cache:

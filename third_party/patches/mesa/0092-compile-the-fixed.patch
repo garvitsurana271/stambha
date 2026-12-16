@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 23:33:46 +0000
+Subject: [PATCH] elk/stela: compile the fixed Vfx shader when the trivial
+ allocator runs out
+
+The fast path used the trivial register allocator for every
+specialization of fixed_frag_lph_cpf. Its spc specialization has more
+live values than Haswell's 128 registers at one-per-virtual-register,
+so assign_regs_trivial failed, elk_compile_fs returned NULL, and hasvk
+reported VK_ERROR_OUT_OF_HOST_MEMORY: the service logged 'GPU REFUSED
+out of memory in operation 769' and WindowServer crashed in
+CoreAnimation. Use the trivial allocator only when it fits; otherwise
+run the scheduler's own allocator (which reuses and spills) and log
+which path was taken and why a fragment compile failed. Also leave the
+real fragment shaders in place for the test image (magenta_all=false).
+---
+ src/intel/compiler/elk/elk_fs.cpp | 47 +++++++++++++++++++++++++------
+ 1 file changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index bfb08cadd9121cf55adc77536607ad9558d2790f..7d22c593d8464eaf6f0eb89628ca2d055dc58099 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -5819,10 +5819,31 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+     */
+    /* Stela: the generic Vfx fixed-fragment shader takes four scheduling and
+     * register-allocation attempts; one is enough for bring-up and keeps a
+-    * pipeline's creation inside WindowServer's wait. */
+-   const unsigned first_mode = is_fixed_frag ? 2 : 0;
+-   const unsigned mode_count =
+-      is_fixed_frag ? 1 : (unsigned)ARRAY_SIZE(pre_modes);
++    * pipeline's creation inside WindowServer's wait. The trivial allocator
++    * lays every virtual register out without reusing any, so it only fits
++    * when the shader's live values are small enough; another specialization
++    * of the same entry has more, and failing there made hasvk report
++    * VK_ERROR_OUT_OF_HOST_MEMORY, which WindowServer takes as fatal. When it
++    * does not fit, run the scheduler's own allocator (which reuses and
++    * spills registers) as the unpatched compiler would. */
++   unsigned trivial_used = align(this->first_non_payload_grf, dispatch_width / 8);
++   for (unsigned i = 0; i < this->alloc.count; i++) {
++      trivial_used += DIV_ROUND_UP(this->alloc.sizes[i], reg_unit(devinfo));
++   }
++   const bool trivial_fits = is_fixed_frag && trivial_used < max_grf;
++   if (is_fixed_frag) {
++      static bool logged;
++      if (!logged) {
++         mesa_logw("ELK FS fixed_frag trivial %u/%u regs: %s", trivial_used,
++                   max_grf, trivial_fits ? "used" : "register allocation");
++         logged = true;
++      }
++   }
++   const unsigned first_mode =
++      is_fixed_frag ? (trivial_fits ? 2 : 0) : 0;
++   const unsigned mode_count = is_fixed_frag && trivial_fits
++                                  ? 1
++                                  : (unsigned)ARRAY_SIZE(pre_modes);
+    for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
+       enum instruction_scheduler_mode sched_mode = pre_modes[i];
+ 
+@@ -5831,9 +5852,9 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+ 
+       debug_optimizer(nir, shader_stats.scheduler_mode, 95, i);
+ 
+-      if (is_fixed_frag) {
++      if (trivial_fits) {
+          assign_regs_trivial();
+-         allocated = true;
++         allocated = !this->failed;
+          break;
+       }
+ 
+@@ -6614,8 +6635,10 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
+    /* Stela: every fragment shader's output as solid magenta until the
+-    * storage-image descriptor form the real shaders need is fixed. */
+-   const bool magenta_all = true;
++    * storage-image descriptor form the real shaders need is fixed. The
++    * stable baseline sets this to true; the real-shader test sets it false
++    * and compiles the guest's own fragment shaders. */
++   const bool magenta_all = false;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+@@ -6626,7 +6649,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+     * the guest's watchdog. A solid magenta fill keeps that pipeline and the
+     * display path alive; every other fragment shader compiles as it is. */
+-   if (fixed_frag || magenta_all) {
++   if (magenta_all) {
+       static bool logged = false;
+       if (!logged) {
+          mesa_logw("ELK FS magenta fallback active");
+@@ -6689,6 +6712,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    if (!v8->run_fs(allow_spilling, false /* do_rep_send */)) {
+       params->base.error_str = ralloc_strdup(params->base.mem_ctx,
+                                              v8->fail_msg);
++      mesa_logw("ELK FS %s failed: %s",
++                nir->info.name ? nir->info.name : "(unnamed)",
++                v8->fail_msg ? v8->fail_msg : "(no reason)");
+       return NULL;
+    } else if (INTEL_SIMD(FS, 8)) {
+       simd8_cfg = v8->cfg;
+@@ -7061,6 +7087,9 @@ elk_compile_cs(const struct elk_compiler *compiler,
+                          "SIMD8 '%s', SIMD16 '%s' and SIMD32 '%s'.\n",
+                          simd_state.error[0], simd_state.error[1],
+                          simd_state.error[2]);
++      mesa_logw("ELK CS %s failed: %s",
++                nir->info.name ? nir->info.name : "(unnamed)",
++                params->base.error_str);
+       return NULL;
+    }
+ 

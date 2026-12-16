@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 2 Dec 2026 10:15:47 +0000
+Subject: [PATCH] elk: unpack and pack a 32-bit integer's 16-bit halves in the
+ vec4 backend
+
+The next shader after the i2i16 fix reached the vec4 backend's trap with:
+
+  HASVK ALU unimplemented op=418
+  16x4  %1071 = unpack_32_2x16_split_x %554.xxxx
+
+The FS backend reads the low or high word with a subscript; the vec4 backend
+has no word subscript. Mask or shift the low half into a 32-bit temporary
+and narrow it with MOV, and pack the two halves back with AND/SHL/OR.
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 32 +++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 2d5dc0c60513a4ae00599ab0f416e2223592a7fa..f0d8b1f9bd3f3807f49b1ee03f804fe4f5146a87 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1542,6 +1542,38 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       break;
+    }
+ 
++   case nir_op_unpack_32_2x16_split_x:
++   case nir_op_unpack_32_2x16_split_y: {
++      /* The FS backend reads the low or high word of the 32-bit register.
++       * The vec4 backend has no word subscript, so mask or shift the word
++       * into a 32-bit temporary first. */
++      /* Four components: a one-component temporary would be read back as
++       * its X channel replicated, so every enabled channel would get the
++       * same word (each channel has its own packed pair). */
++      dst_reg tmp = dst_reg(this, glsl_vector_type(GLSL_TYPE_UINT, 4));
++      if (instr->op == nir_op_unpack_32_2x16_split_x)
++         emit(AND(tmp, op[0], elk_imm_ud(0xffffu)));
++      else
++         emit(SHR(tmp, op[0], elk_imm_ud(16u)));
++      /* The temporary already holds the zero-extended word in a 32-bit
++       * register; write it with the destination typed UD, as a MOV into
++       * the 16-bit destination would fail the ALIGN16 stride rule. */
++      inst = emit(MOV(retype(dst, ELK_REGISTER_TYPE_UD), src_reg(tmp)));
++      break;
++   }
++
++   case nir_op_pack_32_2x16_split: {
++      /* The inverse: two 16-bit values into the low and high words. Their
++       * upper bits are not part of the values, so mask each first. */
++      dst_reg lo = dst_reg(this, glsl_vector_type(GLSL_TYPE_UINT, 4));
++      dst_reg hi = dst_reg(this, glsl_vector_type(GLSL_TYPE_UINT, 4));
++      emit(AND(lo, op[0], elk_imm_ud(0xffffu)));
++      emit(AND(hi, op[1], elk_imm_ud(0xffffu)));
++      emit(SHL(hi, src_reg(hi), elk_imm_ud(16u)));
++      inst = emit(OR(dst, src_reg(lo), src_reg(hi)));
++      break;
++   }
++
+    case nir_op_unpack_half_2x16:
+       /* As NIR does not guarantee that we have a correct swizzle outside the
+        * boundaries of a vector, and the implementation of emit_unpack_half_2x16

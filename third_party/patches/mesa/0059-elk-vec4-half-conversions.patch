@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 14:09:33 +0000
+Subject: [PATCH] elk: emit the vec4 half conversions, so a vertex shader that
+ narrows or widens a half compiles
+
+macOS's Metal shaders narrow values to half (f2f16) and widen them back
+(f2f32 from 16 bits). The FS backend already emits F32TO16/F16TO32; the vec4
+backend (VS/GS/TES) fell into the 'Unimplemented ALU operation' trap.
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 37f26b38cbfbad001c959f35268d613aa811beda..c49cdb9a87228deea96b66a1e668b88e807b675d 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1103,6 +1103,15 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       inst = emit(MOV(dst, op[0]));
+       break;
+ 
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2f16_rtz:
++      /* Gen7's vec4 backend keeps a half in the low 16 bits of a 32-bit
++       * register, as the FS backend does. emit_nir_code() set the shader's
++       * rounding mode for the whole program. */
++      inst = emit(F32TO16(retype(dst, ELK_REGISTER_TYPE_UD), op[0]));
++      break;
++
+    case nir_op_f2f32:
+    case nir_op_f2i32:
+    case nir_op_f2i32_sat:
+@@ -1110,6 +1119,9 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+    case nir_op_f2u32_sat:
+       if (nir_src_bit_size(instr->src[0].src) == 64)
+          emit_conversion_from_double(dst, op[0]);
++      else if (instr->op == nir_op_f2f32 &&
++               nir_src_bit_size(instr->src[0].src) == 16)
++         inst = emit(F16TO32(dst, retype(op[0], ELK_REGISTER_TYPE_UD)));
+       else
+          inst = emit(MOV(dst, op[0]));
+       break;

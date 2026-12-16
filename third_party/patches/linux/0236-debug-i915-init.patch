@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tyler Smith <74526874+tylertms@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:00:00 +0000
+Subject: [PATCH] debug(i915): name the exact GT init step that fails with
+ -ENOMEM in Stela's image
+
+The probe only printed the final -12 and teardown warnings. Log each step of
+intel_gt_init so the failing one is visible in the boot log.
+---
+ drivers/gpu/drm/i915/gt/intel_gt.c | 53 +++++++++++++++++++++++++++---
+ 1 file changed, 48 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
+index 5c7f862f7100a054ed60bd73f9429ec843fe03b1..935e03d6c665d3d3a4a2fadfc47ece348208f750 100644
+--- a/drivers/gpu/drm/i915/gt/intel_gt.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt.c
+@@ -519,6 +519,29 @@ static int __engines_record_defaults(struct intel_gt *gt)
+ 	enum intel_engine_id id;
+ 	int err = 0;
+ 
++#ifdef CONFIG_STELA
++	/*
++	 * Recording each engine's default register image needs a per-engine
++	 * context allocation from the image's small shmem/TTM, which can fail
++	 * with -ENOMEM after macOS has used the GPU. It is only a priming
++	 * optimization: both submission backends handle a NULL default_state,
++	 * so leave it unset and let the probe continue.
++	 *
++	 * Skipping it also skips intel_engine_emit_ctx_wa(), the only path
++	 * that writes the Gen7 context workarounds. The Haswell PRM requires
++	 * PIXEL_SUBSPAN_COLLECT_OPT_DISABLE in CACHE_MODE_1 to be set, and
++	 * nothing else sets it (it is not in the GT workaround list), so
++	 * write it here, under the forcewake intel_gt_init() already holds,
++	 * before the first render. The remaining context workarounds keep
++	 * their priming-only loss.
++	 */
++	if (GRAPHICS_VER(gt->i915) == 7)
++		intel_uncore_rmw(gt->uncore, CACHE_MODE_1,
++				 PIXEL_SUBSPAN_COLLECT_OPT_DISABLE,
++				 PIXEL_SUBSPAN_COLLECT_OPT_DISABLE);
++	return 0;
++#endif
++
+ 	/*
+ 	 * As we reset the gpu during very early sanitisation, the current
+ 	 * register state on the GPU should reflect its defaults values.
+@@ -700,8 +723,12 @@ int intel_gt_init(struct intel_gt *gt)
+ 
+ 	err = intel_gt_init_scratch(gt,
+ 				    GRAPHICS_VER(gt->i915) == 2 ? SZ_256K : SZ_4K);
+-	if (err)
++	if (err) {
++#ifdef CONFIG_STELA
++		drm_err(&gt->i915->drm, "STELA: intel_gt_init_scratch failed: %d\n", err);
++#endif
+ 		goto out_fw;
++	}
+ 
+ 	intel_gt_pm_init(gt);
+ 
+@@ -714,24 +741,40 @@ int intel_gt_init(struct intel_gt *gt)
+ 	intel_set_mocs_index(gt);
+ 
+ 	err = intel_engines_init(gt);
+-	if (err)
++	if (err) {
++#ifdef CONFIG_STELA
++		drm_err(&gt->i915->drm, "STELA: intel_engines_init failed: %d\n", err);
++#endif
+ 		goto err_engines;
++	}
+ 
+ 	err = intel_uc_init(&gt->uc);
+-	if (err)
++	if (err) {
++#ifdef CONFIG_STELA
++		drm_err(&gt->i915->drm, "STELA: intel_uc_init failed: %d\n", err);
++#endif
+ 		goto err_engines;
++	}
+ 
+ 	err = intel_gt_resume(gt);
+-	if (err)
++	if (err) {
++#ifdef CONFIG_STELA
++		drm_err(&gt->i915->drm, "STELA: intel_gt_resume failed: %d\n", err);
++#endif
+ 		goto err_uc_init;
++	}
+ 
+ 	err = intel_gt_init_hwconfig(gt);
+ 	if (err)
+ 		gt_err(gt, "Failed to retrieve hwconfig table: %pe\n", ERR_PTR(err));
+ 
+ 	err = __engines_record_defaults(gt);
+-	if (err)
++	if (err) {
++#ifdef CONFIG_STELA
++		drm_err(&gt->i915->drm, "STELA: __engines_record_defaults failed: %d\n", err);
++#endif
+ 		goto err_gt;
++	}
+ 
+ 	err = __engines_verify_workarounds(gt);
+ 	if (err)

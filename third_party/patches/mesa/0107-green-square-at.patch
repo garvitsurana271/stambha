@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 06:10:25 +0000
+Subject: [PATCH] elk/stela: green square at fixed fragment entry
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 6cf15f7252a6a3f59f07e1d738889c38c03c1ce6..27109a6766fa669845dda44fda7140fabd118eb2 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6658,6 +6658,35 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
++   /* Stela diagnostic: a green square at the top-left of fixed_frag
++    * output, written before the body runs, to tell fragment execution
++    * apart from body discards (boots 237-271: real bodies output black
++    * in every mode; the texture-free replacement reached the screen). */
++   if (fixed_frag) {
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      if (impl) {
++         nir_builder b = nir_builder_create(impl);
++         b.cursor = nir_before_block(nir_start_block(impl));
++         nir_variable *out = NULL;
++         nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++            if (var->data.location == FRAG_RESULT_DATA0) {
++               out = var;
++               break;
++            }
++         }
++         if (out) {
++            nir_def *coord = nir_build_frag_coord(&b, 2);
++            nir_def *inside =
++               nir_iand(&b, nir_ilt_imm(&b, nir_channel(&b, coord, 0), 128),
++                        nir_ilt_imm(&b, nir_channel(&b, coord, 1), 128));
++            nir_push_if(&b, inside);
++            nir_store_var(&b, out, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
++            nir_jump(&b, nir_jump_return);
++            nir_pop_if(&b, NULL);
++         }
++      }
++   }
++
+    /* Stela: Core Animation's generic Vfx fragment shader is ~42k
+     * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+     * the guest's watchdog. A solid magenta fill keeps that pipeline and the

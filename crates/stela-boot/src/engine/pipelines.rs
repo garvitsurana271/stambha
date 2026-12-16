@@ -57,8 +57,12 @@ const NIR_PIECES: usize = 512;
 const BUDGET_SHARE: u64 = 64;
 const BUDGET_LEAST: u64 = 24 << 20;
 const BUDGET_MOST: u64 = 64 << 20;
-/// The bytes one write command carries, and the most a step queues.
-const PIECE_BYTES: u64 = 1 << 20;
+/// The bytes one write command carries, and the most a step queues: the
+/// controller's maximum transfer (128 KiB), which every tag's PRP pages are
+/// sized for. A larger piece wrote its PRP list past them and tripped the
+/// typed-write assertion in `nvme/owned.rs`, right after a Metal pipeline
+/// save.
+const PIECE_BYTES: u64 = 128 << 10;
 /// How long after an update the next may start: new pipelines come in
 /// bursts, and each update of the cache rewrites it whole (tens of MB on a
 /// USB stick), so a crash loses at most this much of them.

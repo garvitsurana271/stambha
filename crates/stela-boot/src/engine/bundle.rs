@@ -426,8 +426,10 @@ pub fn file_size(root: &mut Directory, path: &str) -> Result<u64> {
         .file_size())
 }
 
-/// The largest transfer [`Bytes`] asks a device for.
-const TRANSFER_BYTES: usize = 1 << 20;
+/// The largest transfer [`Bytes`] asks a device for: the controller's
+/// maximum transfer, which every tag's PRP pages are sized for. A larger
+/// one wrote its PRP list past them.
+const TRANSFER_BYTES: usize = 128 << 10;
 
 /// Byte-addressed reads over a block device, for the APFS reader.
 pub(crate) struct Bytes<D> {

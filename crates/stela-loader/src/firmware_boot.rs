@@ -16,6 +16,8 @@ const CATEGORY: u32 = 0x1f00;
 /// Device path node types (§10.3.1).
 const MEDIA: u8 = 0x04;
 const HARD_DRIVE: u8 = 0x01;
+/// `MEDIA_FILEPATH_DP`.
+const FILE_PATH: u8 = 0x04;
 const END: u8 = 0x7f;
 /// A hard drive node: header, partition number, start, size, signature,
 /// partition format and signature type (§10.3.5.1).
@@ -83,15 +85,20 @@ impl LoadOption {
         self.attributes & ACTIVE != 0 && self.attributes & (HIDDEN | CATEGORY) == 0
     }
 
-    /// Whether it starts from the device whose path is `own`: the same GPT
-    /// partition, or a device `own` lies on, as the firmware's entry for a
-    /// removable disk names the disk rather than its partition.
+    /// Whether it starts from the image `own` names: the same file on the
+    /// same partition, or — for an entry that names only a device, as the
+    /// firmware's entry for a removable disk does — the device `own` is on.
+    /// Another file on that partition is another system's, such as Windows
+    /// Boot Manager beside Stela on one PC's EFI partition, and is not this
+    /// image: filtering by partition alone hid every other system a PC
+    /// shares that partition with.
     pub fn starts_from(&self, own: &[u8]) -> bool {
         let own = first_instance(own).unwrap_or(own);
-        match (partition(&self.device_path), partition(own)) {
-            (Some(entry), Some(own)) => entry == own,
+        let path = first_instance(&self.device_path).unwrap_or(&self.device_path);
+        match (partition(path), partition(own)) {
+            (Some(entry), Some(partition)) => entry == partition && same_file(path, own),
             (Some(_), None) => false,
-            (None, _) => own.starts_with(&self.device_path),
+            (None, _) => own.starts_with(path),
         }
     }
 
@@ -155,6 +162,48 @@ fn hard_drive_node(path: &[u8]) -> Option<&[u8]> {
 fn partition(path: &[u8]) -> Option<[u8; 16]> {
     let node = hard_drive_node(path)?;
     (node[41] == GUID_SIGNATURE).then(|| node[24..40].try_into().unwrap())
+}
+
+/// The file a path names: its last file-path node's body, in UTF-16 without
+/// the terminator. `None` for a path that names only a device or partition.
+fn file_path(path: &[u8]) -> Option<&[u8]> {
+    let mut at = 0;
+    let mut named = None;
+    while let Some(header) = path.get(at..at + 4) {
+        if header[0] == END {
+            break;
+        }
+        let length = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if header[0] == MEDIA && header[1] == FILE_PATH {
+            let body = path.get(at + 4..at + length)?;
+            let mut body = &body[..body.len() - body.len() % 2];
+            while body.ends_with(&[0, 0]) {
+                body = &body[..body.len() - 2];
+            }
+            named = Some(body);
+        }
+        at += length.max(4);
+    }
+    named
+}
+
+/// Whether two paths name the same file, compared as a FAT partition holds
+/// them, where case does not tell two names apart. A path with no file-path
+/// node names only a device or a partition and tells no file from another's,
+/// so it is left to the caller's partition test.
+fn same_file(a: &[u8], b: &[u8]) -> bool {
+    let (Some(a), Some(b)) = (file_path(a), file_path(b)) else {
+        return true;
+    };
+    a.len() == b.len()
+        && a.as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<2>().0)
+            .all(|(a, b)| {
+                let (a, b) = (u16::from_le_bytes(*a), u16::from_le_bytes(*b));
+                a == b || (a < 0x80 && b < 0x80 && (a as u8).eq_ignore_ascii_case(&(b as u8)))
+            })
 }
 
 #[cfg(test)]
@@ -254,12 +303,37 @@ mod tests {
         ]
         .concat();
         let parse = |path: Vec<u8>| LoadOption::parse(&entry(ACTIVE, "x", &path)).unwrap();
-        // The same partition, by a short-form path.
-        assert!(parse([hard_drive(1), file("\\x.efi"), end()].concat()).starts_from(&own));
+        // The same partition and the same file, by a short-form path and in
+        // the case the firmware may have stored it in.
+        assert!(
+            parse([hard_drive(1), file("\\EFI\\BOOT\\BOOTX64.EFI"), end()].concat())
+                .starts_from(&own)
+        );
+        assert!(
+            parse([hard_drive(1), file("\\efi\\boot\\bootx64.efi"), end()].concat())
+                .starts_from(&own)
+        );
         // The firmware's entry for the removable disk itself.
         assert!(parse([usb(), end()].concat()).starts_from(&own));
+        // Another file on that partition: Windows Boot Manager beside Stela
+        // on one PC's EFI partition is the PC's own system, not this image,
+        // and must stay in the menu.
+        assert!(
+            !parse(
+                [
+                    hard_drive(1),
+                    file("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
+                    end()
+                ]
+                .concat()
+            )
+            .starts_from(&own)
+        );
         // Another disk's partition, and another device.
-        assert!(!parse([hard_drive(2), file("\\x.efi"), end()].concat()).starts_from(&own));
+        assert!(
+            !parse([hard_drive(2), file("\\EFI\\BOOT\\BOOTX64.EFI"), end()].concat())
+                .starts_from(&own)
+        );
         let other = [node(2, 1, &[0; 8]), node(1, 1, &[0, 0x1d]), end()].concat();
         assert!(!parse(other).starts_from(&own));
     }

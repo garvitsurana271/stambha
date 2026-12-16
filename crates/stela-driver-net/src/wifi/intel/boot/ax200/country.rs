@@ -439,6 +439,13 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
                 let world_fallback = self.cnvi_bring_up()
                     && profile.country == *b"00"
                     && (requested != *b"00" || profile.status == 4);
+                // MCC_UPDATE can come back with no channels: status 1 (profile
+                // unchanged), or the AX210's world fallback ("00", status 4).
+                // Reuse the channels from the init-time MCC response so the
+                // scan plan isn't empty.
+                if self.channels.is_empty() && (profile.status == 1 || world_fallback) {
+                    self.channels = self.board.scan.mcc.channels().to_vec();
+                }
                 if profile.country != requested && !world_fallback {
                     return Err(Ax200CountryError::CountryMismatch {
                         requested,

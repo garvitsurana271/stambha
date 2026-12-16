@@ -691,3 +691,69 @@ fn the_test_battery_goes_through_the_same_conversion() {
         Some(100)
     );
 }
+
+#[test]
+fn thinkpad_packs_combine_into_one_discharging_battery() {
+    // Internal pack idle and full while the firmware drains the rear one.
+    let internal = Readings {
+        unit: Unit::Charge,
+        design_capacity: Some(2094),
+        full_charge_capacity: Some(1216),
+        design_voltage_mv: Some(11460),
+        warning_capacity: Some(61),
+        low_capacity: Some(17),
+        cycle_count: Some(489),
+        state: Some(0),
+        rate: Some(0),
+        remaining_capacity: Some(1216),
+        voltage_mv: Some(12581),
+        ..Readings::default()
+    };
+    let rear = Readings {
+        design_capacity: Some(6220),
+        full_charge_capacity: Some(2720),
+        warning_capacity: Some(136),
+        low_capacity: Some(27),
+        cycle_count: Some(612),
+        state: Some(DISCHARGING),
+        rate: Some(1500),
+        remaining_capacity: Some(2310),
+        voltage_mv: Some(11900),
+        ..internal
+    };
+    let both = Readings::combine(&[internal, rear]).unwrap();
+    assert_eq!(both.full_charge_capacity, Some(3936));
+    assert_eq!(both.remaining_capacity, Some(3526));
+    assert_eq!(both.design_capacity, Some(8314));
+    assert_eq!(both.state, Some(DISCHARGING));
+    assert_eq!(both.rate, Some(1500));
+    assert_eq!(both.cycle_count, Some(612));
+    let state = BatteryState::from_readings(&both, Some(false));
+    assert_eq!(state.status, Status::Discharging);
+    assert_eq!(state.percent, Some(90));
+    // Alone, the idle internal pack reads as a full battery on mains.
+    let alone = BatteryState::from_readings(&internal, Some(false));
+    assert_eq!(alone.status, Status::Full);
+
+    // Both full on the charger: one full battery.
+    let full = Readings::combine(&[
+        internal,
+        Readings {
+            state: Some(0),
+            rate: Some(0),
+            remaining_capacity: Some(2720),
+            ..rear
+        },
+    ])
+    .unwrap();
+    let state = BatteryState::from_readings(&full, Some(true));
+    assert_eq!(state.status, Status::Full);
+    assert_eq!(state.percent, Some(100));
+
+    // A pack in mWh does not add to one in mAh.
+    let energy = Readings {
+        unit: Unit::Energy,
+        ..rear
+    };
+    assert_eq!(Readings::combine(&[internal, energy]), None);
+}

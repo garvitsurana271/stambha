@@ -4116,3 +4116,87 @@ fn a_self_loop_checks_again_what_a_join_onto_its_terminal_skipped() {
     // has not checked X0 for the next one.
     assert_eq!(range_checks(&[LOAD_X5, 0xb400_0045, LOAD_X1, BACK]), 4);
 }
+
+#[test]
+fn non_pi_cross_page_call_does_not_pair_when_sharing_aliases() {
+    use crate::TargetCpu;
+
+    let checks = super::super::MemoryChecks::DEFAULT;
+    let system = super::super::NativeSystem::NONE;
+    let target = GuestAddress(0x10_2000);
+    // Call at the last 4 bytes of page 0x10_0000: return lies in 0x10_1000.
+    let pc = GuestAddress(0x10_0ffc);
+    let fallthrough = GuestAddress(0x10_1000);
+    let terminal = (pc, Terminator::DirectCall(target));
+
+    let (unshared, _, _) = emit_system_mode_looped(
+        &[],
+        Some(&terminal),
+        fallthrough,
+        TargetCpu::Baseline,
+        checks,
+        system,
+        false,
+        false,
+    );
+    let unshared_exits = successor_exits(
+        &unshared,
+        &[],
+        Some(&terminal),
+        fallthrough,
+        Some(pc.0),
+        None,
+        false,
+    );
+    assert_eq!(unshared_exits.len(), 2);
+    assert_eq!(unshared_exits[0].kind, ExitKind::Call);
+    assert_eq!(unshared_exits[1].kind, ExitKind::Fallthrough);
+
+    let (shared, _, _) = emit_system_mode_looped(
+        &[],
+        Some(&terminal),
+        fallthrough,
+        TargetCpu::Baseline,
+        checks,
+        system,
+        false,
+        true,
+    );
+    let shared_exits = successor_exits(
+        &shared,
+        &[],
+        Some(&terminal),
+        fallthrough,
+        Some(pc.0),
+        None,
+        true,
+    );
+    assert_eq!(shared_exits.len(), 1);
+    assert_eq!(shared_exits[0].kind, ExitKind::Call);
+    assert_eq!(shared_exits[0].target, target);
+
+    // Same-page call in a non-PI block still pairs even under sharing.
+    let same_pc = GuestAddress(0x10_0ff8);
+    let same_fallthrough = GuestAddress(0x10_0ffc);
+    let same_terminal = (same_pc, Terminator::DirectCall(target));
+    let (same_shared, _, _) = emit_system_mode_looped(
+        &[],
+        Some(&same_terminal),
+        same_fallthrough,
+        TargetCpu::Baseline,
+        checks,
+        system,
+        false,
+        true,
+    );
+    let same_exits = successor_exits(
+        &same_shared,
+        &[],
+        Some(&same_terminal),
+        same_fallthrough,
+        Some(same_pc.0),
+        None,
+        true,
+    );
+    assert_eq!(same_exits.len(), 2);
+}

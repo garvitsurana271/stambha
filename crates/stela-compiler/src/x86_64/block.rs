@@ -140,6 +140,7 @@ pub(crate) fn emit_ordinary_for_target(
             self_loop: None,
             region: false,
             position_independent: false,
+            sharing: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -167,6 +168,7 @@ pub(crate) fn emit_frame_loop(
             self_loop: None,
             region: false,
             position_independent: false,
+            sharing: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -211,6 +213,7 @@ pub(crate) fn emit_for_target(
             self_loop: None,
             region: false,
             position_independent: false,
+            sharing: false,
         },
         checks,
         super::NativeSystem::NONE,
@@ -239,6 +242,7 @@ pub(crate) fn emit_system_mode(
         checks,
         native,
         false,
+        false,
     );
     (block, recovery)
 }
@@ -259,7 +263,10 @@ pub(crate) struct Shape {
 }
 
 /// [`emit_system_mode`], and the block's [`Shape`]; with `region`, the
-/// instructions are a region's ([`crate::block::region`]).
+/// instructions are a region's ([`crate::block::region`]); with `sharing`,
+/// `--share-aliases on` is active for this compilation even though this block
+/// itself is not emitted position independent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_system_mode_looped(
     instructions: &[Instruction],
     terminal: Option<&(GuestAddress, Terminator)>,
@@ -268,6 +275,7 @@ pub(crate) fn emit_system_mode_looped(
     checks: super::MemoryChecks,
     native: super::NativeSystem,
     region: bool,
+    sharing: bool,
 ) -> (NativeBlock, Vec<crate::block::FaultRecovery>, Shape) {
     // Guest registers stay in host registers (`x86_64::pinned`), which the
     // engine's fault settlement reads. Pure spans can temporarily keep other
@@ -291,6 +299,7 @@ pub(crate) fn emit_system_mode_looped(
             },
             region,
             position_independent: false,
+            sharing,
         },
         super::MemoryChecks {
             guest_range: true,
@@ -330,6 +339,7 @@ pub(crate) fn emit_system_mode_position_independent(
             self_loop: SelfLoop::admit(instructions, terminal, native),
             region: false,
             position_independent: true,
+            sharing: true,
         },
         super::MemoryChecks {
             guest_range: true,
@@ -541,6 +551,10 @@ struct RegionPolicy {
     /// Emit its guest addresses relative to the page it runs at
     /// ([`super::asm::Code::set_position_independent`]).
     position_independent: bool,
+    /// `--share-aliases on` is active for this compilation, so paired returns
+    /// overwrite `GuestState::page_base` with the return address's page
+    /// ([`super::chain::paired_tail_for`]) and cross-page calls must not pair.
+    sharing: bool,
 }
 
 /// The final address of a flagless ADD that overwrites its adjacent ADR(P).
@@ -587,6 +601,7 @@ fn emit_selected(
         self_loop,
         region,
         position_independent,
+        sharing,
     } = regions;
     let region = region.then(|| edges::Region::plan(instructions, terminal));
     let mut fault_recovery = vec![];
@@ -1955,6 +1970,7 @@ fn emit_selected(
                         flags_live,
                         target,
                         zero_branch,
+                        sharing,
                     },
                 );
                 exits = terminal_exits(
@@ -1964,6 +1980,7 @@ fn emit_selected(
                     linked,
                     block.source_map.len(),
                     None,
+                    sharing,
                 );
                 debug_assert!(exits.iter().all(|exit| exit.offset >= at));
             }
@@ -1991,6 +2008,7 @@ fn emit_selected(
                 flags_live,
                 target,
                 zero_branch,
+                sharing,
             },
         );
     }
@@ -2694,6 +2712,7 @@ pub(crate) fn successor_exits(
     fallthrough: GuestAddress,
     linked: Option<u64>,
     home: Option<u64>,
+    sharing: bool,
 ) -> Vec<super::chain::DirectExit> {
     use super::chain::{DirectExit, link_slot};
     let exit_bytes = super::chain::exit_bytes(home);
@@ -2716,6 +2735,7 @@ pub(crate) fn successor_exits(
         linked,
         native.source_map.len(),
         home,
+        sharing,
     );
     for (run, target) in branches {
         let word = side_exit(native.source_map.len() - run);
@@ -2740,6 +2760,7 @@ fn terminal_exits(
     linked: Option<u64>,
     ran: usize,
     home: Option<u64>,
+    sharing: bool,
 ) -> Vec<super::chain::DirectExit> {
     use super::chain::{DirectExit, is_exit, link_slot};
     let exit_bytes = super::chain::exit_bytes(home);
@@ -2765,11 +2786,13 @@ fn terminal_exits(
         return vec![];
     };
     if !is_exit(&code[offset..], fallthrough, word, home) {
-        // A position independent call whose return lies in another page
+        // Under `--share-aliases on`, a call whose return lies in another page
         // pairs no frame (`paired_exit`): its exit ends the code.
-        return match home {
-            Some(_) => terminal_exits_before(code, terminal, fallthrough, linked, home),
-            None => vec![],
+        let skipped_cross_page_pair =
+            sharing && linked.is_some_and(|pc| fallthrough.0 & !0xfff != pc & !0xfff);
+        return match home.is_some() || skipped_cross_page_pair {
+            true => terminal_exits_before(code, terminal, fallthrough, linked, home),
+            false => vec![],
         };
     }
     let Some(before) = offset.checked_sub(link_slot(linked, fallthrough, word.kind)) else {
@@ -2852,6 +2875,7 @@ struct TerminalContext {
     flags_live: bool,
     target: crate::TargetCpu,
     zero_branch: Option<Cond>,
+    sharing: bool,
 }
 
 fn emit_terminal(
@@ -2868,6 +2892,7 @@ fn emit_terminal(
         flags_live,
         target,
         zero_branch,
+        sharing,
     } = context;
     if let Some((pc, terminal)) = terminal {
         source_map.push((*pc, code.len()));
@@ -2913,7 +2938,7 @@ fn emit_terminal(
                         *pc,
                         cells,
                     );
-                    register_transfer(code, kind, fallthrough, source_map.len());
+                    register_transfer(code, kind, fallthrough, source_map.len(), sharing);
                 } else {
                     // Return to the checked runtime helper with unchanged
                     // guest state at this instruction. Never embed
@@ -2952,13 +2977,13 @@ fn emit_terminal(
                 super::guest_immediate(code, fallthrough);
                 super::store(code, Register::X(30));
                 let ran = source_map.len();
-                paired_exit(code, fallthrough, ran, |asm| {
+                paired_exit(code, fallthrough, ran, sharing, |asm| {
                     direct_exit_with(asm, *target, ExitKind::Call)
                 });
             }
             Terminator::Register { source, kind } => {
                 load_unless_held(code, *source, rax);
-                register_transfer(code, *kind, fallthrough, source_map.len());
+                register_transfer(code, *kind, fallthrough, source_map.len(), sharing);
             }
             Terminator::Branch(operation) => match *operation {
                 Operation::Branch { target } => direct_exit(code, target, ExitKind::Direct),
@@ -2980,14 +3005,20 @@ fn emit_terminal(
 /// The exit of BR, BLR or RET (`kind`) to the target in RAX, from a block
 /// of `ran` instructions that falls through to `fallthrough`: a call links
 /// X30 first and pairs its frame ([`paired_exit`]).
-fn register_transfer(code: &mut Code, kind: ExitKind, fallthrough: GuestAddress, ran: usize) {
+fn register_transfer(
+    code: &mut Code,
+    kind: ExitKind,
+    fallthrough: GuestAddress,
+    ran: usize,
+    sharing: bool,
+) {
     if kind == ExitKind::Call {
         // Capture BLR X30's target before LR is overwritten.
         code.asm().mov(Size::Qword, Gpr::Rcx, Gpr::Rax);
         super::guest_immediate(code, fallthrough);
         super::store(code, Register::X(30));
         code.asm().mov(Size::Qword, Gpr::Rax, Gpr::Rcx);
-        paired_exit(code, fallthrough, ran, |asm| {
+        paired_exit(code, fallthrough, ran, sharing, |asm| {
             exit_kind_with(asm, ExitKind::Call)
         });
     } else {
@@ -3006,15 +3037,19 @@ fn paired_exit(
     code: &mut Code,
     return_address: GuestAddress,
     ran: usize,
+    sharing: bool,
     exit: impl FnOnce(&mut Asm),
 ) {
     let mut asm = code.asm();
-    // A position independent block's frame names its return address by the
-    // page it runs at, which a paired return takes from that address
-    // (`chain::paired_tail_for`): only a return to its own page pairs.
-    let elsewhere = asm
-        .independent_page()
-        .is_some_and(|page| return_address.0 & !0xfff != page);
+    // Under `--share-aliases on`, a paired return takes `GuestState::page_base`
+    // from the frame's return address while restoring the caller's block index
+    // (`chain::paired_tail_for`): only a return to the caller's own page may
+    // pair, for both position independent blocks and non-PI blocks (such as
+    // PAC calls or regions) compiled while sharing is active.
+    let elsewhere = (sharing || asm.independent_page().is_some())
+        && asm
+            .linked_block()
+            .is_some_and(|pc| return_address.0 & !0xfff != pc & !0xfff);
     if asm.linked_block().is_none() || elsewhere {
         exit(&mut asm);
         return;

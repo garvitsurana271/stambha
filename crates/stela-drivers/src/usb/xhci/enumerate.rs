@@ -683,23 +683,33 @@ impl Controller {
         let mut devices = Vec::new();
         let location = |c: &Self, port: u8| format!("{} port {port}", c.location);
         let mut ports: Vec<u8> = (1..=self.max_ports).collect();
-        for settle in [false, true] {
+        // Passes: a quick one, the connect settle, and one more that
+        // power-cycles the ports the settle still found empty and debounces
+        // them again: a root port can hold a device the controller never
+        // brought up, and only a power cycle brings it up.
+        for pass in 0..3 {
             if ports.is_empty() {
                 break;
             }
-            let settled = match self.debounce_roots(&ports, settle) {
+            if pass == 2
+                && let Err(error) = self.cycle_roots(&ports)
+            {
+                failures.push((format!("{} root ports", self.location), error));
+                return devices;
+            }
+            let settled = match self.debounce_roots(&ports, pass != 0) {
                 Ok(settled) => settled,
                 Err(error) => {
                     failures.push((format!("{} root ports", self.location), error));
                     return devices;
                 }
             };
-            let mut quiet = Vec::new();
+            let mut next = Vec::new();
             for (port, settled) in ports.into_iter().zip(settled) {
                 let (connected, debounce_us) = match settled {
                     // Empty at its first sample: the settle time decides.
-                    Ok((false, 0)) if !settle => {
-                        quiet.push(port);
+                    Ok((false, 0)) if pass == 0 => {
+                        next.push(port);
                         continue;
                     }
                     Ok(settled) => settled,
@@ -733,12 +743,41 @@ impl Controller {
                         .now_us()
                         .saturating_sub(start)
                         .saturating_sub(done.reset_us);
+                    probes.push(probe);
+                } else if pass < 2 {
+                    next.push(port);
+                } else {
+                    probes.push(probe);
                 }
-                probes.push(probe);
             }
-            ports = quiet;
+            ports = next;
         }
         devices
+    }
+
+    /// Power-cycle the root ports in `ports`: drop power, wait for it to
+    /// drop, then power them again and let the connect settle run from the
+    /// new power-on. A root port whose link never trained keeps its device
+    /// down otherwise.
+    fn cycle_roots(&mut self, ports: &[u8]) -> Result<(), BlockError> {
+        self.check_minimum()?;
+        for &port in ports {
+            self.validate_current_graph(port)?;
+            let at = self.port_offset(port);
+            let portsc = self.registers.read32(at);
+            if portsc & PP == 0 {
+                continue;
+            }
+            self.registers.write32(at, portsc & !PP);
+        }
+        self.minimum_wait(PORT_POWER_US)?;
+        for &port in ports {
+            let at = self.port_offset(port);
+            let portsc = self.registers.read32(at);
+            self.registers.write32(at, portsc | PP);
+            self.settle_from = None;
+        }
+        Ok(())
     }
 
     /// Power every unpowered root port and wait once for them all. The

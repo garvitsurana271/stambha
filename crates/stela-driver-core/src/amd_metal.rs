@@ -71,11 +71,18 @@ pub fn serves(family: &str, generation: u8) -> bool {
 /// device (stela-driver-gpu's `metal::capabilities`).
 pub const FIRST_APPLE_GENERATION: u8 = 9;
 
+/// The families in an Apple GPU family before
+/// [`FIRST_APPLE_GENERATION`]: the 2016 MacBook Pro 15'' Touch Bar's board
+/// GPU, whose window server's two-plane framebuffers Core Animation maps to
+/// a Metal format in Mac2 alone (stela-driver-gpu's `metal::capabilities`).
+pub const EARLY_APPLE_FAMILIES: &[&str] = &["POLARIS11"];
+
 /// Whether Stela drives a GPU of amdgpu's family `family`, of graphics
 /// generation `generation`: its Metal device can open ([`serves`]) and is
 /// in an Apple GPU family.
 pub fn driven(family: &str, generation: u8) -> bool {
-    serves(family, generation) && generation >= FIRST_APPLE_GENERATION
+    serves(family, generation)
+        && (generation >= FIRST_APPLE_GENERATION || EARLY_APPLE_FAMILIES.contains(&family))
 }
 
 /// Why Stela does not drive such a GPU, as the boot reports it, or `None`
@@ -83,7 +90,7 @@ pub fn driven(family: &str, generation: u8) -> bool {
 pub fn refusal(family: &str, generation: u8) -> Option<&'static str> {
     if !serves(family, generation) {
         Some(LEFT_OUT)
-    } else if generation < FIRST_APPLE_GENERATION {
+    } else if generation < FIRST_APPLE_GENERATION && !EARLY_APPLE_FAMILIES.contains(&family) {
         Some(NO_APPLE_FAMILY)
     } else {
         None

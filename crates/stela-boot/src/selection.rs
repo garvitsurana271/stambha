@@ -245,6 +245,9 @@ fn whole_disks() -> Result<Vec<WholeDisk>> {
             continue;
         }
         let path = device_path(handle).unwrap_or_default();
+        // The serial search's own reads are stored before each is issued,
+        // inside `disk_serial`, so a stop in the search leaves the read it
+        // stopped in on the USB, as the disk walk does.
         disks.push((disk_serial(handle, &path), io));
     }
     Ok(disks)

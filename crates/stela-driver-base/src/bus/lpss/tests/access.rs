@@ -69,8 +69,16 @@ fn native_child_reads_all_ones_and_returns_exact_context_denial_without_a_sentin
     let (mut registers, config, bar) = prepare_child();
     assert_eq!(registers.child_read32(0x10), Ok(u32::MAX));
     let before = bar.contexts.load(Ordering::Relaxed);
-    assert_eq!(registers.child_read32(PRIVATE), Err(Error::Mapping));
-    assert_eq!(registers.child_write32(1, 0), Err(Error::Mapping));
+    // PRIVATE is the boundary: child access at or above it is refused as an
+    // offset outside the child's window, before any provider call.
+    assert!(matches!(
+        registers.child_read32(PRIVATE),
+        Err(Error::Offset)
+    ));
+    assert!(matches!(
+        registers.child_write32(PRIVATE, 0),
+        Err(Error::Offset)
+    ));
     assert_eq!(
         bar.contexts.load(Ordering::Relaxed),
         before,

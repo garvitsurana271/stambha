@@ -16,6 +16,7 @@ pub mod ptp;
 pub mod ptp_frames;
 pub mod rmi;
 pub mod sfh;
+pub mod spi_hid;
 pub mod touchpad;
 pub mod virtio;
 

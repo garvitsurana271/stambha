@@ -239,6 +239,52 @@ fn a_report_longer_than_its_descriptor_says_is_read_to_the_described_length() {
     assert_eq!(frame.bytes, [1, 2, 0, 4, 0, 0, 0, 0, 0]);
 }
 
+/// A Digitizers Touch Pad with fingers' absolute X and Y but no Input Mode
+/// feature is no precision touchpad, so its pointer is read as a plain
+/// absolute pointer: the translator reports `Input::Move` rather than leaving
+/// the reports to a touchpad profile that the descriptor never describes.
+#[test]
+fn a_touch_pad_without_a_precision_profile_is_read_as_an_absolute_pointer() {
+    let descriptor = [
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, // Touch Pad application
+        0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, // Finger collection
+        0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
+        0x02, // X: 16 bits, 0..32767
+        0x09, 0x31, 0x15, 0x00, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Y: 8 bits
+        0xc0, 0xc0,
+    ];
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, hardware) = model::cancellation_controller(&mut dma);
+    hardware
+        .borrow_mut()
+        .descriptors
+        .push((REPORT_DESCRIPTOR, 0, descriptor.to_vec()));
+    let shared: Shared = Rc::new(RefCell::new(controller));
+    let interface = interface(&descriptor, 0, 0);
+    let mut input = UsbInput::new(
+        shared.clone(),
+        &device(&shared),
+        &interface,
+        interface.endpoints[0],
+        &mut dma,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        input.poll_hid().inputs.is_empty(),
+        "a queued transfer stays NAKed"
+    );
+    // X at the middle of 0..32767, Y at 63 of 0..127, each scaled to 0..32767.
+    hardware.borrow_mut().push_event(vec![0xff, 0x3f, 0x3f]);
+    let polled = input.poll_hid();
+    assert_eq!(
+        polled.inputs,
+        [Input::Move { x: 16383, y: 16254 }],
+        "the touchpad's absolute pointer moves the cursor"
+    );
+    assert!(matches!(&polled.reports[0], ReceivedReport::Data(_)));
+}
+
 #[test]
 fn transfer_errors_retry_with_linux_backoff_for_one_second() {
     let first = Retry::first(1_000);

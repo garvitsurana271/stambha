@@ -50,8 +50,17 @@ impl Bundled {
 /// bundle, may come after another volume whose file system Stela cannot
 /// walk.
 pub fn read(root: &mut Directory, room: Room) -> Option<Bundled> {
+    // The search's steps, each stored at once: a stall here leaves the last
+    // named volume stored on the USB, as the step's `bundle` line does.
+    let trace = |what: &str| {
+        output::arguments(format_args!(
+            "STAMBHA SETTINGS host-firmware: bundle: {what}\n"
+        ));
+        output::flush_log();
+    };
     let boot = core::iter::once_with(|| {
         let place = String::from("boot volume");
+        trace(&place);
         let found = load(root, &place, room);
         (place, found)
     });
@@ -65,6 +74,7 @@ pub fn read(root: &mut Directory, room: Room) -> Option<Bundled> {
             let mut volume = boot::open_protocol_exclusive::<SimpleFileSystem>(handle).ok()?;
             let mut root = volume.open_volume().ok()?;
             let place = format!("volume {index}");
+            trace(&place);
             let found = load(&mut root, &place, room);
             Some((place, found))
         });

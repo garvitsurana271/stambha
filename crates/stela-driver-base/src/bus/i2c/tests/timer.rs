@@ -211,7 +211,7 @@ fn invalid_native_spi_and_mp2_clocks_return_original_unmodified_owners() {
         let error = unsafe { lpss::spi::Spi::attach(r, clock(rate), 1, BUDGET) }
             .err()
             .unwrap();
-        assert_eq!(error.error, lpss::spi::Error::Configuration);
+        assert!(matches!(error.error, lpss::spi::Error::Configuration(_)));
         assert_eq!(d.get(), 0);
         drop(error);
         assert_eq!(d.get(), 0);

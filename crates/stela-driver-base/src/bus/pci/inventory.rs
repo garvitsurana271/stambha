@@ -1,6 +1,34 @@
 //! Fallible discovery keeps failed observations with their original owners.
 use super::*;
 
+/// Why [`Function::enumerate`] left a function out of its result. The raw
+/// vendor word it read is kept with it, so the boot log can tell an absent
+/// function, one still answering Configuration Retry, and one whose identity
+/// read came back all zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkipReason {
+    /// The vendor read answered `0x0000`: no vendor's, so no function.
+    ZeroVendor,
+    /// The vendor read answered `0xffff`: nothing answers there.
+    Absent,
+    /// The vendor read answered `0x0001`: still initializing (Configuration
+    /// RRS Software Visibility).
+    NotReady,
+    /// The vendor read failed before it could answer.
+    Access(ConfigError),
+}
+
+/// A function [`Function::enumerate`] observed and then left out, with the
+/// raw vendor word it read. The boot prints these so a function the native
+/// probe silently drops (the iGPU's absent identity, a power-gated device)
+/// can be told apart from one the probe never visited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Skip {
+    pub address: Address,
+    pub reason: SkipReason,
+    pub vendor: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnumerationError {
     Config {
@@ -33,6 +61,10 @@ pub struct EnumerationFailure {
     pub error: EnumerationError,
     pub functions: Vec<Function>,
     pub refused: Option<FunctionRefusal<EcamConfig>>,
+    /// Functions this enumeration observed and left out before failing,
+    /// each with the raw vendor word it read. The boot prints these so a
+    /// function the probe silently drops can be accounted for.
+    pub skipped: Vec<Skip>,
 }
 impl EnumerationFailure {
     pub fn address(&self) -> Address {
@@ -202,9 +234,39 @@ impl Function {
         reason = "enumeration failures return every original observation owner without failure-path allocation"
     )]
     pub unsafe fn enumerate(window: &EcamWindow) -> Result<Vec<Self>, EnumerationFailure> {
+        // SAFETY: forwarded from this unsafe method's contract.
+        unsafe { Ok(Self::enumerate_impl(window)?.0) }
+    }
+
+    /// # Safety
+    /// The entire original ECAM/root assignment stays mapped UC, exclusively
+    /// controlled and retained by the caller. These raw observations grant no
+    /// native function/resource owner; real native discovery uses its producer.
+    /// As [`Function::enumerate`], and additionally returns every function
+    /// the enumeration left out, with the raw vendor word it read, so the
+    /// boot log can account for functions it silently drops.
+    #[expect(
+        clippy::result_large_err,
+        reason = "enumeration failures return every original observation owner without failure-path allocation"
+    )]
+    pub unsafe fn enumerate_logged(
+        window: &EcamWindow,
+    ) -> Result<(Vec<Self>, Vec<Skip>), EnumerationFailure> {
+        // SAFETY: forwarded from this unsafe method's contract.
+        unsafe { Self::enumerate_impl(window) }
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "enumeration failures return every original observation owner without failure-path allocation"
+    )]
+    unsafe fn enumerate_impl(
+        window: &EcamWindow,
+    ) -> Result<(Vec<Self>, Vec<Skip>), EnumerationFailure> {
         let mut scans = [None; 256];
         scans[usize::from(window.start_bus)] = Some(BusScan::All);
         let mut functions = Vec::new();
+        let mut skipped: Vec<Skip> = Vec::new();
         for bus in window.start_bus..=window.end_bus {
             let Some(scan) = scans[usize::from(bus)] else {
                 continue;
@@ -218,7 +280,14 @@ impl Function {
                     // all-zero identity, it is no function. Firmware names
                     // such functions, as ACPI does a multifunction device's
                     // absent ones, and the native census leaves them out.
+                    // Read the word before dropping it, so the log can say
+                    // what came back.
                     Ok(function) if function.vendor == 0 => {
+                        skipped.push(Skip {
+                            address,
+                            reason: SkipReason::ZeroVendor,
+                            vendor: 0,
+                        });
                         drop(function);
                         return Ok(None);
                     }
@@ -227,6 +296,19 @@ impl Function {
                         FunctionError::Absent | FunctionError::ConfigurationRetry => {
                             // Only this raw observation view ends. Its original
                             // physical/root owner remains with the unsafe caller.
+                            // The reason already fixes the vendor word: Absent
+                            // answered 0xffff, ConfigurationRetry 0x0001.
+                            let (reason, vendor) = match refused.reason {
+                                FunctionError::ConfigurationRetry => {
+                                    (SkipReason::NotReady, VENDOR_NOT_READY)
+                                }
+                                _ => (SkipReason::Absent, u16::MAX),
+                            };
+                            skipped.push(Skip {
+                                address,
+                                reason,
+                                vendor,
+                            });
                             drop(refused.config);
                             return Ok(None);
                         }
@@ -235,6 +317,7 @@ impl Function {
                                 error: EnumerationError::Config { address, error },
                                 functions: core::mem::take(&mut functions),
                                 refused: Some(refused),
+                                skipped: core::mem::take(&mut skipped),
                             });
                         }
                     },
@@ -248,6 +331,7 @@ impl Function {
                             error,
                             functions: core::mem::take(&mut functions),
                             refused: None,
+                            skipped: core::mem::take(&mut skipped),
                         });
                     }
                 };
@@ -294,6 +378,6 @@ impl Function {
                 }
             }
         }
-        Ok(functions)
+        Ok((functions, skipped))
     }
 }

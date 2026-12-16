@@ -31,7 +31,7 @@ use crate::{
     choice::{self, Press, Wait},
     console::{Framebuffer, font},
     output,
-    payload::{Aligned, device_path, disk_model, disk_rotation, disk_serial, serial_sources},
+    payload::{Aligned, device_path, disk_identity, serial_sources},
     ui::{self, Canvas},
 };
 use alloc::string::ToString;
@@ -649,7 +649,7 @@ fn boot_disk() -> Option<String> {
 }
 
 /// The bus a disk's device path names.
-fn bus(path: &str) -> &'static str {
+pub(crate) fn bus(path: &str) -> &'static str {
     [
         ("/NVMe(", "NVMe"),
         ("/Sata(", "SATA"),
@@ -670,6 +670,7 @@ fn disks() -> Vec<Disk> {
         return Vec::new();
     };
     let mut disks = Vec::new();
+    let mut index = 0;
     for handle in handles {
         let Some(io) = block_io(handle) else {
             continue;
@@ -682,20 +683,23 @@ fn disks() -> Vec<Disk> {
         if started.as_deref() == Some(path.as_str()) {
             continue;
         }
-        // As the firmware reports it, which may be no size at all: a UFS
-        // logical unit without media reported 0 bytes. Such a disk is
-        // listed, refused, and never read as a GPT.
+        // Stored before the disk's serial, geometry and table reads, so a
+        // stop in the walk leaves the disk it was last on in the log.
+        index += 1;
+        output::arguments(format_args!("INSTALLER disk {index} {} read\n", bus(&path)));
+        output::flush_log();
         let geometry = gpt::Disk {
             block_bytes: u64::from(media.block_size()),
             blocks: media.last_block().checked_add(1).unwrap_or(0),
         };
-        let serial = disk_serial(handle, &path);
-        let rotation = disk_rotation(handle);
+        // The disk's identity reads, each stored before it is issued, so a
+        // walk that stops on one leaves the read it stopped in on the USB.
+        let (serial, model, rotation) = disk_identity(handle, &path, bus(&path));
         let mut disk = Disk {
             media: media.media_id(),
             io,
             geometry,
-            model: disk_model(handle, &path).unwrap_or_else(|| format!("{} disk", bus(&path))),
+            model: model.unwrap_or_else(|| format!("{} disk", bus(&path))),
             bus: bus(&path),
             serial,
             table: None,
@@ -706,16 +710,21 @@ fn disks() -> Vec<Disk> {
             speed: None,
             caution: disk_speed::caution(rotation, None),
         };
-        if geometry.usable().is_some() {
-            let found = gpt::read(geometry, |lba, blocks| {
-                disk.read(lba, blocks)
-                    .map_err(|error| stela_formats::payload::PayloadError::Io(error.to_string()))
-            });
-            match found {
-                Ok(Found::Table { table, .. }) => disk.table = Some(table),
-                Ok(Found::Blank | Found::Interrupted) => {}
-                Err(_) => disk.foreign = true,
-            }
+        // The identity reads are done and stored; a stop in the walk that
+        // stores it but not the disk's table line is in the GPT's read.
+        output::arguments(format_args!(
+            "INSTALLER disk {index} {} table\n",
+            bus(&path)
+        ));
+        output::flush_log();
+        let found = gpt::read(geometry, |lba, blocks| {
+            disk.read(lba, blocks)
+                .map_err(|error| stela_formats::payload::PayloadError::Io(error.to_string()))
+        });
+        match found {
+            Ok(Found::Table { table, .. }) => disk.table = Some(table),
+            Ok(Found::Blank | Found::Interrupted) => {}
+            Err(_) => disk.foreign = true,
         }
         // What a disk without a serial number offers, which says why, and
         // what names it instead.
@@ -733,6 +742,11 @@ fn disks() -> Vec<Disk> {
                 }
             ));
         }
+        output::arguments(format_args!(
+            "INSTALLER disk {index} {} refusal\n",
+            bus(&path)
+        ));
+        output::flush_log();
         // Why Stela's own drivers cannot reach the disk, if they cannot.
         disk.refusal = crate::pci_io::disk_controller(handle)
             .and_then(|function| stela_drivers::probe::disk_refusal(&function));
@@ -741,6 +755,8 @@ fn disks() -> Vec<Disk> {
         }
         disks.push(disk);
     }
+    output::arguments(format_args!("INSTALLER walk {index} disks done\n"));
+    output::flush_log();
     // Stela's own drivers must reach each disk, and find it again by a
     // serial number no other listed disk reports, or by a GPT disk GUID no
     // other listed disk holds.

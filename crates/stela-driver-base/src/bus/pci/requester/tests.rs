@@ -557,10 +557,9 @@ fn translation_features_require_inactive_controls_and_stopped_pri() {
     }
     let mut function = endpoint();
     ext(&mut function, 0x100, PRI, 1, 0);
-    assert_eq!(
-        validate_stopped(&mut function),
-        Err(ClaimError::Active { offset: 0x106 })
-    );
+    // A GPU taken over by its driver keeps the PRI Stopped bit firmware left;
+    // only the control bits must stay inactive.
+    assert_eq!(validate_stopped(&mut function), Ok(()));
     for (id, bytes) in [(ATS, 8), (PRI, 16), (PASID, 8)] {
         let mut function = endpoint();
         ext(&mut function, 0x100, ATS, 1, 4100 - bytes);

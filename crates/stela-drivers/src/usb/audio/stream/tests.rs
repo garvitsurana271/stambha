@@ -198,7 +198,9 @@ impl Transport for Model {
     fn submit(&mut self, e: &Endpoint, p: u64, n: usize) -> Result<u64, BlockError> {
         assert!(self.active.contains(&e.address));
         assert!(n <= 3072);
-        assert_eq!(p & 4095, 0);
+        // `submit_iso`'s own requirement: no buffer crosses 64 KiB. Playback
+        // packets are power-of-two buffers aligned to their size.
+        assert_eq!(p >> 16, (p + n.max(1) as u64 - 1) >> 16);
         self.submitted.push((e.address, n));
         self.next += 1;
         self.pending.insert(self.next, (*e, p, n));
@@ -473,7 +475,9 @@ fn explicit_feedback_updates_packetizer_and_stale_feedback_stops() {
             companion: None,
         };
         a.binding.formats[0].sync = Sync::Explicit(fb);
-        a.start_playback(0, 48000, &vec![9; 24000], false).unwrap();
+        // More PCM than the playback lane's packets hold, so the stream
+        // stays fed through the first poll.
+        a.start_playback(0, 48000, &vec![9; 240000], false).unwrap();
         assert_eq!(a.poll().unwrap().feedback_updates, 32);
         a.transport.hold = true;
         a.transport.time = 100001;
@@ -800,5 +804,32 @@ fn fractional_low_rate_preserves_zero_length_service_intervals() {
         assert!(a.progress().playback_drained);
         assert_eq!(a.progress().playback_frames, 2);
         assert_eq!(a.transport.output, pcm);
+    });
+}
+
+#[test]
+fn small_playback_packets_get_a_deep_lane_and_capture_keeps_thirty_two() {
+    run(|a| {
+        let largest = a
+            .binding
+            .formats
+            .iter()
+            .filter(|f| f.direction == Direction::Playback)
+            .map(|f| f.max_bytes)
+            .max()
+            .unwrap();
+        let buffer = largest.next_power_of_two().max(64);
+        assert_eq!(
+            a.output.packets.len(),
+            (OUTPUT_LANE_BYTES / buffer).clamp(PACKETS, OUTPUT_PACKETS)
+        );
+        assert!(a.output.packets.len() > PACKETS);
+        assert_eq!(a.input.packets.len(), PACKETS);
+        assert_eq!(a.feedback.packets.len(), PACKETS);
+        // What waits to play is counted in bytes, queued or not yet packed.
+        a.start_playback(0, 48000, &vec![5; 96_000], false).unwrap();
+        a.transport.hold = true;
+        a.poll().unwrap();
+        assert_eq!(a.progress().playback_backlog_bytes, 96_000);
     });
 }

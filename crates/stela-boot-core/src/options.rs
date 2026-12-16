@@ -162,6 +162,10 @@ pub const WIFI_NATIVE_PORT: &str = "--wifi-native-port";
 /// what macOS sends it on the host's speakers when a host output started
 /// ([`crate::guest_audio`]).
 pub const AUDIO: &str = "--audio";
+/// With `--audio` (or `--input`): a USB audio interface the probe bound
+/// plays the guest's sound before the HD Audio controllers are tried.
+/// Without it the HD Audio controllers alone play it, as before.
+pub const USB_AUDIO: &str = "--usb-audio";
 /// Leaves the guest without the speaker a boot with `--input` gets by
 /// default ([`System::apply_feature_defaults`]).
 pub const NO_AUDIO: &str = "--no-audio";
@@ -869,6 +873,8 @@ pub struct System {
     /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
     /// it the guest's USB devices are exactly as they were.
     pub audio: bool,
+    /// [`USB_AUDIO`]: a USB audio interface before HD Audio.
+    pub usb_audio: bool,
     /// Keep the speaker off where a boot with `--input` gets it by
     /// default ([`NO_AUDIO`]).
     pub no_audio: bool,
@@ -1143,6 +1149,7 @@ impl Default for System {
             wifi_native_port: false,
             no_wifi_native: false,
             audio: false,
+            usb_audio: false,
             no_audio: false,
             no_bluetooth_lend: false,
             native_cores: None,
@@ -1846,6 +1853,7 @@ impl fmt::Display for System {
         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
         line.flag(NO_WIFI_NATIVE, self.no_wifi_native)?;
         line.flag(AUDIO, self.audio)?;
+        line.flag(USB_AUDIO, self.usb_audio)?;
         line.flag(NO_AUDIO, self.no_audio)?;
         line.flag(NO_BLUETOOTH_LEND, self.no_bluetooth_lend)?;
         line.flag("--idle-skip", self.idle_skip)?;

@@ -198,6 +198,37 @@ fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     }
 }
 
+/// `--usb-audio` puts a USB audio interface before HD Audio, and only
+/// where the guest's sound is on: with `--audio`, or `--input` without
+/// `--no-audio`. Without it nothing changes.
+#[test]
+fn usb_audio_comes_before_hd_audio_only_when_asked_and_only_with_sound() {
+    assert!(!System::parse("--system --audio").unwrap().usb_audio);
+    for line in [
+        "--system --audio --usb-audio",
+        "--system --input --usb-audio",
+    ] {
+        let system = System::parse(line).unwrap();
+        assert!(system.usb_audio, "{line}");
+        system.check().unwrap();
+        assert!(alloc::format!("{system}").contains("--usb-audio"), "{line}");
+    }
+    for line in [
+        "--system --usb-audio",
+        "--system --input --no-audio --usb-audio",
+    ] {
+        assert_eq!(
+            System::parse(line).and_then(|s| s.check()),
+            Err(Error::Constraint(Constraint::UsbAudioDependency)),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        System::parse("--system --audio --usb-audio --usb-audio").unwrap_err(),
+        Error::DuplicateUsbAudio
+    );
+}
+
 #[test]
 fn the_refill_cap_is_the_engines_unless_given() {
     assert_eq!(System::parse("--system").unwrap().refill_cap(), None);

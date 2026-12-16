@@ -15,6 +15,15 @@ use alloc::{
 };
 
 const PACKETS: usize = 32;
+/// The playback lane holds one packet per service interval, so 32 held
+/// only 4 ms of a high-speed interface served every microframe (a Steinberg
+/// IXO12's bInterval 1), less than the host service's gaps between turns.
+/// The lane takes as many packets as [`OUTPUT_LANE_BYTES`] holds at the
+/// largest playback packet's size, rounded to a power of two, from 32 to
+/// 240: an IXO12's 200-byte packets get 240, 30 ms, under the xHCI transfer
+/// ring's 254 usable TRBs; a function with 4 KiB packets keeps 32.
+const OUTPUT_PACKETS: usize = 240;
+const OUTPUT_LANE_BYTES: usize = 128 * 1024;
 const BUFFER_BYTES: usize = 4096;
 const PCM_LIMIT: usize = 1024 * 1024;
 const FEEDBACK_TIMEOUT_US: u64 = 100_000;
@@ -31,10 +40,33 @@ struct Lane<K> {
 }
 impl<K> Lane<K> {
     fn new(dma: &mut dyn DmaAllocator) -> Result<Self, Error> {
+        Self::with_packets(dma, PACKETS, BUFFER_BYTES)
+    }
+    /// The playback lane for `binding`'s playback formats
+    /// ([`OUTPUT_LANE_BYTES`]).
+    fn output(dma: &mut dyn DmaAllocator, binding: &Binding) -> Result<Self, Error> {
+        let largest = binding
+            .formats
+            .iter()
+            .filter(|f| f.direction == Direction::Playback)
+            .map(|f| f.max_bytes)
+            .max();
+        let Some(largest) = largest.filter(|bytes| (1..=BUFFER_BYTES).contains(bytes)) else {
+            return Self::new(dma);
+        };
+        let buffer = largest.next_power_of_two().max(64);
+        let count = (OUTPUT_LANE_BYTES / buffer).clamp(PACKETS, OUTPUT_PACKETS);
+        Self::with_packets(dma, count, buffer)
+    }
+    fn with_packets(
+        dma: &mut dyn DmaAllocator,
+        count: usize,
+        buffer_bytes: usize,
+    ) -> Result<Self, Error> {
         let mut packets = Vec::new();
-        for _ in 0..PACKETS {
+        for _ in 0..count {
             packets.push(Packet {
-                buffer: dma.allocate(BUFFER_BYTES, BUFFER_BYTES)?,
+                buffer: dma.allocate(buffer_bytes, buffer_bytes)?,
                 ticket: None,
                 bytes: 0,
             });
@@ -47,6 +79,14 @@ impl<K> Lane<K> {
     }
     fn queued(&self) -> usize {
         self.packets.iter().filter(|p| p.ticket.is_some()).count()
+    }
+    /// The bytes of the packets submitted and not yet completed.
+    fn queued_bytes(&self) -> usize {
+        self.packets
+            .iter()
+            .filter(|p| p.ticket.is_some())
+            .map(|p| p.bytes)
+            .sum()
     }
     fn endpoints(&self) -> Vec<Endpoint> {
         self.endpoint.into_iter().collect()
@@ -94,6 +134,9 @@ pub struct Progress {
     /// Packets whose data a USB error lost; the stream keeps running.
     pub packet_errors: u64,
     pub queued_playback: usize,
+    /// Playback PCM not yet played: the submitted packets' bytes and the
+    /// queue not yet packetized.
+    pub playback_backlog_bytes: usize,
     pub queued_capture: usize,
     pub playback_drained: bool,
 }
@@ -161,10 +204,11 @@ impl AudioDevice<super::Native> {
 impl<T: Transport> AudioDevice<T> {
     pub fn new(transport: T, binding: Binding, dma: &mut dyn DmaAllocator) -> Result<Self, Error> {
         transport.validate()?;
+        let output = Lane::output(dma, &binding)?;
         Ok(Self {
             transport,
             binding,
-            output: Lane::new(dma)?,
+            output,
             input: Lane::new(dma)?,
             feedback: Lane::new(dma)?,
             playback: None,
@@ -224,6 +268,7 @@ impl<T: Transport> AudioDevice<T> {
     pub fn progress(&self) -> Progress {
         let mut p = self.progress;
         p.queued_playback = self.output.queued();
+        p.playback_backlog_bytes = self.output.queued_bytes() + self.output_pcm.len();
         p.queued_capture = self.input.queued();
         p
     }

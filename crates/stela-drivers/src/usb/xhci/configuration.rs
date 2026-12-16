@@ -224,9 +224,15 @@ pub(super) fn plan_with_controller(
             .and_then(|binding| supported(binding, device.speed));
     }
     let binding = match interface.class {
+        // The descriptor or support refusal itself names what the parser
+        // could not take, so a report of an interface left unused (a
+        // Steinberg IXO12 was) says which descriptor to look at.
         audio::CLASS => audio::plan(interface, all, &device.configuration, device.speed)
             .map(Plan::Audio)
-            .map_err(|_| "unsupported or malformed UAC2 function descriptors"),
+            .map_err(|error| match error {
+                audio::Error::Descriptor(why) | audio::Error::Unsupported(why) => why,
+                _ => "unsupported or malformed UAC2 function descriptors",
+            }),
         storage::CLASS => storage::plan(device, interface, all, controller),
         hid::CLASS => hid::plan(interface),
         // A phone's RNDIS tethering, before the Bluetooth class (e0) it shares.

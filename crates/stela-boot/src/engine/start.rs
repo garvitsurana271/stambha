@@ -3797,6 +3797,7 @@ fn start_devices(
             let device_skips = handoff.device_skips;
             let device_needs = handoff.device_needs;
             let audio = options.audio;
+            let usb_audio = options.usb_audio;
             // Each PCI function's start has its own budget
             // (`stela_drivers::probe::DEVICE_START_US`) and is given up past
             // it; this whole bound only catches a stall outside every
@@ -3836,6 +3837,7 @@ fn start_devices(
                             device_skips,
                             device_needs,
                             audio,
+                            usb_audio,
                         },
                     )
                 }

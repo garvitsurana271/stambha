@@ -582,3 +582,40 @@ fn effect_then_error_keeps_guard_before_burst_cleanup_accesses() {
     // Burst command/ACK, two READ command/address/data triples, disable command.
     assert_eq!(effect_failures, 9);
 }
+
+#[test]
+fn timed_out_ec_recovers_and_reads_again() {
+    // The ThinkPad case: a burst-mode read times out on its output byte.
+    let (mut ec, m) = model(true);
+    m.borrow_mut().freeze_output = true;
+    assert_eq!(
+        ec.read_region(0, 16).unwrap_err().kind,
+        ErrorKind::Timeout(Phase::Output)
+    );
+    assert!(ec.needs_reset());
+    m.borrow_mut().freeze_output = false;
+    m.borrow_mut().ram[5] = 0x5a;
+    assert!(ec.recover().unwrap());
+    assert!(!ec.needs_reset());
+    assert!(!m.borrow().locked);
+    assert_eq!(ec.read(5).unwrap(), 0x5a);
+    assert!(!ec.recover().unwrap());
+}
+
+#[test]
+fn ec_stuck_in_burst_is_not_taken_back() {
+    let (mut ec, m) = model(true);
+    m.borrow_mut().freeze_disable = true;
+    assert!(ec.read_region(0, 16).is_err());
+    assert!(ec.needs_reset());
+    assert_ne!(m.borrow().status & BURST, 0);
+    assert!(ec.recover().is_err());
+    assert!(ec.needs_reset());
+    assert!(!m.borrow().locked);
+    // The EC finishes the disable it was stuck on.
+    m.borrow_mut().freeze_disable = false;
+    m.borrow_mut().freeze = false;
+    assert!(ec.recover().unwrap());
+    assert_eq!(m.borrow().status & BURST, 0);
+    assert!(ec.read(0).is_ok());
+}

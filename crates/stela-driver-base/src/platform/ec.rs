@@ -425,6 +425,60 @@ impl<R: Registers, T: Timer, G: FirmwareLock> Ec<R, T, G> {
         result
     }
 
+    /// Bring an EC that failed a transaction (`NeedsReset`) back into use,
+    /// as Linux's EC driver goes on with the next transaction after a timeout:
+    /// under the firmware lock, wait for IBF to drain, discard a stale output
+    /// byte, leave burst mode, and take it again only once the status shows no
+    /// input, output or burst. Bounded by `recovery_timeout_us`; an EC still
+    /// busy stays `NeedsReset`. Ok(false) when nothing needed recovering.
+    pub fn recover(&mut self) -> Result<bool, Error> {
+        if self.ready {
+            return Ok(false);
+        }
+        self.published = false;
+        self.gate
+            .acquire(self.config.lock_timeout_us)
+            .map_err(|_| self.error(ErrorKind::FirmwareLock))?;
+        let bound = self.config.timeout_us;
+        self.config.timeout_us = self.config.recovery_timeout_us;
+        let start = self.timer.start();
+        let result = (|| {
+            self.wait(start, IBF, 0, Phase::Command)?;
+            for _ in 0..4 {
+                if self.status & OBF != 0 {
+                    let result = self.registers.read_data();
+                    self.last_access = Some(self.timer.start());
+                    self.io(result)?;
+                }
+                if self.status & BURST != 0 {
+                    let result = self.registers.command(BURST_DISABLE);
+                    self.last_access = Some(self.timer.start());
+                    self.io(result)?;
+                    self.wait(start, IBF, 0, Phase::Completion)?;
+                }
+                self.guard(start, Phase::Completion)?;
+                let status = self.registers.status();
+                self.status = self.io(status)?;
+                if self.status & (IBF | OBF | BURST) == 0 {
+                    return Ok(());
+                }
+            }
+            Err(self.error(ErrorKind::NeedsReset))
+        })();
+        self.config.timeout_us = bound;
+        if self.gate.release().is_err() {
+            let mut error = result
+                .err()
+                .unwrap_or_else(|| self.error(ErrorKind::FirmwareLock));
+            error.lock_release_failed = true;
+            return Err(error);
+        }
+        result?;
+        self.ready = true;
+        self.last_data = None;
+        Ok(true)
+    }
+
     pub fn read(&mut self, address: u8) -> Result<u8, Error> {
         self.owned(|ec, start| {
             let mut data = [0];

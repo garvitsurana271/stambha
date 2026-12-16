@@ -708,6 +708,49 @@ fn mail_for_a_pe_that_does_not_read_it_stays_bounded() {
     assert_eq!(count(|m| matches!(m, Maintenance::Code(Some(_)))), 0);
 }
 
+/// A JIT `IC IVAU` burst larger than the old 64-page cap stays per-page up
+/// through [`MAIL_SCOPES`] and only collapses to a whole invalidation past it.
+#[test]
+fn a_large_code_invalidation_burst_stays_per_page() {
+    let (hub, _) = hub(2);
+    for page in 0..MAIL_SCOPES as u64 {
+        hub.broadcast(0, &[Maintenance::Code(Some(page << 14))]);
+    }
+    let mail = hub.take(1).unwrap();
+    let per_page = mail
+        .maintenance
+        .iter()
+        .filter(|m| matches!(m, Maintenance::Code(Some(_))))
+        .count();
+    let whole = mail
+        .maintenance
+        .iter()
+        .filter(|m| matches!(m, Maintenance::Code(None)))
+        .count();
+    assert_eq!(per_page, MAIL_SCOPES);
+    assert_eq!(whole, 0);
+
+    // One page past `MAIL_SCOPES` collapses the burst into a whole invalidation.
+    for page in 0..=MAIL_SCOPES as u64 {
+        hub.broadcast(0, &[Maintenance::Code(Some(page << 14))]);
+    }
+    let mail = hub.take(1).unwrap();
+    assert_eq!(
+        mail.maintenance
+            .iter()
+            .filter(|m| matches!(m, Maintenance::Code(Some(_))))
+            .count(),
+        0
+    );
+    assert_eq!(
+        mail.maintenance
+            .iter()
+            .filter(|m| matches!(m, Maintenance::Code(None)))
+            .count(),
+        1
+    );
+}
+
 /// A run of TLBIs by page, as XNU's and SPTM's loops send them, merges
 /// into one range a sleeping PE applies at once: no invalidation of
 /// everything, and the kernel's contexts outlive it.

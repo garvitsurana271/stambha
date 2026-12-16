@@ -368,9 +368,10 @@ pub(super) enum Maintenance {
 
 /// The code pages a mailbox keeps before it keeps one invalidation of
 /// every page instead: a PE that sleeps for minutes still reads its mail at
-/// once and from bounded memory. One PE's full outgoing list still arrives
-/// whole.
-const MAIL_SCOPES: usize = OUTGOING;
+/// once and from bounded memory (1,024 entries, ~64 KiB per PE — 4x [`MAIL_TLB_SCOPES`]),
+/// while JIT bursts (e.g. WebKit/JSC `IC IVAU` across dozens or hundreds of
+/// 16 KiB pages) stay per-page instead of wiping the entire shared code board.
+const MAIL_SCOPES: usize = 16 * OUTGOING;
 
 /// The TLB scopes a mailbox keeps ([`Mail::keep`]): past them, each new one
 /// merges into the kept scope that makes the narrowest range with it, and

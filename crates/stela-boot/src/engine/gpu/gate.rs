@@ -657,7 +657,7 @@ fn bundle(report: BundleReport) {
         BundleReport::Current => Report::Current,
         BundleReport::Updated => Report::Updated,
         BundleReport::Missing => Report::Missing,
-        BundleReport::Failed(_) => Report::Failed,
+        BundleReport::Failed(failure) => Report::Failed(failure),
     });
     match (decided, report) {
         (Decision::Continue(_), BundleReport::Updated) => {
@@ -673,6 +673,14 @@ fn bundle(report: BundleReport) {
                 "GPU StelaGPU.bundle is not installed ({report:?}); this single-user boot may install it\n"
             ));
         }
+        (Decision::Repair, BundleReport::Failed(failure)) => {
+            output::arguments(format_args!(
+                "GPU StelaGPU.bundle could not be installed: {failure} (its StelaGPU lines \
+                 name the file); restarting once into a single-user boot that removes its \
+                 files for the kext to write again\n"
+            ));
+            super::super::service::request_restart();
+        }
         (Decision::Repair, _) => {
             output::arguments(format_args!(
                 "GPU StelaGPU.bundle is not installed and a kext cannot create its \
@@ -681,10 +689,10 @@ fn bundle(report: BundleReport) {
             super::super::service::request_restart();
         }
         (Decision::StopMissing { attempted }, _) => stop(&bundle_repair::missing(attempted)),
-        (Decision::StopFailed, BundleReport::Failed(failure)) => stop(&format!(
-            "the StelaGPU kext could not install StelaGPU.bundle: {failure}; \
-             its StelaGPU lines above name the file"
-        )),
+        (Decision::StopFailed, BundleReport::Failed(failure)) => {
+            stop(&bundle_repair::failed(failure))
+        }
+        // Only a failed report decides StopFailed.
         (Decision::StopFailed, _) => stop(
             "the StelaGPU kext could not install StelaGPU.bundle; its StelaGPU lines above say why",
         ),

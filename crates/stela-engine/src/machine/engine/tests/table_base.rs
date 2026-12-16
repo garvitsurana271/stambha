@@ -294,6 +294,21 @@ fn native_table_switches_match_the_engine_path() {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn native_switches_keep_sixteen_recurring_address_spaces() {
+    let values: [u64; 16] = core::array::from_fn(|index| (index as u64 + 1) * ((1 << 48) | 0x4000));
+    let (mut engine, mut native) = (switching(1, values[0], true), switching(1, values[0], true));
+    let thunk = switch_thunk_of(&mut native);
+    for &value in &values[1..] {
+        assert!(!write_both(&mut engine, &mut native, &thunk, value));
+    }
+    for &value in values.iter().cycle().take(values.len() * 2) {
+        assert!(write_both(&mut engine, &mut native, &thunk, value));
+        assert_eq!(switched(&mut engine), switched(&mut native));
+    }
+}
+
 /// Whatever may have taken a lookup context or changed what the sets
 /// hold between a native switch and the next write sends that write to
 /// the engine: a TLBI of an ASID, a TCR write, a TLBI of everything and a

@@ -43,8 +43,28 @@ pub(super) fn publish(power: &stela_drivers::probe::Power) {
         RELAY.pinned(),
         power.batteries.iter().map(|battery| battery.snapshot()),
     );
-    let battery = picked
-        .map(|(_, snapshot)| BatteryState::from_readings(&Readings::acpi(snapshot), ac_online));
+    // A laptop with two packs (a ThinkPad's internal and rear ones) gives
+    // macOS one battery holding both: the picked pack alone would read full
+    // and idle while the firmware drains the other.
+    let mut packs = [Readings::default(); 4];
+    let mut count = 0;
+    for snapshot in power
+        .batteries
+        .iter()
+        .filter_map(|battery| battery.snapshot())
+    {
+        if count < packs.len() {
+            packs[count] = Readings::acpi(snapshot);
+            count += 1;
+        }
+    }
+    let combined = (count > 1)
+        .then(|| Readings::combine(&packs[..count]))
+        .flatten();
+    let battery = picked.map(|(_, snapshot)| {
+        let readings = combined.unwrap_or_else(|| Readings::acpi(snapshot));
+        BatteryState::from_readings(&readings, ac_online)
+    });
     RELAY.publish(
         PowerSnapshot { ac_online, battery },
         picked.map(|(index, _)| index),

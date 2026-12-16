@@ -112,6 +112,71 @@ pub struct Readings {
     pub serial: Name,
 }
 
+impl Readings {
+    /// Two or more packs as the one battery a Mac has, as macOS's battery
+    /// menu would show a ThinkPad's internal and swappable packs together:
+    /// capacities and rates added, discharging while any pack discharges
+    /// (the firmware drains one pack at a time, the other sitting idle and
+    /// full), charging while any charges and none discharges, critical only
+    /// when every pack is. The first pack names it. None for packs in
+    /// different units, which no common voltage converts.
+    pub fn combine(packs: &[Self]) -> Option<Self> {
+        let (first, rest) = packs.split_first()?;
+        if rest.iter().any(|pack| pack.unit != first.unit) {
+            return None;
+        }
+        let sum = |field: fn(&Self) -> Option<u32>| {
+            packs
+                .iter()
+                .try_fold(0u32, |total, pack| Some(total.saturating_add(field(pack)?)))
+        };
+        let states = || packs.iter().filter_map(|pack| pack.state);
+        let any = |bit: u32| states().any(|state| state & bit != 0);
+        let state = packs.iter().all(|pack| pack.state.is_some()).then(|| {
+            if any(DISCHARGING) {
+                DISCHARGING
+                    | if states().all(|state| state & CRITICAL != 0) {
+                        CRITICAL
+                    } else {
+                        0
+                    }
+            } else if any(CHARGING) {
+                CHARGING
+            } else if any(CHARGE_LIMITING) {
+                CHARGE_LIMITING
+            } else {
+                0
+            }
+        });
+        // The rate of the packs doing what the whole does; an idle pack's
+        // zero adds nothing.
+        let moving = state.map_or(0, |state| state & (DISCHARGING | CHARGING));
+        let rate = if moving == 0 {
+            sum(|pack| pack.rate)
+        } else {
+            packs
+                .iter()
+                .filter(|pack| pack.state.is_some_and(|state| state & moving != 0))
+                .try_fold(0u32, |total, pack| Some(total.saturating_add(pack.rate?)))
+        };
+        Some(Self {
+            unit: first.unit,
+            design_capacity: sum(|pack| pack.design_capacity),
+            full_charge_capacity: sum(|pack| pack.full_charge_capacity),
+            design_voltage_mv: first.design_voltage_mv,
+            warning_capacity: sum(|pack| pack.warning_capacity),
+            low_capacity: sum(|pack| pack.low_capacity),
+            cycle_count: packs.iter().filter_map(|pack| pack.cycle_count).max(),
+            state,
+            rate,
+            remaining_capacity: sum(|pack| pack.remaining_capacity),
+            voltage_mv: first.voltage_mv,
+            model: first.model,
+            serial: first.serial,
+        })
+    }
+}
+
 #[cfg(feature = "native-acpi")]
 impl Readings {
     /// A control-method battery's last snapshot.

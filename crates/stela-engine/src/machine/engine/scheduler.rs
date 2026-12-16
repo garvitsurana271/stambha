@@ -712,6 +712,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 handled
             }
         };
+        // Release any ephemeral retired-owner alias before Tier-2 promotion,
+        // which may install code or call `retire_for_slot` and leave grace.
+        self.release_ephemeral_alias();
         // A block the run made hot, once its exit completed and linked.
         self.tier2_after_run();
         step

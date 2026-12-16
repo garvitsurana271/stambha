@@ -414,7 +414,7 @@ impl Service {
                 && !devices
                     .try_with(|devices| devices.network_has_outbound())
                     .unwrap_or(true);
-            !idle_skip && due(NETWORK, true, &mut turn)
+            !idle_skip && due(NETWORK, net.uses_shared_lock(), &mut turn)
         });
         if let Some(network) = network.as_mut().filter(|_| network_due) {
             // The host adapter's sends and receives wait outside the

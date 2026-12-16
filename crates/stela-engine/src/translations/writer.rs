@@ -745,10 +745,13 @@ impl<'a> Writer<'a> {
     /// Whether a full merge is due to make room for new records, the pack
     /// having reached its share: while the file holds records of earlier
     /// boots, every segment was read, translation does not press, and the
-    /// boot has refills left; and not before the boot's first segment came
+    /// boot has refills left; not before the boot's first segment came
     /// due, when it has used too little of its pack to say which records
     /// to keep (run 20261119-021855 refilled before sign-in and left out
-    /// 12 320 of the 28 267 records it read).
+    /// 12 320 of the 28 267 records it read); and not before the file's
+    /// segments actually exceed what the merge keeps by at least a
+    /// sixteenth of `limit`, lest uncompressed heap entries trigger a
+    /// zero-eviction refill that burns `refills` for the rest of the boot.
     fn refill_due(&self) -> bool {
         self.pack_full
             && self.settled
@@ -757,6 +760,7 @@ impl<'a> Writer<'a> {
             && !self.partial
             && !self.pressed
             && self.segments.len() == self.count(SEGMENT_BLOB)
+            && self.segment_bytes().saturating_sub(self.kept_bytes()) >= self.limit / 16
     }
 
     /// The most bytes a full merge keeps: once the file holds records of

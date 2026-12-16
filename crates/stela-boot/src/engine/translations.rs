@@ -1713,13 +1713,20 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
             match entry.kind {
                 SEGMENT if length != 0 => match parsed {
                     Ok(pack) => {
-                        filed.push(pack::Segment::at(pack, entry.offset));
                         let split = ahead
                             .take_if(|(ahead, _)| *ahead == index)
                             .and_then(|(_, bytes)| split_preload(bytes, &translator));
                         match split {
                             Some((resident, remainder)) => {
                                 preloaded = (resident.records(), resident.bytes());
+                                // If the whole segment fit in the boot preload,
+                                // give the writer the resident pack so merges
+                                // read it from RAM instead of the USB stick.
+                                if remainder.is_none() {
+                                    filed.push(pack::Segment::at(resident.clone(), entry.offset));
+                                } else {
+                                    filed.push(pack::Segment::at(pack, entry.offset));
+                                }
                                 segments.push(resident);
                                 offsets.push(entry.offset);
                                 if let Some(remainder) = remainder {
@@ -1728,6 +1735,7 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
                                 }
                             }
                             None => {
+                                filed.push(pack::Segment::at(pack.clone(), entry.offset));
                                 segments.push(pack);
                                 offsets.push(entry.offset);
                             }

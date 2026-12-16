@@ -156,6 +156,32 @@ fn allocated_or_freed(pointer: usize, bytes: usize, allocated: bool) {
     }
 }
 
+/// The live large block containing `address`, with the first image offset on
+/// its allocating stack. Read-only, so the fault path can name the holder of
+/// an address without touching the heap's locks.
+pub(crate) fn block_at(address: u64) -> Option<(u64, u64, u64)> {
+    BLOCKS.iter().find_map(|slot| {
+        // Bounded snapshot validation: if the slot was freed and reused
+        // mid-read, its pointer changed — retry a few times, then report
+        // unknown rather than pairing one block's pointer with another's
+        // metadata in a fatal report.
+        for _ in 0..3 {
+            let pointer = slot.pointer.load(Ordering::Acquire);
+            if pointer == 0 || pointer == VACATED {
+                return None;
+            }
+            let bytes = slot.bytes.load(Ordering::Relaxed);
+            let site = slot.words[0].load(Ordering::Relaxed);
+            if slot.pointer.load(Ordering::Acquire) != pointer {
+                continue;
+            }
+            return (bytes != 0 && (pointer..pointer.saturating_add(bytes)).contains(&address))
+                .then_some((pointer, bytes, site));
+        }
+        None
+    })
+}
+
 /// Frees `pointer`'s slot in `table`, if it has one. The heap calls this
 /// before the block can be handed out again. A search ends at a slot never
 /// taken: no block went past it.

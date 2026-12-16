@@ -27,6 +27,7 @@ fn config() -> Config {
 fn attachments(trackpad: bool, network: bool, bluetooth: bool) -> Attachments {
     Attachments {
         input: Peripheral::new(),
+        hide_input: false,
         trackpad: trackpad.then(|| Trackpad::new(config(), &trackpad::serial(1))),
         network: network.then(|| {
             Ecm::with_model(Mac([2, 0, 0, 0, 0, 1]), crate::usb::ecm::Model::Ncm).unwrap()

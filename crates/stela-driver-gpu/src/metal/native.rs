@@ -38,8 +38,8 @@ use super::{
     vulkan::{
         DriverId, SampleCounts,
         backend::{
-            Backend, BufferAllocation, Descriptor, HeapUse, IdleStep, MemoryBlocks, Object,
-            Outside, PreparedImport, Requirements, unmet,
+            Backend, BufferAllocation, Descriptor, Emulations, HeapUse, IdleStep, MemoryBlocks,
+            Object, Outside, PreparedImport, Requirements, unmet,
         },
         command::{BufferImageCopy, Command, Subresource},
         object::{
@@ -49,7 +49,7 @@ use super::{
             PipelineCache, PipelineSource, QueryPool, QueryPoolInfo, Sampler, SamplerInfo,
             Semaphore, ShaderCode, SparseImageRequirements,
         },
-        physical::{PciBusInfo, PhysicalDevice},
+        physical::{Identity, PciBusInfo, PhysicalDevice},
     },
 };
 use alloc::{
@@ -105,6 +105,9 @@ pub struct Loader {
     /// Waits a moment, as the platform's waits do: a call outside the
     /// service's turn may wait for the boot processor.
     pub relax: fn(),
+    /// The driver presents a software device with no PCI function: the
+    /// backend matches it by driver id rather than by the GPU's PCI address.
+    pub software: bool,
 }
 
 /// A Vulkan driver linked into the image: its loader entry point and the
@@ -134,6 +137,8 @@ pub struct Driver {
     pub system_memory: Option<unsafe extern "C" fn()>,
     /// [`Loader::check_first_submission`].
     pub check_first_submission: bool,
+    /// [`Loader::software`].
+    pub software: bool,
 }
 
 impl Driver {
@@ -148,6 +153,7 @@ impl Driver {
             system_memory: self.system_memory,
             check_first_submission: self.check_first_submission,
             relax,
+            software: self.software,
         }
     }
 }
@@ -495,6 +501,14 @@ const IDLE_WAIT_NS: u64 = 1_000_000_000;
 /// a step counts as waited when it does.
 const IDLE_STEP_NS: u64 = 200_000_000;
 
+/// An image whose memory is at least this many bytes is allocated in the
+/// call's turn, not left to a job. A job holds the compile lock while a
+/// large image's memory is made, and a pipeline waiting behind it stalled
+/// for 25 s when WindowServer made a 3840x2159 `Managed` texture (boot 170).
+/// The turn holds another call for the few milliseconds the allocation
+/// takes instead.
+const DEFER_IMAGE_MEMORY_LIMIT: u64 = 32 << 20;
+
 /// What the idle steps proved before the backend is dropped.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum IdleProof {
@@ -674,7 +688,7 @@ impl Executables {
                     statistics,
                     ..ShaderImage::default()
                 };
-                for (name, bytes) in self.representations(&info) {
+                for (name, bytes) in self.representations(&info).unwrap_or_default() {
                     match name.as_str() {
                         "NAK program header" => image.header = fault_dump::words(&bytes),
                         "NAK geometry program header" => {
@@ -689,12 +703,52 @@ impl Executables {
             .collect()
     }
 
+    /// Whether the driver reports a compute stage of `pipeline` with no
+    /// code: dispatching it loses the device (`GPU FAULT ... code=0`).
+    /// A failed metadata query is not an empty shader: only a successful
+    /// query reporting no (or empty) code counts.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        if !self.representations {
+            return false;
+        }
+        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        // SAFETY: the pipeline is alive: the device holds the object that
+        // made it. The driver reads only its CPU copy of each shader.
+        let Ok(executables) = (unsafe { self.fns.get_pipeline_executable_properties(&info) })
+        else {
+            return false;
+        };
+        executables.iter().enumerate().any(|(index, executable)| {
+            if !described(executable.name_as_c_str())
+                .to_ascii_lowercase()
+                .contains("compute")
+            {
+                return false;
+            }
+            let info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(index as u32);
+            match self.representations(&info) {
+                Some(list) => {
+                    !list
+                        .iter()
+                        .any(|(name, bytes)| name == "NAK binary" && !bytes.is_empty())
+                }
+                None => false,
+            }
+        })
+    }
+
     /// The executable's internal representations, by name, with their
     /// bytes: the driver says each one's size, then fills buffers of them.
-    /// None from a driver that cannot be asked ([`reads_representations`]).
-    fn representations(&self, info: &vk::PipelineExecutableInfoKHR<'_>) -> Vec<(String, Vec<u8>)> {
+    /// `None` when the query fails (or asks a driver that cannot be asked,
+    /// [`reads_representations`]): unavailable, never a confirmed empty.
+    fn representations(
+        &self,
+        info: &vk::PipelineExecutableInfoKHR<'_>,
+    ) -> Option<Vec<(String, Vec<u8>)>> {
         if !self.representations {
-            return Vec::new();
+            return None;
         }
         // SAFETY: the executable is one the pipeline listed; with no data
         // pointers the driver writes each representation's size alone.
@@ -702,7 +756,7 @@ impl Executables {
             self.fns
                 .get_pipeline_executable_internal_representations(info)
         }) else {
-            return Vec::new();
+            return None;
         };
         let mut buffers: Vec<Vec<u8>> = sized
             .iter()
@@ -731,17 +785,19 @@ impl Executables {
             )
         };
         if result != vk::Result::SUCCESS {
-            return Vec::new();
+            return None;
         }
-        filled
-            .iter()
-            .zip(buffers)
-            .take(count as usize)
-            .map(|(representation, mut bytes)| {
-                bytes.truncate(representation.data_size);
-                (described(representation.name_as_c_str()), bytes)
-            })
-            .collect()
+        Some(
+            filled
+                .iter()
+                .zip(buffers)
+                .take(count as usize)
+                .map(|(representation, mut bytes)| {
+                    bytes.truncate(representation.data_size);
+                    (described(representation.name_as_c_str()), bytes)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -895,9 +951,12 @@ impl NativeBackend {
         pci: PciBusInfo,
         exporter: Box<dyn MemoryExporter>,
         kernels: impl FnOnce(vk::PhysicalDevice) -> Result<InternalKernels>,
+        emulations: Emulations,
     ) -> Result<Self> {
+        (loader.log)("native backend: creating the Vulkan instance");
         // SAFETY: the caller's guarantee.
         let (entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
+        (loader.log)("native backend: Vulkan instance created, selecting the device");
         // SAFETY: the instance was just created and nothing else uses it.
         let destroy_instance = |instance: &ash::Instance| unsafe {
             if let Some(messenger) = &messenger {
@@ -905,17 +964,18 @@ impl NativeBackend {
             }
             instance.destroy_instance(None);
         };
-        let selected = Self::select(&instance, pci, loader.log);
+        let selected = Self::select(&instance, pci, loader.log, loader.software);
+        (loader.log)("native backend: device selected");
         let Some((physical, extensions, snapshot, family)) = selected else {
             destroy_instance(&instance);
             return Err(Error::Unsupported("Vulkan device of the GPU"));
         };
-        if let Some(missing) = unmet(&snapshot).first() {
+        if let Some(missing) = unmet(&snapshot, emulations).first() {
             destroy_instance(&instance);
             return Err(Error::Unsupported(missing));
         }
 
-        let mut features = FeatureChain::new(&extensions, false);
+        let mut features = FeatureChain::new(&extensions, false, snapshot.identity.api_version);
         // SAFETY: `physical` came from this instance; the chain links only
         // structures of supported extensions.
         unsafe { instance.get_physical_device_features2(physical, &mut features.core) };
@@ -930,6 +990,7 @@ impl NativeBackend {
             .enabled_extension_names(&names);
         info.p_next = core::ptr::addr_of!(features.core).cast();
         // SAFETY: every name and chained structure outlives the call.
+        (loader.log)("native backend: creating the Vulkan device");
         let device = match unsafe { instance.create_device(physical, &info, None) } {
             Ok(device) => device,
             Err(error) => {
@@ -970,7 +1031,9 @@ impl NativeBackend {
                 representations: reads_representations(snapshot.identity.driver_id),
             }),
         };
+        (loader.log)("native backend: Vulkan device created, compiling the internal kernels");
         let kernels = kernels(physical);
+        (loader.log)("native backend: internal kernels compiled, getting the queue");
         if let Some(note) = small_bar(&snapshot.memory) {
             (loader.log)(&note);
         }
@@ -999,12 +1062,17 @@ impl NativeBackend {
         // SAFETY: `physical` came from this instance.
         let exportable = fns.external_semaphore_fd.is_some()
             && unsafe { exportable_timelines(&instance, physical) };
-        let outside = Arc::new(NativeOutside::new(
+        let outside = NativeOutside::new(
             device.clone(),
             exporter.clone(),
             exportable,
             loader.relax,
-        ));
+        );
+        outside.buffer_device_address.store(
+            snapshot.features.buffer_device_address,
+            Ordering::Release,
+        );
+        let outside = Arc::new(outside);
         let mut backend = Self {
             _entry: ManuallyDrop::new(entry),
             instance,
@@ -1147,11 +1215,13 @@ impl NativeBackend {
     pub unsafe fn survey(
         loader: Loader,
         pci: PciBusInfo,
+        emulations: Emulations,
     ) -> Result<Option<(PhysicalDevice, Vec<&'static str>)>> {
         // SAFETY: the caller's guarantee.
         let (_entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
-        let surveyed = Self::select(&instance, pci, loader.log).map(|(_, _, snapshot, _)| {
-            let missing = unmet(&snapshot);
+        let surveyed =
+            Self::select(&instance, pci, loader.log, loader.software).map(|(_, _, snapshot, _)| {
+            let missing = unmet(&snapshot, emulations);
             (snapshot, missing)
         });
         // SAFETY: nothing else uses the instance.
@@ -1167,10 +1237,24 @@ impl NativeBackend {
     /// The device at `pci` with a universal queue family, its supported
     /// extensions, its snapshot and the family. When none is, why each
     /// device the driver offers is not goes to `log`.
+    /// Whether a Vulkan physical device is the one this driver should open:
+    /// hardware drivers match the GPU's PCI function, while a software
+    /// driver has no PCI function and matches by its driver id.
+    fn serves(identity: &Identity, pci: PciBusInfo, software: bool) -> bool {
+        match (identity.driver_id == DriverId::MesaLlvmPipe, software) {
+            // A software device is opened only by the software stack, and a
+            // hardware device only by a hardware stack.
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => identity.pci_bus == Some(pci),
+        }
+    }
+
     fn select(
         instance: &ash::Instance,
         pci: PciBusInfo,
         log: fn(&str),
+        software: bool,
     ) -> Option<(vk::PhysicalDevice, Extensions, PhysicalDevice, u32)> {
         // SAFETY: the instance is valid.
         let devices = match unsafe { instance.enumerate_physical_devices() } {
@@ -1202,7 +1286,10 @@ impl NativeBackend {
                 ));
                 return None;
             };
-            if snapshot.identity.pci_bus != Some(pci) {
+            // A software driver has no PCI function to match: it is selected
+            // by its driver id when the stack declares one, and a hardware
+            // driver never takes the place of the GPU's own.
+            if !Self::serves(&snapshot.identity, pci, software) {
                 rejected.push(format!(
                     "Vulkan device {index}: at {:?}, not the GPU's {pci:?}",
                     snapshot.identity.pci_bus
@@ -1261,20 +1348,66 @@ impl NativeBackend {
         selected
     }
 
+    /// Whether the device enables every update-after-bind feature the heap
+    /// set's flags need: the heap may then be rewritten while submissions
+    /// that read it are pending.
+    fn heap_updates_after_bind(&self) -> bool {
+        let features = &self.snapshot.features;
+        features.descriptor_binding_sampled_image_update_after_bind
+            && features.descriptor_binding_storage_image_update_after_bind
+            && features.descriptor_binding_uniform_texel_buffer_update_after_bind
+            && features.descriptor_binding_storage_texel_buffer_update_after_bind
+            && features.descriptor_binding_update_unused_while_pending
+    }
+
+    /// `info` with its DRM format modifier list dropped when the device
+    /// has no `VK_EXT_image_drm_format_modifier` to receive it: plain
+    /// linear tiling creation instead of an invalid modifier chain.
+    fn plain_linear(&self, info: &ImageInfo) -> ImageInfo {
+        let mut info = info.clone();
+        if !self.snapshot.features.image_drm_format_modifier {
+            // No modifier chain to carry the explicit pitch: create plain
+            // linear instead of DRM tiling without its modifier struct.
+            // (Placed binding through this path is only taken where the
+            // device layer verified the layout fits; see the aligned-copy
+            // gate in `plane_image`.)
+            info.linear = None;
+            if info.tiling == super::vulkan::ImageTiling::DrmFormatModifier {
+                info.tiling = super::vulkan::ImageTiling::Linear;
+            }
+        }
+        info
+    }
+
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
         let counts = HeapLayout::of(&self.snapshot).counts;
         let bindings = objects::heap_bindings(&counts);
-        let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 5];
+        // The flags need the matching device features: a driver that reports
+        // none (hasvk on Haswell) takes a plain layout and pool, while the
+        // set updates only where nothing submitted still reads it.
+        let features = &self.snapshot.features;
+        let update_after_bind = self.heap_updates_after_bind();
+        let partially_bound = features.descriptor_binding_partially_bound;
+        let mut binding = vk::DescriptorBindingFlags::empty();
+        if partially_bound {
+            binding |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+        }
+        if update_after_bind {
+            binding |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+        }
+        let flags = [binding; 5];
         let mut binding_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-        let info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-            .bindings(&bindings)
-            .push_next(&mut binding_flags);
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        if !binding.is_empty() {
+            info = info.push_next(&mut binding_flags);
+        }
+        if update_after_bind {
+            info = info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
+        }
         // SAFETY: the device is valid; the create info outlives the call.
         self.heap.layout =
             unsafe { self.device.create_descriptor_set_layout(&info, None) }.map_err(failure)?;
@@ -1285,10 +1418,12 @@ impl NativeBackend {
                 descriptor_count: binding.descriptor_count,
             })
             .collect();
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+        let mut info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&sizes);
+        if update_after_bind {
+            info = info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        }
         // SAFETY: as above.
         self.heap.pool =
             unsafe { self.device.create_descriptor_pool(&info, None) }.map_err(failure)?;
@@ -1326,7 +1461,17 @@ impl NativeBackend {
             Descriptor::StorageTexelBuffer(BufferView(0)),
         ];
         for descriptor in nulls {
-            self.write_descriptor(NULL_DESCRIPTOR, descriptor);
+            // Without PARTIALLY_BOUND every descriptor of a statically used
+            // binding must be valid, so no slot may keep the zero handle a
+            // fresh set starts with: fill each array with its null.
+            if partially_bound {
+                self.write_descriptor(NULL_DESCRIPTOR, descriptor)?;
+            } else {
+                let count = counts[descriptor.array().raw() as usize];
+                for element in 0..count {
+                    self.write_descriptor(element, descriptor)?;
+                }
+            }
         }
         debug_assert_eq!(HEAP_SET, 0);
         Ok(())
@@ -1390,12 +1535,25 @@ impl NativeBackend {
             tiling: resource.tiling,
             own: resource.own,
         };
+        // A large image's memory is made in the turn, not as a job that
+        // holds the compile lock (`DEFER_IMAGE_MEMORY_LIMIT`). The limit
+        // applies to what the job allocates: an image's own memory, or the
+        // block this branch would add (a small image on an empty pool can
+        // need a 64 MiB block).
         let gone = self.deferral.gone();
-        let job = match self
+        let growth = self
             .memories
             .blocks
-            .growth(needs, request.mapped, &candidates)
-        {
+            .growth(needs, request.mapped, &candidates);
+        let bytes = match &growth {
+            blocks::Growth::None => return false,
+            blocks::Growth::Own(_) => needs.size,
+            blocks::Growth::Block(candidate) => candidate.block_bytes,
+        };
+        if bytes >= DEFER_IMAGE_MEMORY_LIMIT {
+            return false;
+        }
+        let job = match growth {
             blocks::Growth::None => return false,
             // The call, deferred already, runs again: nothing it makes stays.
             _ if self.deferral.deferred() => return true,
@@ -2012,6 +2170,11 @@ impl NativeBackend {
     fn create_compute(&mut self, info: &ComputePipelineInfo) -> Result<vk::Pipeline> {
         if let Some(created) = self.deferred_creation(deferral::Wanted::Compute(info)) {
             let pipeline = created?;
+            if self.compute_code_empty(pipeline) {
+                // SAFETY: the pipeline was just created on this device.
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+                return Err(Error::Invalid("empty compute shader"));
+            }
             self.report_executables(pipeline);
             return Ok(pipeline);
         }
@@ -2033,6 +2196,11 @@ impl NativeBackend {
                 .map_err(|(_, error)| failure(error))
             })
         })?;
+        if self.compute_code_empty(pipeline) {
+            // SAFETY: the pipeline was just created on this device.
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+            return Err(Error::Invalid("empty compute shader"));
+        }
         deferral::note_created(info.source, (self.ticks)().wrapping_sub(started));
         self.report_executables(pipeline);
         Ok(pipeline)
@@ -2086,6 +2254,15 @@ impl NativeBackend {
         // the creation that used it returned.
         unsafe { self.store.adopt(&self.device, scratch, None, cost) };
         created
+    }
+
+    /// Whether a just-created compute pipeline has a stage the driver
+    /// reports with no code.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        self.fns
+            .executables
+            .as_ref()
+            .is_some_and(|executables| executables.compute_code_empty(pipeline))
     }
 
     /// Logs each of `pipeline`'s shaders that spills or runs past
@@ -2478,6 +2655,10 @@ pub(crate) struct NativeOutside {
     import_type: AtomicU32,
     /// Whether semaphores are made exportable, as the backend makes them.
     exportable: bool,
+    /// Whether the device enabled buffer device addresses, as the backend
+    /// snapshot has it: an import retry may drop the DEVICE_ADDRESS flag
+    /// only where no consumer needs addresses.
+    buffer_device_address: AtomicBool,
     users: AtomicU32,
     closed: AtomicBool,
     relax: fn(),
@@ -2525,6 +2706,7 @@ impl NativeOutside {
             exporter,
             import_type: AtomicU32::new(u32::MAX),
             exportable,
+            buffer_device_address: AtomicBool::new(false),
             users: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             relax,
@@ -2562,6 +2744,39 @@ impl NativeOutside {
                 Ok(memory)
             }
             Err(error) => {
+                // Some drivers (lavapipe among them) refuse a dma-buf import
+                // that also asks for device addresses. Retry without that
+                // flag only where no consumer needs device addresses: on a
+                // device with the feature, an unflagged allocation cannot
+                // back an address-requiring buffer, so keep the error.
+                if !self.buffer_device_address.load(Ordering::Acquire) {
+                    // A fresh chain: `from_fd`'s p_next already links the
+                    // DEVICE_ADDRESS flags struct from the first attempt,
+                    // and push_next preserves an existing chain.
+                    let mut retry_from_fd =
+                        vk::ImportMemoryFdInfoKHR::default()
+                            .handle_type(DMA_BUF)
+                            .fd(exported.fd);
+                    let retry = vk::MemoryAllocateInfo::default()
+                        .allocation_size(exported.bytes)
+                        .memory_type_index(index)
+                        .push_next(&mut retry_from_fd);
+                    match unsafe { self.device.allocate_memory(&retry, None) } {
+                        Ok(memory) => {
+                            self.import_type.store(index, Ordering::Release);
+                            return Ok(memory);
+                        }
+                        // The retry is the attempt that reflects the driver's
+                        // state: report its error, not the first attempt's
+                        // flag rejection (`Unsupported` for a lost device or
+                        // exhausted memory).
+                        Err(retry_error) => {
+                            self.exporter.close(*exported);
+                            self.import_type.store(u32::MAX, Ordering::Release);
+                            return Err(failure(retry_error));
+                        }
+                    }
+                }
                 self.exporter.close(*exported);
                 self.import_type.store(u32::MAX, Ordering::Release);
                 Err(failure(error))
@@ -2865,7 +3080,10 @@ impl Backend for NativeBackend {
     }
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
-        objects::image(info, |create| {
+        let info = self.plain_linear(info);
+        objects::image(
+            &info,
+            |create| {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
             let mut requirements = vk::MemoryRequirements2::default();
             // SAFETY: the create info outlives the call.
@@ -3034,7 +3252,10 @@ impl Backend for NativeBackend {
         if let Some(made) = self.premade.take(&key) {
             return self.premade_image(made, info, started);
         }
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info);
+        let image = objects::image(
+            &info,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3048,7 +3269,7 @@ impl Backend for NativeBackend {
             alignment: 1,
             own,
         };
-        if self.defer_image_memory(key, info, request, needs, resource) {
+        if self.defer_image_memory(key, &info, request, needs, resource) {
             // SAFETY: nothing uses the new image; the job makes its own.
             unsafe { self.device.destroy_image(image, None) };
             return Err(super::compiler::DEFERRED);
@@ -3076,7 +3297,7 @@ impl Backend for NativeBackend {
         // for this image's requirements.
         let bound =
             unsafe { self.device.bind_image_memory(image, device_memory, offset) }.map_err(failure);
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.time_split([started, created, allocated, (self.ticks)()]);
         self.or_destroy(
             adopted,
@@ -3087,7 +3308,7 @@ impl Backend for NativeBackend {
         self.zeroing
             .pending
             .images
-            .insert(raw(image), zero::Unzeroed::new(info));
+            .insert(raw(image), zero::Unzeroed::new(&info));
         Ok((Image(raw(image)), memory, needs.size))
     }
 
@@ -3097,7 +3318,10 @@ impl Backend for NativeBackend {
         memory: Memory,
         offset: u64,
     ) -> Result<Image> {
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info);
+        let image = objects::image(
+            &info,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3111,7 +3335,7 @@ impl Backend for NativeBackend {
             }
             .map_err(failure)
         });
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok(Image(raw(image)))
     }
@@ -3127,7 +3351,10 @@ impl Backend for NativeBackend {
         &mut self,
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info);
+        let image = objects::image(
+            &info,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3162,7 +3389,7 @@ impl Backend for NativeBackend {
             })
             .ok_or(Error::Unsupported("sparse residency of this image"));
         let adopted = requirements
-            .and_then(|requirements| self.adopt_image(image, info).map(|()| requirements));
+            .and_then(|requirements| self.adopt_image(image, &info).map(|()| requirements));
         let requirements = self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok((Image(raw(image)), requirements))
     }
@@ -3453,12 +3680,54 @@ impl Backend for NativeBackend {
         }
     }
 
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) {
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()> {
+        // A refused submission's buffers may still be reading the set until
+        // a later signal covers them; no completion source exists for them
+        // alone, so a write must not proceed (retirement defers instead).
+        if !self.unsignaled.is_empty() {
+            return Err(Error::Unsupported(
+                "descriptor writes while a refused submission's buffers may still read the set",
+            ));
+        }
+        // Without update-after-bind the heap set must not be rewritten
+        // while a submission that reads it is pending: wait for the
+        // submissions in flight (already-complete ones cost one poll).
+        // Completion unproven within the bound fails the write as
+        // unsupported instead of updating the pending set: a busy queue is
+        // not a lost device, and only the readiness check's own driver
+        // error (a real `VK_ERROR_DEVICE_LOST`) propagates as loss.
+        if !self.heap_updates_after_bind()
+            && !self.reach_submitted(0)?
+            && !self.reach_submitted(IDLE_WAIT_NS)?
+        {
+            return Err(Error::Unsupported(
+                "descriptor writes while submitted work still reads the heap",
+            ));
+        }
         objects::descriptor_write(self.heap.set, index, descriptor, |write| {
-            // SAFETY: the heap is update-after-bind and update-unused-while-
-            // pending, so a slot no pending command uses may be rewritten.
+            // SAFETY: either the heap is update-after-bind and
+            // update-unused-while-pending, so a slot no pending command
+            // uses may be rewritten, or no submission is pending any more.
             unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
         });
+        Ok(())
+    }
+
+    fn null_sampler(&self) -> Sampler {
+        Sampler(raw(self.null_sampler))
+    }
+
+    fn descriptor_write_blocked(&self) -> Result<bool> {
+        // A refused submission's buffers may still be reading the set until
+        // a later submission's signal covers them; this holds even with
+        // update-after-bind, where `write_descriptor` also refuses.
+        if !self.unsignaled.is_empty() {
+            return Ok(true);
+        }
+        if self.heap_updates_after_bind() {
+            return Ok(false);
+        }
+        Ok(!self.reach_submitted(0)?)
     }
 
     fn maps_words(&self) -> bool {
@@ -3770,8 +4039,18 @@ impl Backend for NativeBackend {
                     record::segment(self, buffer, adopt, zero, segment)
                 });
         let recorded_at = (self.ticks)();
-        let submitted = recorded.and_then(|()| self.queue_segments(segments, handles));
         self.time_split([started, reclaimed, recorded_at, (self.ticks)()]);
+        if let Err(error) = recorded {
+            // Recording failed before any submission: the command buffers
+            // never reached the queue and are free now, unlike a submission
+            // failure whose prefix may still run.
+            // SAFETY: nothing submitted these buffers.
+            unsafe { self.device.free_command_buffers(self.command_pool, handles) };
+            self.new_images = new_images;
+            self.zeroing.pending = pending;
+            return Err(error);
+        }
+        let submitted = self.queue_segments(segments, handles);
         if let Err(error) = submitted {
             // Some segments may have reached the queue: their buffers go with
             // the next submission that signals, whose signal follows them, or
@@ -3874,6 +4153,11 @@ impl Backend for NativeBackend {
     /// The address of a byte-long buffer bound at the allocation's start,
     /// made and destroyed at once: no driver call reaches the kernel.
     fn memory_address(&mut self, memory: Memory) -> Option<u64> {
+        // The query is invalid usage unless the device enabled the feature;
+        // the address only names a fault, so a device without it keeps none.
+        if !self.snapshot.features.buffer_device_address {
+            return None;
+        }
         let resolved = self.memories.resolve(memory)?;
         if resolved.size.is_some() || self.image_dedicated.contains(&raw(resolved.memory)) {
             return None;
@@ -4073,6 +4357,7 @@ impl NativeBackend {
         if !info
             .usage
             .contains(super::vulkan::BufferUsage::SHADER_DEVICE_ADDRESS)
+            || !self.snapshot.features.buffer_device_address
         {
             return 0;
         }

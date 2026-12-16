@@ -423,6 +423,31 @@ impl CommandBuffer {
             pass.visibility_results == visibility_buffer.is_some(),
             "the visibility result buffer was not resolved",
         )?;
+        // Accumulating a pass's occlusion results adds them in a compute
+        // kernel that reads and writes through buffer device addresses.
+        // Without them the native recorder would reject the whole command
+        // buffer at commit, so refuse the pass before recording it.
+        ensure(
+            !matches!(
+                visibility_buffer,
+                Some((_, VisibilityResultType::Accumulate))
+            ) || self.bindings.buffer_addresses,
+            "accumulating visibility results need a buffer device address",
+        )?;
+        // An IOSurface plane's decode or encode is an internal kernel whose
+        // arguments reach the GPU through a buffer device address. Without
+        // one the native recorder would reject the whole command buffer at
+        // commit, after this pass's work was encoded: refuse the pass before
+        // it records anything.
+        ensure(
+            self.bindings.buffer_addresses
+                || !pass.inputs.extended_planes.iter().flatten().any(|planes| {
+                    planes.extent[0] != 0
+                        && planes.extent[1] != 0
+                        && (planes.loads || planes.stores)
+                }),
+            "IOSurface plane conversions need a buffer device address",
+        )?;
         let pass_samples = pass.samples()?;
         let imageblock = self.pass_imageblock(resolver, &pass)?;
         self.bindings.reset();
@@ -563,6 +588,7 @@ impl CommandBuffer {
         mut state: RenderState,
     ) -> Result<()> {
         state.pass.finish()?;
+        note_pass(&state.pass);
         end_query(&mut self.recorder, &mut state.visibility);
         for &(sample, boundary) in &state.samples {
             let stage = match boundary {
@@ -613,6 +639,13 @@ impl CommandBuffer {
         }
         self.average_samples(resolver, &state.pass)?;
         self.narrow_plane_decodes(resolver, &state, DrawnArea::bounds(&drawn))?;
+        // Publish each decode with the count its command now dispatches:
+        // narrowing may have shrunk it after the begin recorded the whole.
+        for &(at, _) in &state.plane_decodes {
+            if let Command::StoreTexels { count, .. } = self.recorder.commands()[at] {
+                crate::metal::device::pass_times::note_conversion(true, false, false, count);
+            }
+        }
         self.extended_planes(resolver, &state.pass, false, Some(&drawn), draws_only)?;
         self.follow_depth(resolver, &state.pass)?;
         self.resolve_visibility(resolver, state.visibility)
@@ -681,6 +714,7 @@ impl CommandBuffer {
             // The staged encodes' areas, which copies move into the planes
             // once every encode of the pass wrote the device copy.
             let mut staged = Vec::new();
+            let mut conversions = 0u32;
             for &area in areas {
                 let stages = planes.copy.is_some()
                     && planes.copy_rows.iter().all(Option::is_some)
@@ -702,6 +736,7 @@ impl CommandBuffer {
                 let Some((arguments, count)) = converted else {
                     continue;
                 };
+                conversions += 1;
                 let upload = self.recorder.upload(
                     resolver,
                     &arguments.encode(),
@@ -716,20 +751,30 @@ impl CommandBuffer {
                 }
                 let counts = &mut self.planes.counts;
                 if begins {
+                    // A decode's texels are published once the pass ends and
+                    // its drawn part may have narrowed the dispatch.
                     decodes.push((self.recorder.commands().len(), index));
                     counts.decoded += 1;
                     counts.decoded_texels += u64::from(count);
-                } else if stages {
-                    staged.push(arguments);
-                    counts.copied += 1;
-                    counts.copied_texels += u64::from(count);
-                } else if stamp != 0 {
-                    counts.stamped += 1;
-                    let tile = TexelArguments::DIRTY_TILE;
-                    counts.stamped_tiles += u64::from(count / tile);
                 } else {
-                    counts.direct += 1;
-                    counts.direct_texels += u64::from(count);
+                    crate::metal::device::pass_times::note_conversion(
+                        false,
+                        stages,
+                        stamp != 0,
+                        count,
+                    );
+                    if stages {
+                        staged.push(arguments);
+                        counts.copied += 1;
+                        counts.copied_texels += u64::from(count);
+                    } else if stamp != 0 {
+                        counts.stamped += 1;
+                        let tile = TexelArguments::DIRTY_TILE;
+                        counts.stamped_tiles += u64::from(count / tile);
+                    } else {
+                        counts.direct += 1;
+                        counts.direct_texels += u64::from(count);
+                    }
                 }
                 self.recorder.push(if begins {
                     Command::StoreTexels {
@@ -742,6 +787,20 @@ impl CommandBuffer {
                         count,
                     }
                 });
+            }
+            if !begins && planes.surface != 0 {
+                let copy = planes.copy.map_or(0, |copy| copy.color);
+                // The writer publishes only when this recording commits
+                // (with its plane changes); a discard leaves the committed
+                // writer untouched. The texture, not the copy address: a
+                // device without buffer device addresses has none to name.
+                self.planes.note_encoded(planes.surface, planes.texture);
+                crate::metal::device::pass_times::note_encode(
+                    planes.surface,
+                    copy,
+                    stores,
+                    conversions,
+                );
             }
             if !staged.is_empty() {
                 self.recorder.access(super::blit::TRANSFER);
@@ -988,6 +1047,15 @@ impl CommandBuffer {
             }
             return Ok(());
         }
+        // Repeating offsets need the accumulation kernel even when the
+        // results are reset rather than accumulated: it reads and writes
+        // through buffer device addresses, which the native recorder would
+        // otherwise reject at commit, after the encode succeeded. Refuse
+        // before recording any of that work.
+        ensure(
+            self.bindings.buffer_addresses,
+            "repeated visibility result offsets need a buffer device address",
+        )?;
         // Gather each offset's results contiguously, after what the buffer
         // holds there for an accumulating pass, then sum them.
         let held = if visibility.accumulate {
@@ -1444,6 +1512,23 @@ fn follows_depth(pass: &RenderPassPlan<ImageView>) -> Option<FollowedStencil> {
         .and(pass.inputs.follows_depth)
 }
 
+/// Stela: the largest pass is the display's; its clear colour tells a frame
+/// the guest left black from a clear that never reached the image. Noted
+/// once the pass has finished, when its deferred store action is resolved.
+fn note_pass(pass: &RenderPassPlan<ImageView>) {
+    let Some(Some(color)) = pass.color.first() else {
+        return;
+    };
+    if let crate::metal::pass::ClearValue::Float(clear) = &color.clear {
+        crate::metal::device::pass_times::note_render(
+            pass.extent,
+            *clear,
+            matches!(color.load_op, AttachmentLoadOp::Clear),
+            matches!(color.store_op, AttachmentStoreOp::Store),
+        );
+    }
+}
+
 /// The `VkRenderingInfo` of one instance of a pass: only the first loads
 /// as Metal asked and only the last stores and resolves as Metal asked.
 fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rendering {
@@ -1538,6 +1623,26 @@ impl CommandBuffer {
             "the pipeline's imageblock data exceeds the pass's imageblockSampleLength",
         )?;
         let matches = |pipeline: Option<_>, pass: Option<_>| pipeline.is_none() || pipeline == pass;
+        // A pipeline slot left unused may pair with a bound pass slot only
+        // where the device supports unused attachments; without the
+        // feature the pipeline would emit an undefined format against a
+        // real view.
+        ensure(
+            self.unused_attachments
+                || (0..MAX_COLOR_ATTACHMENTS).all(|index| {
+                    plan.color_formats[index].is_some() || pass.color_formats[index].is_none()
+                }),
+            "pipeline leaves a color slot unused that the pass binds",
+        )?;
+        // The depth and stencil slots follow the color rule: without the
+        // feature a pipeline's undefined format cannot pair with a pass's
+        // real attachment.
+        ensure(
+            self.unused_attachments
+                || (plan.depth_format.is_some() || pass.depth_format.is_none())
+                    && (plan.stencil_format.is_some() || pass.stencil_format.is_none()),
+            "pipeline leaves a depth or stencil slot unused that the pass binds",
+        )?;
         ensure(
             (0..MAX_COLOR_ATTACHMENTS)
                 .all(|index| matches(plan.color_formats[index], pass.color_formats[index])),
@@ -1551,14 +1656,22 @@ impl CommandBuffer {
             matches(plan.stencil_format, pass.stencil_format),
             "pipeline stencil format differs from the pass",
         )?;
+        // Stela: a pipeline that reads or writes an attachment whose pass
+        // bound the null descriptor has no backdrop or target. Haswell's
+        // exhausted storage heap binds null to keep direct framebuffer
+        // outputs drawing; such a pipeline still draws, but one that reads
+        // or writes that attachment is refused rather than recorded with a
+        // substituted input. The display's own composition no longer needs
+        // the guest planes, so losing only these blending draws is safe.
         let storage = storage_attachments(state);
-        if (0..MAX_COLOR_ATTACHMENTS).any(|index| {
-            storage & 1 << index != 0 && pass.inputs.textures[index] == ResourceId::NULL
-        }) {
-            return Err(Error::Unsupported(
-                "framebuffer reads of an attachment without a raw texel view or copy",
-            ));
-        }
+        ensure(
+            (0..MAX_COLOR_ATTACHMENTS).all(|index| {
+                storage & (1 << index) == 0
+                    || pass.color[index].is_none()
+                    || pass.inputs.textures[index] != ResourceId::NULL
+            }),
+            "a fragment function reads a color attachment with no storage view",
+        )?;
         let rebind = render
             .pipeline
             .as_ref()
@@ -2338,7 +2451,8 @@ impl CommandBuffer {
             class == PrimitiveTopologyClass::Unspecified || class == primitive.class(),
             "the primitive type is outside the pipeline's topology class",
         )?;
-        self.bindings.require_buffers(&pipeline.interfaces)?;
+        self.bindings
+            .require_buffers(&pipeline.interfaces, self.buffer_addresses)?;
         // A pipeline that draws triangles alone takes a variant for points
         // and lines.
         let variant = match primitive.class() {
@@ -2460,7 +2574,8 @@ impl CommandBuffer {
         let tessellation = pipeline.plan.tessellation.as_ref().ok_or(Error::Invalid(
             "patch draws need a post-tessellation vertex function",
         ))?;
-        self.bindings.require_buffers(&pipeline.interfaces)?;
+        self.bindings
+            .require_buffers(&pipeline.interfaces, self.buffer_addresses)?;
         // Each patch draws as one point the stage fetches its control points
         // for: a function that reads none takes patches of none.
         let reads_control_points = pipeline.interfaces.first().is_some_and(|interface| {
@@ -2619,7 +2734,8 @@ impl CommandBuffer {
             state.plan.mesh.is_some(),
             "vertex pipelines draw with drawPrimitives",
         )?;
-        self.bindings.require_buffers(&state.interfaces)?;
+        self.bindings
+            .require_buffers(&state.interfaces, self.buffer_addresses)?;
         ensure(
             !mesh_threads.contains(&0),
             "mesh threadgroups have at least one thread",

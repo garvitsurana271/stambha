@@ -115,6 +115,10 @@ pub(super) struct Shortage {
     retiring: bool,
     next_step: u64,
     notes: VecDeque<String>,
+    /// The last allocation that ran out of memory and the numbers that
+    /// refused it, which the service shows in its refusal line even when
+    /// the host call withdrew before [`Self::notes`] was taken.
+    refused_allocation: Option<String>,
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
@@ -183,7 +187,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
+        // The refusal detail is scoped to this allocation: a later attempt
+        // starts clean, so a recovered or first-try success (and a caller
+        // that falls back on this failure) never leaves the previous
+        // operation's refusal for the service to misattribute.
+        self.shortage.refused_allocation = None;
+        let over = self.over_cap();
+        // One observation for both the admission flag and the refusal
+        // detail: the share is probed again only for later decisions, so
+        // the final line cannot pair this flag with newer numbers.
+        let (share, share_at_admission) = self.share_admission(bytes);
+        let first = if over || share {
             Err(Error::OutOfMemory)
         } else {
             make(&mut self.backend)
@@ -217,11 +231,50 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return made;
         }
         let what = what();
+        if matches!(made, Err(Error::OutOfMemory)) {
+            // Kept for the service's refusal line: a withdrawn host call
+            // never takes `shortage.notes`.
+            let mut detail = format!(
+                "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
+                bytes >> 20
+            );
+            if let Some((state, base, guest)) = share_at_admission {
+                detail.push_str("; share ");
+                detail.push_str(&super::share::refusal(state, base, guest, bytes));
+            }
+            detail.push_str(&format!("; {}", self.driver_heaps()));
+            self.shortage.refused_allocation = Some(detail);
+        } else {
+            self.shortage.refused_allocation = None;
+        }
         match saved {
             true => self.note_saved(&what, reclaimed),
             false => self.note_shortage(&what, reclaimed, made.is_ok()),
         }
         made
+    }
+
+    /// The allocation that last ran out of memory and why, for the
+    /// service's refusal line. Taken once; `None` when the last allocation
+    /// succeeded.
+    pub fn take_allocation_refusal(&mut self) -> Option<String> {
+        self.shortage.refused_allocation.take()
+    }
+
+    /// Drops the recorded allocation refusal: its operation recovered
+    /// (a fallback took the failure's place), so no later refusal line
+    /// may claim it.
+    pub(super) fn clear_allocation_refusal(&mut self) {
+        self.shortage.refused_allocation = None;
+    }
+
+    /// Names the step a texture's creation failed at, when no allocation
+    /// refusal is recorded, for the service's refusal line: views,
+    /// descriptors and the object table report none of their own.
+    pub fn note_refusal(&mut self, text: String) {
+        if self.shortage.refused_allocation.is_none() {
+            self.shortage.refused_allocation = Some(text);
+        }
     }
 
     /// Whether neither a test build's cap nor the share refuses an
@@ -312,18 +365,30 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// allocation of `bytes` ([`super::share::refuses`]). The first asks
     /// the share's state is the base the device's growth starts from.
     fn share_refuses(&mut self, bytes: u64) -> bool {
+        self.share_admission(bytes).0
+    }
+
+    /// Whether the share refuses `bytes` now, with the state, base and
+    /// guest bytes the decision read, for one coherent refusal line.
+    fn share_admission(
+        &mut self,
+        bytes: u64,
+    ) -> (bool, Option<(super::share::ShareState, super::share::Base, u64)>) {
         let guest = self.guest_bytes();
         let Some(budget) = &mut self.share else {
-            return false;
+            return (false, None);
         };
         let Some(state) = (budget.probe)() else {
-            return false;
+            return (false, None);
         };
         let base = *budget.base.get_or_insert(super::share::Base {
             held: state.held,
             guest,
         });
-        super::share::refuses(state, base, guest, bytes)
+        (
+            super::share::refuses(state, base, guest, bytes),
+            Some((state, base, guest)),
+        )
     }
 
     /// The share's state for a note: Linux's pages of it and its size.

@@ -169,6 +169,11 @@ pub struct ExtendedPlanes {
     pub storage: ResourceId,
     /// `enum stela_metal_texel_encoding`.
     pub encoding: u32,
+    /// The IOSurface's ID the attachment names, zero for none.
+    pub surface: u32,
+    /// The IOSurface texture this attachment is of (its slab id): the
+    /// writer a committing encode publishes for [`Self::surface`].
+    pub texture: u32,
     pub extent: [u32; 2],
     pub layers: u32,
     /// The address of the first texel's color word and alpha byte in an

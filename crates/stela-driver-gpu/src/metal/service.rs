@@ -231,6 +231,10 @@ struct Connection {
     allocated: u64,
     /// Objects made so far, which orders them.
     made: u64,
+    /// The calls the connection made, and the last operation it asked for:
+    /// a connection that closes without presenting names both in its close.
+    calls: u64,
+    last_operation: u32,
     negotiated: bool,
     /// It has made a sampler with Metal's bicubic filter or pixel
     /// coordinates, which shaders apply themselves, and which the
@@ -448,12 +452,18 @@ pub struct Service<B: Backend, C: Compiler> {
     /// What the last call made, for the platform's log: a render pipeline's
     /// stages and vertex fetch.
     noted: Option<String>,
+    /// Told of a call's steps, so a call that never returns names where.
+    trace: fn(&str),
     /// Command buffers whose commit failed, which did none of their work.
     dropped: Dropped,
     /// The last call's operation and status, for the platform's timing.
     served: (u32, Status),
     /// Whether a refusal named the work the device was lost running.
     loss_described: bool,
+    /// A device loss (not a stale connection's refusal) since the last
+    /// served call, for the platform's trusted crash-stop signal
+    /// (`Served::lost`).
+    loss_event: bool,
     /// The boot's faults left to dump when a loss is described
     /// ([`crate::metal::fault_dump`]).
     faults: &'static crate::metal::fault_dump::Limiter,
@@ -528,9 +538,11 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             failed_at: 0,
             waiting_from: None,
             noted: None,
+            trace: |_| {},
             dropped: Dropped::default(),
             served: (0, Status::Ok),
             loss_described: false,
+            loss_event: false,
             faults: crate::metal::fault_dump::Limiter::boot(),
             pins_reported: false,
             staged_library: None,
@@ -613,6 +625,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             Connection {
                 objects: ObjectTable::new(id, self.epoch, MAX_OBJECTS),
                 made: 0,
+                calls: 0,
+                last_operation: 0,
                 allocated: 0,
                 negotiated: false,
                 bicubic: false,
@@ -628,6 +642,33 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         self.connections
             .get(&connection)
             .and_then(|open| open.process.as_deref())
+    }
+
+    /// Counts a call that reached the service turn and names its operation:
+    /// its close reports both, for a client that stops without presenting.
+    /// Fast-path answers (a published poll, a finished read) reach no turn
+    /// and are not counted; the summary labels the count `dispatched`.
+    fn note_served(&mut self, connection: NonZeroU64, operation: u32) {
+        if let Some(held) = self.connections.get_mut(&connection) {
+            held.calls = held.calls.saturating_add(1);
+            held.last_operation = operation;
+        }
+    }
+
+    /// What a closing connection held, for the platform's log: its process,
+    /// the objects it made and still holds, the bytes it holds, the calls it
+    /// made and the last operation it asked for.
+    pub fn connection_summary(&self, connection: NonZeroU64) -> Option<String> {
+        let held = self.connections.get(&connection)?;
+        Some(format!(
+            "process={} made={} objects={} allocated={}M dispatched={} last_op={:#x}",
+            held.process.as_deref().unwrap_or("unnamed"),
+            held.made,
+            held.objects.len(),
+            held.allocated >> 20,
+            held.calls,
+            held.last_operation,
+        ))
     }
 
     /// Closes a connection and releases its objects, newest first. The
@@ -1004,6 +1045,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .into();
         if outcome.status == Status::DeviceLost && !self.stale(connection) {
             self.device.mark_lost();
+            // A loss of the device served now: the platform's crash-stop
+            // signal. A stale connection's refusal above is not one.
+            self.loss_event = true;
         }
         outcome
     }
@@ -1051,6 +1095,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             return Err(Error::DeviceLost.into());
         }
         self.admit_quiescing(operation)?;
+        self.note_served(connection, operation.raw());
         let mut call = Call {
             connection,
             request,
@@ -1249,6 +1294,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 .map_err(|refused| match refused.error {
                     // The table's limit, which the connection reached.
                     TableError::Full => Fault::from(refused.error).value(MAX_OBJECTS.get()),
+                    TableError::OutOfMemory => Fault::new(
+                        Status::OutOfMemory,
+                        "the connection's object table could not grow",
+                    ),
                     error => Fault::from(error),
                 })?;
             held.allocated += bytes;

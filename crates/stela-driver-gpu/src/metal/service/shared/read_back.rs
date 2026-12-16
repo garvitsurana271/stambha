@@ -87,7 +87,7 @@ impl Generation {
     }
 
     /// Runs `body` unless the device of generation `epoch` went.
-    fn read<R>(&self, epoch: u64, body: impl FnOnce() -> R) -> Option<R> {
+    pub(super) fn read<R>(&self, epoch: u64, body: impl FnOnce() -> R) -> Option<R> {
         self.readers.fetch_add(1, Ordering::SeqCst);
         let result = (self.epoch.load(Ordering::SeqCst) == epoch).then(body);
         self.readers.fetch_sub(1, Ordering::SeqCst);
@@ -258,7 +258,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
     }
 
-    fn retire_read_back(&self, epoch: u64, read_back: ReadBack) {
+    pub(super) fn retire_read_back(&self, epoch: u64, read_back: ReadBack) {
         self.read_backs
             .spent
             .with(|spent| spent.push((epoch, read_back)));

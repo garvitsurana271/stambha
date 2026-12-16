@@ -104,6 +104,12 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+/* The boot's default: bring-up diagnostics off. */
+int stela_libc_stela_trace(void)
+{
+	return 0;
+}
+
 /* One host processor: a thread runs through at its start. */
 int stela_libc_thread_start(void (*body)(void *), void *argument, unsigned int core)
 {
@@ -225,6 +231,28 @@ int stela_libc_file_munmap(void *address, size_t size)
 {
 	(void)size;
 	return address == (void *)0x1000;
+}
+
+/* The test host runs no JIT code; it only has to answer the links of LLVM's
+ * mapped-memory stand-in. The arena's blocks stand in for code pages. */
+void *stela_libc_code_alloc(size_t size)
+{
+	return stela_libc_allocate(size, 4096);
+}
+
+int stela_libc_code_release(void *address, size_t size)
+{
+	stela_libc_release(address, size, 4096);
+	return 0;
+}
+
+int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
+{
+	(void)address;
+	(void)size;
+	(void)executable;
+	(void)writable;
+	return 0;
 }
 
 /* Inject the real host ABI's recognized-mapping result without freeing the

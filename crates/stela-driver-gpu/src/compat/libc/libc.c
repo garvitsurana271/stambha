@@ -173,6 +173,10 @@ int atexit(void (*function)(void))
 static int nvk_system_memory;
 
 void stela_nvk_place_in_system_memory(void);
+/* Nonzero when the boot turns the hasvk/ELK bring-up diagnostics on
+ * (`--stela-trace`); declared here rather than in stela/host.h so the
+ * header stays out of this change. */
+int stela_libc_stela_trace(void);
 void stela_nvk_place_in_system_memory(void)
 {
 	__atomic_store_n(&nvk_system_memory, 1, __ATOMIC_RELEASE);
@@ -208,6 +212,13 @@ char *getenv(const char *name)
 		return stela_libc_intel_ccs() ? NULL : (char *)"noccs";
 	if (name && !strcmp(name, "ANV_SYS_MEM_LIMIT"))
 		return (char *)"100";
+	/* The hasvk/ELK bring-up diagnostics are gated on STELA_TRACE, which
+	 * this environment cannot set (setenv above always fails): the boot
+	 * flag `--stela-trace` is the only switch, answered here. Hosted
+	 * builds linking a real libc read the variable from the environment
+	 * as usual. */
+	if (name && !strcmp(name, "STELA_TRACE") && stela_libc_stela_trace())
+		return (char *)"1";
 	return NULL;
 }
 
@@ -1324,15 +1335,214 @@ size_t regerror(int code, const regex_t *regex, char *buffer, size_t size)
 
 void *dlopen(const char *file, int flags)
 {
-	(void)file;
 	(void)flags;
-	return NULL;
+	/* The image is linked whole: no shared object can be opened. LLVM's
+	 * DynamicLibrary nonetheless asks for a handle to the main program
+	 * with dlopen(NULL, ...) before it creates a JIT, and treats NULL as
+	 * a refusal that makes EngineBuilder::create() return no engine. Hand
+	 * it a non-NULL process handle; named libraries still have none.
+	 */
+	static char process_handle;
+	return file == NULL ? &process_handle : NULL;
 }
+
+/* The image is linked whole, so there is no dynamic symbol table for
+ * dlsym to search. LLVM's MCJIT (llvmpipe) nonetheless resolves the
+ * external calls in JITted code -- memcpy and friends, libm calls, the
+ * 128-bit helpers -- through DynamicLibrary, which ends here. Answer
+ * from the functions linked into this image: the compat libc's own,
+ * the memory/string functions the Rust runtime links, and the
+ * compiler-rt 128-bit helpers. Externals that no link config here
+ * guarantees are weak references, so an absent one reads as NULL (the
+ * lookup then fails at resolution, logged by RuntimeDyld) instead of
+ * breaking the link. */
+#pragma weak memcpy
+#pragma weak memset
+#pragma weak memmove
+#pragma weak memcmp
+#pragma weak memchr
+#pragma weak strlen
+#pragma weak strnlen
+#pragma weak strcpy
+#pragma weak strcmp
+#pragma weak strncmp
+#pragma weak strchr
+#pragma weak strrchr
+#pragma weak strstr
+#pragma weak strcat
+#pragma weak strncat
+#pragma weak strspn
+#pragma weak strcspn
+#pragma weak strpbrk
+#pragma weak sin
+#pragma weak cos
+#pragma weak tan
+#pragma weak asin
+#pragma weak acos
+#pragma weak atan
+#pragma weak sinh
+#pragma weak cosh
+#pragma weak tanh
+#pragma weak exp
+#pragma weak exp2
+#pragma weak expm1
+#pragma weak log
+#pragma weak fabs
+#pragma weak floor
+#pragma weak ceil
+#pragma weak sqrt
+#pragma weak pow
+#pragma weak round
+#pragma weak trunc
+#pragma weak rint
+extern void __multi3(void);
+extern void __udivti3(void);
+extern void __umodti3(void);
+extern void __divti3(void);
+extern void __modti3(void);
+extern void __ashlti3(void);
+extern void __ashrti3(void);
+extern void __lshrti3(void);
+extern void __udivmodti4(void);
+extern void __divmodti4(void);
+#pragma weak __multi3
+#pragma weak __udivti3
+#pragma weak __umodti3
+#pragma weak __divti3
+#pragma weak __modti3
+#pragma weak __ashlti3
+#pragma weak __ashrti3
+#pragma weak __lshrti3
+#pragma weak __udivmodti4
+#pragma weak __divmodti4
+
+static const struct {
+	const char *name;
+	void *address;
+} stela_jit_symbols[] = {
+	/* The memory and string functions the image links. */
+	{ "memcpy", (void *)&memcpy },
+	{ "memset", (void *)&memset },
+	{ "memmove", (void *)&memmove },
+	{ "memcmp", (void *)&memcmp },
+	{ "memchr", (void *)&memchr },
+	{ "strlen", (void *)&strlen },
+	{ "strnlen", (void *)&strnlen },
+	{ "strcpy", (void *)&strcpy },
+	{ "strcmp", (void *)&strcmp },
+	{ "strncmp", (void *)&strncmp },
+	{ "strchr", (void *)&strchr },
+	{ "strrchr", (void *)&strrchr },
+	{ "strstr", (void *)&strstr },
+	{ "strcat", (void *)&strcat },
+	{ "strncat", (void *)&strncat },
+	{ "strspn", (void *)&strspn },
+	{ "strcspn", (void *)&strcspn },
+	{ "strpbrk", (void *)&strpbrk },
+	{ "memmem", (void *)&memmem },
+	{ "strncpy", (void *)&strncpy },
+	{ "strndup", (void *)&strndup },
+	{ "strdup", (void *)&strdup },
+	{ "strtok", (void *)&strtok },
+	{ "strtok_r", (void *)&strtok_r },
+	/* Allocation and the rest of this libc. */
+	{ "malloc", (void *)&malloc },
+	{ "calloc", (void *)&calloc },
+	{ "realloc", (void *)&realloc },
+	{ "free", (void *)&free },
+	{ "aligned_alloc", (void *)&aligned_alloc },
+	{ "posix_memalign", (void *)&posix_memalign },
+	{ "abort", (void *)&abort },
+	{ "exit", (void *)&exit },
+	{ "atexit", (void *)&atexit },
+	{ "qsort", (void *)&qsort },
+	{ "qsort_r", (void *)&qsort_r },
+	{ "bsearch", (void *)&bsearch },
+	{ "abs", (void *)&abs },
+	{ "labs", (void *)&labs },
+	{ "llabs", (void *)&llabs },
+	{ "div", (void *)&div },
+	{ "ldiv", (void *)&ldiv },
+	{ "lldiv", (void *)&lldiv },
+	{ "imaxabs", (void *)&imaxabs },
+	{ "atoi", (void *)&atoi },
+	{ "atol", (void *)&atol },
+	{ "atof", (void *)&atof },
+	{ "strtol", (void *)&strtol },
+	{ "strtoll", (void *)&strtoll },
+	{ "strtoul", (void *)&strtoul },
+	{ "strtoull", (void *)&strtoull },
+	{ "strtod", (void *)&strtod },
+	{ "strtof", (void *)&strtof },
+	{ "strtold", (void *)&strtold },
+	{ "rand", (void *)&rand },
+	{ "srand", (void *)&srand },
+	{ "getenv", (void *)&getenv },
+	{ "strerror", (void *)&strerror },
+	/* libm: this libc's, and the weak references above for the rest. */
+	{ "copysign", (void *)&copysign },
+	{ "copysignf", (void *)&copysignf },
+	{ "ldexp", (void *)&ldexp },
+	{ "ldexpf", (void *)&ldexpf },
+	{ "scalbn", (void *)&scalbn },
+	{ "scalbnf", (void *)&scalbnf },
+	{ "fma", (void *)&fma },
+	{ "fmaf", (void *)&fmaf },
+	{ "modf", (void *)&modf },
+	{ "modff", (void *)&modff },
+	{ "fmod", (void *)&fmod },
+	{ "fmodf", (void *)&fmodf },
+	{ "remainder", (void *)&remainder },
+	{ "remainderf", (void *)&remainderf },
+	{ "frexp", (void *)&frexp },
+	{ "frexpf", (void *)&frexpf },
+	{ "nextafter", (void *)&nextafter },
+	{ "nextafterf", (void *)&nextafterf },
+	{ "logb", (void *)&logb },
+	{ "erf", (void *)&erf },
+	{ "sin", (void *)&sin },
+	{ "cos", (void *)&cos },
+	{ "tan", (void *)&tan },
+	{ "asin", (void *)&asin },
+	{ "acos", (void *)&acos },
+	{ "atan", (void *)&atan },
+	{ "sinh", (void *)&sinh },
+	{ "cosh", (void *)&cosh },
+	{ "tanh", (void *)&tanh },
+	{ "exp", (void *)&exp },
+	{ "exp2", (void *)&exp2 },
+	{ "expm1", (void *)&expm1 },
+	{ "log", (void *)&log },
+	{ "fabs", (void *)&fabs },
+	{ "floor", (void *)&floor },
+	{ "sqrt", (void *)&sqrt },
+	{ "pow", (void *)&pow },
+	{ "round", (void *)&round },
+	{ "trunc", (void *)&trunc },
+	{ "rint", (void *)&rint },
+	/* 128-bit compiler-rt helpers, where the link provides them. */
+	{ "__multi3", (void *)&__multi3 },
+	{ "__udivti3", (void *)&__udivti3 },
+	{ "__umodti3", (void *)&__umodti3 },
+	{ "__divti3", (void *)&__divti3 },
+	{ "__modti3", (void *)&__modti3 },
+	{ "__ashlti3", (void *)&__ashlti3 },
+	{ "__ashrti3", (void *)&__ashrti3 },
+	{ "__lshrti3", (void *)&__lshrti3 },
+	{ "__udivmodti4", (void *)&__udivmodti4 },
+	{ "__divmodti4", (void *)&__divmodti4 },
+};
 
 void *dlsym(void *handle, const char *name)
 {
 	(void)handle;
-	(void)name;
+	if (name == NULL)
+		return NULL;
+	for (size_t i = 0; i < sizeof(stela_jit_symbols) / sizeof(stela_jit_symbols[0]); i++) {
+		if (stela_jit_symbols[i].address != NULL &&
+		    strcmp(name, stela_jit_symbols[i].name) == 0)
+			return stela_jit_symbols[i].address;
+	}
 	return NULL;
 }
 

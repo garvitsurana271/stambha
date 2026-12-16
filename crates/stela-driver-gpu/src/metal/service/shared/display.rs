@@ -9,7 +9,10 @@
 //! device lost or replaced since the buffers were shared refuses them.
 use super::SharedService;
 use crate::metal::{
-    device::display::{DisplayFrame, ScanoutBuffer},
+    device::{
+        display::{DisplayFrame, DisplayImageInfo, ScanoutBuffer},
+        resources::ReadBack,
+    },
     error::{Error, Result},
     service::Service,
     shader::Compiler,
@@ -50,32 +53,42 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     }
 
     /// Imports a display's scanout buffers, each a dma-buf descriptor and
-    /// its bytes. Every descriptor is the driver's once this succeeds. A
-    /// lost device answers [`Error::DeviceLost`] having taken none, which
-    /// the caller closes. After another error the driver may have taken
-    /// some, which it closes with their memory: the caller leaves them all
-    /// open.
-    pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> Result<DisplayTarget> {
+    /// its bytes. Every descriptor is the driver's once this succeeds. On
+    /// error the returned count is the leading descriptors the driver owns —
+    /// including the failing one when its import had transferred ownership
+    /// before a later step failed — and the caller closes the rest.
+    pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> (Result<DisplayTarget>, usize) {
         let epoch = self.read_backs.generation.current();
-        self.in_turn(|service| {
+        match self.in_turn(|service| {
             let device = service.device();
             if device.is_lost() {
-                return Err(Error::DeviceLost);
+                return (Err(Error::DeviceLost), 0);
             }
             let mut scanouts = Vec::new();
             for &(fd, bytes) in buffers {
                 match device.import_scanout(fd, bytes) {
                     Ok(scanout) => scanouts.push(scanout),
-                    Err(error) => {
+                    Err(failure) => {
+                        // The failing descriptor is the driver's too when its
+                        // import had succeeded before placement failed:
+                        // count it as consumed so the caller does not close
+                        // it, and leave pre-import descriptors caller-owned.
+                        let consumed = scanouts.len() + usize::from(failure.taken);
                         for scanout in scanouts {
                             device.release_scanout(scanout);
                         }
-                        return Err(error);
+                        return (Err(failure.error), consumed);
                     }
                 }
             }
-            Ok(DisplayTarget { epoch, scanouts })
-        })?
+            (
+                Ok(DisplayTarget { epoch, scanouts }),
+                buffers.len(),
+            )
+        }) {
+            Ok((result, consumed)) => (result, consumed),
+            Err(error) => (Err(error), 0),
+        }
     }
 
     /// Frees `target`'s buffers once no composition writes them; those of a
@@ -114,6 +127,107 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         })?
     }
 
+    /// Copies `frame`'s bottom two-plane surface into `target`'s buffer
+    /// `index` with the copy engine, for a CPU that decodes it, answering
+    /// the command buffer's serial, the color plane's bytes per row and the
+    /// surface's height.
+    pub fn gather_display(
+        &self,
+        target: &DisplayTarget,
+        index: usize,
+        frame: &DisplayFrame,
+    ) -> Result<(u64, u32, u32)> {
+        let scanout = target.scanouts.get(index).ok_or(Error::Invalid(
+            "a display gather names a shared buffer",
+        ))?;
+        self.in_turn(|service| {
+            if target.epoch != self.read_backs.generation.current() {
+                return Err(Error::DeviceLost);
+            }
+            service.device().gather_display(scanout, frame)
+        })?
+    }
+
+    /// The layers, extent and formats of `surface`'s working image, for a
+    /// probe's log.
+    pub fn display_image_info(&self, surface: u32) -> Result<Option<DisplayImageInfo>> {
+        self.in_turn(|service| service.device().display_image_info(surface))
+    }
+
+    /// Starts a read of `surface`'s working image, as the GPU rendered it,
+    /// into host-cached memory by the read-back path a managed texture's
+    /// `getBytes` takes, and answers it with the color plane's bytes per row
+    /// and the surface's height. The generation is read in the same turn
+    /// that starts the read: completion and release must name the device
+    /// that made it, not whatever device is current when they are asked.
+    pub fn begin_display_read_back(
+        &self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32, bool))> {
+        self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
+            service
+                .device()
+                .begin_display_read_back(key, surface)
+                .map(|read| (epoch, read))
+        })?
+    }
+
+    /// [`Self::begin_display_read_back`] for texture `texture` over the
+    /// surface, whether or not the last encode named it.
+    pub fn begin_display_read_back_of(
+        &self,
+        key: u64,
+        surface: u32,
+        texture: u32,
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32, bool))> {
+        self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
+            service
+                .device()
+                .begin_display_read_back_of(key, surface, texture)
+                .map(|read| (epoch, read))
+        })?
+    }
+
+    /// Starts the read of the device copy of `surface`'s color plane, whose
+    /// codes the host cannot reach through the guest planes.
+    pub fn begin_display_planes_read_back(
+        &self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(u64, (ReadBack, u32, u32, u32))> {
+        self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
+            service
+                .device()
+                .begin_display_planes_read_back(key, surface)
+                .map(|read| (epoch, read))
+        })?
+    }
+
+    /// Whether display read-back `read_back` of the device of generation
+    /// `epoch` completed; `None` once that device was lost or replaced.
+    pub fn display_read_back_complete(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
+        self.serial_done(epoch, read_back.serial())
+    }
+
+    /// Runs `body` under the generation reader guard for `epoch`: the
+    /// device generation cannot retire (freeing its memory) while the
+    /// guard is held. `None` once that generation has ended.
+    pub fn with_generation<T>(&self, epoch: u64, body: impl FnOnce() -> T) -> Option<T> {
+        self.read_backs.generation.read(epoch, body)
+    }
+
+    /// Frees `read_back`'s memory in the next turn, unless its device was
+    /// lost or replaced, which took the memory with it.
+    pub fn release_display_read_back(&self, epoch: u64, read_back: ReadBack) {
+        if epoch == self.read_backs.generation.current() {
+            self.retire_read_back(epoch, read_back);
+        }
+    }
+
     /// Whether composition `serial` into `target` completed; `None` once
     /// the device that shares it was lost or replaced.
     pub fn display_composed(&self, target: &DisplayTarget, serial: u64) -> Option<bool> {
@@ -130,6 +244,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         let (mut body, mut result) = (Some(body), None);
         (self.host.run)(self.host.stack, &mut || {
             if let Some(body) = body.take() {
+                // A display turn frees what last turn's read-backs retired,
+                // which no guest call may come to drain once it stops.
+                self.free_read_backs(&mut turn);
                 result = Some(body(&mut turn));
             }
         });

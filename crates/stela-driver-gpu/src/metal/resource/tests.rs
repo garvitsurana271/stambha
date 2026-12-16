@@ -574,6 +574,54 @@ fn view_minimum_lods_bound_sampling_in_the_images_levels() {
 }
 
 #[test]
+fn storage_views_keep_every_level_of_default_usage_textures() {
+    let capabilities = capabilities();
+    let mut textured = descriptor(TextureType::D2, PixelFormat::Rgba8Unorm);
+    textured.mipmap_level_count = 4;
+    // Default (empty) usage gains shader writes like an explicit
+    // `SHADER_WRITE` one: every level's storage view stays, so a write to
+    // relative mip 2 selects that mip's descriptor, not the null one.
+    for usage in [
+        TextureUsage::EMPTY,
+        TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
+    ] {
+        textured.usage = usage;
+        let plan = texture(&capabilities, &textured).unwrap();
+        assert_eq!(plan.views.storage.unwrap().range.level_count, 4, "{usage:?}");
+        // A view of it keeps its levels above the base (relative mips).
+        let view = TextureViewDescriptor {
+            pixel_format: PixelFormat::Rgba8Unorm,
+            texture_type: TextureType::D2,
+            levels: 1..4,
+            slices: 0..1,
+            swizzle: SwizzleChannels::IDENTITY,
+            min_lod: 0.0,
+        };
+        let views = texture_view(&capabilities, &textured, &view).unwrap();
+        let storage = views.storage.unwrap();
+        assert_eq!(storage.range.base_mip_level, 1, "{usage:?}");
+        assert_eq!(storage.range.level_count, 3, "{usage:?}");
+    }
+    // Made without shader writes, a texture still views only its base
+    // level for storage on the constrained backend (the binding-table
+    // workaround); elsewhere every level stays.
+    textured.usage = TextureUsage::SHADER_READ;
+    let plan = texture(&capabilities, &textured).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+    let mut haswell = capabilities.clone();
+    haswell.architecture = alloc::string::String::from("HASWELL");
+    let plan = texture(&haswell, &textured).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
+    // An explicitly atomic texture keeps its levels without `SHADER_WRITE`:
+    // read-write shaders read the mip count from the descriptor.
+    let mut atomic = descriptor(TextureType::D2, PixelFormat::R32Uint);
+    atomic.mipmap_level_count = 4;
+    atomic.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_ATOMIC;
+    let plan = texture(&capabilities, &atomic).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+}
+
+#[test]
 fn stencil_views_read_the_stencil_aspect() {
     let capabilities = capabilities();
     let parent = descriptor(TextureType::D2, PixelFormat::Depth32FloatStencil8);
@@ -766,6 +814,30 @@ fn texture_buffers_are_bounded_texel_views() {
         ),
         Err(Error::Unsupported("texture buffers of this pixel format"))
     );
+}
+
+/// An implicitly writable texture, which Core Animation's compute passes
+/// write at level 0, takes one storage descriptor; an explicitly writable
+/// one keeps a view per level for the mip levels shaders may write.
+#[test]
+fn an_implicitly_writable_texture_takes_only_the_base_storage_level() {
+    let capabilities = capabilities();
+    let mut descriptor = descriptor(TextureType::D2, PixelFormat::Bgra8Unorm);
+    descriptor.mipmap_level_count = 4;
+    descriptor.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+    // Elsewhere the image's levels each keep a storage view.
+    let plan = texture(&capabilities, &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+    // The constrained backend caps an implicitly writable texture at its
+    // base level; an explicit SHADER_WRITE keeps every level.
+    let mut haswell = capabilities.clone();
+    haswell.architecture = alloc::string::String::from("HASWELL");
+    let plan = texture(&haswell, &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
+    assert_eq!(plan.image.mip_levels, 4, "the image keeps every level");
+    descriptor.usage |= TextureUsage::SHADER_WRITE;
+    let plan = texture(&haswell, &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
 }
 
 /// A render target is storage, for framebuffer reads and kernels' writes,

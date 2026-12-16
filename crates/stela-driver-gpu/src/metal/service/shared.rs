@@ -75,6 +75,7 @@ use super::{
 use crate::metal::{
     compiler::{self, AirCompiler, CompileLock, SharedHold},
     deferred::{self, Done, Job, JobLock, Lanes, Made, Owner, Pick, Sliced, Slicer},
+    error::Error,
     shader::Compiler,
     timing::CallPhases,
     vulkan::{
@@ -82,7 +83,7 @@ use crate::metal::{
         backend::{Backend, Outside},
     },
 };
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     cell::UnsafeCell,
@@ -207,6 +208,10 @@ struct Jobs {
     /// Jobs not yet run, each with when it was queued.
     queued: VecDeque<(Job, u64)>,
     running: Option<[u8; 32]>,
+    /// The job a slice is running now, with the ticks and slices it had
+    /// completed before this slice: its `Active` is owned by the slice
+    /// runner while it runs, so a stall report reads these instead.
+    executing: Option<([u8; 32], u64, u64)>,
     /// The job that ran a slice and gave its processor back, while no
     /// processor resumes it.
     active: Option<Active>,
@@ -434,6 +439,24 @@ pub struct JobReport {
     pub background_jobs: u64,
 }
 
+/// A call's job that has not finished: its operation, how long its call
+/// has waited, and the time and slices the job itself has run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobStall {
+    pub operation: u32,
+    pub waited: u64,
+    pub ticks: u64,
+    pub slices: u64,
+    /// Whether a processor owns the job and has not published it: a whole
+    /// run, or a slice in progress or between slices. `ticks` and `slices`
+    /// describe the last slice it gave back, so a whole run leaves them 0.
+    pub running: bool,
+    /// Jobs queued behind it.
+    pub queued: usize,
+    /// Whether the compile lock is held, by the running job or a stuck one.
+    pub locked: bool,
+}
+
 /// The operation [`Served`] names for the kext's import of wired memory,
 /// which no frontend operation is: past every protocol operation's code.
 pub const IMPORT_OPERATION: u32 = 0xff01;
@@ -605,6 +628,15 @@ pub struct ServiceHost {
     pub run: fn(u64, &mut dyn FnMut()),
     /// Told why the service refused a guest's call.
     pub report: fn(&str),
+    /// Told once when a standalone turn (an interrupt's completion look)
+    /// found the device lost; served calls report it in `Served::lost`.
+    pub loss: fn(),
+    /// Told of each call's start and end, so a boot that stops mid-call
+    /// names the operation it was in.
+    pub trace: fn(&str),
+    /// Whether `trace` records anything: while false, `serve` does not
+    /// read the call or format its trace lines for it.
+    pub trace_enabled: bool,
     /// Told what a guest's call made, such as a render pipeline's stages and
     /// vertex fetch.
     pub note: fn(&str),
@@ -624,6 +656,19 @@ pub struct ServiceHost {
     /// to start it ([`SharedService::run_job`]) rather than leave it to the
     /// next one that looks.
     pub job_waiting: fn(),
+}
+
+/// Logs a call's return even when the caller leaves early: a boot that
+/// stops with an `IN` and no `OUT` names the call it was in.
+struct CallTrace {
+    trace: fn(&str),
+    line: String,
+}
+
+impl Drop for CallTrace {
+    fn drop(&mut self) {
+        (self.trace)(&self.line);
+    }
 }
 
 /// A guest call the gate served, in the platform's ticks: the PE that rang
@@ -653,6 +698,9 @@ pub struct Served {
     /// Answered `Pending` once its wait for the turn passed the bound
     /// ([`SharedService::set_wait_bound`]).
     pub gave_up: bool,
+    /// A device loss (not a stale connection's refusal) since the last
+    /// served call: the platform's trusted crash-stop signal.
+    pub lost: bool,
 }
 
 // SAFETY: the lock gives one PE at a time the service, which `Send` lets move
@@ -825,7 +873,14 @@ impl<B: Backend, C: Compiler> Drop for Turn<'_, B, C> {
         if completed || self.retiring() {
             self.0.completed.store(true, Ordering::Release);
         }
+        // A standalone turn (an interrupt's completion look) has no served
+        // call to carry the loss: publish it after the lock goes, as a
+        // served call's `Served::lost` does.
+        let lost = core::mem::take(&mut self.loss_event);
         self.0.locked.store(false, Ordering::SeqCst);
+        if lost {
+            (self.0.host.loss)();
+        }
         // An interrupt this turn kept from looking is the platform's to look
         // at again: a guest call's processor would wait for the boot
         // processor to answer the query on its behalf.
@@ -874,6 +929,7 @@ impl<B: Backend, C: Compiler> SharedService<B, C> {
 
 impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     pub fn new(mut service: Service<B, C>, host: ServiceHost) -> Self {
+        service.trace = host.trace;
         service.device().set_clock(host.ticks);
         // Completion needs no invalidation when every host-visible memory
         // type is coherent.
@@ -1362,6 +1418,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// `lane` [`Lane::Aside`] was set aside, holding no lock.
     fn publish_done(&self, done: Option<Done>, ticks: u64, slices: u64, waited: u64, lane: Lane) {
         self.jobs.with(|jobs| {
+            jobs.executing = None;
             match lane {
                 Lane::Foreground => jobs.running = None,
                 Lane::Aside(ended) => jobs.aside_keys.retain(|&key| key != ended),
@@ -1467,6 +1524,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 None => return None,
             },
         };
+        self.jobs.with(|jobs| {
+            jobs.executing = Some((active.key, active.ticks, active.slices));
+        });
         let began = (self.host.ticks)();
         let finished = active.sliced.resume();
         let ended = (self.host.ticks)();
@@ -1501,6 +1561,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 .filter(|stack| stack.load(Ordering::Acquire) != 0)
                 .count();
             self.jobs.with(|jobs| {
+                // The `Active` is back under the jobs lock below, in this
+                // same closure on every path: the executing snapshot ends.
+                jobs.executing = None;
                 if lane != Lane::Foreground {
                     // Those set aside take turns.
                     jobs.aside.push_back(active);
@@ -1580,6 +1643,51 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     pub fn jobs_waiting(&self) -> bool {
         self.jobs
             .with(|jobs| !jobs.queued.is_empty() || jobs.active.is_some() || !jobs.aside.is_empty())
+    }
+
+    /// Whether a guest's call waits for a job now: a parked record whose job
+    /// has completed stays until the guest retries, and names no wait.
+    pub fn job_parked(&self) -> bool {
+        self.jobs
+            .with(|jobs| jobs.parked.iter().any(|parked| jobs.waits(parked.key)))
+    }
+
+    /// The longest-waiting call's job, for a report while it runs: the
+    /// oldest parked record whose job still waits, and that job's own
+    /// execution state (zero while it is only queued).
+    pub fn job_stall(&self, now: u64) -> Option<JobStall> {
+        self.jobs.with(|jobs| {
+            let parked = jobs
+                .parked
+                .iter()
+                .filter(|parked| jobs.waits(parked.key))
+                .min_by_key(|parked| parked.at)?;
+            let selected = jobs
+                .active
+                .as_ref()
+                .filter(|active| active.key == parked.key)
+                .or_else(|| jobs.aside.iter().find(|active| active.key == parked.key));
+            // While a slice runs, its `Active` is owned by the runner:
+            // the executing snapshot still names the job and the totals
+            // through its last completed slice (zero before any slice).
+            let (ticks, slices) = match selected {
+                Some(active) => (active.ticks, active.slices),
+                None => jobs
+                    .executing
+                    .filter(|(key, _, _)| *key == parked.key)
+                    .map_or((0, 0), |(_, ticks, slices)| (ticks, slices)),
+            };
+            Some(JobStall {
+                operation: parked.operation,
+                waited: now.saturating_sub(parked.at),
+                ticks,
+                slices,
+                running: jobs.running == Some(parked.key)
+                    || jobs.executing.is_some_and(|(key, _, _)| key == parked.key),
+                queued: jobs.queued.len(),
+                locked: self.job_lock.lock.held(),
+            })
+        })
     }
 
     /// Whether a job waits in the queue for a processor to start it.
@@ -2043,6 +2151,12 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
         self.publish_marker();
         let reached = self.reached.load(Ordering::Acquire);
+        // The device may reopen between the check above and this sample, and
+        // its replacement can complete the same serial: the fast answers are
+        // valid only for the epoch that made the read.
+        if generation.current() != epoch {
+            return None;
+        }
         if reached != POLL_UNAVAILABLE && reached >= serial {
             return Some(true);
         }
@@ -2061,7 +2175,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             done = turn.device().completes(serial);
         });
         drop(turn);
-        done.ok()
+        match done {
+            Ok(done) => Some(done),
+            // Only the loss of the device (or its replacement, caught by the
+            // generation checks) ends a read: another queue's ordinary
+            // failure leaves this serial's completion unknown, so keep it
+            // pending rather than let the display release it early.
+            Err(Error::DeviceLost) => None,
+            Err(_) => Some(false),
+        }
     }
 
     /// Submissions seen complete since the last call, the ticks from their
@@ -2308,6 +2430,13 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 .calls
                 .retain(|short| short.connection != connection.get());
         });
+        // What the client held when it closed: a WindowServer that stops
+        // without presenting names its last call here.
+        if let Some(summary) = self.call(|service| service.connection_summary(connection)) {
+            (self.host.note)(&alloc::format!(
+                "CONNECTION CLOSED id={connection} {summary}"
+            ));
+        }
         self.staging
             .with(|staging| staging.retain(|staged| staged.connection != connection.get()));
         self.forget_read_backs(connection);
@@ -2338,6 +2467,26 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         caller: &mut dyn CallerMemory,
     ) -> Result<(), CallerFault> {
         let rang = (self.host.ticks)();
+        let traced = self.host.trace_enabled;
+        let operation = if traced {
+            read_call(record, caller).map_or(0, |call| call.operation)
+        } else {
+            0
+        };
+        let connection_id = connection.get();
+        if traced {
+            (self.host.trace)(&format!(
+                "CALL IN op={operation:#x} c={connection_id}"
+            ));
+        }
+        let mut trace = CallTrace {
+            trace: self.host.trace,
+            line: if traced {
+                format!("CALL OUT op={operation:#x} c={connection_id} status=early")
+            } else {
+                String::new()
+            },
+        };
         let served_at_once = |operation: u32, status: Status| {
             let left = (self.host.ticks)();
             (self.host.served)(Served {
@@ -2351,6 +2500,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 deferrals: u32::from(status == Status::Pending),
                 longest_wait: 0,
                 gave_up: false,
+                lost: false,
             });
         };
         // A call that waited long enough for a render pipeline's job runs
@@ -2423,6 +2573,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 deferrals: 0,
                 longest_wait: left.wrapping_sub(rang),
                 gave_up: true,
+                lost: false,
             });
             return Ok(());
         };
@@ -2575,6 +2726,12 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 }
                 Err(fault) => {
                     drop(jobs);
+                    // The call is not parked: its deferred jobs never run,
+                    // so no reflection adopts them and the cancelled entry
+                    // must not outlive it.
+                    if let Some(compiler) = air(turn.device().compiler_mut()) {
+                        compiler.forget_deferred();
+                    }
                     served = Err(fault);
                 }
             }
@@ -2599,6 +2756,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             .filter(|_| repeats && status != Status::Pending)
             .and_then(|call| self.end_short(connection, record, call, status, progress.1));
         let phases = turn.device().take_phases();
+        let lost = core::mem::take(&mut turn.loss_event);
         let outside = self.after_turn(&mut turn);
         drop(turn);
         let left = (self.host.ticks)();
@@ -2613,7 +2771,13 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             deferrals: u32::from(status == Status::Pending),
             longest_wait: waited,
             gave_up: false,
+            lost,
         });
+        if traced {
+            trace.line = format!(
+                "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
+            );
+        }
         for reason in &refused {
             (self.host.report)(reason);
         }
@@ -2628,6 +2792,9 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             }
             self.ask_upkeep(&*outside);
         }
+        // `CALL OUT` marks the call's return, after its cleanup (the outside
+        // frees above may wait for host Linux).
+        drop(trace);
         served
     }
 
@@ -2699,6 +2866,12 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             deferrals: 0,
             longest_wait: entered.wrapping_sub(rang),
             gave_up: false,
+            // An import that met a lost device is a real loss, not a stale
+            // connection's refusal.
+            lost: imported
+                .as_ref()
+                .err()
+                .is_some_and(|fault| fault.status == Status::DeviceLost),
         });
         imported.map_err(|fault| {
             let bytes: u64 = ranges.iter().map(|range| range.bytes).sum();
@@ -2861,7 +3034,10 @@ mod tests {
         relax_within: || panic!("nothing waits"),
         stack: 0x4000,
         run: |_, call| call(),
+        loss: || {},
         report: |_| {},
+        trace: |_| {},
+        trace_enabled: false,
         note: |_| {},
         ticks: || 7,
         served: |_| {},

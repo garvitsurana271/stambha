@@ -47,7 +47,7 @@ use stela_drivers::gpu::metal::{
     vulkan::{
         BlendFactor, BlendOp, ColorComponents, Format, PhysicalDeviceType, PrimitiveTopology,
         SampleCounts, ShaderStages,
-        backend::{Backend, Object},
+        backend::{Backend, Emulations, Object},
         object::{
             ColorBlendAttachment, ComputePipelineInfo, GraphicsPipelineInfo, LineRasterization,
             Pipeline, PipelineSource, ShaderCode, VertexInput,
@@ -263,10 +263,17 @@ pub fn run(library: &Path, linux: &Path, corpus: &[PathBuf]) -> Result<()> {
         system_memory: None,
         check_first_submission: false,
         relax,
+        software: false,
     };
     // Every requirement RADV lacks, where the boot names only the first.
     // SAFETY: as for the open below.
-    let surveyed = unsafe { NativeBackend::survey(loader, PCI) }
+    let surveyed = unsafe {
+        NativeBackend::survey(
+            loader,
+            PCI,
+            Emulations::EMPTY,
+        )
+    }
         .map_err(|error| anyhow::anyhow!("RADV's instance did not start: {error:?}"))?;
     let (_, missing) = surveyed.context("RADV offers no device at the shim's PCI function")?;
     if !missing.is_empty() {
@@ -282,7 +289,15 @@ pub fn run(library: &Path, linux: &Path, corpus: &[PathBuf]) -> Result<()> {
     };
     // SAFETY: RADV's entry and the AIR compiler with RADV's options, both
     // in the hosted library, which stays loaded.
-    let opened = unsafe { open::stack(loader, PCI, Box::new(NoGuestMemory), probe) };
+    let opened = unsafe {
+        open::stack(
+            loader,
+            PCI,
+            Box::new(NoGuestMemory),
+            probe,
+            Emulations::EMPTY,
+        )
+    };
     let (backend, compiler) = match opened {
         Ok(opened) => opened,
         Err(Error::Unsupported(missing)) => {
@@ -307,7 +322,7 @@ pub fn run(library: &Path, linux: &Path, corpus: &[PathBuf]) -> Result<()> {
     };
     let platform = amd::admit_named(&identity, family, name.as_deref(), attachment)
         .map_err(|refusal| anyhow::anyhow!("the AMD admission refused it: {refusal:?}"))?;
-    let mut device = Device::new(backend, compiler, &platform)
+    let mut device = Device::new(backend, compiler, &platform, Emulations::EMPTY)
         .map_err(|error| anyhow::anyhow!("the Metal device did not open: {error:?}"))?;
     // The queue's timeline as a descriptor the guest's waits take, or
     // completions found by polling where the driver exports none.

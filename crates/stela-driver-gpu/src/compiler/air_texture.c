@@ -31,6 +31,7 @@
  * resident() is bit 0 clear. Atomics are described where they are lowered. */
 #include "air_texture.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "util/log.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -398,6 +399,20 @@ static nir_deref_instr *
 texture_deref(const struct call *call, nir_def *level)
 {
    return bind_texture(call, descriptor_type(call->texture), false, level);
+}
+
+/* The descriptor a read takes: a read-write texture's read is a texel fetch
+ * through its sampled view, which any format reaches, while its write stays
+ * the storage image. Haswell has no formatless storage read
+ * (`shaderStorageImageReadWithoutFormat` is false), and an 8-bit storage
+ * surface cannot be read through a typed one, so a storage read of a
+ * CoreAnimation tile or attachment returns nothing. */
+static nir_deref_instr *
+read_texture_deref(const struct call *call)
+{
+   const struct shape *shape = call->shape;
+   return bind_texture(
+      call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
 }
 
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
@@ -1131,9 +1146,11 @@ gather(struct call *call, enum operation op, nir_def **result)
 }
 
 /* An image coordinate: the position, then the cube face (plus six per
- * layer of a cube array) or the layer, padded to four components. */
+ * layer of a cube array) or the layer. Fetches keep it unpadded, with the
+ * layer last; image stores and atomics pad to four components, as their
+ * intrinsics take. */
 static nir_def *
-image_coord(const struct call *call, nir_def *position, nir_def *face, nir_def *layer)
+image_coord(const struct call *call, nir_def *position, nir_def *face, nir_def *layer, bool wide)
 {
    nir_builder *b = call->b;
    nir_def *components[4];
@@ -1144,9 +1161,9 @@ image_coord(const struct call *call, nir_def *position, nir_def *face, nir_def *
       components[n++] = layer ? nir_iadd(b, face, nir_imul_imm(b, layer, 6)) : face;
    else if (layer)
       components[n++] = layer;
-   while (n < 4)
+   while (wide && n < 4)
       components[n++] = nir_imm_int(b, 0);
-   return nir_vec(b, components, 4);
+   return nir_vec(b, components, n);
 }
 
 /* The level operand of a mipmapped texture's image access, which selects its
@@ -1401,7 +1418,7 @@ read_texel(struct call *call, nir_def **result)
    bool image = texture->access == STELA_AIR_TEXTURE_READ_WRITE;
    /* Texel fetches take no cube, so a cube's are of its faces. */
    bool faces = shape->dim == GLSL_SAMPLER_DIM_CUBE && !image;
-   nir_deref_instr *deref = image ? NULL : faces ? faces_deref(call) : texture_deref(call, NULL);
+   nir_deref_instr *deref = faces ? faces_deref(call) : image ? NULL : texture_deref(call, NULL);
    if (!image && !deref)
       return false;
    /* Metal 4 reads take the placeholder, or a sampler, through which they
@@ -1426,26 +1443,22 @@ read_texel(struct call *call, nir_def **result)
    nir_def *value;
    if (image) {
       nir_def *level;
+      /* A cube (array) read-write read fetches through the 2D-array face
+       * view, as the read-only path does: texel fetches take no cube
+       * dimension, and the face-layer index rides as the last component. */
+      bool cube_faces = shape->dim == GLSL_SAMPLER_DIM_CUBE;
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
-          !finished(call) || !(deref = texture_deref(call, level)))
+          !finished(call) ||
+          !(deref = cube_faces ? faces_deref(call) : read_texture_deref(call)))
          return false;
       if (clamps) {
-         nir_def *size = nir_image_deref_size(b, shape->positions + (face || layer), 32,
-                                              &deref->def, nir_imm_int(b, 0),
-                                              .image_dim = shape->dim, .image_array = shape->array,
-                                              .access = image_access(call, level));
-         position = edge_clamped(call, position, size);
+         struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = cube_faces, .lod = level};
+         position = edge_clamped(call, position, emit(call, &size));
       }
-      nir_def *coord = image_coord(call, position, face, layer);
-      nir_def *index = sample ? sample : nir_undef(b, 1, 32);
-      nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type(texture));
-      value = call->sparse ?
-         nir_image_deref_sparse_load(b, 5, 32, &deref->def, coord, index, nir_imm_int(b, 0),
-                                     .image_dim = shape->dim, .image_array = shape->array,
-                                     .access = image_access(call, level), .dest_type = type) :
-         nir_image_deref_load(b, 4, 32, &deref->def, coord, index, nir_imm_int(b, 0),
-                              .image_dim = shape->dim, .image_array = shape->array,
-                              .access = image_access(call, level), .dest_type = type);
+      nir_def *coord = image_coord(call, position, face, layer, false);
+      struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf, .texture = deref,
+                      .coord = coord, .ms_index = sample, .faces = cube_faces, .lod = level};
+      value = emit(call, &t);
    } else {
       nir_def *lod = NULL;
       if (shape->mipmapped && !(lod = uint_operand(call)))
@@ -1456,7 +1469,7 @@ read_texel(struct call *call, nir_def **result)
                                    lod ? lod : nir_imm_int(b, 0)};
          position = edge_clamped(call, position, emit(call, &size));
       }
-      nir_def *coord = faces ? nir_trim_vector(b, image_coord(call, position, face, layer), 3) :
+      nir_def *coord = faces ? nir_trim_vector(b, image_coord(call, position, face, layer, false), 3) :
                                layered(call, position, layer, false);
       struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf, .texture = deref,
                       .coord = coord, .ms_index = sample, .faces = faces, .lod = lod};
@@ -1492,8 +1505,8 @@ read_texel(struct call *call, nir_def **result)
       }
    }
    value = resident(call, value);
-   if (image)
-      value = srgb_storage(call, value, false);
+   /* A sampled view decodes its sRGB format in hardware; the storage
+    * write path still encodes its linear view by hand. */
    value = extended_read(call, value);
    *result = texel(call, value, false);
    return true;
@@ -1595,7 +1608,7 @@ write_texel(struct call *call)
    default: break;
    }
    value = srgb_storage(call, value, true);
-   nir_image_deref_store(b, &deref->def, image_coord(call, position, face, layer),
+   nir_image_deref_store(b, &deref->def, image_coord(call, position, face, layer, true),
                          nir_undef(b, 1, 32), value, nir_imm_int(b, 0), .image_dim = shape->dim,
                          .image_array = shape->array, .access = image_access(call, level),
                          .src_type = nir_get_nir_type_for_glsl_base_type(base_type(texture)));
@@ -1671,7 +1684,7 @@ slice_pixel(void *data, nir_def *index, nir_def **values)
    nir_def *at = nir_iadd(b, slice->position, nir_vec2(b, x, y));
    nir_def *texel = slice->floating ? srgb_storage(call, nir_vec(b, lanes, 4), true) :
                                       nir_vec(b, lanes, 4);
-   nir_image_deref_store(b, &deref->def, image_coord(call, at, NULL, NULL), nir_undef(b, 1, 32),
+   nir_image_deref_store(b, &deref->def, image_coord(call, at, NULL, NULL, true), nir_undef(b, 1, 32),
                          texel, nir_imm_int(b, 0),
                          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
                          .access = slice->stride ? (call->coherent ? ACCESS_COHERENT : 0) :
@@ -1894,7 +1907,7 @@ atomic(struct call *call, unsigned index, bool is_signed, nir_def **result)
        !expect(call, 32, texture->access, "access operand") || !finished(call))
       return false;
    nir_builder *b = call->b;
-   nir_def *coord = image_coord(call, position, NULL, layer);
+   nir_def *coord = image_coord(call, position, NULL, layer, true);
    enum pipe_format format = texture->primitive == STELA_AIR_INT ? PIPE_FORMAT_R32_SINT :
                                                                    PIPE_FORMAT_R32_UINT;
    data = load ? nir_imm_int(b, 0) : nir_channel(b, data, 0);

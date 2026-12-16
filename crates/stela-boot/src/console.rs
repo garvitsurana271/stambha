@@ -112,11 +112,11 @@ struct ScreenUse(Option<Permit<'static>>);
 
 impl Drop for ScreenUse {
     fn drop(&mut self) {
-        if self.0.is_some() {
-            // SAFETY: SFENCE is available on x86-64. Complete this CPU's
-            // write-combining stores before releasing its writer permit.
-            unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
-        }
+        // SAFETY: SFENCE is available on x86-64. Complete this CPU's
+        // write-combining stores before releasing its writer permit, and
+        // also when no permit was taken (`unfenced()`): the GOP mapping is
+        // still write-combining.
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
     }
 }
 
@@ -253,6 +253,14 @@ impl Framebuffer {
             flip: None,
             pci_source: None,
         }
+    }
+
+    /// The same frame reached without the firmware-access gate. Used when a
+    /// bound GPU retired GOP but never showed a display: the panel is still
+    /// mapped and nothing draws on it, so Stela's text stays there.
+    pub fn unfenced(mut self) -> Self {
+        self.firmware = false;
+        self
     }
 
     /// The same mode reached at another address (the engine's physmap,
@@ -592,6 +600,11 @@ struct Text {
     row: usize,
     /// A bounded present left cells undrawn ([`present_some`]).
     pending: bool,
+    /// Guest console bytes applied since the last presentation, and when
+    /// it presented: bursts coalesce into one scan of the grid instead of
+    /// a full scan per UART byte ([`guest`]).
+    guest_bytes: usize,
+    guest_presented_at: u64,
 }
 
 impl Text {
@@ -618,6 +631,8 @@ impl Text {
             column: 0,
             row: 0,
             pending: false,
+            guest_bytes: 0,
+            guest_presented_at: 0,
         })
     }
 
@@ -764,13 +779,19 @@ impl Text {
 }
 
 /// Draw for `ticks` at most what earlier bounded presents left undrawn
-/// ([`running`]); whether some is still left.
+/// ([`running`]), and any guest bytes not yet presented ([`guest`]);
+/// whether some is still left.
 pub fn present_some(ticks: u64) -> bool {
     with(|text| {
-        if text.pending {
+        if text.pending || text.guest_bytes != 0 {
             text.present_within(ticks);
+            if !text.pending {
+                text.guest_bytes = 0;
+                // SAFETY: RDTSC has no memory effects.
+                text.guest_presented_at = unsafe { _rdtsc() };
+            }
         }
-        text.pending
+        text.pending || text.guest_bytes != 0
     })
     .unwrap_or(false)
 }
@@ -935,6 +956,61 @@ pub fn room_below(rows: usize) {
 /// Whether text reaches the screen.
 pub fn active() -> bool {
     with(|_| ()).is_some()
+}
+
+/// Bring the parked text back on the same GOP frame after a GPU claimed it
+/// without ever showing a display. The GPU's retirement ends firmware
+/// access, but the frame is still mapped and no guest frame reaches it, so
+/// text can go on drawing there without the gate.
+pub fn reclaim_after_retirement() -> bool {
+    with_consoles(|active, parked| {
+        if active.is_some() {
+            return false;
+        }
+        let Some(mut text) = parked.take() else {
+            return false;
+        };
+        text.screen = text.screen.unfenced();
+        text.screen.clear();
+        text.shown.fill(BLANK);
+        text.present();
+        *active = Some(text);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Guest bytes between presentations of the console grid, and the TSC
+/// span after which even a partial line is presented: a burst of output
+/// scans the grid once per flush, not once per UART byte, while a shell
+/// prompt (which ends no line) still appears promptly.
+const GUEST_FLUSH_BYTES: usize = 256;
+const GUEST_FLUSH_TICKS: u64 = 3_000_000;
+
+/// Draw raw guest console bytes at the cursor, including bytes that end no
+/// line, such as a shell prompt. A no-op when no screen shows text. False
+/// when another console operation holds BUSY: the caller keeps the bytes to
+/// offer again rather than dropping them from the grid.
+pub fn guest(bytes: &[u8]) -> bool {
+    with_consoles(|active, _| {
+        let Some(text) = active.as_mut().filter(|text| text.screen.available()) else {
+            return;
+        };
+        for &byte in bytes {
+            text.put(byte, Color::Text);
+        }
+        text.guest_bytes = text.guest_bytes.saturating_add(bytes.len());
+        // SAFETY: RDTSC has no memory effects.
+        let now = unsafe { _rdtsc() };
+        if text.guest_bytes >= GUEST_FLUSH_BYTES
+            || now.wrapping_sub(text.guest_presented_at) >= GUEST_FLUSH_TICKS
+        {
+            text.present();
+            text.guest_bytes = 0;
+            text.guest_presented_at = now;
+        }
+    })
+    .is_some()
 }
 
 /// Write `segments` at the cursor.

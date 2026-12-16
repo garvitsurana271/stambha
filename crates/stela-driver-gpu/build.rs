@@ -44,8 +44,12 @@ mod xe_tables;
 /// `stela_vulkan_intel` and AMD's `stela_vulkan_amd`, so the crate names only
 /// loader entries the image holds. NVK is always there.
 fn vulkan_drivers() {
-    const OPTIONAL: [(&str, &str); 2] =
-        [("intel", "stela_vulkan_intel"), ("amd", "stela_vulkan_amd")];
+    const OPTIONAL: [(&str, &str); 4] = [
+        ("intel", "stela_vulkan_intel"),
+        ("intel_hasvk", "stela_vulkan_intel_hasvk"),
+        ("amd", "stela_vulkan_amd"),
+        ("swrast", "stela_vulkan_swrast"),
+    ];
     for (_, cfg) in OPTIONAL {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }

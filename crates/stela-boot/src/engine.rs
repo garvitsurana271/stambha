@@ -36,7 +36,7 @@ pub(crate) mod install;
 mod install_progress;
 pub(crate) mod interrupts;
 mod kernel_work;
-mod large_blocks;
+pub(crate) mod large_blocks;
 mod lid;
 pub(crate) use kernel_work::FirmwareContext;
 mod network;
@@ -561,6 +561,10 @@ struct GuestConsole {
     repair: ConsoleRepair,
     /// Host input was dropped while the repair typed; reported once.
     dropped: bool,
+    /// A byte whose line was already parsed on an offer the console
+    /// refused: the UART holds it at its front and offers it again, and the
+    /// retry must not feed the line parser twice.
+    parsed_ahead: Option<u8>,
 }
 
 #[derive(Default)]
@@ -669,12 +673,16 @@ impl ConsoleSink for GuestConsole {
     }
 
     fn transmit(&mut self, byte: u8) -> Result<(), ConsoleBusy> {
-        // Each byte, for the shell's prompt, which ends no line.
-        if let Some(driver) = self.repair() {
-            driver.output(byte, Self::millis());
-            self.report_repair();
-        }
-        if let Some(fragment) = self.lines.push(byte) {
+        // Each byte, for the shell's prompt, which ends no line. Another
+        // processor drawing status text can hold the console busy; refuse
+        // the byte so the UART keeps it in its FIFO and offers it again.
+        let refused = !crate::console::guest(&[byte]);
+        // The byte's line is parsed on this offer whether or not the screen
+        // took it, so a panic line's newline reaches the watch even when it
+        // stays queued in UART TX through a guest reset. The retry of that
+        // same front byte must not feed the parser twice.
+        let retry = self.parsed_ahead.take() == Some(byte);
+        if !retry && let Some(fragment) = self.lines.push(byte) {
             if let Ok(mut panic) = GUEST_PANIC.0.try_borrow_mut() {
                 panic.observe(&fragment);
             }
@@ -702,6 +710,14 @@ impl ConsoleSink for GuestConsole {
                 }
                 lines.push(line.clone());
             }
+        }
+        if refused {
+            self.parsed_ahead = Some(byte);
+            return Err(ConsoleBusy);
+        }
+        if let Some(driver) = self.repair() {
+            driver.output(byte, Self::millis());
+            self.report_repair();
         }
         Ok(())
     }
@@ -1019,7 +1035,7 @@ pub(super) fn write_guest_output(taken: console_lines::Queued, more: impl FnMut(
         }
         writing.write(guest_dropped, more, |fragment| {
             guest_line(fragment);
-            session::console_line(&fragment.text);
+            session::console_line(&fragment.text, fragment.complete, fragment.beginning);
             let crashes = GUEST_WATCH.try_with(|watch| {
                 watch.line(now, &fragment.text, fragment.beginning);
                 watch.driver_crashes()
@@ -1114,53 +1130,138 @@ fn keep_running_on_panic(keep: bool) {
 /// shown; [`guest_watch::PANIC_HOLD_MILLIS`] later, with no reset, the
 /// run stops as a halt with [`PANIC_STOP`]. A console quiet before the
 /// guest's first frame is named once a stretch.
+/// Whether `watch_guest` last returned a first-crash halt (`--stop-on-crash`),
+/// as distinct from a timed panic-hold expiry: only the former outranks a
+/// same-slice guest reset in the run loop.
+static FIRST_CRASH_HALT: AtomicBool = AtomicBool::new(false);
+
+fn first_crash_halt() -> bool {
+    FIRST_CRASH_HALT.load(Ordering::Relaxed)
+}
+
+/// Writes the native Wi-Fi recovery record the next boot reads to turn native
+/// Wi-Fi off after a panic that names its driver, and asks for it to be
+/// stored with the panic's own lines.
+fn record_native_wifi(driver: stela_boot_core::wifi_native::Driver) {
+    use stela_boot_core::wifi_native::Record;
+    output::arguments(format_args!(
+        "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot turns \
+         native Wi-Fi off (--wifi-native tries it again)\n",
+        driver.id()
+    ));
+    output::arguments(format_args!(
+        "{}",
+        Record {
+            driver,
+            kept: false
+        }
+        .line()
+    ));
+    output::store_soon();
+}
+
+/// Polls the guest watch for a native Wi-Fi report a drained panic backtrace
+/// named, and writes the recovery record: a halt returned before the watch's
+/// next poll would otherwise lose it. The watch emits `Panicked` before
+/// `NativeWifi`, so a few polls may be needed to reach the report.
+pub(super) fn record_pending_wifi() {
+    use guest_watch::Event;
+    if !NATIVE_WIFI.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = watch_millis();
+    for _ in 0..4 {
+        let event = GUEST_WATCH
+            .try_with(|watch| watch.poll(now, display::guest_shown()))
+            .flatten();
+        match event {
+            Some(Event::NativeWifi(driver)) => {
+                record_native_wifi(driver);
+                return;
+            }
+            // The panic that named the driver comes first; report it, then
+            // look again for the Wi-Fi record.
+            Some(Event::Panicked { line, keep_running }) => {
+                report_panicked(&line, keep_running);
+                output::store_soon();
+                continue;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Logs the first line of a panic the watch reports and updates the halt's
+/// screen state, but not the stop itself: the caller decides whether this
+/// event is a stop, which an earlier selected halt keeps across the drain.
+fn report_panicked(line: &str, keep_running: bool) {
+    let line = stela_contracts::masked::mask_line(line);
+    if !keep_running && session::stops_on_crash() {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
+        ));
+        PANIC_SHOWN.store(true, Ordering::Relaxed);
+    } else if keep_running {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; --keep-running-on-panic: the run goes on\n"
+        ));
+    } else {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; the run stops in {} s unless macOS resets the Mac \
+             first (--keep-running-on-panic keeps it running)\n",
+            guest_watch::PANIC_HOLD_MILLIS / 1000
+        ));
+        PANIC_SHOWN.store(true, Ordering::Relaxed);
+        crate::status::progress(&format!(
+            "macOS crashed. Waiting {} s for it to restart. Its panic text, for a \
+             report: {}",
+            guest_watch::PANIC_HOLD_MILLIS / 1000,
+            guest_panic().unwrap_or_else(|| String::from(&*line))
+        ));
+    }
+}
+
 pub(super) fn watch_guest() -> Option<Stop> {
     use guest_watch::Event;
+    FIRST_CRASH_HALT.store(false, Ordering::Relaxed);
+    // A dev boot that stops at the first crash (`--stop-on-crash`) does so
+    // before the guest or the GPU work that follows it hides the reason.
+    if session::crashed() {
+        FIRST_CRASH_HALT.store(true, Ordering::Relaxed);
+        output::arguments(format_args!("STOP first crash (--stop-on-crash)\n"));
+        return Some(Stop::Reset(Reset {
+            transition: Transition::Halt,
+            reason: String::from("stela: stopped at the first crash (--stop-on-crash)"),
+        }));
+    }
     let now = watch_millis();
     let event = GUEST_WATCH.try_with(|watch| watch.poll(now, display::guest_shown()))??;
     match event {
         Event::Panicked { line, keep_running } => {
-            let line = stela_contracts::masked::mask_line(&line);
-            if keep_running {
-                output::arguments(format_args!(
-                    "GUEST PANIC seen: {line}; --keep-running-on-panic: the run goes on\n"
-                ));
-            } else {
-                output::arguments(format_args!(
-                    "GUEST PANIC seen: {line}; the run stops in {} s unless macOS resets the Mac \
-                     first (--keep-running-on-panic keeps it running)\n",
-                    guest_watch::PANIC_HOLD_MILLIS / 1000
-                ));
-                PANIC_SHOWN.store(true, Ordering::Relaxed);
-                crate::status::progress(&format!(
-                    "macOS crashed. Waiting {} s for it to restart. Its panic text, for a \
-                     report: {}",
-                    guest_watch::PANIC_HOLD_MILLIS / 1000,
-                    guest_panic().unwrap_or_else(|| String::from(&*line))
-                ));
+            // A dev boot stops at the panic's first line (`--stop-on-crash`),
+            // before the 30 s hold or macOS's own reset hides the state.
+            let stop_now = !keep_running && session::stops_on_crash();
+            if stop_now {
+                FIRST_CRASH_HALT.store(true, Ordering::Relaxed);
+            }
+            report_panicked(&line, keep_running);
+            if stop_now {
+                // The watch names the Wi-Fi driver after the panic's report;
+                // this halt returns before the caller polls again, so take it
+                // now (skipping the panic event that precedes it).
+                record_pending_wifi();
+                output::store_soon();
+                return Some(Stop::Reset(Reset {
+                    transition: Transition::Halt,
+                    reason: String::from(PANIC_STOP),
+                }));
             }
             output::store_soon();
             None
         }
         Event::NativeWifi(driver) => {
-            use stela_boot_core::wifi_native::Record;
             if NATIVE_WIFI.load(Ordering::Relaxed) {
-                // The record the next boot reads back (`log_file`), stored
-                // with the panic's own lines.
-                output::arguments(format_args!(
-                    "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot \
-                     turns native Wi-Fi off (--wifi-native tries it again)\n",
-                    driver.id()
-                ));
-                output::arguments(format_args!(
-                    "{}",
-                    Record {
-                        driver,
-                        kept: false
-                    }
-                    .line()
-                ));
-                output::store_soon();
+                record_native_wifi(driver);
             } else {
                 output::arguments(format_args!(
                     "GUEST PANIC names {} while native Wi-Fi is off: nothing is recorded\n",
@@ -1529,6 +1630,7 @@ fn run_machine<H: Host>(
         install_progress::begin();
     }
     session::begin();
+    session::stop_on_crash(options.stop_on_crash);
     keep_running_on_panic(options.keep_running_on_panic);
     service::install(service::Service::new(
         machine.devices.worker(),
@@ -1697,13 +1799,15 @@ fn finish<H: Host>(
             if machine.step_timing().is_none() && machine.hle_enabled() {
                 run::hle_report(machine);
             }
-            // The run is over: its blocks' memory goes to proving the new
-            // ones.
-            machine.discard_every_block();
+            // The run is over. Its pipelines are written while the store's
+            // partition is still open: discarding the blocks below closes
+            // it, and a stop that reaches them after cannot write them.
             let started = output::now();
             #[cfg(feature = "nvk")]
             pipelines::write();
             let pipelines = output::millis_since(started);
+            // Its blocks' memory goes to proving the new ones.
+            machine.discard_every_block();
             let started = output::now();
             translations::write();
             let translations = output::millis_since(started);

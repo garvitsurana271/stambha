@@ -14,6 +14,7 @@ use super::{
         physical::{HeapLayout, Identity},
     },
 };
+use super::vulkan::backend::Emulations;
 use alloc::string::String;
 
 pub const VENDOR_ID: u32 = 0x8086;
@@ -151,7 +152,10 @@ fn admit_known(
 /// The xe stack's admission: the Vulkan device must be ANV's for the
 /// device xe bound, which xe's table holds.
 #[cfg(feature = "xe-port")]
-pub const ADMISSION: Admission = Admission { admit };
+pub const ADMISSION: Admission = Admission {
+    admit,
+    emulations,
+};
 
 #[cfg(feature = "xe-port")]
 fn admit(
@@ -165,7 +169,40 @@ fn admit(
 /// The i915 stack's admission: the Vulkan device must be ANV's for the
 /// device i915 bound, one of the Skylake to Ice Lake GPUs it is handed.
 #[cfg(feature = "i915-port")]
-pub const I915_ADMISSION: Admission = Admission { admit: admit_i915 };
+#[cfg(feature = "i915-port")]
+pub const I915_ADMISSION: Admission = Admission {
+    admit: admit_i915,
+    emulations,
+};
+
+/// The substitutes the Metal layer declares for Haswell's hasvk driver,
+/// which reports none of the bindless, 16-bit or format-free storage features
+/// the binding ABI otherwise requires. This is a prototype: the unused
+/// attachment substitute is implemented in the native backend; the other
+/// declarations let the device open but still need their runtime paths.
+#[cfg(feature = "i915-port")]
+const HASWELL_EMULATIONS: Emulations = Emulations::UNUSED_ATTACHMENTS
+    .union(Emulations::STORAGE_IMAGE_FORMAT)
+    .union(Emulations::FP32_FTZ)
+    .union(Emulations::FLOAT16_LOWERING)
+    .union(Emulations::UNIFORM_IMAGE_INDEXING)
+    .union(Emulations::DESCRIPTORS)
+    .union(Emulations::BUFFER_ADDRESSES);
+
+/// The emulations of the device the kernel driver bound: Haswell's Gen7.5
+/// GPUs need them, the Skylake-and-later GPUs ANV opens do not.
+fn emulations(device: u32) -> Emulations {
+    #[cfg(feature = "i915-port")]
+    if u16::try_from(device)
+        .ok()
+        .and_then(crate::i915::handed)
+        .is_some_and(|platform| platform.name == "HASWELL")
+    {
+        return HASWELL_EMULATIONS;
+    }
+    let _ = device;
+    Emulations::EMPTY
+}
 
 #[cfg(feature = "i915-port")]
 fn admit_i915(
@@ -187,7 +224,7 @@ fn admit_i915(
     feature = "metal-linked",
     not(test),
     target_os = "uefi",
-    stela_vulkan_intel
+    any(stela_vulkan_intel, stela_vulkan_intel_hasvk)
 ))]
 pub const DRIVER: super::native::Driver = {
     use super::native::{Driver, vk};
@@ -215,6 +252,7 @@ pub const DRIVER: super::native::Driver = {
         // again after their recovery, is found in 2 s rather than by their
         // job timeout and heartbeat, as every client's work waits on it.
         check_first_submission: true,
+        software: false,
     }
 };
 

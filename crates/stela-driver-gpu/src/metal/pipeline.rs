@@ -744,6 +744,16 @@ pub fn storage_attachments(
     if !targets.rasterization_enabled {
         return Ok(attachments);
     }
+    // Stela (Haswell): no storage attachments. Their writes never reach
+    // the working image here (boots 237-244: hasvk records real surfaces
+    // for every binding, yet the working image the host reads back stays
+    // zero, gradient outputs included), while the same shaders' direct
+    // framebuffer outputs do reach it (boot 226). Fragment outputs go to
+    // the framebuffer and blend in the blend unit; [[color(n)]] reads
+    // then read as zero, as a missing attachment does in Metal.
+    if capabilities.architecture == "HASWELL" {
+        return Ok(attachments);
+    }
     // Attachments rendering through their raw texels are written as storage
     // whether or not the function reads them.
     let raw = targets
@@ -789,9 +799,20 @@ pub fn storage_attachments(
             .realization
             .map_err(|_| Error::Unsupported("framebuffer reads of the pixel format"))?;
         let raw = |value: u64| value as u8;
+        // An XR10 IOSurface's storage view is its extended working image:
+        // full-float texels (`extended_working`), not the half-float
+        // realization the format describes, so the metadata must name the
+        // working layout the shader actually loads and stores. The format
+        // stays floating-point so shader blending still runs on it; the raw
+        // storage view underneath keeps the UINT layout.
+        let (layout, bytes) = if format.extended_planes().is_some() {
+            (Format::R32G32B32A32Sfloat.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         attachments[index] = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             blend: attachment.blending_enabled,
             write_mask: attachment.stored_write_mask().bits() as u8,
             operations: [
@@ -1091,6 +1112,14 @@ fn color_format(
     if caps.contains(FormatCapabilities::RAW_RENDER) {
         return raw_texel_format(format).ok_or(Error::Unsupported("color attachment pixel format"));
     }
+    // A two-plane extended-range surface renders in a working image of full
+    // floats: Haswell's render target write stores 32-bit components, so the
+    // image's texels are 32 bits a channel rather than half floats.
+    if let crate::metal::pixel_format::Encoding::ExtendedRange(codes) = description.encoding()
+        && codes.planes
+    {
+        return Ok(crate::metal::vulkan::Format::R32G32B32A32Sfloat);
+    }
     Ok(description
         .realization
         .map_err(|_| Error::Unsupported("color attachment pixel format"))?
@@ -1354,9 +1383,19 @@ pub fn tile_target(
             raw_texel_format(format).is_some() && format.planes().is_none(),
             "tile functions of the pixel format",
         )?;
+        // As in `storage_attachments`: an XR10 IOSurface's storage view is
+        // its full-float working image, not the half-float realization.
+        // The tile format stays floating-point, though: imageblock reads
+        // of it as half4/float4 must pass the tile type check, while the
+        // raw storage view underneath keeps the UINT layout.
+        let (layout, bytes) = if format.extended_planes().is_some() {
+            (Format::R32G32B32A32Sfloat.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         *attachment = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             ..StorageAttachment::default()
         });
     }

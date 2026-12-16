@@ -24,6 +24,7 @@ use super::store_file::{Direct, Held, Queued, Staged};
 use super::translations;
 use crate::{firmware, handoff::Region, output, paging::PAGE};
 use alloc::{format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_drivers::gpu::metal::native::pipeline_store::{
     self, Key, MAX_BYTES,
     kinds::{GROUP, NIR},
@@ -33,7 +34,7 @@ use stela_formats::payload::pieces::Extent;
 use uefi::{
     boot,
     proto::media::{
-        file::{File as _, FileInfo, FileMode},
+        file::{File as _, FileAttribute, FileInfo, FileMode},
         fs::SimpleFileSystem,
     },
 };
@@ -43,11 +44,19 @@ use uefi::{
 pub const FILE: &str = "pipelines";
 /// The file's 8.3 name in the store's directory.
 const NAME: &str = "pipeline.bin";
-/// The placement record at the start of the handoff file: magic and the
-/// file's size; the commit's slot ([`SLOT_BYTES`], zeros for none) and the
-/// device's store follow.
-const PLACEMENT_MAGIC: [u8; 8] = *b"STLGPLC2";
-const PLACEMENT_BYTES: usize = 16;
+/// Whether the pipeline file's FAT directory entry allows writing: a
+/// read-only file must not be written through raw block I/O, however the
+/// pack file's own budget or attributes stand.
+static WRITABLE: AtomicBool = AtomicBool::new(false);
+/// The placement record at the start of the handoff file: magic, the
+/// file's size and whether the file is writable; the commit's slot
+/// ([`SLOT_BYTES`], zeros for none) and the device's store follow. The
+/// loader's `WRITABLE` does not survive into the engine's pristine
+/// snapshot, so the permission travels here.
+const PLACEMENT_MAGIC: [u8; 8] = *b"STLGPLC3";
+const PLACEMENT_BYTES: usize = 24;
+/// The handoff's writable flag.
+const PLACEMENT_WRITABLE: usize = 16;
 /// The journal's domain; its kinds are `pipeline_store::kinds`.
 const DOMAIN: [u8; 8] = *b"PIPELINE";
 /// NIR pieces past which an update rewrites the NIR as one.
@@ -61,8 +70,12 @@ const BUDGET_MOST: u64 = 64 << 20;
 const PIECE_BYTES: u64 = 1 << 20;
 /// How long after an update the next may start: new pipelines come in
 /// bursts, and each update of the cache rewrites it whole (tens of MB on a
-/// USB stick), so a crash loses at most this much of them.
-const QUIET_MILLIS: u64 = 30_000;
+/// USB stick), so a crash loses at most this much of them. A heavy compile
+/// that finishes just before a watchdog reset must reach the file: at 30 s
+/// a compile 9 s before the reset was lost (`PIPELINES not written: the
+/// store's partition is not open`), and the next boot compiled it again.
+/// Three seconds still batches a burst and reaches the file first.
+const QUIET_MILLIS: u64 = 3_000;
 
 /// The pipelines the store's volume holds, as the handoff file's pages:
 /// run before boot services end. `None` without a store or its file.
@@ -85,7 +98,14 @@ pub fn read() -> Option<Region> {
             ));
             return None;
         };
-        let size = file.get_boxed_info::<FileInfo>().ok()?.file_size();
+        // The file's own FAT write permission, which its read open does not
+        // prove: the raw-block pipeline writer below must not rewrite a file
+        // the volume marks read-only, even when the pack's write was given
+        // up for its RAM budget alone.
+        let info = file.get_boxed_info::<FileInfo>().ok()?;
+        let writable = !info.attribute().contains(FileAttribute::READ_ONLY);
+        WRITABLE.store(writable, Ordering::Release);
+        let size = info.file_size();
         let mut slots = vec![0; DATA_START as usize];
         let found =
             if size >= DATA_START && translations::read_exact(&mut file, &mut slots).is_some() {
@@ -117,6 +137,7 @@ pub fn read() -> Option<Region> {
         };
         region[..8].copy_from_slice(&PLACEMENT_MAGIC);
         region[8..16].copy_from_slice(&size.to_le_bytes());
+        region[PLACEMENT_WRITABLE] = u8::from(writable);
         region[PLACEMENT_BYTES..PLACEMENT_BYTES + slot.len()].copy_from_slice(&slot);
         region[PLACEMENT_BYTES + slot.len()..].copy_from_slice(&store);
         match &found {
@@ -191,6 +212,8 @@ pub fn install(contents: &'static [u8]) {
         return;
     }
     let size = u64::from_le_bytes(contents[8..16].try_into().expect("a size"));
+    // The loader's permission, which its own snapshot does not carry here.
+    WRITABLE.store(contents[PLACEMENT_WRITABLE] != 0, Ordering::Release);
     let slot = &contents[PLACEMENT_BYTES..head];
     let committed = (0..2).find_map(|index| Commit::decode(slot, index, DOMAIN, size));
     pipeline_store::set_heap_meter(super::gpu::gate::job_heap_rise);
@@ -222,6 +245,13 @@ pub fn install(contents: &'static [u8]) {
 /// while its drivers may still be called directly: the writes while the
 /// guest runs only queue.
 pub fn prepare() {
+    if !WRITABLE.load(Ordering::Acquire) {
+        output::arguments(format_args!(
+            "PIPELINES not written: {NAME} is read-only or absent; compiled pipelines compile \
+             every boot\n"
+        ));
+        return;
+    }
     let extents = translations::with_store_file(NAME, |_, extents| extents.to_vec());
     writer(|writer| match extents {
         Ok(extents) => writer.extents = Some(extents),
@@ -394,6 +424,12 @@ pub fn step() {
 pub fn write() {
     let started = output::now();
     let written = writer(|writer| {
+        // The file's own permission gates shutdown writes too: a read-only
+        // pipeline file must not be rewritten through raw block I/O when
+        // the store's partition is kept for it.
+        if !WRITABLE.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut bytes = 0u64;
         loop {
             if !writer.start() {

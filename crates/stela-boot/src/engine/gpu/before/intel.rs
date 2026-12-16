@@ -26,7 +26,14 @@ use stela_loader::host_firmware::requirements::Inventory;
 pub(super) static INTEL: Before = Before {
     // The Video BIOS Table's word needs the OpRegion, which only the claim
     // reads; without it the drivers read the table from the OpRegion.
-    ahead: |adapter| Drivers::of(adapter).words(adapter.device, false),
+    ahead: |adapter| {
+        let drivers = Drivers::of(adapter);
+        #[cfg(feature = "nvk")]
+        if drivers.haswell_i915() {
+            super::super::display::disable_late_display(adapter.address);
+        }
+        drivers.words(adapter.device, false)
+    },
     admits: |adapter, catalog| {
         on_usb(
             &files(adapter.device)?,
@@ -44,6 +51,15 @@ pub(super) static INTEL: Before = Before {
             .read32(0)
             .map_err(ServiceError::Mapping)?;
         let drivers = Drivers::of(adapter);
+        // Claiming the adapter commits the Haswell display workaround too:
+        // record the node as unable to attach a display later, whichever
+        // path supplied the command line. The display module exists only in
+        // an image with the Metal device; an Intel-only build still sets the
+        // command-line workaround below.
+        #[cfg(feature = "nvk")]
+        if drivers.haswell_i915() {
+            super::super::display::disable_late_display(adapter.address);
+        }
         // The name people know the platform by, or i915's for the older
         // platforms.
         let chip = recipes::intel_gpu_platform(adapter.device)
@@ -64,14 +80,13 @@ pub(super) static INTEL: Before = Before {
             _ => {}
         }
         let inventory = files(adapter.device)?;
+        // Haswell's i915 needs no downloaded display program: its Video BIOS
+        // Table is still bound under i915's target.
         let target = inventory
             .requests()
             .first()
-            .ok_or(ServiceError::Refused(
-                "the GPU has no pinned firmware recipe",
-            ))?
-            .view()
-            .target;
+            .map(|request| request.view().target)
+            .unwrap_or(stela_loader::host_firmware::recipes::I915_TARGET);
         let table = video_bios_table(&mut observed, target);
         let name = format!("{:04x}", adapter.device);
         let names = drivers.names();
@@ -92,7 +107,13 @@ pub(super) static INTEL: Before = Before {
             searched.extend(host_bridge(&observed));
         }
         Ok(Identified {
-            firmware: select_firmware(&inventory, &name, catalog, table.map(|table| (table, VBT)))?,
+            firmware: select_firmware(
+                &inventory,
+                &name,
+                catalog,
+                table.map(|table| (table, VBT)),
+                Some(stela_loader::host_firmware::recipes::I915_TARGET),
+            )?,
             identity: None,
             chip,
             parameters: Some(drivers.parameters(adapter.device, table.is_some(), address)),
@@ -129,6 +150,14 @@ impl Drivers {
             (true, false) => "i915",
             _ => "xe",
         }
+    }
+
+    /// Whether i915 may bind this adapter's Haswell generation, whose display
+    /// side Stela turns off ([`super::super::display::disable_late_display`]).
+    fn haswell_i915(&self) -> bool {
+        self.i915
+            .as_ref()
+            .is_some_and(|platform| platform.name == "HASWELL")
     }
 
     /// The words of Linux's command line each driver that may bind `device`
@@ -205,7 +234,19 @@ impl Drivers {
             self.i915.is_some().then_some("i915"),
             self.xe.then_some("xe"),
         ];
+        // The display workaround is Haswell's: only its i915 generation
+        // loses the panel PPS state to macOS's leave-on. Skylake-and-newer
+        // i915 keeps its native display (disabling it there would stop
+        // connector registration with no xe fallback restoring it).
+        let haswell_i915 = self.haswell_i915();
         for driver in drivers.into_iter().flatten() {
+            if driver == "i915" && haswell_i915 {
+                // The guest's frames go to the firmware framebuffer when no
+                // GPU display is taken (the DCP composes on the CPU), so
+                // i915's display side stays out: its probe used to take the
+                // panel's PPS state down with -ENOMEM after macOS left it on.
+                words.push(alloc::string::String::from("i915.disable_display=1"));
+            }
             if table {
                 words.push(gpu::command_line::video_bios_table(driver, VBT));
             }

@@ -173,6 +173,7 @@ impl AppleDevices {
             network,
             bluetooth,
             system_control,
+            hide_input,
             trackpad,
             audio,
         } = cables;
@@ -182,6 +183,10 @@ impl AppleDevices {
         // stopped the boot ("the USB Ethernet address must be a unicast
         // address").
         let network = network.filter(Mac::is_valid);
+        // The keyboard's System Control interface rides the input port: hiding
+        // that port would drop the sleep report the lid sends, so a
+        // system-control input stays connected.
+        let hide_input = hide_input && !system_control;
         #[cfg(not(any(feature = "trackpad", test)))]
         if trackpad.is_some() {
             return Err(refuse!(
@@ -213,6 +218,7 @@ impl AppleDevices {
             } else {
                 Peripheral::new()
             },
+            hide_input,
             #[cfg(any(feature = "trackpad", test))]
             trackpad: trackpad
                 .map(|config| Trackpad::new(config, &crate::usb::trackpad::serial(self.ecid))),

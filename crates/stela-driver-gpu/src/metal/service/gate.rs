@@ -68,6 +68,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         caller.read(record, &mut raw)?;
         let mut call: GateCall = wire::read(&raw).expect("a record of its own size");
         let mut caller = Caller(caller);
+        // A detail an earlier call recorded must not name this call's
+        // failure: the OutOfMemory line reads only what this call records.
+        self.device.take_allocation_refusal();
         let outcome = self.dispatch_gate(connection, &call, &mut caller);
         while let Some(what) = self.device.take_unsupported() {
             self.refused.push(format!(
@@ -133,7 +136,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     None if fault.status == Status::OutOfMemory => {
                         let device = self.device.memory();
                         let [sampled, storage, samplers, uniform, texel] = device.descriptors;
-                        format!(
+                        let mut text = format!(
                             "{fault} in operation {} with device allocated={}M deferred={}M \
                              pinned={}M in_flight={} connection={}M descriptors sampled={sampled} \
                              storage={storage} samplers={samplers} uniform_texel={uniform} \
@@ -146,7 +149,15 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                             self.connections
                                 .get(&connection)
                                 .map_or(0, |held| held.allocated >> 20),
-                        )
+                        );
+                        // The allocation and the numbers that refused it,
+                        // which the device keeps even when the call's host
+                        // call was withdrawn before its note came due.
+                        if let Some(refusal) = self.device.take_allocation_refusal() {
+                            text.push_str(": ");
+                            text.push_str(&refusal);
+                        }
+                        text
                     }
                     None => format!("{fault} in operation {}", call.operation),
                 });
@@ -205,6 +216,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 // A completion query that cannot be trusted must fail every
                 // waiter consistently, rather than merely waking it once.
                 self.device.mark_lost();
+                self.loss_event = true;
                 u64::MAX
             }
         };

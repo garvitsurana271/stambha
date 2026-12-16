@@ -23,6 +23,8 @@
 //! The pages an allocation may take are then the larger of what Linux holds
 //! now and what the guest's growth since the base takes, plus its own
 //! growth; past the share less a margin ([`margin`]) it is refused.
+use alloc::format;
+use alloc::string::String;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// Bytes of driver memory each byte the guest holds costs, as a fraction:
@@ -113,6 +115,31 @@ pub fn refuses(state: ShareState, base: Base, guest: u64, request: u64) -> bool 
         .saturating_add(growth(guest.saturating_sub(base.guest)));
     let pages = state.held.max(committed).saturating_add(growth(request));
     pages.saturating_add(margin(state.limit)) > state.limit
+}
+
+/// The numbers [`refuses`] weighed, for a log line that says why an
+/// allocation of `request` bytes was refused.
+pub fn refusal(state: ShareState, base: Base, guest: u64, request: u64) -> String {
+    let mib = |bytes: u64| bytes >> 20;
+    let grown = growth(request);
+    let committed = base
+        .held
+        .saturating_add(growth(guest.saturating_sub(base.guest)));
+    let pages = state.held.max(committed).saturating_add(grown);
+    format!(
+        "held={}M limit={}M base_held={}M base_guest={}M guest={}M request={}M growth={}M \
+         committed={}M pages={}M margin={}M",
+        mib(state.held),
+        mib(state.limit),
+        mib(base.held),
+        mib(base.guest),
+        mib(guest),
+        mib(request),
+        mib(grown),
+        mib(committed),
+        mib(pages),
+        mib(margin(state.limit)),
+    )
 }
 
 #[cfg(test)]

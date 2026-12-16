@@ -43,8 +43,11 @@ use core::num::NonZeroU64;
 
 impl<B: Backend, C: Compiler> Service<B, C> {
     pub(super) fn new_render_pipeline(&mut self, call: &mut Call) -> Result<(), Fault> {
+        let trace = self.trace;
+        trace("new_render_pipeline step=enter");
         self.device.timing().begin(Timed::NewRenderPipeline);
         let request: NewRenderPipelineRequest = call.request()?;
+        trace("new_render_pipeline step=request");
         let flags = flags(request.flags)?;
         let connection = call.connection;
         let memory = &mut *call.memory;
@@ -77,8 +80,11 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 .contains(PipelineFlags::INDIRECT_COMMAND_BUFFERS),
             archives: self.archives(connection, &mut *memory, &request.archives)?,
         };
+        trace("new_render_pipeline step=objects");
         self.noted = Some(self.describe_render_pipeline(&pipeline));
+        trace("new_render_pipeline step=device");
         let made = self.device.new_render_pipeline(&pipeline);
+        trace("new_render_pipeline step=device-done");
         if matches!(made, Err(crate::metal::error::Error::Invalid(reason)) if reason == pipeline::UNLINKED_VARYING)
         {
             self.note_unlinked_varyings(&pipeline);
@@ -371,6 +377,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         pipeline: RenderPipelineId,
     ) -> Result<(), Fault> {
         let object = Object::RenderPipeline(pipeline);
+        (self.trace)("new_render_pipeline step=adopt");
         let (handle, (resource_id, mesh, imageblock)) =
             self.adopt(call.connection, object, |device| {
                 let state = device.render_pipeline_state(pipeline)?;

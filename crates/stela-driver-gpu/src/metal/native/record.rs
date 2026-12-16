@@ -20,7 +20,7 @@ use crate::metal::{
     },
 };
 use alloc::vec::Vec;
-use ash::vk;
+use ash::{ext, vk};
 
 /// A clear of an image's stale subresources to zero.
 #[derive(Clone)]
@@ -46,7 +46,22 @@ pub(super) fn segment(
     zero: &Zero,
     segment: &Segment,
 ) -> Result<()> {
-    let recorder = Recorder { backend, buffer };
+    // Below Vulkan 1.3 the dynamic-state and vertex-buffer commands exist
+    // only under their EXT names: load those tables for this segment (the
+    // snapshot's features say the extensions were offered).
+    let ext = if backend.snapshot.identity.api_version < vk::API_VERSION_1_3 {
+        (
+            backend.snapshot.features.extended_dynamic_state.then(|| {
+                ext::extended_dynamic_state::Device::new(&backend.instance, &backend.device)
+            }),
+            backend.snapshot.features.extended_dynamic_state2.then(|| {
+                ext::extended_dynamic_state2::Device::new(&backend.instance, &backend.device)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let recorder = Recorder { backend, buffer, ext };
     let device = &backend.device;
     let begin =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -66,6 +81,11 @@ pub(super) fn segment(
 struct Recorder<'a> {
     backend: &'a NativeBackend,
     buffer: vk::CommandBuffer,
+    /// The pre-1.3 EXT dynamic-state tables, loaded for this segment.
+    ext: (
+        Option<ext::extended_dynamic_state::Device>,
+        Option<ext::extended_dynamic_state2::Device>,
+    ),
 }
 
 fn clear(value: ClearValue) -> vk::ClearValue {
@@ -347,23 +367,54 @@ impl Recorder<'_> {
         let device = self.device();
         let buffer = self.buffer;
         let faces = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+        // Below Vulkan 1.3 these states' commands exist only as their
+        // EXT_extended_dynamic_state names (see `command`).
+        let ext = (self.backend.snapshot.identity.api_version < vk::API_VERSION_1_3)
+            .then(|| self.ext.0.as_ref())
+            .flatten();
         // SAFETY: each state is dynamic in every graphics pipeline.
         unsafe {
-            device.cmd_set_depth_test_enable(buffer, state.depth_test);
-            device.cmd_set_depth_write_enable(buffer, state.depth_write);
-            device.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
-            device.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+            match ext {
+                Some(ext) => {
+                    ext.cmd_set_depth_test_enable(buffer, state.depth_test);
+                    ext.cmd_set_depth_write_enable(buffer, state.depth_write);
+                    ext.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
+                    ext.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+                }
+                None if self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3 => {
+                    device.cmd_set_depth_test_enable(buffer, state.depth_test);
+                    device.cmd_set_depth_write_enable(buffer, state.depth_write);
+                    device.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
+                    device.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+                }
+                None => {}
+            }
             for (face, (fail, pass, depth_fail, compare, compare_mask, write_mask)) in
                 faces.into_iter().zip(state.faces)
             {
-                device.cmd_set_stencil_op(
-                    buffer,
-                    face,
-                    stencil_op(fail),
-                    stencil_op(pass),
-                    stencil_op(depth_fail),
-                    compare_op(compare),
-                );
+                match ext {
+                    Some(ext) => {
+                        ext.cmd_set_stencil_op(
+                            buffer,
+                            face,
+                            stencil_op(fail),
+                            stencil_op(pass),
+                            stencil_op(depth_fail),
+                            compare_op(compare),
+                        );
+                    }
+                    None if self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3 => {
+                        device.cmd_set_stencil_op(
+                            buffer,
+                            face,
+                            stencil_op(fail),
+                            stencil_op(pass),
+                            stencil_op(depth_fail),
+                            compare_op(compare),
+                        );
+                    }
+                    None => {}
+                }
                 device.cmd_set_stencil_compare_mask(buffer, face, compare_mask);
                 device.cmd_set_stencil_write_mask(buffer, face, write_mask);
             }
@@ -372,7 +423,17 @@ impl Recorder<'_> {
 
     /// Binds runs of buffers that all set, or all keep, their strides:
     /// `pStrides` covers every buffer of a call or none.
-    fn bind_vertex_buffers(&self, first: u32, buffers: &[VertexBuffer]) {
+    fn bind_vertex_buffers(&self, first: u32, buffers: &[VertexBuffer]) -> Result<()> {
+        // vkCmdBindVertexBuffers2 is core in Vulkan 1.3 and EXT in
+        // VK_EXT_extended_dynamic_state below it: pick by version, and
+        // refuse rather than call a missing core entry point.
+        let core = self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
+        let ext = self.ext.0.as_ref();
+        if !core && ext.is_none() {
+            return Err(Error::Unsupported(
+                "vertex buffers without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+            ));
+        }
         if let [vertex] = buffers {
             let handles = [handle(vertex.buffer.0)];
             let offsets = [vertex.offset];
@@ -380,16 +441,30 @@ impl Recorder<'_> {
             let strides = vertex.stride.as_ref().map(core::slice::from_ref);
             // SAFETY: the buffer is alive with vertex-buffer usage.
             unsafe {
-                self.device().cmd_bind_vertex_buffers2(
-                    self.buffer,
-                    first,
-                    &handles,
-                    &offsets,
-                    Some(&sizes),
-                    strides,
-                );
+                match ext {
+                    Some(ext) if !core => {
+                        ext.cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            first,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides,
+                        );
+                    }
+                    _ => {
+                        self.device().cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            first,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides,
+                        );
+                    }
+                }
             }
-            return;
+            return Ok(());
         }
         let mut binding = first;
         for run in buffers.chunk_by(|a, b| a.stride.is_some() == b.stride.is_some()) {
@@ -400,22 +475,52 @@ impl Recorder<'_> {
             let strides: Option<Vec<u64>> = run.iter().map(|vertex| vertex.stride).collect();
             // SAFETY: the buffers are alive with vertex-buffer usage.
             unsafe {
-                self.device().cmd_bind_vertex_buffers2(
-                    self.buffer,
-                    binding,
-                    &handles,
-                    &offsets,
-                    Some(&sizes),
-                    strides.as_deref(),
-                );
+                match ext {
+                    Some(ext) if !core => {
+                        ext.cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            binding,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides.as_deref(),
+                        );
+                    }
+                    _ => {
+                        self.device().cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            binding,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides.as_deref(),
+                        );
+                    }
+                }
             }
             binding += run.len() as u32;
         }
+        Ok(())
     }
 
     /// Dispatches an internal kernel over `threads` with `arguments` in the
     /// push constants.
-    fn internal(&self, pipeline: vk::Pipeline, arguments: u64, threads: u32, workgroup: u32) {
+    fn internal(
+        &self,
+        pipeline: vk::Pipeline,
+        arguments: u64,
+        threads: u32,
+        workgroup: u32,
+    ) -> Result<()> {
+        // The kernel reaches `arguments` through a buffer device address.
+        // Without the feature no upload has one (it is zero or its offset),
+        // so refuse before the dispatch rather than run it on a bad address.
+        // A zero-thread dispatch runs nothing, so it needs no address.
+        if threads > 0 && !self.backend.snapshot.features.buffer_device_address {
+            return Err(Error::Unsupported(
+                "internal kernels reach their arguments by buffer device address",
+            ));
+        }
         // SAFETY: the internal pipeline uses the device's pipeline layout.
         unsafe {
             self.device()
@@ -428,12 +533,18 @@ impl Recorder<'_> {
         let groups = threads.div_ceil(workgroup);
         // SAFETY: the kernel reads only `arguments` and the addresses in it.
         unsafe { self.device().cmd_dispatch(self.buffer, groups, 1, 1) };
+        Ok(())
     }
 
     fn command(&self, command: &Command) -> Result<()> {
         let device = self.device();
         let buffer = self.buffer;
         let fns = &self.backend.fns;
+        // Below Vulkan 1.3 the dynamic-state commands exist only under
+        // their EXT names: a device admitted through those features (a
+        // 1.2 hasvk) has no core entry points to call.
+        let core_dynamic =
+            self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
         // SAFETY: for every call below, the Metal layer records commands valid
         // for the device's features over live objects, and each dynamic
         // state it sets is dynamic in the bound pipeline.
@@ -455,18 +566,50 @@ impl Recorder<'_> {
                 ),
                 Command::PushConstants(constants) => self.push_constants(constants),
                 Command::SetViewport(set) => {
-                    device.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    if core_dynamic {
+                        device.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "viewport state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetViewports(viewports) => {
                     let viewports: Vec<_> = viewports.iter().map(viewport).collect();
-                    device.cmd_set_viewport_with_count(buffer, &viewports);
+                    if core_dynamic {
+                        device.cmd_set_viewport_with_count(buffer, &viewports);
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_viewport_with_count(buffer, &viewports);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "viewport state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetScissor(rect) => {
-                    device.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    if core_dynamic {
+                        device.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "scissor state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetScissors(rects) => {
                     let rects: Vec<_> = rects.iter().map(scissor).collect();
-                    device.cmd_set_scissor_with_count(buffer, &rects);
+                    if core_dynamic {
+                        device.cmd_set_scissor_with_count(buffer, &rects);
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_scissor_with_count(buffer, &rects);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "scissor state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 &Command::SetDepthBias {
                     enable,
@@ -474,13 +617,28 @@ impl Recorder<'_> {
                     clamp,
                     slope,
                 } => {
-                    device.cmd_set_depth_bias_enable(buffer, enable);
-                    let info = vk::DepthBiasInfoEXT::default()
-                        .depth_bias_constant_factor(constant)
-                        .depth_bias_clamp(clamp)
-                        .depth_bias_slope_factor(slope);
-                    let bias = unsupported(fns.depth_bias.as_ref(), "dynamic depth bias")?;
-                    (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    if core_dynamic {
+                        device.cmd_set_depth_bias_enable(buffer, enable);
+                    } else if let Some(state2) = self.ext.1.as_ref() {
+                        state2.cmd_set_depth_bias_enable(buffer, enable);
+                    }
+                    if let Some(bias) = fns.depth_bias.as_ref() {
+                        let info = vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope);
+                        (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    } else if enable {
+                        // Gen7.5 has no VK_EXT_depth_bias_control, and the
+                        // core call's floats cannot cross to Mesa on this
+                        // target (see the `depth_bias` bridge in native.rs):
+                        // refuse an enabled bias rather than record a wrong
+                        // one. A disabled bias was recorded above and needs
+                        // no value command (clear-only passes emit this).
+                        return Err(Error::Unsupported(
+                            "depth bias without VK_EXT_depth_bias_control",
+                        ));
+                    }
                 }
                 Command::SetBlendConstants(constants) => {
                     device.cmd_set_blend_constants(buffer, constants);
@@ -491,58 +649,102 @@ impl Recorder<'_> {
                 }
                 Command::SetDepthStencil(state) => self.depth_stencil(state),
                 Command::SetCullMode(mode) => {
-                    device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
+                    if core_dynamic {
+                        device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_cull_mode(
+                            buffer,
+                            vk::CullModeFlags::from_raw(mode.bits()),
+                        );
+                    }
                 }
                 Command::SetFrontFace(face) => {
-                    device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
+                    if core_dynamic {
+                        device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_front_face(
+                            buffer,
+                            vk::FrontFace::from_raw(face.raw() as i32),
+                        );
+                    }
                 }
-                Command::SetPrimitiveTopology(topology) => device.cmd_set_primitive_topology(
-                    buffer,
-                    vk::PrimitiveTopology::from_raw(topology.raw() as i32),
-                ),
+                Command::SetPrimitiveTopology(topology) => {
+                    if core_dynamic {
+                        device.cmd_set_primitive_topology(
+                            buffer,
+                            vk::PrimitiveTopology::from_raw(topology.raw() as i32),
+                        );
+                    } else if let Some(state) = self.ext.0.as_ref() {
+                        state.cmd_set_primitive_topology(
+                            buffer,
+                            vk::PrimitiveTopology::from_raw(topology.raw() as i32),
+                        );
+                    }
+                }
                 &Command::SetPrimitiveRestart(enable) => {
-                    device.cmd_set_primitive_restart_enable(buffer, enable);
+                    if core_dynamic {
+                        device.cmd_set_primitive_restart_enable(buffer, enable);
+                    } else if let Some(state2) = self.ext.1.as_ref() {
+                        state2.cmd_set_primitive_restart_enable(buffer, enable);
+                    }
                 }
                 &Command::SetRasterizerDiscard(enable) => {
-                    device.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    if core_dynamic {
+                        device.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    } else if let Some(state2) = self.ext.1.as_ref() {
+                        state2.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    }
                 }
                 Command::SetPolygonMode(mode) => {
-                    unsupported(fns.dynamic_state3.as_ref(), "dynamic polygon mode")?
-                        .cmd_set_polygon_mode(buffer, vk::PolygonMode::from_raw(mode.raw() as i32));
+                    // Gen7.5 has no VK_EXT_extended_dynamic_state3. The
+                    // pipeline's rasterizer state already names its polygon
+                    // mode, so a dynamic line mode is a hint this device drops
+                    // rather than a reason to refuse the whole command buffer.
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        state3.cmd_set_polygon_mode(
+                            buffer,
+                            vk::PolygonMode::from_raw(mode.raw() as i32),
+                        );
+                    }
                 }
                 &Command::SetDepthClamp(clamp) => {
-                    let state3 = unsupported(fns.dynamic_state3.as_ref(), "dynamic depth clamp")?;
-                    // Metal clamps every fragment's depth, a shader's output
-                    // too, to the viewport's range in both clip modes, which
-                    // Vulkan does only with depth clamp on; the mode only
-                    // chooses whether primitives are also clipped.
-                    state3.cmd_set_depth_clamp_enable(buffer, true);
-                    state3.cmd_set_depth_clip_enable(buffer, !clamp);
+                    // Same extension: without it the pipeline's static depth
+                    // clamp and clip state stands; Metal's clamp-everything
+                    // rule cannot be applied dynamically.
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        // Metal clamps every fragment's depth, a shader's output
+                        // too, to the viewport's range in both clip modes, which
+                        // Vulkan does only with depth clamp on; the mode only
+                        // chooses whether primitives are also clipped.
+                        state3.cmd_set_depth_clamp_enable(buffer, true);
+                        state3.cmd_set_depth_clip_enable(buffer, !clamp);
+                    }
                 }
                 Command::SetSampleLocations { samples, locations } => {
-                    let state3 =
-                        unsupported(fns.dynamic_state3.as_ref(), "dynamic sample locations")?;
-                    state3.cmd_set_sample_locations_enable(buffer, !locations.is_empty());
-                    if !locations.is_empty() {
-                        let locations: Vec<_> = locations
-                            .iter()
-                            .map(|&[x, y]| vk::SampleLocationEXT { x, y })
-                            .collect();
-                        let info = vk::SampleLocationsInfoEXT::default()
-                            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
-                                samples.bits(),
-                            ))
-                            .sample_location_grid_size(vk::Extent2D {
-                                width: 1,
-                                height: 1,
-                            })
-                            .sample_locations(&locations);
-                        unsupported(fns.sample_locations.as_ref(), "sample locations")?
-                            .cmd_set_sample_locations(buffer, &info);
+                    if let Some(state3) = fns.dynamic_state3.as_ref() {
+                        state3.cmd_set_sample_locations_enable(buffer, !locations.is_empty());
+                        if !locations.is_empty() {
+                            if let Some(sample_locations) = fns.sample_locations.as_ref() {
+                                let locations: Vec<_> = locations
+                                    .iter()
+                                    .map(|&[x, y]| vk::SampleLocationEXT { x, y })
+                                    .collect();
+                                let info = vk::SampleLocationsInfoEXT::default()
+                                    .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(
+                                        samples.bits(),
+                                    ))
+                                    .sample_location_grid_size(vk::Extent2D {
+                                        width: 1,
+                                        height: 1,
+                                    })
+                                    .sample_locations(&locations);
+                                sample_locations.cmd_set_sample_locations(buffer, &info);
+                            }
+                        }
                     }
                 }
                 Command::BindVertexBuffers { first, buffers } => {
-                    self.bind_vertex_buffers(*first, buffers);
+                    self.bind_vertex_buffers(*first, buffers)?;
                 }
                 &Command::BindIndexBuffer {
                     buffer: index,
@@ -780,37 +982,37 @@ impl Recorder<'_> {
                     arguments,
                     runs,
                     AccumulateArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::SelectCommands { arguments, count } => self.internal(
                     self.backend.select,
                     arguments,
                     count,
                     SelectArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ResolveDraws { arguments, count } => self.internal(
                     self.backend.resolve_draws,
                     arguments,
                     count,
                     ResolveArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ResolveDispatches { arguments, count } => self.internal(
                     self.backend.resolve_dispatches,
                     arguments,
                     count,
                     ResolveArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::StoreTexels { arguments, count } => self.internal(
                     self.backend.store_texels,
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::LoadTexels { arguments, count } => self.internal(
                     self.backend.load_texels,
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Etc,
                     arguments,
@@ -820,7 +1022,7 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Pvrtc,
                     arguments,
@@ -830,7 +1032,7 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Astc,
                     arguments,
@@ -840,25 +1042,25 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ReorderBlocks { arguments, count } => self.internal(
                     self.backend.reorder_blocks,
                     arguments,
                     count,
                     ReorderArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::Compose { arguments, count } => self.internal(
                     self.backend.compose,
                     arguments,
                     count,
                     ComposeArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::AverageSamples { arguments, count } => self.internal(
                     self.backend.average_samples,
                     arguments,
                     count,
                     AverageArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::BeginConditionalRendering {
                     buffer: flags,
                     offset,

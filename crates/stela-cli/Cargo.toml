@@ -25,7 +25,8 @@ amdgpu-port = ["stela-loader/amdgpu-port"]
 intel-port = ["stela-loader/xe-port", "stela-loader/i915-port"]
 # Set only by `--all-features` gates (`cargo xtask check`), whose feature
 # unification gives stela-soc its `trackpad` here; it lifts the build's
-# refusal of a stela-soc with the GPL-2.0-only trackpad (src/lib.rs). A
+# refusal of a stela-soc with the GPL-2.0-only trackpad and of a
+# stela-formats with its GPL-2.0-only `apfs-write` writer (src/lib.rs). A
 # shipped CLI (`xtask dist`, `-p stela-cli`) never sets it.
 workspace-check = []
 

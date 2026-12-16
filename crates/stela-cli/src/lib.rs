@@ -30,6 +30,14 @@ const _: () = assert!(
     "the stela CLI must not link stela-soc's GPL-2.0-only trackpad"
 );
 
+// Nor stela-formats's GPL-2.0-only APFS writer (the `apfs-write` feature),
+// meant for stela.efi alone, which the same gate unifies in.
+#[cfg(not(feature = "workspace-check"))]
+const _: () = assert!(
+    !stela_formats::apfs::WRITER,
+    "the stela CLI must not link stela-formats's GPL-2.0-only APFS writer"
+);
+
 /// The help's examples, with this computer's spelling of a whole disk.
 fn examples() -> String {
     let disk = setup::host::DISK_EXAMPLE;

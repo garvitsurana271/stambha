@@ -839,6 +839,30 @@ unsafe extern "C" fn region(
     }
     // SAFETY: setup publishes only this Context pointer.
     let context = unsafe { &*context.cast::<Context>() };
+    // ACPICA reads and writes an EC field wider than a byte in one access of
+    // the whole field (exprep.c, "Allow full data read from EC address
+    // space"), up to 255 bytes: a 128-bit field such as a battery's name
+    // comes as 16 bytes through `value`. Linux's acpi_ec_space_handler takes
+    // any `bits / 8` bytes one at a time; widths the EC can't move in one
+    // transfer are done the same way here.
+    if width % 8 == 0 && width != 0 && width <= 255 * 8 && !matches!(width, 8 | 16 | 32 | 64) {
+        let bytes = u64::from(width / 8);
+        let data = value.cast::<u8>();
+        let result = (0..bytes).try_for_each(|n| {
+            // SAFETY: ACPICA's buffer holds `width / 8` bytes for this access.
+            let byte = unsafe { data.add(n as usize) };
+            if function == 0 {
+                let read = context.read(address + n, 8)?;
+                // SAFETY: as above.
+                unsafe { byte.write(read as u8) };
+                Ok(())
+            } else {
+                // SAFETY: as above.
+                context.write(address + n, 8, u64::from(unsafe { byte.read() }))
+            }
+        });
+        return result.map_or_else(mapped, |()| 0);
+    }
     let result = if function == 0 {
         context.read(address, width).map(|data| {
             // SAFETY: ACPICA supplies this nonnull aligned u64 result slot.

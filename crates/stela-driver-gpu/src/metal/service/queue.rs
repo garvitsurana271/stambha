@@ -3,7 +3,8 @@ use super::{
     Call, Object, Service, decode,
     wire::{
         CounterSetCode, Empty, EventValueRequest, Fault, Handle, NewCounterBufferRequest,
-        ResolveCountersRequest, ResolveCountersResponse, Value, WaitEventRequest, WaitResponse,
+        ResolveCountersRequest, ResolveCountersResponse, SurfaceSeedRecord, SurfaceSeedsRequest,
+        Value, WaitEventRequest, WaitResponse,
     },
 };
 use crate::metal::{
@@ -25,6 +26,19 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         let request: EventValueRequest = call.request()?;
         let event = self.object::<EventId>(call.connection, request.event)?;
         self.device.set_signaled_value(event, request.value)?;
+        call.reply(&Empty {})
+    }
+
+    pub(super) fn report_surface_seeds(&mut self, call: &mut Call) -> Result<(), Fault> {
+        let SurfaceSeedsRequest { seeds } = call.request()?;
+        let bytes = call.memory.read(seeds)?;
+        let records = super::wire::read_array::<SurfaceSeedRecord>(&bytes)?;
+        self.device.report_surface_seeds(
+            call.connection.get(),
+            records
+                .into_iter()
+                .map(|record| (record.surface, record.seed)),
+        );
         call.reply(&Empty {})
     }
 

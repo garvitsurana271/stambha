@@ -805,6 +805,7 @@ impl Recorder<'_> {
                     count,
                     TexelArguments::WORKGROUP_SIZE,
                 ),
+                Command::PlanePass(_) => return Err(Error::Invalid("unresolved XR10 pass")),
                 &Command::LoadTexels { arguments, count } => self.internal(
                     self.backend.load_texels,
                     arguments,

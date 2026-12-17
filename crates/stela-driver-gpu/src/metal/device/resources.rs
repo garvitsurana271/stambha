@@ -36,7 +36,7 @@ use crate::metal::{
     },
 };
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     sync::Arc,
     vec::Vec,
@@ -47,9 +47,9 @@ use stela_contracts::gate::MemoryRange;
 mod aligned_copies;
 mod extended_planes;
 mod read_back;
+pub(super) use aligned_copies::AlignedFills;
 pub use aligned_copies::{RowCopy, SurfaceNote};
 pub(super) use extended_planes::PlaneActions;
-pub use extended_planes::PlaneChanges;
 pub use read_back::ReadBack;
 
 const TEXTURE_ARRAYS: [HeapArray; 2] = [HeapArray::SampledImages, HeapArray::StorageImages];
@@ -287,12 +287,28 @@ pub(super) struct Resources {
     /// The times textures encoded into each IOSurface's planes, by surface
     /// ID ([`extended_planes`]).
     extended_generations: BTreeMap<u32, u64>,
+    /// The current seed of each IOSurface the guest last reported as active,
+    /// by surface ID: [`Device::report_surface_seeds`] replaces the stale
+    /// seed a commit sampled before a CPU write and event signal.
+    pub(super) fresh_surface_seeds: BTreeMap<u64, BTreeMap<u32, u32>>,
     /// Linear textures' planes whose rows the GPU cannot address in place,
     /// by texture: their aligned copies ([`aligned_copies`]).
     aligned_copies: BTreeMap<u32, Vec<aligned_copies::AlignedCopy>>,
+    /// The aligned copies each pending serial's submitted segments have
+    /// already uploaded, so its later segments do not copy them again while
+    /// their rows stay unchanged ([`aligned_copies`]).
+    uploaded_copies: BTreeMap<u64, Vec<(super::TextureId, Image)>>,
     /// The notes taken of video frames whose chroma read unwritten as a
     /// command buffer named them ([`aligned_copies`]).
     unwritten_frames: u32,
+    /// Diagnostic traces of extended-range passes the platform has not
+    /// written yet: whether a loading pass decoded its planes or reused a
+    /// working image, which says why a draw's destination read zero.
+    plane_probes: Vec<alloc::string::String>,
+    /// The hashes of those traces written this boot, so a pass repeated
+    /// each frame costs one line and the platform's log keeps the states
+    /// that changed.
+    plane_probe_hashes: BTreeSet<u64>,
     /// Destroyed private textures kept for reuse, oldest first, and their
     /// bytes.
     recycled: VecDeque<Recycled>,
@@ -1270,9 +1286,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             buffer.length,
         );
         let plans = resource::two_plane_texture(&self.capabilities, descriptor, length, planes)?;
-        // A large surface the GPU only samples is read from device memory
-        // (`aligned_copies`): sampled from guest RAM, every texel cache miss
-        // crosses the bus.
+        // A large sampled surface keeps seed-tracked copies where the rows
+        // cannot be addressed in place or sampling would cross the bus.
         let sampled = !renders
             && descriptor.width.saturating_mul(descriptor.height)
                 >= aligned_copies::DEVICE_COPY_TEXELS;

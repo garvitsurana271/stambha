@@ -75,6 +75,8 @@ use super::{
 use crate::metal::{
     compiler::{self, AirCompiler, CompileLock, SharedHold},
     deferred::{self, Done, Job, JobLock, Lanes, Made, Owner, Pick, Sliced, Slicer},
+    device::Device,
+    error::Error,
     shader::Compiler,
     timing::CallPhases,
     vulkan::{
@@ -800,9 +802,10 @@ impl<B: Backend, C: Compiler> Drop for Turn<'_, B, C> {
         let word = device.completion_word();
         // While some connection's work is held or completes on the late
         // timeline, completion differs by connection: the service answers
-        // each poll, and no waiter publishes the timeline's value.
+        // each poll. It also answers any refusal the driver returned directly
+        // instead of counting it in the backend's asynchronous counter.
         let lost = device.is_lost();
-        let reached = if lost || device.holds() || refusing {
+        let reached = if lost || device.holds() || refusing || device.has_submit_failures() {
             POLL_UNAVAILABLE
         } else {
             serial
@@ -2043,36 +2046,46 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
     }
 
-    /// Whether command buffer `serial` of the device of generation `epoch`
-    /// completed: from the published completion when it shows, else from a
-    /// turn's poll unless a call holds the service. `None` once its device
-    /// was lost or replaced.
-    fn serial_done(&self, epoch: u64, serial: u64) -> Option<bool> {
+    /// Whether `serial` finished on the device of generation `epoch`. If a
+    /// poll is needed, `finished` can check for a refusal under the same turn.
+    fn serial_done(
+        &self,
+        epoch: u64,
+        serial: u64,
+        mut finished: impl FnMut(&mut Device<B, C>) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
         let generation = &self.read_backs.generation;
         if generation.current() != epoch {
-            return None;
+            return Err(Error::DeviceLost);
         }
         self.publish_marker();
         let reached = self.reached.load(Ordering::Acquire);
-        if reached != POLL_UNAVAILABLE && reached >= serial {
-            return Some(true);
-        }
-        // A waiter publishes it, with no driver query here.
-        if reached != POLL_UNAVAILABLE && self.publishable.load(Ordering::Acquire) {
-            return Some(false);
+        if reached != POLL_UNAVAILABLE && !self.refusing() {
+            if reached >= serial {
+                return Ok(true);
+            }
+            // A waiter publishes it, with no driver query here.
+            if self.publishable.load(Ordering::Acquire) {
+                return Ok(false);
+            }
         }
         let Some(mut turn) = self.try_turn() else {
-            return Some(false);
+            return Ok(false);
         };
         if generation.current() != epoch {
-            return None;
+            return Err(Error::DeviceLost);
         }
         let mut done = Ok(false);
         (self.host.run)(self.host.stack, &mut || {
-            done = turn.device().completes(serial);
+            let device = turn.device();
+            done = match device.completes(serial) {
+                Ok(true) => finished(device).map(|()| true),
+                Err(Error::DeviceLost) => Err(Error::DeviceLost),
+                // A failed poll does not mean a GPU write has stopped.
+                _ => Ok(false),
+            };
         });
-        drop(turn);
-        done.ok()
+        done
     }
 
     /// Submissions seen complete since the last call, the ticks from their
@@ -2506,6 +2519,8 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 served,
                 core::mem::take(&mut turn.refused),
                 turn.noted.take(),
+                core::mem::take(&mut turn.draws),
+                core::mem::take(&mut turn.probes),
                 turn.served,
                 jobs,
                 background_jobs,
@@ -2515,6 +2530,8 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             mut served,
             mut refused,
             mut noted,
+            mut draws,
+            mut probes,
             (mut operation, mut status),
             mut jobs,
             background_jobs,
@@ -2536,6 +2553,8 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             // holds back: it is made again as that work finishes.
             refused.clear();
             noted = None;
+            draws.clear();
+            probes.clear();
             let answered = read_record(record, caller)
                 .and_then(|call| answer_pending(record, call, caller).map(|()| call));
             match answered {
@@ -2565,6 +2584,8 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             jobs.push(Job::new(key, Owner::Compiler, || Box::new(()) as Made));
             refused.clear();
             noted = None;
+            draws.clear();
+            probes.clear();
         }
         if let Some((started, epoch)) = read_back {
             self.started_read_back(connection, record, caller, started, epoch);
@@ -2611,6 +2632,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             .and_then(|call| self.end_short(connection, record, call, status, progress.1));
         let phases = turn.device().take_phases();
         let outside = self.after_turn(&mut turn);
+        probes.extend(turn.device().take_plane_probes());
         drop(turn);
         let left = (self.host.ticks)();
         (self.host.served)(Served {
@@ -2628,7 +2650,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         for reason in &refused {
             (self.host.report)(reason);
         }
-        for text in noted.into_iter().chain(ended) {
+        for text in noted.into_iter().chain(draws).chain(probes).chain(ended) {
             (self.host.note)(&text);
         }
         // The frees the call's turn let go of, holding no turn, when the

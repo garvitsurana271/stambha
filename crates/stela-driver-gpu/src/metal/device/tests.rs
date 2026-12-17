@@ -3430,9 +3430,9 @@ fn framebuffer_reads_of_a_linear_attachment_run_on_its_copy() {
         clear: [0.0; 4],
         surface: None,
     };
-    let copies = |device: &mut TestDevice, target| {
+    let copies = |device: &mut TestDevice, target, load_action| {
         let mut colors = [None; MAX_COLOR_ATTACHMENTS];
-        colors[0] = Some(attachment(target, LoadAction::Load, StoreAction::Store));
+        colors[0] = Some(attachment(target, load_action, StoreAction::Store));
         colors[1] = Some(attachment(
             memoryless,
             LoadAction::DontCare,
@@ -3489,16 +3489,122 @@ fn framebuffer_reads_of_a_linear_attachment_run_on_its_copy() {
         complete(device, serial);
         (order, pairs)
     };
-    let (order, pairs) = copies(&mut device, linear);
+    let (order, pairs) = copies(&mut device, linear, LoadAction::Load);
     // In, back before the blended draw, in again, back where the pass
     // ends; each between pass instances, after an instance's store has
     // brought what it rendered to the image and before the next loads it.
-    assert_eq!(order, "becbecbecbecbe");
+    // A path change ends the instance before the copy is placed: the copy
+    // must hold what the instance's store wrote, not the image from before
+    // the blend unit's writes reached it.
+    assert_eq!(order, "becbebecbebecbecbe");
     assert_eq!(pairs.len(), 4);
     let (to, from) = (pairs[0], (pairs[0].1, pairs[0].0));
     assert_eq!(pairs, [to, from, to, from]);
-    let (order, pairs) = copies(&mut device, optimal);
-    assert_eq!((order.as_str(), pairs.len()), ("be", 0));
+    let (order, pairs) = copies(&mut device, optimal, LoadAction::Load);
+    // No copy is needed, but a fragment function's storage access reads the
+    // attachment's image, not the tile memory the blend unit writes: each
+    // change of path ends the instance and resumes with one that loads it.
+    assert_eq!((order.as_str(), pairs.len()), ("bebebe", 0));
+    let (order, pairs) = copies(&mut device, linear, LoadAction::Clear);
+    // The clear reaches the image before the copy does: the instance ends
+    // first (`be`), then the copy is filled (`becb`); the rest matches the
+    // loaded pass.
+    assert_eq!((order.as_str(), pairs.len()), ("bebecbebecbebecbecbe", 4));
+}
+
+/// A fragment function's storage write is not visible to the next draw's
+/// storage access without a barrier, even though both use the image.
+#[test]
+fn storage_accesses_of_an_attachment_follow_each_other() {
+    let mut device = device();
+    assert!(device.capabilities().framebuffer_reads);
+    let shared = options(StorageMode::Shared);
+    let mut descriptor = texture(
+        PixelFormat::Rgba8Unorm,
+        TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
+    );
+    descriptor.width = 64;
+    descriptor.height = 32;
+    descriptor.options = options(StorageMode::Private);
+    let target = device.new_texture(&descriptor).unwrap();
+    let vertices = device.new_buffer(256, shared).unwrap();
+    let vertices = device.buffer(vertices).unwrap();
+    let request = RenderPassRequest {
+        color_attachments: {
+            let mut colors = [None; MAX_COLOR_ATTACHMENTS];
+            colors[0] = Some(AttachmentRequest {
+                texture: target,
+                level: 0,
+                slice: 0,
+                depth_plane: 0,
+                resolve: None,
+                load_action: LoadAction::Load,
+                store_action: StoreAction::Store,
+                store_action_options: StoreActionOptions::EMPTY,
+                clear: [0.0; 4],
+                surface: None,
+            });
+            colors
+        },
+        depth_attachment: None,
+        depth_resolve_filter: MultisampleDepthResolveFilter::Sample0,
+        stencil_attachment: None,
+        stencil_resolve_filter: MultisampleStencilResolveFilter::Sample0,
+        visibility_result_buffer: None,
+        visibility_result_type: VisibilityResultType::Reset,
+        render_target_array_length: 0,
+        render_target_width: 0,
+        render_target_height: 0,
+        default_raster_sample_count: 0,
+        tile_memory: Default::default(),
+        sample_positions: Vec::new(),
+        rasterization_rate_map: false,
+        counter_samples: Vec::new(),
+    };
+    let mut storage = crate::metal::command_buffer::tests::render_state(1);
+    storage.interfaces[1].storage_attachments = 1;
+    let mut commands = device.new_command_buffer();
+    device.begin_render(&mut commands, &request).unwrap();
+    commands
+        .set_render_buffer(Stage::Vertex, Some(vertices), 0, 2)
+        .unwrap();
+    for _ in 0..2 {
+        commands.set_render_pipeline_state(&storage).unwrap();
+        commands
+            .draw_primitives(&mut device.resolver(), PrimitiveType::Triangle, 0, 3, 1, 0)
+            .unwrap();
+    }
+    commands.end_encoding(&mut device.resolver()).unwrap();
+    let serial = device.commit(commands).unwrap();
+    let commands = &device.backend().submissions.last().unwrap()[0].commands;
+    let mut order = String::new();
+    let mut barriers = Vec::new();
+    for command in commands {
+        match command {
+            Command::BeginRendering(_) => order.push('b'),
+            Command::EndRendering => order.push('e'),
+            Command::Barrier(barrier) => {
+                order.push('r');
+                barriers.push(*barrier);
+            }
+            // A by-region barrier orders framebuffer-space stages only, so
+            // it cannot stand where a storage access must follow another.
+            Command::RegionBarrier(_) => order.push('R'),
+            _ => {}
+        }
+    }
+    complete(&mut device, serial);
+    // The encoder's first access opens the pass; the first storage draw's
+    // end follows it, with a barrier outside the pass before the second one
+    // resumes and another after the pass's own stores.
+    assert_eq!(order, "rberber");
+    // The barrier between the instances and the pass's own order the
+    // storage paths with the scopes the contract in `render.rs` names.
+    assert_eq!(barriers.len(), 3);
+    assert_eq!(
+        &barriers[1..],
+        [crate::metal::command_buffer::render::ATTACHMENT_PATHS; 2]
+    );
 }
 
 /// Core Animation's compositor passes on macOS 27: a stored color target
@@ -6291,6 +6397,11 @@ fn a_refused_tail_signal_reaches_the_gpu_when_its_flight_completes() {
         device.backend().semaphores.get(&e[1].0),
         Some(&2),
         "Stela made the signal ANV never made"
+    );
+    assert_eq!(
+        device.backend().signaled,
+        [(e[0], 1), (e[1], 2)],
+        "only the refused tail's signal is re-made, not the submitted prefix's"
     );
     assert_eq!(device.signaled_value(ids[1]), Ok(2));
     assert_eq!(device.poll(), Ok(waiting));

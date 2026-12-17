@@ -5,10 +5,10 @@
 //! and leaves untracked resources to fences and barriers. On one queue, a
 //! global memory barrier between a write and the next access orders both
 //! kinds, so fences need no commands of their own. The tracker remembers the
-//! stages that wrote or read since the last barrier and emits one only when
-//! the next use depends on them: read after write, write after write, and
-//! (as an execution dependency) write after read. Read-only sequences never
-//! wait.
+//! last write and the intervening reads. A read barrier makes the write
+//! visible to its destination scope; a later reader may need a different
+//! scope. A write waits for both the previous write and the intervening
+//! reads. Reads never wait for one another.
 use super::vulkan::{Access, PipelineStages, command::Barrier};
 
 /// What a command does to memory.
@@ -25,10 +25,6 @@ impl Use {
 
     fn writes(&self) -> bool {
         self.access.intersects(Access::WRITES)
-    }
-
-    fn reads(&self) -> bool {
-        !self.access.difference(Access::WRITES).is_empty()
     }
 }
 
@@ -48,40 +44,66 @@ pub const FULL: Barrier = Barrier {
     dst_access: Access::MEMORY_READ.union(Access::MEMORY_WRITE),
 };
 
+/// Publishes queue writes to the CPU after completion. It also covers
+/// writes before this segment and those an earlier GPU barrier published
+/// only to the device.
+pub const HOST_READ: Barrier = Barrier {
+    dst_stages: PipelineStages::HOST,
+    dst_access: Access::HOST_READ,
+    ..FULL
+};
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Hazards {
     write_stages: PipelineStages,
     write_access: Access,
     read_stages: PipelineStages,
+    /// Destination of the latest barrier publishing this write to readers.
+    read_visibility: Option<Use>,
 }
 
 impl Hazards {
     /// The barrier `next` needs, if any; records `next` as pending.
     pub fn access(&mut self, next: Use) -> Option<Barrier> {
-        let after_write = !self.write_stages.is_empty() && (next.reads() || next.writes());
-        let after_read = !self.read_stages.is_empty() && next.writes();
-        let barrier = (after_write || after_read).then(|| {
-            let barrier = Barrier {
-                src_stages: self.write_stages.union(self.read_stages),
-                src_access: self.write_access,
-                dst_stages: next.stages,
-                dst_access: if after_write {
-                    next.access
-                } else {
-                    Access::EMPTY
-                },
-            };
-            *self = Self::default();
-            barrier
-        });
         if next.writes() {
-            self.write_stages |= next.stages;
-            self.write_access |= next.access.intersection(Access::WRITES);
+            let src_stages = self.write_stages | self.read_stages;
+            let src_access = self.write_access;
+            // The next barrier can chain through this write. Order every
+            // intervening reader too, even one that needed no barrier.
+            *self = Self {
+                write_stages: next.stages,
+                write_access: next.access.intersection(Access::WRITES),
+                ..Self::default()
+            };
+            return (!src_stages.is_empty()).then_some(Barrier {
+                src_stages,
+                src_access,
+                dst_stages: next.stages,
+                dst_access: if src_access.is_empty() {
+                    Access::EMPTY
+                } else {
+                    next.access
+                },
+            });
         }
-        if next.reads() {
-            self.read_stages |= next.stages;
+        if next.access.is_empty() {
+            return None;
         }
-        barrier
+        self.read_stages |= next.stages;
+        if self.write_stages.is_empty()
+            || self.read_visibility.is_some_and(|scope| {
+                scope.stages.contains(next.stages) && scope.access.contains(next.access)
+            })
+        {
+            return None;
+        }
+        self.read_visibility = Some(next);
+        Some(Barrier {
+            src_stages: self.write_stages,
+            src_access: self.write_access,
+            dst_stages: next.stages,
+            dst_access: next.access,
+        })
     }
 
     /// A barrier ordering everything pending before everything after, as
@@ -90,26 +112,6 @@ impl Hazards {
         let pending = *self != Self::default();
         *self = Self::default();
         pending.then_some(FULL)
-    }
-
-    /// Makes pending writes visible to the host, for managed resources the
-    /// CPU reads after completion.
-    pub fn host(&mut self) -> Option<Barrier> {
-        let pending = !self.write_stages.is_empty();
-        pending.then(|| {
-            let barrier = Barrier {
-                src_stages: self.write_stages,
-                src_access: self.write_access,
-                dst_stages: PipelineStages::HOST,
-                dst_access: Access::HOST_READ,
-            };
-            *self = Self {
-                write_stages: PipelineStages::EMPTY,
-                write_access: Access::EMPTY,
-                ..*self
-            };
-            barrier
-        })
     }
 }
 
@@ -166,15 +168,29 @@ mod tests {
     }
 
     #[test]
-    fn host_barriers_publish_writes() {
-        let mut hazards = Hazards::default();
-        assert_eq!(hazards.host(), None);
-        hazards.access(COMPUTE_WRITE);
-        let barrier = hazards.host().unwrap();
-        assert_eq!(
-            (barrier.dst_stages, barrier.dst_access),
-            (PipelineStages::HOST, Access::HOST_READ)
+    fn read_barriers_cover_their_stages_and_accesses() {
+        let indirect_read = Use::new(PipelineStages::DRAW_INDIRECT, Access::INDIRECT_COMMAND_READ);
+        let indirect_dispatch = Use::new(
+            COMPUTE_READ.stages | indirect_read.stages,
+            COMPUTE_READ.access | indirect_read.access,
         );
-        assert_eq!(hazards.host(), None);
+        let mut hazards = Hazards::default();
+        assert_eq!(hazards.access(COPY), None);
+        assert!(hazards.access(COMPUTE_READ).is_some());
+        assert_eq!(hazards.access(COMPUTE_READ), None);
+        assert_eq!(
+            hazards.access(indirect_dispatch),
+            Some(Barrier {
+                src_stages: COPY.stages,
+                src_access: Access::TRANSFER_WRITE,
+                dst_stages: indirect_dispatch.stages,
+                dst_access: indirect_dispatch.access,
+            })
+        );
+        assert_eq!(hazards.access(indirect_read), None);
+        assert_eq!(hazards.access(COMPUTE_READ), None);
+        let rewrite = hazards.access(COPY).unwrap();
+        assert_eq!(rewrite.src_stages, COPY.stages | indirect_dispatch.stages);
+        assert_eq!(rewrite.src_access, Access::TRANSFER_WRITE);
     }
 }

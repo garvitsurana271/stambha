@@ -448,6 +448,41 @@ pub struct Service<B: Backend, C: Compiler> {
     /// What the last call made, for the platform's log: a render pipeline's
     /// stages and vertex fetch.
     noted: Option<String>,
+    /// The two-plane extended-range attachments of the pass being encoded,
+    /// named as the pass's log line names them, for the first pipeline bound
+    /// in it.
+    xr10_pass: Option<String>,
+    /// The color attachments of the pass being encoded, named for the
+    /// platform's log, and its first attachment's extent: a draw names where
+    /// it writes of the pass, so a patch a pass leaves unwritten shows which
+    /// draw should have written it.
+    pass_targets: Option<String>,
+    pass_extent: [u32; 2],
+    /// Whether any color attachment of the pass follows the guest's
+    /// IOSurface, which the guest reads back or shows.
+    pass_surface: bool,
+    /// The pipeline the pass last bound, which its next draw uses.
+    pass_pipeline: Option<u64>,
+    /// The pass's scissor rectangles, which bound its next draw; empty for
+    /// all of the extent.
+    pass_scissors: Vec<[u32; 4]>,
+    /// The draws of the call served now into the pass, each named once: the
+    /// pipeline, the pass's targets and the scissor it draws within.
+    draws: Vec<String>,
+    /// Diagnostic traces of the call served now that watch one region of the
+    /// screen (or of a small attachment), which the platform writes without
+    /// its distinct-note table, so a repeated draw still names it.
+    probes: Vec<String>,
+    /// The capsule-region traces this boot wrote, and the other draws',
+    /// each capped so the log's family budget holds them all.
+    capsule_probes: u32,
+    draw_probes: u32,
+    /// The hashes of the probe traces written this boot, so a draw repeated
+    /// each frame costs one line.
+    trace_hashes: alloc::collections::BTreeSet<u64>,
+    /// Each render pipeline's creation note, by id: what a probe names at a
+    /// draw, where ids are reused.
+    pipeline_descriptions: BTreeMap<u64, String>,
     /// Command buffers whose commit failed, which did none of their work.
     dropped: Dropped,
     /// The last call's operation and status, for the platform's timing.
@@ -528,6 +563,18 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             failed_at: 0,
             waiting_from: None,
             noted: None,
+            xr10_pass: None,
+            pass_targets: None,
+            pass_extent: [0, 0],
+            pass_surface: false,
+            pass_pipeline: None,
+            pass_scissors: Vec::new(),
+            draws: Vec::new(),
+            probes: Vec::new(),
+            capsule_probes: 0,
+            draw_probes: 0,
+            trace_hashes: alloc::collections::BTreeSet::new(),
+            pipeline_descriptions: BTreeMap::new(),
             dropped: Dropped::default(),
             served: (0, Status::Ok),
             loss_described: false,
@@ -592,6 +639,22 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     /// platform set up the first.
     pub fn prepare_reopened(&mut self, prepare: Prepare<B, C>) {
         self.prepare = Some(prepare);
+    }
+
+    /// Adds `text` to the call's probe traces once per boot: a draw repeated
+    /// each frame costs one line, and a boot keeps at most 768 distinct.
+    /// Answers whether this call writes it.
+    fn probe(&mut self, text: String) -> bool {
+        const PROBES: usize = 768;
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        if self.trace_hashes.len() < PROBES && self.trace_hashes.insert(hash) {
+            self.probes.push(text);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn device(&mut self) -> &mut Device<B, C> {
@@ -1134,6 +1197,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             }
             Operation::EventSignaledValue => self.event_signaled_value(&mut call),
             Operation::SetEventSignaledValue => self.set_event_signaled_value(&mut call),
+            Operation::ReportSurfaceSeeds => self.report_surface_seeds(&mut call),
             Operation::WaitEvent => self.wait_event(&mut call),
             Operation::ShareObject => self.share_object(&mut call),
             Operation::OpenSharedEvent => self.open_shared_event(&mut call),
@@ -1149,7 +1213,11 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 call.reply(&wire::Value { value: allocated })
             }
             Operation::Poll => {
-                self.device.poll_marked()?;
+                self.device.poll_marked().map_err(|error| match error {
+                    Error::DeviceLost => error.into(),
+                    // A failed query has not proved any more work complete.
+                    _ => Fault::new(Status::Pending, "GPU completion query will be retried"),
+                })?;
                 let key = call.connection.get();
                 let value = self.device.reached_for(key);
                 let refused = self.device.submit_failed_for(key);

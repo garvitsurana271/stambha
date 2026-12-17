@@ -29,6 +29,7 @@ use super::pass_times::{
     self, CommandBufferCounts, PROFILE_MARKS, PassNote, PassTimes, SampledTexture, SpanKind,
     SpanWork, TargetInfo,
 };
+use super::resources::AlignedFills;
 use super::{
     BufferId, ComputePipelineId, CounterBufferId, Device, EventId, RenderPipelineId, Slab,
     TextureId,
@@ -163,6 +164,10 @@ struct InFlight {
     /// Every value its submissions signal, completion's included: the
     /// driver names a submission it refused by one of them.
     named: Vec<(Semaphore, u64)>,
+    /// How many entries of `signals` the driver already made before a
+    /// refused tail's signals were added: only the tail needs signaling
+    /// when the submitted part completes.
+    made_signals: usize,
 }
 
 /// Where a committed command buffer's completion shows.
@@ -264,6 +269,9 @@ struct SubmissionState {
     track: Track,
     /// How many signals in the flight named work that really reached the GPU.
     named: usize,
+    /// How many event signals the flight had already promised and the driver
+    /// would make, before this submission's signals were added.
+    signals: usize,
     timeline_serial: u64,
 }
 
@@ -401,6 +409,14 @@ struct Held {
     segments: Vec<Segment>,
     /// Mapping operations by index into `segments`.
     mappings: Vec<(usize, Mapping)>,
+    aligned: AlignedFills,
+    /// Where the aligned uploads go in the first segment, after its opening
+    /// barrier, CPU-copy uploads and start timestamp, if any.
+    upload_at: usize,
+    /// How many commands in the last segment follow the committed tail
+    /// writebacks and alias refreshes: its trailing timestamp, if any, and
+    /// the completion marker's commands.
+    tail_back: usize,
 }
 
 /// One commit's prepared work. Only indirect mapping updates split it.
@@ -487,6 +503,18 @@ pub(super) struct Queue {
 impl Queue {
     pub(super) fn in_flight_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    pub(super) fn pending(&self, serial: u64) -> bool {
+        self.in_flight
+            .iter()
+            .any(|flight| flight.serial == serial && flight.track != Track::Done)
+    }
+
+    /// Whether `serial` still has submitted work in flight or held segments
+    /// left to submit.
+    pub(super) fn pending_or_held(&self, serial: u64) -> bool {
+        self.pending(serial) || self.held.iter().any(|held| held.serial == serial)
     }
 
     /// The newest serial the GPU was given whole on the queue's timeline
@@ -761,18 +789,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let actions = super::resources::PlaneActions {
                 loads: color.load_action == LoadAction::Load,
                 stores,
-                settled: color.store_action == StoreAction::Store,
                 surface: request.color_attachments[index]
                     .as_ref()
                     .and_then(|color| color.surface),
             };
-            plan.inputs.extended_planes[index] = self.extended_pass_planes(
-                attached.view.texture,
-                view,
-                plan.extent,
-                actions,
-                &mut commands.planes,
-            )?;
+            plan.inputs.extended_planes[index] =
+                self.extended_pass_planes(attached.view.texture, view, plan.extent, actions)?;
         }
         // Framebuffer reads access each color attachment's raw texels, of
         // the attachment or, where no view of it reads them or the backend
@@ -998,6 +1020,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.commit_on(key, 0, commands)
     }
 
+    /// As [`Self::commit_on`], but the caller answers a synchronous failure
+    /// immediately instead of keeping it for a later query by serial.
+    pub(crate) fn commit_answering_refusal(
+        &mut self,
+        key: u64,
+        queue: u64,
+        commands: CommandBuffer,
+    ) -> Result<u64> {
+        let serial = self.submitted + 1;
+        self.commit_on(key, queue, commands).inspect_err(|_| {
+            self.take_submit_failure(key, serial);
+        })
+    }
+
     /// Commits `commands` for connection `key` on its Metal queue `queue`,
     /// behind that queue's earlier work: held work of another queue or
     /// connection never delays it.
@@ -1011,6 +1047,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .and_then(|()| commands.finish(&mut self.resolver(), completion));
         // Aligned copies are refreshed from their rows first, and those it
         // wrote copied back into them last.
+        let mut aligned = AlignedFills::default();
         if finished.is_ok() {
             let written = core::mem::take(&mut commands.aligned_writes);
             let surfaces = core::mem::take(&mut commands.surfaces);
@@ -1023,11 +1060,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     ..Default::default()
                 });
             }
-            let (lead, tail) = self.aligned_copy_commands(&written, &surfaces, &seeds, &writes);
-            commands.surround(lead, tail);
+            let (tail, fills) = self.plan_aligned_copies(&written, &surfaces, &seeds, &writes);
+            commands.append_copy_writebacks(tail);
+            aligned = fills;
         }
-        // Applied once the recording reaches the queue.
-        let planes = core::mem::take(&mut commands.planes);
+        let plane_counts = commands.plane_counts;
         let recording = commands.into_recording();
         if let Err(error) = finished.and_then(|()| self.check_mappings(&recording.mappings)) {
             self.recycle(recording.uploads, recording.query_pools);
@@ -1046,20 +1083,32 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let mut held =
                 self.hold(serial, [key, queue], recording.segments, recording.mappings)?;
             times = self.time(held.as_mut_slice())?;
+            let tail_at = held
+                .as_mut_slice()
+                .last()
+                .and_then(|work| work.segments.last())
+                .map_or(0, |segment| {
+                    segment.commands.len() - usize::from(times.is_some())
+                });
             if let Some(marker) = self.marker_buffer() {
                 for work in held.as_mut_slice() {
                     mark_completion(&mut work.segments, completion, marker, serial);
                 }
             }
+            let tail_back = held
+                .as_mut_slice()
+                .last()
+                .and_then(|work| work.segments.last())
+                .map_or(0, |segment| segment.commands.len() - tail_at);
             let mut chunks = Vec::with_capacity(recording.uploads.len());
             for (chunk, bytes) in &recording.uploads {
                 let memory = self.chunk_memory(chunk.buffer)?;
                 self.backend.write_memory(memory, 0, bytes)?;
                 chunks.push(*chunk);
             }
-            Ok((held, chunks))
+            Ok((held, chunks, tail_back))
         })();
-        let (mut held, chunks) = match prepared {
+        let (mut held, chunks, tail_back) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.recycle(recording.uploads, recording.query_pools);
@@ -1088,7 +1137,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // Behind held work they go ahead in a submission of their own that
         // waits for nothing: any connection's later work then follows them,
         // and closing the carrier's connection cannot drop them.
-        let first = &mut held.as_mut_slice()[0];
+        let work = held.as_mut_slice();
+        let AlignedFills {
+            lead,
+            tail,
+            tail_surfaces,
+            tail_handled,
+        } = aligned;
+        let last = work.last_mut().expect("held work");
+        last.aligned.tail = tail;
+        last.aligned.tail_surfaces = tail_surfaces;
+        last.aligned.tail_handled = tail_handled;
+        last.tail_back = tail_back;
+        let first = &mut work[0];
+        first.aligned.lead = lead;
+        first.upload_at = 1 + usize::from(times.is_some());
         let leading = if carries && !self.submits_now(first) {
             uploads.insert(0, Command::Barrier(crate::metal::hazard::FULL));
             let segment = Segment {
@@ -1102,14 +1165,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 step: 0,
                 segments: alloc::vec![segment],
                 mappings: Vec::new(),
+                aligned: AlignedFills::default(),
+                upload_at: 1,
+                tail_back: 0,
             })
         } else {
+            first.upload_at += uploads.len();
             first.segments[0].commands.splice(1..1, uploads);
             None
         };
         let start = self.timing.since(Phase::CommitUpload, start);
         self.submitted = serial;
-        self.apply_plane_changes(planes);
+        self.note_plane_counts(plane_counts);
         self.queue.in_flight.push_back(InFlight {
             serial,
             key,
@@ -1128,6 +1195,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             signals: Vec::new(),
             named: Vec::new(),
             refused: false,
+            made_signals: 0,
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -1145,7 +1213,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Some(leading) => self.submit_and_settle(leading),
             None => Ok(()),
         }
-        .and_then(|()| self.advance());
+        .and_then(|()| self.advance(true));
         // The backend splits its submissions; the rest is submitting.
         let whole = self.timing.now().wrapping_sub(start);
         let [reclaim, record, _] = self.backend.take_split();
@@ -1153,7 +1221,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.timing.add(Phase::CommitRecord, record);
         self.timing
             .add(Phase::CommitSubmit, whole.saturating_sub(reclaim + record));
-        advanced?;
+        // An older refusal can stop `advance` before it reaches this commit.
+        // A refused tail can also leave part of this commit running. In
+        // either case the caller needs the serial to keep its surfaces held.
+        if let Err(error) = advanced
+            && (error == Error::DeviceLost || !self.queue.pending(serial))
+        {
+            return Err(error);
+        }
         Ok(serial)
     }
 
@@ -1402,6 +1477,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 step: 0,
                 segments,
                 mappings,
+                aligned: AlignedFills::default(),
+                upload_at: 1,
+                tail_back: 0,
             }));
         }
         let rebase = |mappings: Vec<(usize, Mapping)>, base: usize| {
@@ -1429,6 +1507,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 step,
                 segments,
                 mappings: rebase(mappings, base),
+                aligned: AlignedFills::default(),
+                upload_at: 1,
+                tail_back: 0,
             });
             (base, step, segments, mappings) = (start, self.queue.step, rest, later);
         }
@@ -1439,6 +1520,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             step,
             segments,
             mappings: rebase(mappings, base),
+            aligned: AlignedFills::default(),
+            upload_at: 1,
+            tail_back: 0,
         });
         Ok(HeldBatch::Split(held))
     }
@@ -1447,7 +1531,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// command buffer's segments before its first wait nothing promises yet
     /// are submitted; the rest, and work whose arguments are unread, hold
     /// only their queue's later work.
-    fn advance(&mut self) -> Result<()> {
+    fn advance(&mut self, report_refusal: bool) -> Result<()> {
         let mut blocked: Vec<[u64; 2]> = Vec::new();
         let mut index = 0;
         while index < self.queue.held.len() {
@@ -1488,11 +1572,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     step,
                     segments,
                     mappings,
+                    aligned: AlignedFills {
+                        lead: core::mem::take(&mut rest.aligned.lead),
+                        ..Default::default()
+                    },
+                    upload_at: core::mem::replace(&mut rest.upload_at, 1),
+                    tail_back: 0,
                 }
             };
             // A refused submission is settled with its command buffer so
             // waits end; only a driver-reported loss loses the device.
-            self.submit_and_settle(held)?;
+            let submitted = self.submit_and_settle(held);
+            if report_refusal || submitted == Err(Error::DeviceLost) {
+                submitted?;
+            }
             // What it signals may have readied work passed over.
             if !blocked.is_empty() {
                 blocked.clear();
@@ -1534,7 +1627,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let held = &self.queue.held[index];
         // Only submitted work and the CPU's signals raise an event, and both
         // promise their values here: a held wait needs no driver query.
-        Ok(held
+        let ready = held
             .segments
             .iter()
             .position(|segment| {
@@ -1543,7 +1636,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .iter()
                     .any(|&(semaphore, value)| self.promised(semaphore) < value)
             })
-            .unwrap_or(held.segments.len()))
+            .unwrap_or(held.segments.len());
+        // A driver's refusal can affect only part of a batch. Submit XR10
+        // segments separately so each pass sees just the stores and uploads
+        // that reached the queue, and a refused tail leaves its prefix pinned.
+        if ready > 1
+            && held.segments[..ready].iter().any(|segment| {
+                segment
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, Command::PlanePass(_)))
+            })
+        {
+            return Ok(1);
+        }
+        Ok(ready)
     }
 
     /// The highest value submitted work or the CPU signals on `semaphore`.
@@ -1675,17 +1782,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// submitted. A refused submission must undo only its own changes: an
     /// earlier segment of the same command buffer may still be running.
     fn submission_state(&self, held: &Held) -> SubmissionState {
-        let (submits, segments, track, named) = self
+        let (submits, segments, track, named, signals) = self
             .queue
             .in_flight
             .iter()
             .find(|flight| flight.key == held.key && flight.serial == held.serial)
-            .map_or((0, 0, Track::Held, 0), |flight| {
+            .map_or((0, 0, Track::Held, 0, 0), |flight| {
                 (
                     flight.submits,
                     flight.segments,
                     flight.track,
                     flight.named.len(),
+                    flight.signals.len(),
                 )
             });
         SubmissionState {
@@ -1695,6 +1803,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             segments,
             track,
             named,
+            signals,
             timeline_serial: self.queue.timeline_serial,
         }
     }
@@ -1707,6 +1816,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// reads cannot cause a GPU MMU fault.
     fn refuse_submission(&mut self, state: SubmissionState, error: Error) {
         let mut signals = Vec::new();
+        let dropped_signals: Vec<_> = self
+            .queue
+            .held
+            .iter()
+            .filter(|held| held.key == state.key && held.serial == state.serial)
+            .flat_map(|held| held.segments.iter())
+            .flat_map(|segment| segment.signals.iter().copied())
+            .collect();
         let prior = state.submits > 0;
         if let Some(flight) = self
             .queue
@@ -1723,12 +1840,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 // made none of them, so the driver must be told to signal
                 // them when that completion arrives.
                 flight.refused = true;
+                flight.made_signals = state.signals;
+                flight.signals.extend(dropped_signals);
                 flight.track = match state.track {
                     Track::Started(value) => Track::Late(value),
                     track => track,
                 };
             } else {
                 signals = core::mem::take(&mut flight.signals);
+                signals.extend(dropped_signals);
                 flight.track = Track::Done;
             }
         }
@@ -1755,6 +1875,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// use, and counts past the buffer's end; none maps anything. A count
     /// past [`MAP_INDIRECT_MAPPINGS`] maps that many and is reported.
     fn submit_held(&mut self, mut held: Held) -> Result<()> {
+        // A CPU write followed by the event signal that readied this work
+        // may have changed a surface's seed since its commit. Refresh the
+        // seeds the commit planned with before submitting its uploads,
+        // passes and writebacks.
+        let fresh = &self.resources.fresh_surface_seeds;
+        held.aligned.refresh_surface_seeds(|surface, seed| {
+            if surface == 0 {
+                seed
+            } else {
+                fresh
+                    .get(&held.key)
+                    .and_then(|seeds| seeds.get(&surface))
+                    .copied()
+                    .unwrap_or(seed)
+            }
+        });
         for (segment, mapping) in core::mem::take(&mut held.mappings) {
             let request = match mapping {
                 Mapping::Request(request) => request,
@@ -1805,15 +1941,45 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         self.track(&mut held)?;
-        if let Some(flight) = self
-            .queue
-            .in_flight
-            .iter_mut()
-            .find(|flight| flight.serial == held.serial)
-        {
-            flight.submits += 1;
-            flight.segments += held.segments.len() as u64;
-        }
+        let (uploads, fills) = self.aligned_uploads(held.serial, held.aligned.lead);
+        let copies = uploads.len().saturating_sub(1);
+        let texels: u64 = uploads.iter().filter_map(pass_times::copied_texels).sum();
+        let upload_range = if uploads.is_empty() {
+            None
+        } else {
+            let at = held.upload_at;
+            let len = uploads.len();
+            held.segments[0].commands.splice(at..at, uploads);
+            Some((at, len))
+        };
+        let planes =
+            self.prepare_plane_passes(&mut held.segments[0], held.key, held.serial, &fills);
+        let (tail_commands, tail_fills) =
+            self.tail_alias_refreshes(&held.aligned.tail_surfaces, &held.aligned.tail_handled);
+        held.aligned.tail.extend(tail_fills);
+        let tail_range = if tail_commands.is_empty() {
+            None
+        } else {
+            let tail_copies = tail_commands
+                .iter()
+                .filter(|command| pass_times::copied_texels(command).is_some())
+                .count() as u64;
+            let tail_texels: u64 = tail_commands
+                .iter()
+                .filter_map(pass_times::copied_texels)
+                .sum();
+            let len = tail_commands.len();
+            let at = held
+                .segments
+                .last()
+                .map(|segment| segment.commands.len())
+                .unwrap_or(0)
+                .checked_sub(held.tail_back)
+                .expect("the tail boundary precedes the completion marker");
+            let commands = &mut held.segments.last_mut().expect("a segment").commands;
+            commands.splice(at..at, tail_commands);
+            Some((at, len, tail_copies, tail_texels))
+        };
         // NVK names a refused segment's failure by the next signal it
         // submits, so a submission must end with one: a refusal then always
         // lands on this command buffer, never on the next one's.
@@ -1825,6 +1991,51 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         );
         self.backend.submit(&held.segments)?;
         self.share_submitted(held.serial);
+        if let Some(flight) = self
+            .queue
+            .in_flight
+            .iter_mut()
+            .find(|flight| flight.serial == held.serial)
+        {
+            flight.submits += 1;
+            flight.segments += held.segments.len() as u64;
+            flight.workload.transfers = flight.workload.transfers.saturating_add(copies as u32);
+            if let Some((_, marks)) = &mut flight.times {
+                marks.counts.copies += copies as u64;
+                marks.counts.copied_texels += texels;
+                if let Some((at, len)) = upload_range
+                    && let Some(shape) = marks.shapes.first_mut()
+                {
+                    let commands = &held.segments[0].commands[at..at + len];
+                    let transfer = commands
+                        .iter()
+                        .any(|command| SpanKind::of(command) == SpanKind::Transfer);
+                    for command in commands {
+                        shape.add(command);
+                    }
+                    // The uploads precede the span's first work, so they
+                    // name it unless a pass's render dominates the span.
+                    if transfer && shape.kind != SpanKind::Render {
+                        shape.kind = SpanKind::Transfer;
+                    }
+                }
+                if let Some((at, len, tail_copies, tail_texels)) = tail_range {
+                    marks.counts.copies += tail_copies;
+                    marks.counts.copied_texels += tail_texels;
+                    if let Some(shape) = marks.shapes.last_mut()
+                        && let Some(commands) =
+                            held.segments.last().map(|segment| &segment.commands)
+                    {
+                        for command in &commands[at..at + len] {
+                            shape.add(command);
+                        }
+                    }
+                }
+            }
+        }
+        self.submitted_aligned_fills(held.serial, fills);
+        self.apply_plane_changes(held.serial, planes);
+        self.submitted_aligned_fills(held.serial, held.aligned.tail);
         Ok(())
     }
 
@@ -1832,7 +2043,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// copied to be submitted; `false` when a step's wait times out. Work
     /// waiting for an event stays held: only a signal readies it.
     fn submit_held_through(&mut self, serial: u64, timeout: u64) -> Result<bool> {
-        self.advance()?;
+        self.advance(true)?;
         let steps = self.queue.steps;
         while let Some(step) = self
             .queue
@@ -1849,7 +2060,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             if !self.backend.wait_semaphore(steps, step, timeout)? {
                 return Ok(false);
             }
-            self.advance()?;
+            self.advance(true)?;
         }
         Ok(true)
     }
@@ -2066,12 +2277,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Whether command buffer `serial` was submitted and completed, after
     /// a [`Self::poll`], whatever completed before it.
     pub fn serial_complete(&self, serial: u64) -> bool {
-        serial <= self.submitted
-            && !self
-                .queue
-                .in_flight
-                .iter()
-                .any(|flight| flight.serial == serial && flight.track != Track::Done)
+        serial <= self.submitted && !self.queue.pending(serial)
     }
 
     /// Whether some connection's completion differs from the device's:
@@ -2097,10 +2303,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.queue.completions
     }
 
-    /// The oldest of connection `key`'s command buffers after `serial` that
-    /// completed while an older one of its own has not, after a
-    /// [`Self::poll`]; zero for none. Another Metal queue's held work
-    /// delays [`Self::reached_for`], not these.
+    /// Whether a submission refusal still awaits its caller. Some drivers
+    /// return the refusal directly, without raising the backend's counter.
+    pub(crate) fn has_submit_failures(&self) -> bool {
+        !self.queue.refused.is_empty()
+    }
+
     /// The oldest of connection `key`'s completed command buffers whose
     /// submission the driver refused, not yet taken; zero for none.
     pub fn submit_failed_for(&self, key: u64) -> u64 {
@@ -2136,6 +2344,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.backend.count_failures(outstanding);
     }
 
+    /// The oldest of connection `key`'s command buffers after `serial` that
+    /// completed while an older one of its own has not, after a
+    /// [`Self::poll`]; zero for none. Another Metal queue's held work
+    /// delays [`Self::reached_for`], not these.
     pub fn completed_after(&self, key: u64, serial: u64) -> u64 {
         self.queue
             .early
@@ -2149,6 +2361,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Drops connection `key`'s held segments, which no longer run: it
     /// closed. Segments already submitted still finish.
     pub fn abandon(&mut self, key: u64) {
+        self.resources.fresh_surface_seeds.remove(&key);
         let mut dropped = Vec::new();
         self.queue.held.retain(|held| {
             if held.key == key {
@@ -2220,7 +2433,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     fn poll_inner(&mut self, known: Option<u64>, trusted: bool) -> Result<u64> {
-        self.advance()?;
+        // A refusal in held work belongs to that command buffer. Keep
+        // checking the work already running and report the refusal by serial.
+        self.advance(false)?;
         if self.lost {
             return Err(Error::DeviceLost);
         }
@@ -2278,7 +2493,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // them. Make them now, before a later submission's GPU wait
             // could outlive this flight, then reach the local events too.
             if flight.refused {
-                refused_signals.extend(flight.signals.iter().copied());
+                refused_signals.extend(flight.signals.iter().skip(flight.made_signals).copied());
             }
             // What it signaled is reached: an event read needs no query.
             reached_events.append(&mut flight.signals);
@@ -2318,6 +2533,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
             }
             if let Some(error) = refusal {
+                self.refuse_aligned_fills(serial);
+                self.refuse_plane_changes(serial);
                 self.queue.refused.push((key, serial, error, records));
             }
         }
@@ -2791,7 +3008,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.promise(semaphore, value);
             self.note_reached_event(semaphore, value);
             // Work held for the value goes to the queue now.
-            self.advance()?;
+            self.advance(true)?;
         }
         Ok(())
     }

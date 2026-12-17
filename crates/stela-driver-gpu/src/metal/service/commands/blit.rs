@@ -26,6 +26,8 @@ use crate::metal::{
 };
 use core::{num::NonZeroU64, ops::Range};
 
+use alloc::format;
+
 impl<B: Backend, C: Compiler> Service<B, C> {
     pub(super) fn blit(
         &mut self,
@@ -97,14 +99,41 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             BlitCode::CopyTexture => {
                 let request: CopyTexture = payload.record()?;
                 self.note_written(connection, commands, request.destination)?;
+                let source = self.blit_texture(connection, request.source)?;
+                let destination = self.blit_texture(connection, request.destination)?;
+                let region = region(&request.region);
+                // A blit replaces, so a copy into a surface over a rounded
+                // corner leaves its alpha there: name each one.
+                let [origin_x, origin_y, _] = region.origin;
+                let [size_x, size_y, _] = region.size;
+                let source_size = (source.descriptor.width, source.descriptor.height);
+                let destination_size =
+                    (destination.descriptor.width, destination.descriptor.height);
+                let destination_format = destination.descriptor.pixel_format;
+                let surface = matches!(
+                    destination_format.describe().encoding(),
+                    crate::metal::pixel_format::Encoding::ExtendedRange(_)
+                );
                 commands.copy_texture(
-                    self.blit_texture(connection, request.source)?,
-                    region(&request.region),
-                    self.blit_texture(connection, request.destination)?,
+                    source,
+                    region,
+                    destination,
                     request.destination_slice,
                     request.destination_level,
                     request.destination_origin,
                 )?;
+                if surface || (size_x <= 320 && size_y <= 96) {
+                    self.probe(format!(
+                        "PROBE COPY source={}x{} dst={}x{} {:?} origin=[{origin_x},{origin_y}] \
+                         size=[{size_x},{size_y}] surface={}",
+                        source_size.0,
+                        source_size.1,
+                        destination_size.0,
+                        destination_size.1,
+                        destination_format,
+                        surface as u8,
+                    ));
+                }
             }
             BlitCode::CopyTextureSlices => {
                 let request: CopyTextureSlices = payload.record()?;

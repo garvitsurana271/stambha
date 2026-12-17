@@ -42,6 +42,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use stela_boot_core::host_memory::PACK_FLOOR;
+use stela_boot_core::translation_pack;
 use stela_crypto::{Sha256, digest::Digest as _};
 use stela_drivers::block::BlockDevice;
 use stela_engine::machine::Looked;
@@ -121,6 +122,20 @@ const INDEX_ONLY: u64 = 1 << 63;
 /// The words of the buffer a renamed file's `FileInfo` is built in: its
 /// fixed fields and an 8.3 name.
 const FILE_INFO_WORDS: usize = 64;
+
+/// The most records a pack holds, as the log says it: the bound limits a
+/// pack read whole ([`u64::MAX`], no index count does), and a pack read on
+/// demand holds the records its indexes' RAM does.
+struct Records(u64);
+
+impl core::fmt::Display for Records {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            u64::MAX => formatter.write_str("all"),
+            records => write!(formatter, "{records}"),
+        }
+    }
+}
 
 /// The pack file's name in the store's directory.
 fn pack_name(translator: &Digest) -> String {
@@ -275,9 +290,6 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
         // What this PC's RAM reads of the pack.
         let ram = bound.min(budget);
         let path = pack_path(&translator, "\\");
-        if open(&mut root, &path, FileMode::Read).is_none() {
-            claim_spare(&mut root, &translator);
-        }
         // A read-only volume's pack is read and never written; a missing
         // one leaves the boot's translations in memory.
         let mut opened = open(&mut root, &path, FileMode::ReadWrite)
@@ -297,6 +309,15 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
             true => previous::read(&mut root, &translator, ram / previous::PREVIOUS_SHARE),
             false => None,
         };
+        // The refill is read before any file is taken: a store with no
+        // spare left takes another translator's pack, which may be the one
+        // it was read from.
+        if opened.is_none() {
+            take_pack(&mut root, &translator, bound);
+            opened = open(&mut root, &path, FileMode::ReadWrite)
+                .map(|file| (file, true))
+                .or_else(|| open(&mut root, &path, FileMode::Read).map(|file| (file, false)));
+        }
         let previous_bytes = previous.as_ref().map_or(0, |(_, bytes)| *bytes);
         let held_ram = ram.saturating_sub(previous_bytes);
         let reading = output::now();
@@ -368,9 +389,10 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
             ));
         }
         output::arguments(format_args!(
-            "TRANSLATIONS {path} bound={bound} budget={budget} limit={limit} records={records} \
+            "TRANSLATIONS {path} bound={bound} budget={budget} limit={limit} records={} \
              file={size} segments={} of {} lists={} pack={read} held={held} skipped={} \
              allocated={allocated} partition={} read_ms={}\n",
+            Records(records),
             loaded.segments.0,
             loaded.segments.1,
             loaded.lists,
@@ -406,24 +428,89 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
     None
 }
 
-/// Give `translator` the spare pack file by renaming it, when the store
-/// has one: the file keeps its preallocated clusters. Without one the
-/// boot's translations stay in memory, and the log says so and how to
-/// get a spare back.
-fn claim_spare(root: &mut Directory, translator: &Digest) {
-    let Some(mut file) = open(root, &format!("{DIRECTORY}\\{SPARE}"), FileMode::ReadWrite) else {
+/// Give `translator` a pack file by renaming one the store holds: the
+/// spare `stela` preallocated, else another translator's pack, whose
+/// records this translator cannot use and which setup's next publish
+/// removes ([`translation_pack::adoptions`]). The file keeps its
+/// preallocated clusters, so the boot writes it in place. A refused
+/// candidate leaves the translator's own name absent and lets a later one
+/// be taken. Without one the boot's translations stay in memory, and the
+/// log says so and how to get a spare back.
+fn take_pack(root: &mut Directory, translator: &Digest, bound: u64) {
+    let ours = pack_name(translator);
+    let files = store_files(root, bound);
+    let candidates = translation_pack::adoptions(&ours, &files);
+    if candidates.is_empty() {
         output::arguments(format_args!(
-            "TRANSLATIONS WARNING no pack {} and no {DIRECTORY}\\{SPARE} to take: this \
-             boot's translations are not saved; run stambha repair to prepare a spare\n",
-            pack_name(translator)
+            "TRANSLATIONS WARNING no pack {ours} and no {DIRECTORY}\\{SPARE} or other pack to \
+             take: this boot's translations are not saved; run stambha repair to prepare a \
+             spare\n"
         ));
         return;
+    }
+    for taken in candidates {
+        let source = taken.name();
+        let claimed = rename(root, source, &ours);
+        let (what, why) = match taken {
+            translation_pack::Adopted::Spare(_) => ("spare", ""),
+            translation_pack::Adopted::Other(_) => (
+                "pack",
+                ", another translator's, whose records this translator cannot use",
+            ),
+        };
+        output::arguments(format_args!(
+            "TRANSLATIONS {what} {} as {ours} from {source}{why}\n",
+            if claimed { "taken" } else { "refused" }
+        ));
+        if claimed || pack_exists(root, &ours) {
+            return;
+        }
+    }
+}
+
+/// The names of the store's regular files at least `bound` bytes long, as
+/// [`translation_pack::adoption`] reads them. A directory by no name, a
+/// file too short to serve as a writable pack, or a store that cannot be
+/// listed holds nothing to take.
+fn store_files(root: &mut Directory, bound: u64) -> Vec<String> {
+    let Ok(path) = CString16::try_from(DIRECTORY) else {
+        return Vec::new();
+    };
+    let Some(mut directory) = root
+        .open(&path, FileMode::Read, FileAttribute::empty())
+        .ok()
+        .and_then(|handle| handle.into_directory())
+    else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    while let Ok(Some(info)) = directory.read_entry_boxed() {
+        files.push((
+            format!("{}", info.file_name()),
+            info.is_directory(),
+            info.file_size(),
+        ));
+    }
+    translation_pack::names_for_bound(files, bound)
+}
+
+/// Whether the store already names `name` as a regular file.
+fn pack_exists(root: &mut Directory, name: &str) -> bool {
+    open(root, &format!("{DIRECTORY}\\{name}"), FileMode::Read).is_some()
+}
+
+/// Rename the store's `source` to `name`, which keeps its preallocated
+/// clusters: whether the volume took it, or `set_info` changed the entry
+/// but `flush` failed and the target is now present.
+fn rename(root: &mut Directory, source: &str, name: &str) -> bool {
+    let Some(mut file) = open(root, &format!("{DIRECTORY}\\{source}"), FileMode::ReadWrite) else {
+        return false;
     };
     let Ok(info) = file.get_boxed_info::<FileInfo>() else {
-        return;
+        return false;
     };
-    let Ok(name) = CString16::try_from(pack_name(translator).as_str()) else {
-        return;
+    let Ok(name16) = CString16::try_from(name) else {
+        return false;
     };
     let mut storage = vec![0u64; FILE_INFO_WORDS];
     // SAFETY: the words' bytes, 8-byte aligned as FileInfo requires.
@@ -438,15 +525,18 @@ fn claim_spare(root: &mut Directory, translator: &Digest) {
         *info.last_access_time(),
         *info.modification_time(),
         info.attribute(),
-        &name,
+        &name16,
     ) else {
-        return;
+        return false;
     };
-    let claimed = file.set_info(renamed).is_ok() && file.flush().is_ok();
-    output::arguments(format_args!(
-        "TRANSLATIONS spare {} as {name}\n",
-        if claimed { "taken" } else { "refused" }
-    ));
+    if file.set_info(renamed).is_err() {
+        return false;
+    }
+    if file.flush().is_ok() {
+        return true;
+    }
+    drop(file);
+    pack_exists(root, name)
 }
 
 /// What [`read_journal`] read: the handoff region (its placement left

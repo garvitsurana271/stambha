@@ -287,6 +287,8 @@ static void name_functions(id object, NSMutableSet *seen, NSMutableString *names
 - (void)commit
 {
 	[self executeSynchronizationNotifications:2];
+	[self reportUsedSurfaces];
+	[_device registerActive:self];
 	[self enqueue];
 	_status = MTLCommandBufferStatusCommitted;
 	_committed = true;
@@ -314,6 +316,15 @@ static void name_functions(id object, NSMutableSet *seen, NSMutableString *names
 	stela_report(what.UTF8String, failure);
 }
 
+/* The IOSurfaces its commit marked in use, each once, copied under its lock. */
+- (NSArray *)surfacesInUse
+{
+	os_unfair_lock_lock(&_referencesLock);
+	NSArray *surfaces = _surfacesInUse.count ? [_surfacesInUse copy] : nil;
+	os_unfair_lock_unlock(&_referencesLock);
+	return surfaces;
+}
+
 /* The IOSurface a texture or buffer lies in, a view's its parent's, or NULL. */
 static IOSurfaceRef surface_of(id object, BOOL *buffer)
 {
@@ -335,35 +346,16 @@ static IOSurfaceRef surface_of(id object, BOOL *buffer)
 	return NULL;
 }
 
-/* The texture `object` views, or is, when the service keeps it in device
- * memory; nil for any other object. */
-static StelaGPUTexture *copied_root(id object)
-{
-	for (int depth = 0; depth < 8 && [object isKindOfClass:[StelaGPUTexture class]]; depth++) {
-		StelaGPUTexture *texture = object;
-		if (!texture->_parent) {
-			return texture->_copied ? texture : nil;
-		}
-		object = texture->_parent;
-	}
-	return nil;
-}
-
 /* `SurfaceUse::SEED_ONLY`: a texture reported for its seed alone. */
 #define SURFACE_USE_SEED_ONLY 1u
 
-/* Each IOSurface object the command buffer used, once, with its surface's ID
- * and seed now, at its commit: the service refreshes its device-memory copy of
- * a sampled surface only when the seed changed, which the CPU's writes do.
- * Then each other live texture the service keeps in device memory whose seed
- * changed since a commit last reported it: the command buffer may sample it
- * unnamed, through an argument buffer or a residency set, and it keeps it
- * until the service took the report. */
-- (void)reportSurfaces
+/* Hold each IOSurface the command buffer names as soon as it commits. An
+ * earlier enqueued buffer can delay submission, but the decoder must not
+ * recycle this frame while it waits. Report each object's seed after the hold. */
+- (void)reportUsedSurfaces
 {
 	os_unfair_lock_lock(&_referencesLock);
 	NSMutableSet *seen = nil;
-	_seeds = nil;
 	for (NSUInteger i = 0; i < _retained.count; i++) {
 		id object = [_retained objectAtIndex:i];
 		BOOL buffer;
@@ -379,34 +371,49 @@ static StelaGPUTexture *copied_root(id object)
 			continue;
 		}
 		[seen addObject:object];
+		uint32_t identity = IOSurfaceGetID(surface);
+		[self holdSurface:surface identity:identity];
 		StelaSurfaceUse use = {
 			.object = ((StelaGPUObject *)object)->_handle,
-			.surface = IOSurfaceGetID(surface),
+			.surface = identity,
 			.seed = IOSurfaceGetSeed(surface),
 			.buffer = buffer ? 1 : 0,
 		};
 		stela_stream_entry(&_stream, StelaCommandBufferCodeSurfaceUse, &use, sizeof(use), NULL, 0);
-		[self holdSurface:surface];
-		StelaGPUTexture *root = buffer ? nil : copied_root(object);
-		if (root) {
+		StelaGPUTexture *root = buffer ? nil : [(StelaGPUTexture *)object copiedRoot];
+		if (root && atomic_load(&root->_reportsSeeds)) {
 			[self noteSeed:use.seed of:root];
 		}
 	}
+	os_unfair_lock_unlock(&_referencesLock);
+}
+
+/* Report changed seeds of copied textures that shaders may reach indirectly.
+ * Each report can copy the surface's rows, so hold those surfaces too. Take
+ * these holds at submission to avoid keeping unrelated frames out of the pool
+ * while this buffer waits to submit. */
+- (void)reportChangedSeeds
+{
+	os_unfair_lock_lock(&_referencesLock);
 	NSArray *copied = [_device copiedTextures];
 	for (NSUInteger i = 0; i < copied.count; i++) {
 		StelaGPUTexture *texture = [copied objectAtIndex:i];
 		BOOL buffer;
 		IOSurfaceRef surface = surface_of(texture, &buffer);
-		if (!surface || texture->_parent || [self notedSeedOf:texture]) {
+		if (!surface || [_seeds objectForKey:texture]) {
 			continue;
 		}
 		uint32_t seed = IOSurfaceGetSeed(surface);
 		if (atomic_load(&texture->_reportedSeed) == (STELA_SEED_KNOWN | seed)) {
 			continue;
 		}
+		uint32_t identity = IOSurfaceGetID(surface);
+		[self holdSurface:surface identity:identity];
+		/* The decoder may have published another frame before the hold. */
+		seed = IOSurfaceGetSeed(surface);
 		StelaSurfaceUse use = {
 			.object = texture->_handle,
-			.surface = IOSurfaceGetID(surface),
+			.surface = identity,
 			.seed = seed,
 			.flags = SURFACE_USE_SEED_ONLY,
 		};
@@ -421,14 +428,12 @@ static StelaGPUTexture *copied_root(id object)
  * surface, as Apple's GPU driver does for every IOSurface a submitted command
  * buffer names: a CVPixelBufferPool (a video decoder's frames) and a Core
  * Animation backing store reuse only a surface that is not in use
- * (IOSurfaceIsInUse). Unmarked, a decoder wrote its next frame into a surface
- * whose sampling command buffer the service had yet to run, which then read a
- * frame half decoded: rows not yet written are zero, which YCbCr shows green,
- * below the decoder's stair-stepped front. Under the references lock; the
- * array keeps each surface until `releaseSurfaces`. */
-- (void)holdSurface:(IOSurfaceRef)surface
+ * (IOSurfaceIsInUse). A decoder could otherwise reuse a surface while the
+ * GPU is still waiting to sample it. Zero chroma in a partly decoded frame
+ * shows as green. Under the references lock; the array keeps each surface
+ * until `releaseSurfaces`. */
+- (void)holdSurface:(IOSurfaceRef)surface identity:(uint32_t)identity
 {
-	uint32_t identity = IOSurfaceGetID(surface);
 	for (NSUInteger i = 0; i < _surfacesInUse.count; i++) {
 		if (IOSurfaceGetID((__bridge IOSurfaceRef)[_surfacesInUse objectAtIndex:i]) == identity) {
 			return;
@@ -457,34 +462,21 @@ static StelaGPUTexture *copied_root(id object)
 - (void)noteSeed:(uint32_t)seed of:(StelaGPUTexture *)texture
 {
 	if (!_seeds) {
-		_seeds = [NSMutableArray arrayWithCapacity:4];
+		_seeds = [NSMapTable weakToStrongObjectsMapTable];
 	}
-	/* No strong C array: its cleanup would need a landing pad, which the
-	 * bundle's link takes no unwind information for. */
-	[_seeds addObject:texture];
-	[_seeds addObject:[NSNumber numberWithUnsignedLongLong:seed]];
+	[_seeds setObject:[NSNumber numberWithUnsignedLongLong:seed] forKey:texture];
 }
 
-- (BOOL)notedSeedOf:(StelaGPUTexture *)texture
-{
-	for (NSUInteger i = 0; i < _seeds.count; i += 2) {
-		if ([_seeds objectAtIndex:i] == texture) {
-			return YES;
-		}
-	}
-	return NO;
-}
-
-/* Once the service accepted the commit: a later commit reports a seed again
- * only when it changed since, and the service has seen this one first. */
+/* A commit can be held for an event or fail before the upload runs. Only a
+ * successful completion lets later indirect readers omit its reports. */
 - (void)publishSeeds
 {
-	for (NSUInteger i = 0; i + 1 < _seeds.count; i += 2) {
-		StelaGPUTexture *texture = [_seeds objectAtIndex:i];
-		uint64_t seed = [[_seeds objectAtIndex:i + 1] unsignedLongLongValue];
+	NSEnumerator *textures = [_seeds keyEnumerator];
+	StelaGPUTexture *texture;
+	while ((texture = [textures nextObject])) {
+		uint64_t seed = [[_seeds objectForKey:texture] unsignedLongLongValue];
 		atomic_store(&texture->_reportedSeed, STELA_SEED_KNOWN | seed);
 	}
-	_seeds = nil;
 }
 
 /* Under the queue's lock, so serials follow the order of enqueue. */
@@ -493,7 +485,8 @@ static StelaGPUTexture *copied_root(id object)
 	_kernelStart = host_time();
 	[_logState commandBufferStarted];
 	[_device flushIndirect];
-	[self reportSurfaces];
+	[self reportChangedSeeds];
+	[_device reportSurfaceSeeds];
 	StelaCommitRequest request = {
 		.commands = stela_span(_stream.bytes, _stream.length),
 		.queue = _queue->_identity,
@@ -506,14 +499,12 @@ static StelaGPUTexture *copied_root(id object)
 		[self reportRefusal:&failure];
 	}
 	if (status != StelaStatusOk) {
-		_seeds = nil;
 		[self dropUnretained];
 		_kernelEnd = host_time();
 		[_device failed:self with:failure];
 		return;
 	}
 	stela_stream_free(&_stream);
-	[self publishSeeds];
 	_serial = serial.value;
 	_kernelEnd = host_time();
 	/* Noted first: a pooled buffer released with the references defers its
@@ -552,6 +543,11 @@ static StelaGPUTexture *copied_root(id object)
 - (void)didCompleteWith:(const StelaFailure *)failure
 {
 	[self didSchedule];
+	[_device unregisterActive:self];
+	if (!failure) {
+		[self publishSeeds];
+	}
+	_seeds = nil;
 	/* A surface it used is free for reuse before anyone learns it completed. */
 	[self releaseSurfaces];
 	/* What the GPU signaled reaches the kernel events before anyone learns

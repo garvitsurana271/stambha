@@ -11,6 +11,7 @@ use super::{BufferRef, CommandBuffer, Encoder, Resolver, blit::TRANSFER};
 use crate::metal::{
     abi::SparseTextureMappingMode,
     error::{Error, Result, ensure},
+    hazard::HOST_READ,
     sparse::{
         MAP_INDIRECT_ARGUMENTS_BYTES, MAP_INDIRECT_MAPPINGS, Mapping, MappingRequest,
         MappingUpdate, MoveEnd,
@@ -104,9 +105,7 @@ impl CommandBuffer {
                 size,
             },
         });
-        if let Some(barrier) = self.recorder.hazards.host() {
-            self.recorder.push(Command::Barrier(barrier));
-        }
+        self.recorder.push(Command::Barrier(HOST_READ));
         self.recorder.pause_statistics();
         self.recorder.start_segment(Vec::new());
         self.recorder.resume_statistics(resolver, false)?;

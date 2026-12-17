@@ -445,6 +445,11 @@ impl Host for FakeHost {
             unsafe {
                 core::ptr::addr_of_mut!((*control).block).write(chained.block);
                 core::ptr::addr_of_mut!((*control).contexts).write(chained.contexts);
+                let itlb_mask = core::ptr::addr_of!((*control).masks[1]).read();
+                let salts = chained
+                    .contexts
+                    .map(|context| chain::itlb_salt(context, itlb_mask));
+                core::ptr::addr_of_mut!((*control).salts).write(salts);
                 core::ptr::addr_of_mut!((*control).table).write(chained.table);
                 core::ptr::addr_of_mut!((*control).hits).write(chained.hits);
                 core::ptr::addr_of_mut!((*control).linked).write(chained.linked);

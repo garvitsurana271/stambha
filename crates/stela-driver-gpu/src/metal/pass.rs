@@ -208,9 +208,54 @@ pub struct ExtendedPlanes {
     /// [`Self::STAGED_TEXELS`] or more, which writes the copy alone, they
     /// move what it wrote into the rows.
     pub copy_rows: [Option<super::device::resources::RowCopy>; 2],
-    /// Another texture over the surface wrote its planes since the device
-    /// copy was refreshed, or the guest did not name the surface.
+    /// The guest did not name the surface, so its copy has no tracked seed.
     pub copy_stale: bool,
+    /// The pass's working image was made for it: its contents are the load
+    /// action's, not a previous pass's.
+    pub working_created: bool,
+    /// IOSurface attachment whose working image can be reused in GPU order.
+    pub surface: Option<PlaneAttachment>,
+}
+
+/// The IOSurface and texture of a two-plane extended-range render attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneAttachment {
+    pub texture: super::device::TextureId,
+    pub note: Option<(u32, u32)>,
+    pub whole: bool,
+}
+
+/// An XR10 pass's load and its effect on the working image. The queue resolves
+/// it before submitting, once it knows which other passes ran before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanePass {
+    pub attachment: PlaneAttachment,
+    pub storage: ResourceId,
+    /// The attachment view's extent.
+    pub extent: [u32; 2],
+    /// Its working image was made for it: its contents are the load
+    /// action's, not a previous pass's.
+    pub working_created: bool,
+    /// It loads the attachment's texels, decoding the planes into a working
+    /// image that does not hold them.
+    pub loads: bool,
+    /// It converts only what it drew of the planes
+    /// ([`ExtendedPlanes::narrows`]).
+    pub narrows: bool,
+    pub stores: bool,
+    /// A loading pass with no draws can leave the image current without
+    /// encoding any texels back into the surface.
+    pub writes_rows: bool,
+    /// A named use identifies the rows even when there was no seed on the
+    /// attachment to prepare a reusable decode.
+    pub write_surface: Option<(u32, u32)>,
+    /// The decode kernel's argument address and texel count if it loads a
+    /// named surface. An unnamed surface's decode is always recorded directly.
+    pub decode: Option<(u64, u32)>,
+    /// Device planes the pass reads and updates alongside the surface rows.
+    pub copy_rows: [Option<super::device::resources::RowCopy>; 2],
+    /// Aligned planes the pass refreshes after writing the surface rows.
+    pub refreshes: [Option<super::device::resources::RowCopy>; 2],
 }
 
 impl ExtendedPlanes {

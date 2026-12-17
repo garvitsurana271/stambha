@@ -655,7 +655,7 @@ impl Coprocessor {
             .look_at_cursor(&mut |iova, bytes| port.read(iova, bytes).is_ok());
     }
 
-    pub fn present(&mut self, now: u64, port: &mut Port<'_, '_>) -> Result<()> {
+    pub fn present(&mut self, now: u64, port: &mut Port<'_, '_>) -> Result<bool> {
         let mut link = self.link.borrow_mut();
         link.service_mut()
             .present(now, |iova, bytes| port.read(iova, bytes).is_ok())

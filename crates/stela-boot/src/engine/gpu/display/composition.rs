@@ -8,14 +8,9 @@
 //! composition: the next present or a flush on the boot CPU queues it once
 //! the service shows it complete. A newer frame before then is composed
 //! over it, the GPU running both in order, so the older one is replaced,
-//! never torn. A frame the CPU draws first waits for the composition, for
-//! [`SETTLE_MS`] at most. One still running then is drawn over: its rows,
-//! an older frame's, land after the CPU's, in a buffer that may be on
-//! screen by then. Once it ends, every buffer is drawn whole again when it
-//! is next the hidden one ([`Display::invalidate`]), so its rows show for a
-//! frame or two at most, where they stayed until the guest drew those rows
-//! again (dev64's Iris Xe, 2026-12-04: after a display wake, under the lock
-//! screen's GPU load, its screen glitched in parts).
+//! never torn. If the CPU needs to draw while the GPU still owns the hidden
+//! buffer, DCP leaves the swap queued for the next refresh. That avoids
+//! spinning on a busy GPU or letting its late rows overwrite a CPU frame.
 //!
 //! A lost device takes the shared buffers with it: the CPU composes until
 //! the service serves a reopened device, a new generation
@@ -51,9 +46,6 @@ use stela_drivers::gpu::metal::{
 };
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer, PixelFormat};
 
-/// The longest a frame the CPU draws waits for the composition before it.
-pub(super) const SETTLE_MS: u64 = 50;
-
 /// Why the CPU composes while the device that shared the display's buffers
 /// is lost and no reopened one replaced it.
 const LOST: &str = "the display's GPU device was lost";
@@ -78,19 +70,17 @@ pub(super) struct Composition {
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
     pending: Option<(u64, u64)>,
-    /// The serial of the last composition the CPU drew over while it ran
-    /// ([`Self::settle`]), until it ends and the buffers are drawn whole.
-    overdrawn: Option<u64>,
+    /// Earlier writes to the same buffer whose refusals can be settled once
+    /// the newest write completes.
+    replaced: Vec<u64>,
     /// Why the GPU composes none of the display's frames.
     refused: Option<&'static str>,
     /// The generation of the service's device that was lost holding the
     /// shared buffers: they are not shared again until a reopened device
     /// replaces it.
     lost: Option<u64>,
-    /// The first refusal's details were reported, and a composition that
-    /// outlasted [`SETTLE_MS`].
+    /// The first refusal's details were reported.
     reported: bool,
-    outlasted: bool,
     stats: GpuStats,
 }
 
@@ -125,20 +115,14 @@ impl Composition {
         }
         // The frame before goes to the screen once composed; one still
         // being composed is composed over.
-        let replaced = match self.composed() {
+        let replaced = match self.composed(name, display) {
             Some(true) => {
                 self.flipped(display, tsc_hz);
                 false
             }
             Some(false) => true,
-            None => {
-                // Its device was lost: its buffers are shared again with
-                // the device that replaces it.
-                self.forget_lost();
-                return GpuPresent::Declined(LOST);
-            }
+            None => return GpuPresent::Declined(LOST),
         };
-        self.redraw_overdrawn(display);
         let Some(shared) = &self.shared else {
             return GpuPresent::Declined("the display's buffers are not shared");
         };
@@ -161,7 +145,8 @@ impl Composition {
             .compose_display(&shared.target, index, &frame)
         {
             Ok((serial, copied)) => {
-                if let Some((_, committed)) = self.pending.replace((serial, host::rdtsc())) {
+                if let Some((earlier, committed)) = self.pending.replace((serial, host::rdtsc())) {
+                    self.replaced.push(earlier);
                     self.note(committed, tsc_hz, replaced);
                 }
                 self.stats.copied = self
@@ -171,7 +156,7 @@ impl Composition {
                 GpuPresent::Taken
             }
             Err(Error::DeviceLost) => {
-                self.forget_lost();
+                self.forget_lost(display);
                 GpuPresent::Declined(LOST)
             }
             Err(Error::Unsupported(_)) => {
@@ -196,58 +181,28 @@ impl Composition {
         if self.refused.is_none() {
             let _ = self.share(name, display);
         }
-        match self.composed() {
-            Some(true) => self.flipped(display, tsc_hz),
-            Some(false) => {}
-            None => self.forget_lost(),
+        if self.composed(name, display) == Some(true) {
+            self.flipped(display, tsc_hz);
         }
-        self.redraw_overdrawn(display);
     }
 
-    /// Before the CPU draws into the hidden buffer: waits for the
-    /// composition there, for [`SETTLE_MS`] at most, and forgets it, as
-    /// the CPU's frame replaces it. One still running is drawn over: once
-    /// it ends, every buffer is drawn whole again ([`Self::redraw_overdrawn`]).
-    pub(super) fn settle(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
-        self.redraw_overdrawn(display);
-        let Some((serial, committed)) = self.pending else {
-            return;
-        };
-        let deadline = committed.saturating_add(tsc_hz / 1000 * SETTLE_MS);
-        while self.composed() == Some(false) {
-            if host::rdtsc() >= deadline {
-                if !core::mem::replace(&mut self.outlasted, true) {
-                    output::arguments(format_args!(
-                        "GPU {name}: a display composition outlasted {SETTLE_MS} ms; the CPU \
-                         draws over it, and every scanout buffer is drawn whole again once it \
-                         ends (each counted as gpu_overdrawn in DCP PACING)\n"
-                    ));
-                }
-                self.overdrawn = Some(serial);
-                self.stats.overdrawn = self.stats.overdrawn.saturating_add(1);
-                break;
-            }
-            core::hint::spin_loop();
+    /// Whether the CPU may write the pending frame's buffer: the GPU is
+    /// done with it, or none waits. The frame stays pending until the CPU
+    /// writes over it ([`Self::replaced_by_cpu`]), so a presentation that
+    /// writes no rows still flips it later.
+    pub(super) fn ready_for_cpu(&mut self, name: &str, display: &mut Display<Node>) -> bool {
+        if self.composed(name, display) == Some(false) {
+            self.stats.cpu_deferred = self.stats.cpu_deferred.saturating_add(1);
+            return false;
         }
-        self.pending = None;
-        self.note(committed, tsc_hz, true);
+        true
     }
 
-    /// Once the last composition the CPU drew over has ended, or its
-    /// device was lost, the rows it wrote late are no frame's: every
-    /// buffer is drawn whole the next time it is the hidden one. The
-    /// display's queue runs compositions in order, so a later one into
-    /// that buffer can only follow it.
-    fn redraw_overdrawn(&mut self, display: &mut Display<Node>) {
-        let Some(serial) = self.overdrawn else {
-            return;
-        };
-        let ended = self.shared.as_ref().is_none_or(|shared| {
-            shared.service.display_composed(&shared.target, serial) != Some(false)
-        });
-        if ended {
-            self.overdrawn = None;
-            display.invalidate();
+    /// The CPU begins writing the hidden buffer, replacing the pending
+    /// frame: the CPU's own presentation queues its flip.
+    pub(super) fn replaced_by_cpu(&mut self, tsc_hz: u64) {
+        if let Some((_, committed)) = self.pending.take() {
+            self.note(committed, tsc_hz, true);
         }
     }
 
@@ -255,14 +210,32 @@ impl Composition {
         core::mem::take(&mut self.stats)
     }
 
-    /// Whether the pending composition completed: true with none, `None`
-    /// once its device was lost or replaced.
-    fn composed(&self) -> Option<bool> {
+    /// Whether the GPU is done writing the buffer. A failed frame is
+    /// discarded and the next frame redraws it. `None` on device loss.
+    fn composed(&mut self, name: &str, display: &mut Display<Node>) -> Option<bool> {
         let Some((serial, _)) = self.pending else {
             return Some(true);
         };
         let shared = self.shared.as_ref()?;
-        shared.service.display_composed(&shared.target, serial)
+        match shared
+            .service
+            .display_composed(&shared.target, serial, &self.replaced)
+        {
+            Ok(true) => {
+                self.replaced.clear();
+                Some(true)
+            }
+            Ok(false) => Some(false),
+            Err(Error::DeviceLost) => {
+                self.forget_lost(display);
+                None
+            }
+            Err(error) => {
+                self.report(name, "refused a display composition", error);
+                self.discard_frame(display);
+                Some(true)
+            }
+        }
     }
 
     /// The pending composition completed: its flip is queued.
@@ -365,11 +338,17 @@ impl Composition {
 
     /// The shared buffers' device was lost or replaced: the CPU composes
     /// until a device of another generation shares them again.
-    fn forget_lost(&mut self) {
-        self.pending = None;
+    fn forget_lost(&mut self, display: &mut Display<Node>) {
+        self.discard_frame(display);
         if let Some(shared) = self.shared.take() {
             self.lost = Some(shared.target.epoch());
         }
+    }
+
+    fn discard_frame(&mut self, display: &mut Display<Node>) {
+        self.pending = None;
+        self.replaced.clear();
+        display.invalidate();
     }
 
     fn refuse(&mut self, reason: &'static str) -> &'static str {

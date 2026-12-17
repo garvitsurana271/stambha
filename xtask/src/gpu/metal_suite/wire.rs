@@ -148,6 +148,10 @@ const OPERATIONS: &[(&str, Reach)] = &[
         "CommandFailure",
         Reach::Without("only a submission the driver refuses, which no case can cause"),
     ),
+    (
+        "ReportSurfaceSeeds",
+        Reach::Without("the frontend's fresh seeds before a commit or event signal"),
+    ),
     ("ShareObject", Reach::Call("newSharedTextureHandle]")),
     ("OpenSharedEvent", Reach::Call("newSharedEventWithHandle:")),
     (

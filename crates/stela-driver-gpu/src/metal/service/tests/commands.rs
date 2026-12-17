@@ -8,6 +8,7 @@ use crate::metal::{
         SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode,
         StencilOperation, StorageMode, StoreAction, TextureUsage,
     },
+    pixel_format::PixelFormat,
     service::wire::{
         self, ComputePipelineResponse, CounterSetCode, Empty, Handle, NewComputePipelineRequest,
         NewCounterBufferRequest, Operation, RenderPipelineResponse, SamplerDescriptorRecord,
@@ -22,6 +23,7 @@ use crate::metal::{
     },
     vulkan::{PipelineBindPoint, command::Command},
 };
+use alloc::format;
 
 #[test]
 fn compute_commands_replay_into_a_submitted_command_buffer() {
@@ -352,6 +354,86 @@ fn render_passes_replay_their_state_and_draws() {
         status(commit(&mut service, connection, &stream)),
         Status::Malformed
     );
+}
+
+#[test]
+fn xr10_load_uses_the_surface_seed_reported_at_commit() {
+    use crate::metal::{pixel_format::PixelFormat, service::wire::NewBufferTextureRequest};
+
+    let mut service = service();
+    let connection = connect(&mut service);
+    let memory = &mut Memory::default();
+    let buffer = super::cpu_buffer(&mut service, connection, 8192, StorageMode::Shared);
+    let target: TextureResponse = call(
+        &mut service,
+        connection,
+        Operation::NewBufferTexture,
+        &NewBufferTextureRequest {
+            buffer: buffer.handle,
+            descriptor: TextureDescriptorRecord {
+                pixel_format: PixelFormat::Rgb10A8_2pXr10.raw(),
+                usage: (TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ).bits(),
+                ..texture(StorageMode::Shared)
+            },
+            offset: 0,
+            bytes_per_row: 256,
+            second_offset: 4096,
+            second_bytes_per_row: 256,
+            surface_format: 0,
+        },
+        memory,
+    )
+    .unwrap();
+    assert_ne!(target.copied, 0);
+
+    let pass = |action: LoadAction, seed| {
+        let mut begin = BeginRender::default();
+        begin.color_attachments[0].attachment = PassAttachmentRecord {
+            texture: target.handle,
+            load_action: action.raw(),
+            store_action: StoreAction::Store.raw(),
+            surface: 7,
+            seed: 1,
+            ..Default::default()
+        };
+        let mut stream = Stream::default();
+        stream
+            .push(RenderCode::Begin.raw(), &begin, &[])
+            .end()
+            .push(
+                CommandBufferCode::SurfaceUse.raw(),
+                &SurfaceUse {
+                    object: target.handle,
+                    surface: 7,
+                    seed,
+                    buffer: 0,
+                    flags: 0,
+                },
+                &[],
+            );
+        stream
+    };
+    commit(&mut service, connection, &pass(LoadAction::Clear, 1)).unwrap();
+    // The CPU changed the planes between encoding the load and committing it.
+    commit(&mut service, connection, &pass(LoadAction::Load, 2)).unwrap();
+    let commands = submitted(&mut service);
+    let order: alloc::vec::Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::CopyBufferToImage { .. } => Some("refresh"),
+            Command::StoreTexels { count: 32, .. } => Some("decode"),
+            Command::BeginRendering(_) => Some("load"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["refresh", "refresh", "decode", "load"]);
+
+    // Subsequent passes at the same seed can reuse the decoded image.
+    commit(&mut service, connection, &pass(LoadAction::Load, 2)).unwrap();
+    assert!(!submitted(&mut service).iter().any(|command| matches!(
+        command,
+        Command::CopyBufferToImage { .. } | Command::StoreTexels { .. }
+    )));
 }
 
 /// A pass the device refuses leaves a note naming why with its
@@ -951,4 +1033,182 @@ fn bench_compositor_commit_replay() {
         PASSES * DRAWS,
         per_commit / (PASSES * DRAWS) as u32
     );
+}
+
+#[test]
+fn a_two_plane_pass_names_its_actions_and_first_pipeline() {
+    let mut service = service();
+    let connection = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, connection, memory);
+    let mut function = |name| {
+        new_function(&mut service, connection, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let mut request = render_pipeline_request(vertex, fragment);
+    request.targets.color_attachments[0].pixel_format = PixelFormat::Rgb10A8_2pXr10.raw();
+    let pipeline: RenderPipelineResponse = call(
+        &mut service,
+        connection,
+        Operation::NewRenderPipeline,
+        &request,
+        memory,
+    )
+    .unwrap();
+    let noted = service.noted.take().unwrap();
+    assert!(noted.contains(" id="), "{noted}");
+    let target = TextureDescriptorRecord {
+        pixel_format: PixelFormat::Rgb10A8_2pXr10.raw(),
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..texture(StorageMode::Private)
+    };
+    let target: TextureResponse = call(
+        &mut service,
+        connection,
+        Operation::NewTexture,
+        &target,
+        memory,
+    )
+    .unwrap();
+    let mut begin = BeginRender::default();
+    begin.color_attachments[0].attachment = PassAttachmentRecord {
+        texture: target.handle,
+        load_action: LoadAction::Clear.raw(),
+        store_action: StoreAction::Store.raw(),
+        ..Default::default()
+    };
+    let mut stream = Stream::default();
+    stream
+        .push(RenderCode::Begin.raw(), &begin, &[])
+        .push(
+            RenderCode::SetPipeline.raw(),
+            &SetPipeline {
+                pipeline: pipeline.handle,
+            },
+            &[],
+        )
+        .push(
+            RenderCode::DrawPrimitives.raw(),
+            &DrawPrimitives {
+                primitive: PrimitiveType::Triangle.raw(),
+                vertex_start: 0,
+                vertex_count: 3,
+                instance_count: 1,
+                base_instance: 0,
+            },
+            &[],
+        )
+        .end();
+    assert_eq!(
+        commit(&mut service, connection, &stream),
+        Ok(Value { value: 1 })
+    );
+    let noted = service.noted.take().unwrap();
+    assert!(
+        noted.starts_with(
+            "PASS XR10 color0=[Rgb10A8_2pXr10 8x4 samples=1 load=Clear store=Store surface=0 clear=[0.000,0.000,0.000,0.000]]"
+        ),
+        "{noted}"
+    );
+    assert!(noted.contains(" draw="), "{noted}");
+    // The draw names the pass and where it writes: a pass into a small
+    // offscreen target still names it, so an element it leaves unwritten
+    // shows which draw should have written it.
+    let draws = core::mem::take(&mut service.draws);
+    assert_eq!(draws.len(), 1, "{draws:?}");
+    let id = noted.split(" draw=").nth(1).unwrap().trim();
+    assert_eq!(
+        draws[0],
+        format!(
+            "DRAW pipeline={id} c0=[Rgb10A8_2pXr10 8x4 samples=1 load=Clear store=Store \
+             surface=0] scissor=[0,0 8x4]"
+        )
+    );
+}
+
+#[test]
+fn each_xr10_pass_records_its_own_pipeline_note() {
+    let mut service = service();
+    let connection = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, connection, memory);
+    let mut function = |name| {
+        new_function(&mut service, connection, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let mut request = render_pipeline_request(vertex, fragment);
+    request.targets.color_attachments[0].pixel_format = PixelFormat::Rgb10A8_2pXr10.raw();
+    let pipeline: RenderPipelineResponse = call(
+        &mut service,
+        connection,
+        Operation::NewRenderPipeline,
+        &request,
+        memory,
+    )
+    .unwrap();
+    let _ = service.noted.take();
+    let target = TextureDescriptorRecord {
+        pixel_format: PixelFormat::Rgb10A8_2pXr10.raw(),
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..texture(StorageMode::Private)
+    };
+    let target: TextureResponse = call(
+        &mut service,
+        connection,
+        Operation::NewTexture,
+        &target,
+        memory,
+    )
+    .unwrap();
+    let begin = |load_action| {
+        let mut begin = BeginRender::default();
+        begin.color_attachments[0].attachment = PassAttachmentRecord {
+            texture: target.handle,
+            load_action,
+            store_action: StoreAction::Store.raw(),
+            ..Default::default()
+        };
+        begin
+    };
+    let mut stream = Stream::default();
+    stream
+        .push(
+            RenderCode::Begin.raw(),
+            &begin(LoadAction::Clear.raw()),
+            &[],
+        )
+        .push(CommandBufferCode::EndEncoding.raw(), &Empty {}, &[])
+        .push(RenderCode::Begin.raw(), &begin(LoadAction::Load.raw()), &[])
+        .push(
+            RenderCode::SetPipeline.raw(),
+            &SetPipeline {
+                pipeline: pipeline.handle,
+            },
+            &[],
+        )
+        .push(
+            RenderCode::DrawPrimitives.raw(),
+            &DrawPrimitives {
+                primitive: PrimitiveType::Triangle.raw(),
+                vertex_start: 0,
+                vertex_count: 3,
+                instance_count: 1,
+                base_instance: 0,
+            },
+            &[],
+        )
+        .end();
+    assert_eq!(
+        commit(&mut service, connection, &stream),
+        Ok(Value { value: 1 })
+    );
+    let noted = service.noted.take().unwrap();
+    assert!(noted.starts_with("PASS XR10"), "{noted}");
+    assert!(noted.contains("load=Load"), "second pass's note: {noted}");
+    assert!(noted.contains(" draw="), "{noted}");
+    assert_eq!(noted.matches("draw=").count(), 1, "{noted}");
 }

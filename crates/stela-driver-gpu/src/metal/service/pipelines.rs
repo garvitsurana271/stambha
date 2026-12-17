@@ -79,6 +79,16 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         };
         self.noted = Some(self.describe_render_pipeline(&pipeline));
         let made = self.device.new_render_pipeline(&pipeline);
+        if let Ok(id) = &made {
+            use core::fmt::Write;
+            if let Some(noted) = self.noted.as_mut() {
+                let _ = write!(noted, " id={}", id.0);
+            }
+            if let Some(noted) = &self.noted {
+                self.pipeline_descriptions
+                    .insert(u64::from(id.0), noted.clone());
+            }
+        }
         if matches!(made, Err(crate::metal::error::Error::Invalid(reason)) if reason == pipeline::UNLINKED_VARYING)
         {
             self.note_unlinked_varyings(&pipeline);
@@ -164,6 +174,72 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 );
             }
             text.push_str(" ]");
+        }
+        // What each color attachment holds and how the pipeline writes it:
+        // a wrong blend shows as a rounded control's corners clearing the
+        // backdrop, so the log names the factors beside the formats.
+        let extended = pipeline::extended_range_attachments(&pipeline.targets);
+        let fragment_interface = pipeline
+            .fragment_function
+            .and_then(|id| self.device.function_interface(id).ok());
+        let storage = fragment_interface.and_then(|fragment| {
+            pipeline::storage_attachments(self.device.capabilities(), fragment, &pipeline.targets)
+                .ok()
+        });
+        let mut any = false;
+        for (index, attachment) in pipeline.targets.color_attachments.iter().enumerate() {
+            let Some(format) = attachment.pixel_format else {
+                continue;
+            };
+            if !any {
+                text.push_str(" targets=[");
+                any = true;
+            }
+            let kind = extended >> (3 * index) & 7;
+            let _ = write!(text, " {index}:{format:?} blend=");
+            if attachment.blending_enabled {
+                let _ = write!(
+                    text,
+                    "({:?},{:?},{:?};{:?},{:?},{:?})",
+                    attachment.source_rgb_blend_factor,
+                    attachment.destination_rgb_blend_factor,
+                    attachment.rgb_blend_operation,
+                    attachment.source_alpha_blend_factor,
+                    attachment.destination_alpha_blend_factor,
+                    attachment.alpha_blend_operation
+                );
+            } else {
+                text.push_str("off");
+            }
+            let _ = write!(
+                text,
+                " mask=0x{:x} ext={kind} storage={}",
+                attachment.write_mask.bits(),
+                storage.is_some_and(|storage| storage[index].is_some()) as u8
+            );
+        }
+        if any {
+            let (reads, stored, discards) = fragment_interface.map_or((0, 0, 0), |fragment| {
+                let stored = storage.map_or(0, |storage| {
+                    storage
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, attachment)| attachment.is_some())
+                        .fold(0, |mask, (index, _)| mask | 1 << index)
+                });
+                (
+                    fragment.attachment_reads,
+                    stored,
+                    u32::from(fragment.discards),
+                )
+            });
+            let _ = write!(
+                text,
+                " alpha_to_coverage={} alpha_to_one={} reads=0x{reads:x} \
+                 storage=0x{stored:x} discards={discards} ]",
+                pipeline.targets.alpha_to_coverage_enabled as u8,
+                pipeline.targets.alpha_to_one_enabled as u8
+            );
         }
         text
     }

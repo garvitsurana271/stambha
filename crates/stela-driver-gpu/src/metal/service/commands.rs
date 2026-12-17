@@ -28,7 +28,7 @@ use crate::metal::{
     timing::{Detail, Phase, Timed},
     vulkan::backend::Backend,
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::num::NonZeroU64;
 
 mod blit;
@@ -37,6 +37,9 @@ mod encode;
 mod indirect;
 mod render;
 mod resource_state;
+
+/// The commit's named texture seeds, keyed by (texture handle, IOSurface ID).
+type SurfaceSeeds = BTreeMap<(u64, u32), u32>;
 
 /// The entries of a stream: of commands a command buffer replays, or of
 /// encoding calls for an indirect command buffer. `decode` names their
@@ -140,7 +143,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             }
             return Err(fault);
         }
-        let value = match self.device.commit_on(connection.get(), queue, commands) {
+        let value = match self
+            .device
+            .commit_answering_refusal(connection.get(), queue, commands)
+        {
             Ok(value) => value,
             Err(error) => {
                 let fault = Fault::from(error);
@@ -179,10 +185,28 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     ) -> Result<(), Fault> {
         let deferral = Fault::from(DEFERRED);
         let mut deferred = false;
+        // SurfaceUse entries follow the render passes, but were recorded
+        // after the guest held their IOSurfaces at commit. Use those seeds
+        // for attachment loads as well as for uploads. The replay below
+        // still validates every report in stream order.
+        let surface_seeds: SurfaceSeeds = Stream::new(stream_bytes, CommandCode::from_raw)
+            .map_while(Result::ok)
+            .filter_map(|(code, payload)| {
+                if !matches!(
+                    code,
+                    CommandCode::CommandBuffer(CommandBufferCode::SurfaceUse)
+                ) {
+                    return None;
+                }
+                let note: SurfaceUse = payload.record().ok()?;
+                (note.buffer == 0 && note.flags == 0)
+                    .then_some(((note.object, note.surface), note.seed))
+            })
+            .collect();
         let mut stream = Stream::new(stream_bytes, CommandCode::from_raw);
         let replayed = stream.try_for_each(|entry| {
             let (code, payload) = entry?;
-            match self.replay(connection, commands, code, payload) {
+            match self.replay(connection, commands, &surface_seeds, code, payload) {
                 Err(fault) if fault == deferral && self.device.deferred() => {
                     deferred = true;
                     Ok(())
@@ -194,6 +218,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         if deferred {
             // Nothing that failed past the deferral is the commit's.
             self.noted = None;
+            self.draws.clear();
+            self.probes.clear();
             drop(self.device.take_refusal());
             return Err(deferral);
         }
@@ -223,7 +249,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         // One with no events submits nothing.
         match replayed {
             Ok(()) if count > 0 => {
-                let _ = self.device.commit_on(connection.get(), queue, events);
+                let _ = self
+                    .device
+                    .commit_answering_refusal(connection.get(), queue, events);
             }
             _ => self.device.discard(events),
         }
@@ -233,6 +261,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         &mut self,
         connection: NonZeroU64,
         commands: &mut CommandBuffer,
+        surface_seeds: &SurfaceSeeds,
         code: CommandCode,
         payload: Payload,
     ) -> Result<(), Fault> {
@@ -242,7 +271,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             }
             CommandCode::Compute(code) => self.compute(connection, commands, code, payload),
             CommandCode::Blit(code) => self.blit(connection, commands, code, payload),
-            CommandCode::Render(code) => self.render(connection, commands, code, payload),
+            CommandCode::Render(code) => {
+                self.render(connection, commands, surface_seeds, code, payload)
+            }
             CommandCode::ResourceState(code) => {
                 self.resource_state(connection, commands, code, payload)
             }
@@ -261,6 +292,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             CommandBufferCode::EndEncoding => {
                 payload.record::<Empty>()?;
                 commands.end_encoding(&mut self.device.resolver())?;
+                self.xr10_pass = None;
+                self.pass_targets = None;
+                self.pass_pipeline = None;
+                self.pass_scissors.clear();
             }
             CommandBufferCode::SignalEvent | CommandBufferCode::WaitForEvent => {
                 let EventCommand { event, value } = payload.record()?;
@@ -303,7 +338,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 let note = SurfaceNote {
                     texture,
                     surface,
-                    seed,
+                    seed: self.device.surface_seed(connection.get(), surface, seed),
                 };
                 match (flags & SurfaceUse::SEED_ONLY != 0, texture) {
                     (true, Some(_)) => commands.seeds.push(note),

@@ -3656,6 +3656,10 @@ impl Backend for NativeBackend {
         }
     }
 
+    fn can_refuse_in_background(&self) -> bool {
+        self.refusals.is_some()
+    }
+
     fn submit_failure(&mut self, semaphore: Semaphore, value: u64) -> Option<Error> {
         let refusals = self.refusals?;
         // SAFETY: the queue and semaphore are alive; the driver only reads

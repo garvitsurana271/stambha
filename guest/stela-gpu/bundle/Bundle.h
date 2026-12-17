@@ -103,6 +103,14 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 - (uint64_t)importAddress:(void *)address length:(uint64_t)length failure:(StelaFailure *)failure;
 /* Completes `buffer` once the service reaches its serial. */
 - (void)track:(StelaGPUCommandBuffer *)buffer;
+/* Keeps `buffer`'s held surfaces in the device's active set until it
+ * completes, so fresh seed reports include them even before `track:`. */
+- (void)registerActive:(StelaGPUCommandBuffer *)buffer;
+- (void)unregisterActive:(StelaGPUCommandBuffer *)buffer;
+/* Reports the current seeds of the IOSurfaces active command buffers hold,
+ * before an event signal or commit, so work held for the event sees CPU
+ * writes made after its commit. */
+- (void)reportSurfaceSeeds;
 /* Completes `buffer`, whose commit `failure` refused. */
 - (void)failed:(StelaGPUCommandBuffer *)buffer with:(StelaFailure)failure;
 /* Publishes `event` at each completion until the service reaches `value`,
@@ -122,8 +130,8 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 - (void)noteIndirect:(StelaGPUIndirectCommandBuffer *)buffer;
 - (void)forgetIndirect:(StelaGPUIndirectCommandBuffer *)buffer;
 - (void)flushIndirect;
-/* Textures the service keeps in device memory (`TextureResponse.copied`),
- * held weakly: every commit reports those whose surface's seed changed. */
+/* Copied IOSurface textures whose resource IDs were handed out for indirect
+ * sampling. Kept weakly so commits can report changed seeds. */
 - (void)noteCopied:(StelaGPUTexture *)texture;
 /* The live ones, or nil when there are none. */
 - (NSArray *)copiedTextures;
@@ -252,7 +260,9 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 	/* The service keeps it in device memory (`TextureResponse.copied`), which
 	 * it refreshes from the surface when a commit reports a new seed. */
 	BOOL _copied;
-	/* The surface's seed a commit the service accepted last reported, with
+	/* Its resource ID or a view's has been used for indirect sampling. */
+	_Atomic(bool) _reportsSeeds;
+	/* The surface's seed last reported by a completed command buffer, with
 	 * STELA_SEED_KNOWN; 0 before any. */
 	_Atomic(uint64_t) _reportedSeed;
 }
@@ -262,6 +272,8 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 - (instancetype)initWithDevice:(StelaGPUDevice *)device
 		      response:(const StelaTextureResponse *)response
 		    descriptor:(id)descriptor;
+- (MTLResourceID)gpuResourceID;
+- (StelaGPUTexture *)copiedRoot;
 @end
 
 @interface StelaGPUSampler : StelaGPUObject <MTLSamplerState> {
@@ -633,9 +645,8 @@ id stela_empty_logs(void);
 	StelaGPUQueue *_queue;
 	StelaStream _stream;
 	NSMutableArray *_retained;
-	/* The textures kept in device memory its commit reports, each with the
-	 * seed reported, as texture then seed: noted once the service accepts it. */
-	NSMutableArray *_seeds;
+	/* The seeds its commit reports, keyed by texture, until completion. */
+	NSMapTable *_seeds;
 	StelaGPULogState *_logState;
 	uint64_t _serial;
 	_Atomic(bool) _committed;
@@ -651,6 +662,8 @@ id stela_empty_logs(void);
 		     logState:(StelaGPULogState *)logState;
 /* Keeps `object` until the command buffer completes, unless it retains none. */
 - (void)use:(id)object;
+/* The IOSurfaces its commit marked in use, each once. */
+- (NSArray *)surfacesInUse;
 - (StelaGPUEncoderInfo *)recordEncoder;
 - (void)submit;
 /* On the device's queue, ahead of completion. */

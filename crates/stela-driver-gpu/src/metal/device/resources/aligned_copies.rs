@@ -35,23 +35,22 @@
 //!   fills first while nothing filled it yet;
 //! - the CPU's copies of such a texture convert row by row in the rows.
 //!
-//! A texture whose rows fit keeps its linear image placed in the rows: no
-//! copy at all.
+//! A texture whose rows fit usually keeps its linear image placed in the
+//! rows, with no copy.
 //!
-//! A large IOSurface texture the GPU only samples, of a two-plane format it
-//! cannot render (a video frame or a video wallpaper's 10-bit 4:2:0
-//! surface), is kept in device memory as well, though its rows fit: sampled
-//! in place, every texel cache miss is a bus read of guest RAM with no L2
-//! caching, so one 3840x2160 surface cost a Mission Control frame 10-19 ms of
-//! GPU time on the 5080. Its copy is refreshed only when the surface
-//! changed since it was last copied, whether or not its rows fit, and is
-//! current at the start of every command buffer, which may sample it named
-//! or through an argument buffer or a residency set:
+//! On a discrete GPU, a large IOSurface texture it only samples, of a
+//! two-plane format it cannot render (such as a 4K video frame), is kept in
+//! device memory even when its rows fit. Sampling from guest RAM across the
+//! bus took 10–19 ms per Mission Control frame on an RTX 5080. A unified-memory
+//! GPU samples fitting rows directly, saving a full copy when the frame
+//! changes. A large sampled texture's copies are refreshed only when the
+//! surface changed since it was last copied, and can be sampled directly or
+//! through an argument buffer or a residency set:
 //! - the guest reports each IOSurface object a command buffer uses with the
 //!   surface's ID and seed as committed (`SurfaceUse`), and each other live
-//!   texture the service keeps a copy of (`TextureResponse::copied`) whose
-//!   seed changed since a commit last reported it; the CPU's writes change
-//!   the seed, so the command buffer begins by refreshing those copies;
+//!   copied texture that shaders can reach indirectly whose seed has not
+//!   completed an upload yet. The CPU's writes change the seed, so the
+//!   command buffer begins by refreshing those copies;
 //! - a command buffer that writes a surface (a pass attachment, a blit
 //!   destination, a texture shaders may write, any buffer over it) ends by
 //!   refreshing every copy over it but the one texture over the surface it
@@ -76,7 +75,7 @@ use crate::metal::{
         object::{Buffer, Image, Memory, MemoryRequest},
     },
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 /// A plane's aligned copy: its image and memory, and the copy between it
 /// and the plane's rows.
@@ -97,10 +96,7 @@ pub(in crate::metal::device) struct AlignedCopy {
     ///
     /// [`PlaneCopy`]: crate::metal::pass::PlaneCopy
     device: bool,
-    /// The service wrote the rows for the CPU since the copy was filled
-    /// ([`Device::write_aligned_rows`]), which changes no seed: the next
-    /// command buffer refreshes it, whether or not it names the texture.
-    rows_written: bool,
+    rows_written: RowsWritten,
 }
 
 /// When an aligned copy is refreshed from its rows.
@@ -111,13 +107,123 @@ enum Refresh {
     /// report makes it [`Refresh::Changed`].
     Always,
     /// By a command buffer that uses it whose surface's seed differs from
-    /// `filled`, the seed it was last copied at (`None`: never copied, or
-    /// written by the GPU since); `surface` is the surface's ID once the
-    /// guest reported it.
+    /// the last submitted fill. `surface` is the surface's ID once the guest
+    /// reported it.
     Changed {
         surface: Option<u32>,
-        filled: Option<u32>,
+        filled: Option<Fill>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Fill {
+    seed: u32,
+    serial: u64,
+}
+
+/// The service's CPU writes do not change the seed. Refresh them even if no
+/// texture is named, and try again if the driver reports a rejected upload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowsWritten {
+    Clean,
+    Dirty,
+    Submitted { serial: u64, writeback: bool },
+}
+
+impl RowsWritten {
+    fn needs_upload(self, pending: impl FnOnce(u64) -> bool) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::Dirty => true,
+            Self::Submitted { serial, writeback } => pending(serial) && !writeback,
+        }
+    }
+}
+
+/// Leading uploads are decided when the first segment can be submitted.
+/// Trailing fills publish what the last segment leaves in the copies.
+#[derive(Debug, Default)]
+pub(in crate::metal::device) struct AlignedFills {
+    pub lead: Vec<Upload>,
+    pub tail: Vec<CopyFill>,
+    /// The surfaces the tail writes back, with their seed and sole holder,
+    /// and the copies the commit's tail already covers. A copied alias
+    /// registered while the command buffer is held is absent from both;
+    /// the tail refreshes it from the rows after its writebacks.
+    pub(in crate::metal::device) tail_surfaces: Vec<WrittenSurface>,
+    pub(in crate::metal::device) tail_handled: Vec<(TextureId, Image)>,
+}
+
+impl AlignedFills {
+    /// Replaces every reported seed with the latest one the guest reported
+    /// before this held work submits, so a CPU write between the commit and
+    /// its event signal refreshes and publishes the changed rows.
+    pub(in crate::metal::device) fn refresh_surface_seeds(
+        &mut self,
+        seed: impl Fn(u32, u32) -> u32,
+    ) {
+        for upload in &mut self.lead {
+            if let UploadWhen::Reported { note, .. } = &mut upload.when {
+                note.seed = seed(note.surface, note.seed);
+            }
+        }
+        for fill in &mut self.tail {
+            if let (Some(surface), Some(value)) = (fill.surface, &mut fill.seed) {
+                *value = seed(surface, *value);
+            }
+        }
+        for written in &mut self.tail_surfaces {
+            written.seed = seed(written.surface, written.seed);
+        }
+    }
+}
+
+/// A surface a command buffer wrote, its seed, and its one texture written
+/// whose copies hold the rows once the command buffer ends.
+#[derive(Clone, Debug)]
+pub(in crate::metal::device) struct WrittenSurface {
+    pub(in crate::metal::device) surface: u32,
+    pub(in crate::metal::device) seed: u32,
+    /// The sole writer and the writeback image of each of its aligned
+    /// copies. The image is part of its identity: a new alias can reuse the
+    /// writer's texture slot while the command buffer is held.
+    pub(in crate::metal::device) sole: Option<(TextureId, Vec<Image>)>,
+}
+
+impl WrittenSurface {
+    fn is_sole(&self, texture: TextureId, image: Image) -> bool {
+        self.sole
+            .as_ref()
+            .is_some_and(|(sole, images)| *sole == texture && images.contains(&image))
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::metal::device) struct Upload {
+    texture: u32,
+    // Keep the resources resolved at commit, even if the texture is released
+    // while this work is held. The command buffer pins the rows and image.
+    rows: RowCopy,
+    when: UploadWhen,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UploadWhen {
+    Always,
+    RowsWritten,
+    Unfilled,
+    Reported { note: SurfaceNote, named: bool },
+}
+
+#[derive(Debug)]
+pub(in crate::metal::device) struct CopyFill {
+    texture: u32,
+    image: Image,
+    seed: Option<u32>,
+    /// The IOSurface whose seed `seed` names, when it is a reported surface.
+    surface: Option<u32>,
+    // A write may change the rows without changing the seed.
+    writeback: bool,
 }
 
 /// An IOSurface object a command buffer uses, as the guest reported it:
@@ -182,12 +288,14 @@ pub(in crate::metal::device) struct Rows {
 
 impl<B: Backend, C: Compiler> Device<B, C> {
     /// The image of a linear plane `plan` over `rows`: its linear image
-    /// placed in the rows when the GPU addresses them in place and `sampled`
-    /// is false, else its aligned copy, which the caller keeps with the
+    /// placed in the rows when the GPU addresses them in place and does not
+    /// need a copy to sample from local memory. Otherwise this makes an
+    /// aligned copy, which the caller keeps with the
     /// texture ([`Self::keep_aligned_copies`]) or releases
     /// ([`Self::release_aligned_copies`]) once it destroyed the image. With
-    /// `sampled`, a plane gets a copy, whether or not its rows fit,
-    /// refreshed only where used and changed ([`Refresh::Changed`]).
+    /// `sampled`, a plane's copy is refreshed only where used and changed
+    /// ([`Refresh::Changed`]), including copies needed for unaligned rows
+    /// on a unified-memory GPU.
     pub(in crate::metal::device) fn plane_image(
         &mut self,
         plan: &TexturePlan,
@@ -205,11 +313,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .checked_add(layout.offset)
             .ok_or(Error::Invalid("the rows lie past the memory"))?;
         let fits = resource::linear_layout_fits(&self.capabilities, place, layout.bytes_per_row);
-        if fits && !sampled {
-            let image = self
-                .backend
-                .create_placed_image(&plan.image, memory, place)?;
-            return Ok((image, None));
+        if fits && (!sampled || self.capabilities.has_unified_memory) {
+            match self.backend.create_placed_image(&plan.image, memory, place) {
+                Ok(image) => return Ok((image, None)),
+                // Some imports still cannot back a linear image even when
+                // their pitch and offset fit. Keep the sampled copy there.
+                Err(Error::Invalid(_) | Error::Unsupported(_)) if sampled => {}
+                Err(error) => return Err(error),
+            }
         }
         // A sampled plane is an IOSurface's, which every use reports.
         let refresh = if sampled {
@@ -267,7 +378,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 bytes_per_row: layout.bytes_per_row,
                 texel_bytes,
                 device: false,
-                rows_written: false,
+                rows_written: RowsWritten::Clean,
             }),
         ))
     }
@@ -323,7 +434,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             bytes_per_row: layout.bytes_per_row,
             texel_bytes,
             device: true,
-            rows_written: false,
+            rows_written: RowsWritten::Clean,
         })
     }
 
@@ -420,14 +531,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// The copies a command buffer begins with, and those it ends with; each
-    /// group followed by a full barrier, and empty when there are none.
+    /// Plans a command buffer's opening uploads and builds its writebacks and
+    /// alias refreshes at the end. A held buffer may submit after a newer one,
+    /// so the uploads compare seeds and publish fills in submission order.
     ///
     /// It begins with every [`Refresh::Always`] copy, and each
     /// [`Refresh::Changed`] copy whose surface's seed differs from the one
     /// it was last filled at: of a texture it uses (`surfaces`), or of one
     /// kept in device memory it may reach unnamed whose seed changed
-    /// (`seeds`, which the guest reports of every such live texture). A
+    /// (`seeds`, which the guest reports for indirect access). A
     /// device copy no command buffer filled yet, of a texture it writes
     /// unreported, is filled first as well. A reported texture's `Always`
     /// copies become `Changed`.
@@ -440,85 +552,60 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// copy is thus current at every command buffer's start whoever reads
     /// it, named or through an argument buffer: the CPU's writes reach it
     /// through the seed reports, the GPU's through these refreshes.
-    pub(in crate::metal::device) fn aligned_copy_commands(
+    pub(in crate::metal::device) fn plan_aligned_copies(
         &mut self,
         written: &[TextureId],
         surfaces: &[SurfaceNote],
         seeds: &[SurfaceNote],
         writes: &[TextureId],
-    ) -> (Vec<Command>, Vec<Command>) {
-        let used: Vec<(TextureId, SurfaceNote)> = surfaces
+    ) -> (Vec<Command>, AlignedFills) {
+        self.resources
+            .uploaded_copies
+            .retain(|&serial, _| self.queue.pending_or_held(serial));
+        let used: BTreeMap<_, _> = seeds
             .iter()
-            .chain(seeds)
-            .filter_map(|note| Some((self.aligned_root(note.texture?)?, *note)))
+            .map(|note| (note, false))
+            .chain(surfaces.iter().map(|note| (note, true)))
+            .filter_map(|(note, named)| Some((self.aligned_root(note.texture?)?.0, (*note, named))))
             .collect();
+        let mut fills = AlignedFills::default();
+        let can_refuse = self.backend.can_refuse_in_background();
         // A reported use says the texture is an IOSurface's, whose writes
         // change its seed or come from command buffers, which report them.
-        for (root, _) in &used {
-            for copy in self
-                .resources
-                .aligned_copies
-                .get_mut(&root.0)
-                .into_iter()
-                .flatten()
-            {
-                if copy.refresh == Refresh::Always {
-                    copy.refresh = Refresh::Changed {
-                        surface: None,
-                        filled: None,
-                    };
-                }
-            }
-        }
-        let mut lead: Vec<Command> = Vec::new();
-        for copy in self.resources.aligned_copies.values_mut().flatten() {
-            if copy.refresh == Refresh::Always || core::mem::take(&mut copy.rows_written) {
-                lead.push(copy.rows.refresh());
-            }
-        }
-        // A device copy no command buffer filled yet, of a texture this one
-        // writes without reporting it, is filled first: encodes compare
-        // with it.
-        for id in writes {
-            if used.iter().any(|(root, _)| root == id) {
-                continue;
-            }
-            lead.extend(
-                self.resources
-                    .aligned_copies
-                    .get(&id.0)
-                    .into_iter()
-                    .flatten()
-                    .filter(|copy| {
-                        copy.device && matches!(copy.refresh, Refresh::Changed { filled: None, .. })
-                    })
-                    .map(|copy| copy.rows.refresh()),
-            );
-        }
-        // The textures named for a new seed, whose copies refresh now.
-        let mut named_anew: Vec<(TextureId, SurfaceNote)> = Vec::new();
-        for (root, note) in &used {
-            let Some(copies) = self.resources.aligned_copies.get_mut(&root.0) else {
-                continue;
-            };
+        for (&texture, copies) in &mut self.resources.aligned_copies {
+            let report = used.get(&texture);
             for copy in copies {
-                if let Refresh::Changed { surface, filled } = &mut copy.refresh {
-                    *surface = Some(note.surface);
-                    if *filled != Some(note.seed) {
-                        *filled = Some(note.seed);
-                        // Unless refreshed above for the CPU's writes.
-                        if !lead.contains(&copy.rows.refresh()) {
-                            lead.push(copy.rows.refresh());
-                        }
-                        if surfaces.contains(note) && !named_anew.contains(&(*root, *note)) {
-                            named_anew.push((*root, *note));
-                        }
-                    }
+                if let RowsWritten::Submitted { serial, .. } = copy.rows_written
+                    && (!can_refuse || !self.queue.pending(serial))
+                {
+                    copy.rows_written = RowsWritten::Clean;
                 }
+                let when = if let Some(&(note, named)) = report {
+                    let filled = match copy.refresh {
+                        Refresh::Always => None,
+                        Refresh::Changed { filled, .. } => filled,
+                    };
+                    copy.refresh = Refresh::Changed {
+                        surface: Some(note.surface),
+                        filled,
+                    };
+                    UploadWhen::Reported { note, named }
+                } else if copy.refresh == Refresh::Always {
+                    UploadWhen::Always
+                } else if copy.rows_written != RowsWritten::Clean {
+                    UploadWhen::RowsWritten
+                } else if copy.device && writes.contains(&TextureId(texture)) {
+                    // The encoder compares against the existing device copy.
+                    UploadWhen::Unfilled
+                } else {
+                    continue;
+                };
+                fills.lead.push(Upload {
+                    texture,
+                    rows: copy.rows,
+                    when,
+                });
             }
-        }
-        for (root, note) in named_anew {
-            self.note_unwritten_frame(root, note);
         }
         let copies = &self.resources.aligned_copies;
         let mut tail: Vec<Command> = written
@@ -533,11 +620,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .collect();
         // Each surface written, its seed, and its one texture written whose
         // copies hold the rows once the command buffer ends.
-        let mut written_surfaces: Vec<(u32, u32, Option<TextureId>)> = Vec::new();
+        let mut written_surfaces: Vec<WrittenSurface> = Vec::new();
         for note in &dirty {
             if written_surfaces
                 .iter()
-                .any(|(surface, ..)| *surface == note.surface)
+                .any(|written| written.surface == note.surface)
             {
                 continue;
             }
@@ -546,32 +633,58 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .filter(|other| other.surface == note.surface)
                 .map(|other| other.texture.and_then(|texture| self.aligned_root(texture)));
             let first = writers.next().flatten();
-            let sole = first.filter(|first| {
-                writers.all(|other| other == Some(*first))
-                    && self.holds_rows_at_end(*first, written)
+            let sole = first
+                .filter(|first| {
+                    writers.all(|other| other == Some(*first))
+                        && self.holds_rows_at_end(*first, written)
+                })
+                .map(|sole| {
+                    let images = self
+                        .resources
+                        .aligned_copies
+                        .get(&sole.0)
+                        .map(|copies| copies.iter().map(|copy| copy.rows.image).collect())
+                        .unwrap_or_default();
+                    (sole, images)
+                });
+            written_surfaces.push(WrittenSurface {
+                surface: note.surface,
+                seed: note.seed,
+                sole,
             });
-            written_surfaces.push((note.surface, note.seed, sole));
         }
         let mut refreshes = Vec::new();
-        for (texture, copies) in &mut self.resources.aligned_copies {
+        let mut handled = Vec::new();
+        for (&texture, copies) in &self.resources.aligned_copies {
             for copy in copies {
                 let Refresh::Changed {
                     surface: Some(surface),
-                    filled,
-                } = &mut copy.refresh
+                    ..
+                } = copy.refresh
                 else {
                     continue;
                 };
-                let Some(&(_, seed, sole)) = written_surfaces
+                let Some(written) = written_surfaces
                     .iter()
-                    .find(|(written, ..)| written == surface)
+                    .find(|written| written.surface == surface)
                 else {
                     continue;
                 };
-                if sole.map(|sole| sole.0) != Some(*texture) {
+                handled.push((TextureId(texture), copy.rows.image));
+                if !written.is_sole(TextureId(texture), copy.rows.image) {
                     refreshes.push(copy.rows.refresh());
+                } else if self.has_extended_planes(TextureId(texture)) {
+                    // An XR10 pass writes these copies itself. Its submit
+                    // publishes them, which may happen before this tail.
+                    continue;
                 }
-                *filled = Some(seed);
+                fills.tail.push(CopyFill {
+                    texture,
+                    image: copy.rows.image,
+                    seed: Some(written.seed),
+                    surface: Some(written.surface),
+                    writeback: true,
+                });
             }
         }
         if !refreshes.is_empty() {
@@ -580,12 +693,235 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             tail.extend(refreshes);
         }
-        for commands in [&mut lead, &mut tail] {
-            if !commands.is_empty() {
-                commands.push(Command::Barrier(FULL));
+        if !tail.is_empty() {
+            tail.push(Command::Barrier(FULL));
+        }
+        fills.tail_surfaces = written_surfaces;
+        fills.tail_handled = handled;
+        (tail, fills)
+    }
+
+    /// The copies of aliases that appeared over a written surface while the
+    /// command buffer was held, which its committed tail could not name:
+    /// refreshed from the rows after its writebacks, with the same fills to
+    /// publish at submission.
+    pub(in crate::metal::device) fn tail_alias_refreshes(
+        &self,
+        surfaces: &[WrittenSurface],
+        handled: &[(TextureId, Image)],
+    ) -> (Vec<Command>, Vec<CopyFill>) {
+        let mut refreshes = Vec::new();
+        let mut fills = Vec::new();
+        for (&texture, copies) in &self.resources.aligned_copies {
+            for copy in copies {
+                let Refresh::Changed {
+                    surface: Some(surface),
+                    ..
+                } = copy.refresh
+                else {
+                    continue;
+                };
+                let Some(written) = surfaces.iter().find(|written| written.surface == surface)
+                else {
+                    continue;
+                };
+                if handled.contains(&(TextureId(texture), copy.rows.image)) {
+                    continue;
+                }
+                if !written.is_sole(TextureId(texture), copy.rows.image) {
+                    refreshes.push(copy.rows.refresh());
+                } else if self.has_extended_planes(TextureId(texture)) {
+                    continue;
+                }
+                fills.push(CopyFill {
+                    texture,
+                    image: copy.rows.image,
+                    seed: Some(written.seed),
+                    surface: Some(written.surface),
+                    writeback: true,
+                });
             }
         }
-        (lead, tail)
+        let mut commands = Vec::new();
+        if !refreshes.is_empty() {
+            commands.push(Command::Barrier(FULL));
+            commands.extend(refreshes);
+            commands.push(Command::Barrier(FULL));
+        }
+        (commands, fills)
+    }
+
+    pub(in crate::metal::device) fn aligned_uploads(
+        &mut self,
+        serial: u64,
+        mut uploads: Vec<Upload>,
+    ) -> (Vec<Command>, Vec<CopyFill>) {
+        let mut commands = Vec::new();
+        let mut fills = Vec::new();
+        let mut named_anew = Vec::new();
+        let can_refuse = self.backend.can_refuse_in_background();
+        let pending = |serial| can_refuse && self.queue.pending(serial);
+        let uploaded = self.resources.uploaded_copies.get(&serial);
+        // An XR10 store can write the rows while this work is held, or
+        // before its own command buffer's trailing alias refreshes run.
+        for (&texture, copies) in &self.resources.aligned_copies {
+            for copy in copies {
+                let already_uploaded = uploaded.is_some_and(|uploaded| {
+                    uploaded.contains(&(TextureId(texture), copy.rows.image))
+                });
+                if copy.rows_written.needs_upload(pending)
+                    && copy.rows_written
+                        != (RowsWritten::Submitted {
+                            serial,
+                            writeback: true,
+                        })
+                    && !matches!(
+                        copy.rows_written,
+                        RowsWritten::Submitted { serial: previous, writeback: true }
+                            if pending(previous)
+                    )
+                    && !(already_uploaded && copy.rows_written != RowsWritten::Dirty)
+                    && !uploads.iter().any(|upload| upload.rows == copy.rows)
+                {
+                    uploads.push(Upload {
+                        texture,
+                        rows: copy.rows,
+                        when: UploadWhen::RowsWritten,
+                    });
+                }
+            }
+        }
+        for Upload {
+            texture,
+            rows,
+            when,
+        } in uploads
+        {
+            let copy = self
+                .resources
+                .aligned_copies
+                .get(&texture)
+                .and_then(|copies| copies.iter().find(|copy| copy.rows.image == rows.image));
+            if matches!(when, UploadWhen::Always)
+                && copy.is_none_or(|copy| copy.refresh == Refresh::Always)
+            {
+                commands.push(rows.refresh());
+                continue;
+            }
+            let dirty = copy.is_none_or(|copy| copy.rows_written.needs_upload(pending));
+            let filled = copy.and_then(|copy| match copy.refresh {
+                Refresh::Always => None,
+                Refresh::Changed { filled, .. } => filled,
+            });
+            let seed = match when {
+                UploadWhen::Always | UploadWhen::Unfilled if filled.is_none() => None,
+                UploadWhen::Always | UploadWhen::Unfilled | UploadWhen::RowsWritten if dirty => {
+                    None
+                }
+                UploadWhen::Reported { note, named } => {
+                    let changed = filled.is_none_or(|fill| fill.seed != note.seed);
+                    if !dirty && !changed && !filled.is_some_and(|fill| pending(fill.serial)) {
+                        continue;
+                    }
+                    if changed && named && !named_anew.contains(&(TextureId(texture), note)) {
+                        named_anew.push((TextureId(texture), note));
+                    }
+                    Some(note.seed)
+                }
+                _ => continue,
+            };
+            commands.push(rows.refresh());
+            let surface = match when {
+                UploadWhen::Reported { note, .. } => Some(note.surface),
+                _ => None,
+            };
+            fills.push(CopyFill {
+                texture,
+                image: rows.image,
+                seed,
+                surface,
+                writeback: false,
+            });
+        }
+        for (root, note) in named_anew {
+            self.note_unwritten_frame(root, note);
+        }
+        if !commands.is_empty() {
+            commands.push(Command::Barrier(FULL));
+        }
+        (commands, fills)
+    }
+
+    /// Later submissions on the same Vulkan queue follow accepted fills.
+    /// A driver that can refuse them later needs a confirmed fill before
+    /// other work can rely on it.
+    pub(in crate::metal::device) fn submitted_aligned_fills(
+        &mut self,
+        serial: u64,
+        fills: impl IntoIterator<Item = CopyFill>,
+    ) {
+        for CopyFill {
+            texture,
+            image,
+            seed,
+            surface: _,
+            writeback,
+        } in fills
+        {
+            let Some(copy) = self
+                .resources
+                .aligned_copies
+                .get_mut(&texture)
+                .and_then(|copies| copies.iter_mut().find(|copy| copy.rows.image == image))
+            else {
+                continue;
+            };
+            if let Refresh::Changed { filled, .. } = &mut copy.refresh {
+                let seed = seed.or_else(|| filled.map(|fill| fill.seed));
+                // Retries of the same rows keep the first upload as their
+                // reference, so a stream of retries can settle once it ends.
+                if writeback
+                    || copy.rows_written == RowsWritten::Dirty
+                    || seed != filled.map(|fill| fill.seed)
+                {
+                    *filled = seed.map(|seed| Fill { seed, serial });
+                }
+            }
+            if copy.rows_written == RowsWritten::Dirty {
+                copy.rows_written = RowsWritten::Submitted { serial, writeback };
+            }
+            let copy = (TextureId(texture), image);
+            let uploaded = self.resources.uploaded_copies.entry(serial).or_default();
+            if !uploaded.contains(&copy) {
+                uploaded.push(copy);
+            }
+        }
+    }
+
+    /// Some drivers accept a submission and only later report a refusal.
+    /// Retry its fills on the next use, unless newer work already filled them.
+    pub(in crate::metal::device) fn refuse_aligned_fills(&mut self, serial: u64) {
+        self.resources.uploaded_copies.remove(&serial);
+        for copy in self.resources.aligned_copies.values_mut().flatten() {
+            if let Refresh::Changed { filled, .. } = &mut copy.refresh
+                && filled.is_some_and(|fill| fill.serial == serial)
+            {
+                *filled = None;
+            }
+            if copy.rows_written
+                == (RowsWritten::Submitted {
+                    serial,
+                    writeback: false,
+                })
+                || copy.rows_written
+                    == (RowsWritten::Submitted {
+                        serial,
+                        writeback: true,
+                    })
+            {
+                copy.rows_written = RowsWritten::Dirty;
+            }
+        }
     }
 
     /// Notes, for the boot log, a frame of a two-plane YCbCr surface (a
@@ -653,7 +989,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         self.resources.unwritten_frames += 1;
         let said = |zero: bool| if zero { "zero" } else { "written" };
-        let in_flight = self.queue.in_flight_count();
+        // The command buffer making this upload is already tracked.
+        let in_flight = self.queue.in_flight_count().saturating_sub(1);
         self.note_memory(alloc::format!(
             "VIDEO FRAME UNWRITTEN surface={} seed={} {format:?} {width}x{height}: a command \
              buffer names it with its chroma's middle row {} and last row {} in guest memory, \
@@ -699,6 +1036,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// their rows as of the surface's seed last reported: filled, and not
     /// written for the CPU by the service since.
     pub(in crate::metal::device) fn device_copy_holds_rows(&self, id: TextureId) -> bool {
+        let pending =
+            |serial| self.backend.can_refuse_in_background() && self.queue.pending(serial);
         let mut copies = self
             .resources
             .aligned_copies
@@ -709,15 +1048,101 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .peekable();
         copies.peek().is_some()
             && copies.all(|copy| {
-                !copy.rows_written
+                !copy.rows_written.needs_upload(pending)
                     && matches!(
                         copy.refresh,
                         Refresh::Changed {
-                            filled: Some(_),
+                            filled: Some(fill),
                             ..
-                        }
+                        } if !pending(fill.serial)
                     )
             })
+    }
+
+    /// Whether a pass needs to refresh a device plane before using it. It
+    /// can share the submission's opening upload or a confirmed fill.
+    pub(in crate::metal::device) fn plane_copy_needs_refresh(
+        &self,
+        id: TextureId,
+        note: SurfaceNote,
+        rows: RowCopy,
+        leading: &[CopyFill],
+    ) -> bool {
+        if leading
+            .iter()
+            .any(|fill| fill.texture == id.0 && fill.image == rows.image)
+        {
+            return false;
+        }
+        let pending =
+            |serial| self.backend.can_refuse_in_background() && self.queue.pending(serial);
+        !self.resources.aligned_copies.get(&id.0).into_iter().flatten().any(|copy| {
+            copy.rows == rows
+                && !copy.rows_written.needs_upload(pending)
+                && matches!(
+                    copy.refresh,
+                    Refresh::Changed { surface: Some(surface), filled: Some(fill) }
+                        if surface == note.surface && fill.seed == note.seed && !pending(fill.serial)
+                )
+        })
+    }
+
+    /// A submitted XR10 pass may update the rows before its command buffer's
+    /// alias refreshes can run. Mark the copies for a refill.
+    pub(in crate::metal::device) fn dirty_plane_aliases(
+        &mut self,
+        written: impl Fn(Option<u32>, RowCopy) -> bool,
+    ) {
+        for copy in self.resources.aligned_copies.values_mut().flatten() {
+            if let Refresh::Changed { surface, .. } = copy.refresh
+                && written(surface, copy.rows)
+            {
+                copy.rows_written = RowsWritten::Dirty;
+            }
+        }
+    }
+
+    /// The last accepted XR10 store establishes its own copies immediately,
+    /// even if the end of its command buffer is still held.
+    pub(in crate::metal::device) fn submitted_plane_write(
+        &mut self,
+        serial: u64,
+        note: SurfaceNote,
+        rows: [Option<RowCopy>; 2],
+    ) {
+        let Some(copies) = note
+            .texture
+            .and_then(|id| self.resources.aligned_copies.get_mut(&id.0))
+        else {
+            return;
+        };
+        for copy in copies
+            .iter_mut()
+            .filter(|copy| rows.contains(&Some(copy.rows)))
+        {
+            // If the copy already held the rows, a store keeps it current
+            // whether the segment runs or is refused: it writes both.
+            if copy.rows_written == RowsWritten::Dirty
+                || !matches!(copy.refresh,
+                    Refresh::Changed { surface: Some(surface), filled: Some(fill) }
+                        if surface == note.surface && fill.seed == note.seed
+                )
+            {
+                copy.refresh = Refresh::Changed {
+                    surface: Some(note.surface),
+                    filled: Some(Fill {
+                        seed: note.seed,
+                        serial,
+                    }),
+                };
+            }
+            if copy.rows_written == RowsWritten::Dirty {
+                copy.rows_written = RowsWritten::Submitted {
+                    serial,
+                    writeback: true,
+                };
+            }
+        }
     }
 
     /// The copies between an extended-range IOSurface texture's device
@@ -777,7 +1202,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Refresh::Always => false,
                 };
                 if over {
-                    copy.rows_written = true;
+                    copy.rows_written = RowsWritten::Dirty;
                 }
             }
         }

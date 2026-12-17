@@ -103,6 +103,12 @@ static void report_open(io_service_t accelerator, NSString *step)
 	os_unfair_lock _lock;
 	/* Committed command buffers, by serial. */
 	NSMutableArray *_inFlight;
+	/* Committed command buffers whose held surfaces fresh seed reports see,
+	 * including ones still submitting before `track:`. */
+	NSMutableArray *_active;
+	os_unfair_lock _activeLock;
+	/* Serializes surface sampling with the report RPC. */
+	os_unfair_lock _seedLock;
 	/* What refused command buffers signal, as [event, value]: the service
 	 * still applies it, in order, and each completion publishes it. */
 	NSMutableArray *_settling;
@@ -146,6 +152,9 @@ static void report_open(io_service_t accelerator, NSString *step)
 	IOObjectRetain(port);
 	_lock = OS_UNFAIR_LOCK_INIT;
 	_inFlight = [NSMutableArray arrayWithCapacity:64];
+	_active = [NSMutableArray arrayWithCapacity:16];
+	_activeLock = OS_UNFAIR_LOCK_INIT;
+	_seedLock = OS_UNFAIR_LOCK_INIT;
 	_settling = [NSMutableArray arrayWithCapacity:2];
 	_indirect = [NSMutableArray arrayWithCapacity:4];
 	_copied = [NSHashTable weakObjectsHashTable];
@@ -367,11 +376,12 @@ static void report_open(io_service_t accelerator, NSString *step)
 	os_unfair_lock_unlock(&_lock);
 	for (NSUInteger i = 0; i < done.count; i++) {
 		StelaGPUCommandBuffer *buffer = [done objectAtIndex:i];
-		/* The service names the oldest completed buffer whose submission
-		 * the driver refused: it and later ones answer whether theirs was. */
+		/* Poll names the oldest refusal in its snapshot. Completions past
+		 * that snapshot can be newer, so check them individually. */
 		StelaFailure refusal;
 		bool refused = false;
-		if (!lost && reached.refused != 0 && buffer->_serial >= reached.refused) {
+		if (!lost && (buffer->_serial > reached.value ||
+			      (reached.refused != 0 && buffer->_serial >= reached.refused))) {
 			StelaValue serial = {.value = buffer->_serial};
 			refused = STELA_CALL(&_gate, CommandFailure, &serial, &nothing, &refusal) !=
 				  StelaStatusOk;
@@ -569,6 +579,98 @@ static void completed(void *reference, int result, void *count)
 {
 	(void)result;
 	[(__bridge StelaGPUDevice *)reference completionsReached:(uint64_t)count];
+}
+
+- (void)registerActive:(StelaGPUCommandBuffer *)buffer
+{
+	os_unfair_lock_lock(&_activeLock);
+	if ([_active indexOfObjectIdenticalTo:buffer] == NSNotFound) {
+		[_active addObject:buffer];
+	}
+	os_unfair_lock_unlock(&_activeLock);
+}
+
+- (void)unregisterActive:(StelaGPUCommandBuffer *)buffer
+{
+	os_unfair_lock_lock(&_activeLock);
+	NSUInteger index = [_active indexOfObjectIdenticalTo:buffer];
+	if (index != NSNotFound) {
+		[_active removeObjectAtIndex:index];
+	}
+	os_unfair_lock_unlock(&_activeLock);
+}
+
+/* The IOSurface a texture lies in, a view's its parent's, or NULL. */
+static IOSurfaceRef texture_surface(StelaGPUTexture *texture)
+{
+	for (int depth = 0; depth < 8 && [texture isKindOfClass:[StelaGPUTexture class]]; depth++) {
+		if (texture->_surface) {
+			return texture->_surface;
+		}
+		if ([texture->_buffer isKindOfClass:[StelaGPUBuffer class]] &&
+		    ((StelaGPUBuffer *)texture->_buffer)->_surface) {
+			return ((StelaGPUBuffer *)texture->_buffer)->_surface;
+		}
+		texture = texture->_parent;
+	}
+	return NULL;
+}
+
+/* Reports the current seeds of every IOSurface active command buffers hold,
+ * and of copied textures that shaders may sample indirectly. Held work that
+ * submits after a CPU write and event signal then sees the new seed. */
+- (void)reportSurfaceSeeds
+{
+	os_unfair_lock_lock(&_seedLock);
+	os_unfair_lock_lock(&_activeLock);
+	NSArray *active = _active.count ? [_active copy] : nil;
+	os_unfair_lock_unlock(&_activeLock);
+	NSMutableSet *seen = nil;
+	NSMutableData *records = [NSMutableData data];
+	for (NSUInteger b = 0; b < active.count; b++) {
+		StelaGPUCommandBuffer *buffer = [active objectAtIndex:b];
+		NSArray *surfaces = [buffer surfacesInUse];
+		for (NSUInteger i = 0; i < surfaces.count; i++) {
+			IOSurfaceRef surface = (__bridge IOSurfaceRef)[surfaces objectAtIndex:i];
+			uint32_t identity = IOSurfaceGetID(surface);
+			if (!seen) {
+				seen = [NSMutableSet setWithCapacity:8];
+			}
+			NSNumber *key = [NSNumber numberWithUnsignedLongLong:identity];
+			if ([seen containsObject:key]) {
+				continue;
+			}
+			[seen addObject:key];
+			StelaSurfaceSeedRecord record = {.surface = identity, .seed = IOSurfaceGetSeed(surface)};
+			[records appendBytes:&record length:sizeof(record)];
+		}
+	}
+	NSArray *copied = [self copiedTextures];
+	for (NSUInteger i = 0; i < copied.count; i++) {
+		IOSurfaceRef surface = texture_surface([copied objectAtIndex:i]);
+		if (!surface) {
+			continue;
+		}
+		uint32_t identity = IOSurfaceGetID(surface);
+		if (!seen) {
+			seen = [NSMutableSet setWithCapacity:8];
+		}
+		NSNumber *key = [NSNumber numberWithUnsignedLongLong:identity];
+		if ([seen containsObject:key]) {
+			continue;
+		}
+		[seen addObject:key];
+		StelaSurfaceSeedRecord record = {.surface = identity, .seed = IOSurfaceGetSeed(surface)};
+		[records appendBytes:&record length:sizeof(record)];
+	}
+	StelaSurfaceSeedsRequest request = {.seeds = stela_span(records.bytes, records.length)};
+	StelaEmpty nothing;
+	StelaFailure failure;
+	StelaSpans spans = {.reads = &request.seeds, .read_count = 1};
+	if (STELA_CALL_SPANS(&_gate, ReportSurfaceSeeds, &request, &nothing, spans, &failure) != StelaStatusOk) {
+		stela_report("reportSurfaceSeeds", &failure);
+	}
+	os_unfair_lock_unlock(&_seedLock);
 }
 
 /* A completion can precede this, so the queue looks again once it is noted. */

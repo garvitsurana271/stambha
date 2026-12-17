@@ -40,6 +40,7 @@ pub struct ReadBack {
     format: PixelFormat,
     /// Where the region's rows go in the caller's bytes.
     rows: CpuRows,
+    key: u64,
     serial: u64,
 }
 
@@ -49,6 +50,11 @@ pub struct ReadBack {
 unsafe impl Send for ReadBack {}
 
 impl ReadBack {
+    /// The connection whose queue committed the copy.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
     /// The command buffer whose completion makes the bytes readable.
     pub fn serial(&self) -> u64 {
         self.serial
@@ -149,7 +155,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .and_then(|()| commands.read_back(image, staging.buffer, copy))
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         let committed = match recorded {
-            Ok(()) => self.commit_on(key, READ_BACK_QUEUE, commands),
+            Ok(()) => self.commit_answering_refusal(key, READ_BACK_QUEUE, commands),
             Err(error) => {
                 self.discard(commands);
                 Err(error)
@@ -168,6 +174,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             stored,
             format,
             rows,
+            key,
             serial,
         }))
     }

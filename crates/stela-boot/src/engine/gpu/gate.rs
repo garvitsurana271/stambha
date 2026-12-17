@@ -565,6 +565,20 @@ fn driver_message(text: &str) {
 /// memory is the heap's.
 fn note(text: &str) {
     static SEEN: Seen<512> = Seen::new();
+    // A trace the driver keeps its own table of (`PROBE`), which watches one
+    // region: it writes each distinct trace even after this table fills, so
+    // a repeated draw still names where and how it wrote.
+    if let Some(stripped) = text.strip_prefix("PROBE ") {
+        let heap = crate::ALLOCATOR.usage();
+        output::arguments(format_args!(
+            "GPU PROBE {stripped} heap={}M/{}M peak={}M\n",
+            heap.live >> 20,
+            heap.total >> 20,
+            heap.peak >> 20
+        ));
+        report_peaks();
+        return;
+    }
     if let Some(unheld) = SEEN.first_time(text) {
         let heap = crate::ALLOCATOR.usage();
         output::arguments(format_args!(

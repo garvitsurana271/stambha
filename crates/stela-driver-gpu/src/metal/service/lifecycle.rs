@@ -39,6 +39,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     | Operation::CommandBufferTimes
                     | Operation::EventSignaledValue
                     | Operation::SetEventSignaledValue
+                    | Operation::ReportSurfaceSeeds
                     | Operation::WaitEvent
             )
         {

@@ -146,6 +146,38 @@ fn a_frame_is_composed_into_the_shared_buffer_from_the_layers_guest_pages() {
 }
 
 #[test]
+fn a_refusal_in_another_queue_does_not_lose_track_of_the_scanout_write() {
+    let mut device = device_on(MockBackend::new());
+    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    for _ in 0..3 {
+        let mut commands = device.new_command_buffer();
+        commands
+            .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+            .unwrap();
+        device.commit_for(1, commands).unwrap();
+    }
+
+    device.backend.submit_error = Some(Error::OutOfMemory);
+    assert_eq!(device.set_signaled_value(event, 1), Err(Error::OutOfMemory));
+    device.backend.submit_error = Some(Error::OutOfMemory);
+    let serial = device
+        .compose_display(&scanout, &frame(vec![layer()]))
+        .unwrap();
+    assert!(compositions(&device).is_empty());
+
+    device.backend.submit_error = Some(Error::OutOfMemory);
+    device.poll().unwrap();
+    // Poll settles the remaining refusal and submits the display write.
+    assert_eq!(compositions(&device).len(), 1);
+    assert!(!device.serial_complete(serial));
+    device.backend.finish();
+    device.poll().unwrap();
+    assert!(device.serial_complete(serial));
+}
+
+#[test]
 fn a_two_plane_layer_reads_its_alpha_plane() {
     let mut device = device_on(MockBackend::new());
     let scanout = device.import_scanout(7, 64 * 8).unwrap();

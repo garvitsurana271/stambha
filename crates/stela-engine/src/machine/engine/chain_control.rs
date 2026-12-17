@@ -222,6 +222,11 @@ impl Owner {
         salts(contexts, self.masks())
     }
     pub(super) fn set_contexts(&mut self, contexts: [u64; 2]) {
+        // Table changes and native switches update the salts alongside
+        // their inputs. Reusing the same contexts needs neither store.
+        if self.contexts() == contexts {
+            return;
+        }
         // SAFETY: the sole owner writes this non-budget field outside native execution.
         unsafe {
             let control = self.storage.control.get();

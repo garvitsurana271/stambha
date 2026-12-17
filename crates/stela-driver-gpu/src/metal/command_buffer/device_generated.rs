@@ -372,8 +372,11 @@ impl CommandBuffer {
             for (slot, execution) in executions.iter().enumerate() {
                 let class = &classes[execution.class];
                 self.prepare_tests(resolver, class.tests_fragments)?;
-                self.place_color_copies(resolver, class.storage_attachments)?;
-                self.order_attachment_paths(class.storage_attachments, class.blended_attachments)?;
+                self.order_attachment_paths(
+                    resolver,
+                    class.storage_attachments,
+                    class.blended_attachments,
+                )?;
                 let last = bound.replace((execution.class, execution.primitive));
                 // Executions that switch shaders leave no pipeline bound.
                 if class.set.is_some() || last.is_none_or(|(known, _)| known != execution.class) {

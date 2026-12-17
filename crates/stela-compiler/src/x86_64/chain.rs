@@ -1539,6 +1539,13 @@ impl LookupTable {
         itlb_slot(pc, context, self.mask)
     }
 
+    /// [`Self::page_slot`] with the context's already computed ITLB salt.
+    #[inline]
+    pub fn page_slot_with_salt(&self, pc: u64, salt: u32) -> usize {
+        debug_assert_eq!(self.grouping, Grouping::Pc);
+        itlb_slot_with_salt(pc, salt, self.mask)
+    }
+
     /// The salt of `context` in this ITLB ([`itlb_salt`]), for
     /// `ChainControl::salts`.
     pub fn salt(&self, context: u64) -> u32 {
@@ -2579,8 +2586,12 @@ pub const fn itlb_salt(context: u64, sets: u32) -> u32 {
 /// page of one set takes the place of neither, as it would if they were the
 /// set's two slots.
 pub const fn itlb_slot(pc: u64, context: u64, sets: u32) -> usize {
+    itlb_slot_with_salt(pc, itlb_salt(context, sets), sets)
+}
+
+const fn itlb_slot_with_salt(pc: u64, salt: u32, sets: u32) -> usize {
     let pc = pc as u32;
-    let set = pc >> PAGE_SHIFT ^ pc >> (PAGE_SHIFT + ITLB_SET_BITS) ^ itlb_salt(context, sets);
+    let set = pc >> PAGE_SHIFT ^ pc >> (PAGE_SHIFT + ITLB_SET_BITS) ^ salt;
     2 * (set & sets) as usize
 }
 

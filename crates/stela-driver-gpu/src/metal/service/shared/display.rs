@@ -9,7 +9,7 @@
 //! device lost or replaced since the buffers were shared refuses them.
 use super::SharedService;
 use crate::metal::{
-    device::display::{DisplayFrame, ScanoutBuffer},
+    device::display::{DISPLAY_KEY, DisplayFrame, ScanoutBuffer},
     error::{Error, Result},
     service::Service,
     shader::Compiler,
@@ -114,10 +114,23 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         })?
     }
 
-    /// Whether composition `serial` into `target` completed; `None` once
-    /// the device that shares it was lost or replaced.
-    pub fn display_composed(&self, target: &DisplayTarget, serial: u64) -> Option<bool> {
-        self.serial_done(target.epoch, serial)
+    /// Whether composition `serial` into `target` completed successfully.
+    /// An error means it can no longer write the buffer and must not flip.
+    /// Once it completes, settle refusals of any compositions it replaced.
+    pub fn display_composed(
+        &self,
+        target: &DisplayTarget,
+        serial: u64,
+        replaced: &[u64],
+    ) -> Result<bool> {
+        self.serial_done(target.epoch, serial, |device| {
+            for &earlier in replaced {
+                device.take_submit_failure(DISPLAY_KEY, earlier);
+            }
+            device
+                .take_submit_failure(DISPLAY_KEY, serial)
+                .map_or(Ok(()), Err)
+        })
     }
 
     /// Runs `body` on the service in a turn, unless the wait bound passes

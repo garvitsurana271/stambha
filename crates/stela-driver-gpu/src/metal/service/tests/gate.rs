@@ -4,6 +4,7 @@ use super::{Memory, MockBackend, MockCompiler, Stream, commit, connect, service}
 use crate::metal::service::shared::{LIBRARY_PIECE_BYTES, UPKEEP_PIECES};
 use crate::metal::{
     capabilities::block::Block,
+    error::Error,
     service::{
         GuestMemory, Served, ServiceHost, SharedService,
         wire::{self, GateCall, NegotiateRequest, NegotiateResponse, Operation, Span, Status},
@@ -603,6 +604,68 @@ fn a_poll_on_a_free_service_answers_what_was_published_without_asking_the_device
     let woken = gate_call(&mut memory, Operation::Poll, &[], 16);
     GateService::serve(&shared, connection, woken, &mut memory).unwrap();
     assert_eq!(polled(&mut memory, woken), 1);
+}
+
+#[test]
+fn a_poll_reports_a_held_commands_refusal_after_the_queue_moves_on() {
+    let shared = SharedService::new(service(), HOST);
+    let connection = connect(&mut shared.try_turn().unwrap());
+    let mut memory = Memory::default();
+    let poll = gate_call(
+        &mut memory,
+        Operation::Poll,
+        &[],
+        size_of::<wire::PollResponse>(),
+    );
+    GateService::serve(&shared, connection, poll, &mut memory).unwrap();
+    assert_eq!(polled(&mut memory, poll), 0);
+    let refused = {
+        let mut turn = shared.try_turn().unwrap();
+        let device = turn.device();
+        let event = device.new_event().unwrap();
+        let semaphore = device.event_semaphore(event).unwrap();
+        let mut commands = device.new_command_buffer();
+        commands
+            .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+            .unwrap();
+        let serial = device.commit_for(connection.get(), commands).unwrap();
+        device.backend().submit_error = Some(Error::OutOfMemory);
+        assert_eq!(device.set_signaled_value(event, 1), Err(Error::OutOfMemory));
+        serial
+    };
+    commit_shared(&shared, connection);
+    shared.try_turn().unwrap().device().backend().finish();
+    shared.interrupted();
+    // Even with no held work and a newer completed serial, the published
+    // poll cannot answer this connection until it learns of the refusal.
+    GateService::serve(&shared, connection, poll, &mut memory).unwrap();
+    let call = completed(&mut memory, poll);
+    assert_eq!(call.status, Status::Ok.raw());
+    let reached: wire::PollResponse =
+        wire::read(&GuestMemory::read(&mut memory, call.response).unwrap()).unwrap();
+    assert!(reached.value > refused);
+    assert_eq!(reached.refused, refused);
+}
+
+#[test]
+fn a_failed_completion_query_asks_the_guest_to_retry_without_losing_the_device() {
+    let mut service = service();
+    let connection = connect(&mut service);
+    commit(&mut service, connection, &Stream::default()).unwrap();
+    let mut memory = Memory::default();
+    let poll = gate_call(
+        &mut memory,
+        Operation::Poll,
+        &[],
+        size_of::<wire::PollResponse>(),
+    );
+    service.device().backend().semaphore_error = Some(Error::OutOfMemory);
+    service.serve(connection, poll, &mut memory).unwrap();
+    assert_eq!(completed(&mut memory, poll).status, Status::Pending.raw());
+    assert!(!service.device().is_lost());
+    service.device().backend().finish();
+    service.serve(connection, poll, &mut memory).unwrap();
+    assert_eq!(polled(&mut memory, poll), 1);
 }
 
 #[test]
@@ -1347,4 +1410,67 @@ fn a_texture_read_waits_for_its_gpu_copy_and_copies_out_holding_no_turn() {
         .filter(|object| matches!(object, Object::Buffer(_)))
         .count();
     assert_eq!(freed, 2, "both bands' host memory");
+}
+
+/// A read-back the driver refuses after submission answers its failure,
+/// without copying the staging memory to its caller.
+#[test]
+fn a_refused_texture_read_back_answers_its_failure() {
+    use crate::metal::{
+        abi::StorageMode,
+        service::wire::{Empty, RegionRecord, TextureBytesRequest, TextureResponse},
+    };
+    let mut backend = MockBackend::new();
+    backend.background_refusals = true;
+    let shared = SharedService::new(super::service_on(backend), HOST);
+    let connection = connect(&mut shared.try_turn().unwrap());
+    let mut memory = Memory::default();
+    let texture: TextureResponse = super::call(
+        &mut shared.try_turn().unwrap(),
+        connection,
+        Operation::NewTexture,
+        &super::texture(StorageMode::Shared),
+        &mut memory,
+    )
+    .unwrap();
+    let written: alloc::vec::Vec<u8> = (0..64).map(|byte| byte % 32).collect();
+    let region = RegionRecord {
+        slice: 0,
+        level: 0,
+        origin: [0; 3],
+        size: [8, 2, 1],
+    };
+    let replace = TextureBytesRequest {
+        texture: texture.handle,
+        region,
+        bytes: memory.put(&written),
+        bytes_per_row: 32,
+        bytes_per_image: 0,
+    };
+    let _: Empty = super::call(
+        &mut shared.try_turn().unwrap(),
+        connection,
+        Operation::ReplaceRegion,
+        &replace,
+        &mut memory,
+    )
+    .unwrap();
+    shared.try_turn().unwrap().device().backend().refuse_next = Some(Error::OutOfMemory);
+    let read = TextureBytesRequest {
+        bytes: memory.put(&alloc::vec![0xee; 64]),
+        ..replace
+    };
+    let record = gate_call(&mut memory, Operation::GetBytes, wire::bytes(&read), 0);
+    let serve = |memory: &mut Memory| {
+        GateService::serve(&shared, connection, record, memory).unwrap();
+        completed(memory, record).status
+    };
+    assert_eq!(serve(&mut memory), Status::Pending.raw());
+    shared.try_turn().unwrap().device().backend().finish();
+    shared.interrupted();
+    assert_eq!(serve(&mut memory), Status::OutOfMemory.raw());
+    assert_eq!(
+        GuestMemory::read(&mut memory, read.bytes).unwrap(),
+        alloc::vec![0xee; 64]
+    );
 }

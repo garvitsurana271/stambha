@@ -6,7 +6,8 @@
 //! buffer starts with descriptor set 0 bound at the graphics and compute
 //! bind points over the device's single pipeline layout. Every image stays
 //! in `VK_IMAGE_LAYOUT_GENERAL`, so synchronization
-//! needs only global memory barriers.
+//! needs only global memory barriers. The device resolves `PlanePass` to
+//! backend commands when it submits work.
 use super::{
     AttachmentLoadOp, AttachmentStoreOp, CompareOp, CullMode, Filter, FrontFace, ImageAspects,
     IndexType, PipelineBindPoint, PipelineStages, PolygonMode, PrimitiveTopology, ResolveModes,
@@ -15,8 +16,11 @@ use super::{
         Buffer, ExecutionSet, Image, ImageView, IndirectCommandsLayout, Memory, Pipeline, QueryPool,
     },
 };
-use crate::metal::{binding::PushConstants, pass::ClearValue};
-use alloc::vec::Vec;
+use crate::metal::{
+    binding::PushConstants,
+    pass::{ClearValue, PlanePass},
+};
+use alloc::{boxed::Box, vec::Vec};
 
 /// `vkCmdExecuteGeneratedCommandsEXT` without explicit preprocessing
 /// (`VkGeneratedCommandsInfoEXT`).
@@ -399,6 +403,9 @@ pub enum Command {
         arguments: u64,
         count: u32,
     },
+    /// A two-plane attachment whose decode depends on the submission order.
+    /// Resolved by the device before the backend records the segment.
+    PlanePass(Box<PlanePass>),
     /// The backend's load texels kernel likewise: a buffer copy out of such
     /// a texture.
     LoadTexels {

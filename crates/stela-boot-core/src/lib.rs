@@ -161,6 +161,7 @@ pub mod stop_keys;
 pub mod stop_record;
 pub mod storage;
 pub mod topology;
+pub mod translation_pack;
 pub mod tsc;
 pub mod uart;
 pub mod usb_legacy;

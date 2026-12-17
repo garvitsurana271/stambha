@@ -2375,6 +2375,9 @@ impl<D: Drm> Display<D> {
             if filled.is_err() {
                 break;
             }
+            // The older frame in this buffer can no longer flip once any
+            // of its rows change. A later row can still fail to fill.
+            self.queued = false;
             self.copy_hidden_row(y, &row);
         }
         self.row = row;
@@ -2433,10 +2436,7 @@ impl<D: Drm> Display<D> {
     }
 
     /// Every buffer lacks every row: each is filled whole the next time it
-    /// is the hidden one. For a write the buffers' rows do not record, such
-    /// as a GPU composition the CPU drew over ending after its frame
-    /// flipped, whose older rows then show whenever that buffer is on
-    /// screen, until a frame's damage draws them again.
+    /// is the hidden one, as after a GPU device loss interrupts a composition.
     pub fn invalidate(&mut self) {
         let every = 0..self.height as usize;
         for stale in &mut self.stale {

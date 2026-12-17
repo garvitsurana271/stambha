@@ -153,6 +153,8 @@ pub(crate) struct MockBackend {
     pub(crate) passed: Vec<(Semaphore, u64)>,
     /// Semaphores whose value the driver was asked for, in order.
     pub(crate) queried: Vec<Semaphore>,
+    /// Signals Stela itself made through the driver, in order.
+    pub(crate) signaled: Vec<(Semaphore, u64)>,
     /// Freed semaphores' handles, which `create_semaphore` hands out again
     /// when `reuse_semaphores` is set.
     pub(crate) reuse_semaphores: bool,
@@ -160,6 +162,7 @@ pub(crate) struct MockBackend {
     /// The next submission is refused with this failure while the device
     /// is kept: its signals are still made, as NVK's refusal makes them.
     pub(crate) refuse_next: Option<Error>,
+    pub(crate) background_refusals: bool,
     /// The next submission fails outright, like ANV's execbuf OOM: none of
     /// its signals are made and Stela must settle the command buffer.
     pub(crate) submit_error: Option<Error>,
@@ -788,6 +791,10 @@ impl Backend for MockBackend {
         }
         Ok(())
     }
+    fn can_refuse_in_background(&self) -> bool {
+        self.background_refusals
+    }
+
     fn submit_failure(&mut self, semaphore: Semaphore, value: u64) -> Option<Error> {
         let index = self
             .refused
@@ -819,6 +826,7 @@ impl Backend for MockBackend {
         self.passed.push((semaphore, value));
     }
     fn signal_semaphore(&mut self, semaphore: Semaphore, value: u64) -> Result<()> {
+        self.signaled.push((semaphore, value));
         self.semaphores.insert(semaphore.0, value);
         Ok(())
     }

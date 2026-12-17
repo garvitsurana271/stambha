@@ -1,6 +1,8 @@
 /* Buffers, textures, samplers, heaps, events and counters. */
 #include "Bundle.h"
 
+#include <stdatomic.h>
+
 #define PAGE 0x4000ull
 
 static uint64_t page_aligned(uint64_t length)
@@ -348,9 +350,6 @@ NSUInteger stela_purgeable_state(NSUInteger *slot, NSUInteger state)
 		_resourceID = response->resource_id;
 		_sparse = response->sparse != 0;
 		_copied = response->copied != 0;
-		if (_copied) {
-			[device noteCopied:self];
-		}
 		_firstMipmapInTail = response->first_mipmap_in_tail;
 		_tailSizeInBytes = response->tail_size;
 		_textureType = record->texture_type;
@@ -438,7 +437,24 @@ NSUInteger stela_purgeable_state(NSUInteger *slot, NSUInteger state)
 
 - (MTLResourceID)gpuResourceID
 {
+	StelaGPUTexture *root = [self copiedRoot];
+	if (root && !atomic_load(&root->_reportsSeeds)) {
+		StelaGPUBuffer *buffer = root->_buffer;
+		if (root->_surface || (buffer && buffer->_surface)) {
+			[_device noteCopied:root];
+			atomic_store(&root->_reportsSeeds, true);
+		}
+	}
 	return (MTLResourceID){_resourceID};
+}
+
+- (StelaGPUTexture *)copiedRoot
+{
+	StelaGPUTexture *root = self;
+	while (root->_parent) {
+		root = root->_parent;
+	}
+	return root->_copied ? root : nil;
 }
 
 - (MTLTextureSwizzleChannels)swizzle
@@ -867,6 +883,9 @@ static MTLSharedEventListener *forwarding(void)
 /* Raises the service's value; it never lowers. */
 - (void)raiseService:(uint64_t)value
 {
+	/* A CPU write before this signal changes the surfaces held work uses;
+	 * report their seeds before the service submits that work. */
+	[_device reportSurfaceSeeds];
 	StelaEventValueRequest request = {.event = _handle, .value = value};
 	StelaEmpty nothing;
 	StelaFailure failure;
@@ -1186,14 +1205,14 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 }
 
 /* A buffer over the surface's own pages, all of its allocation, shared with
- * the CPU as any imported buffer is. It keeps the surface; wiring the pages
- * outlasts the lock that maps them. */
+ * the CPU as any imported buffer is. Wiring the pages outlasts the read lock;
+ * merely importing them must not change the seed and invalidate GPU copies. */
 - (id)newBufferWithIOSurface:(IOSurfaceRef)surface
 {
 	if (!surface) {
 		return nil;
 	}
-	if (IOSurfaceLock(surface, 0, NULL) != 0) {
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
 		StelaFailure failure = {.reason = "the surface does not lock"};
 		stela_report("newBufferWithIOSurface:", &failure);
 		return nil;
@@ -1205,7 +1224,7 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 						    deallocator:^(void *contents, NSUInteger length) {
 							    CFRelease(surface);
 						    }];
-	IOSurfaceUnlock(surface, 0, NULL);
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
 	if (!buffer) {
 		CFRelease(surface);
 		return nil;
@@ -1215,11 +1234,11 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 }
 
 /* The texture reads the surface's own pages, through a buffer over them that
- * keeps the surface. Wiring them outlasts the lock that maps them. A surface
- * counts rows of its elements, which can be taller than the format's blocks. */
+ * keeps the surface. Use a read lock while wiring them and reading the layout
+ * so opening a texture does not invalidate other copies of the same frame. */
 - (id)newTextureWithDescriptor:(id)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-	if (IOSurfaceLock(surface, 0, NULL) != 0) {
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
 		StelaFailure failure = {.reason = "the surface does not lock"};
 		stela_report("newTextureWithDescriptor:iosurface:plane:", &failure);
 		return nil;
@@ -1242,7 +1261,7 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 						    deallocator:^(void *contents, NSUInteger length) {
 							    CFRelease(surface);
 						    }];
-	IOSurfaceUnlock(surface, 0, NULL);
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
 	if (!buffer) {
 		CFRelease(surface);
 		return nil;

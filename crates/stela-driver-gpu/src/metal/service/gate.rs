@@ -7,7 +7,9 @@ use super::{
     GuestMemory, Service,
     wire::{self, Fault, GateCall, Span, Status},
 };
-use crate::metal::{capabilities::block::Block, shader::Compiler, vulkan::backend::Backend};
+use crate::metal::{
+    capabilities::block::Block, error::Error, shader::Compiler, vulkan::backend::Backend,
+};
 use alloc::{format, vec, vec::Vec};
 use core::num::NonZeroU64;
 use stela_contracts::gate::{CallerFault, CallerMemory};
@@ -201,12 +203,12 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         };
         let reached = match polled {
             Ok(_) => self.device.completions(),
-            Err(_) => {
-                // A completion query that cannot be trusted must fail every
-                // waiter consistently, rather than merely waking it once.
+            Err(Error::DeviceLost) => {
                 self.device.mark_lost();
                 u64::MAX
             }
+            // A transient completion query failure might leave work running.
+            Err(_) => return false,
         };
         let signaled = reached > self.signaled;
         self.signaled = self.signaled.max(reached);

@@ -13,7 +13,7 @@ use crate::metal::{
     abi::BlitOption,
     binding::{ComposeArguments, ReorderArguments, ResourceId, TexelArguments},
     error::{Error, Result, ensure, require},
-    hazard::Use,
+    hazard::{HOST_READ, Use},
     pixel_format::{Description, Encoding, Kind},
     resource::TextureDescriptor,
     vulkan::{
@@ -523,9 +523,8 @@ impl CommandBuffer {
     /// buffer completes.
     pub fn synchronize(&mut self) -> Result<()> {
         self.blit()?;
-        if let Some(barrier) = self.recorder.hazards.host() {
-            self.recorder.push(Command::Barrier(barrier));
-        }
+        // A host dependency does not order subsequent device accesses.
+        self.recorder.push(Command::Barrier(HOST_READ));
         Ok(())
     }
 

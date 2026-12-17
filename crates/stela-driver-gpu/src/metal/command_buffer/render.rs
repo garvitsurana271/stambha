@@ -32,7 +32,10 @@ use crate::metal::{
     deferred::COMPILING,
     error::{Error, Result, ensure},
     hazard::{RENDER_PASS, Use},
-    pass::{AttachmentSlot, ExtendedPlanes, FollowedStencil, RenderPassPlan, RenderingAttachment},
+    pass::{
+        AttachmentSlot, ExtendedPlanes, FollowedStencil, PlanePass, RenderPassPlan,
+        RenderingAttachment,
+    },
     pipeline::{DepthStencilState, MAX_COLOR_ATTACHMENTS},
     resource::raw_rendered,
     shader::{Interface, MAX_PATCH_CONTROL_POINTS, Stage},
@@ -254,6 +257,10 @@ pub(super) struct RenderState {
     pub(super) timestamp_resets: Vec<(QueryPool, u32)>,
     /// What last accessed each color attachment in the pass instance.
     attachment_paths: [AttachmentPath; MAX_COLOR_ATTACHMENTS],
+    /// The color attachments whose instances ended on a storage access, one
+    /// bit per attachment, parallel to `begins`. Their stores are disabled so
+    /// stale tile memory cannot overwrite the storage writes.
+    ending_storage: Vec<u32>,
     /// The encoder's tile pipeline and threadgroup memory, and the pass's
     /// tile memory.
     pub(super) tile: super::tile::TileState,
@@ -343,27 +350,54 @@ pub(super) fn blended_attachments(state: &RenderPipelineState) -> u32 {
 /// accessing it by the other path waits for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum AttachmentPath {
-    /// Nothing since the last barrier.
+    /// Nothing since the last barrier: the instance's load operation reads
+    /// the image but leaves it as it was.
     #[default]
     None,
-    /// The blend unit, or the instance's load operation.
+    /// The blend unit, or a clear load operation, whose writes reach the
+    /// image only when the instance ends.
     Blend,
     /// A fragment function's storage accesses, which follow each other in
     /// their interlock.
     Storage,
 }
 
+/// The color attachments whose path is storage, one bit each.
+fn storage_attachment_mask(paths: &[AttachmentPath; MAX_COLOR_ATTACHMENTS]) -> u32 {
+    paths
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, path)| match path {
+            AttachmentPath::Storage => mask | 1 << index,
+            AttachmentPath::None | AttachmentPath::Blend => mask,
+        })
+}
+
 /// Orders the blend unit's and the load and store operations' accesses of
-/// attachments against fragment functions' storage accesses of them, each
-/// pixel's after its earlier ones.
-const ATTACHMENT_PATHS: Barrier = Barrier {
-    src_stages: PipelineStages::FRAGMENT_SHADER.union(PipelineStages::COLOR_ATTACHMENT_OUTPUT),
-    src_access: Access::SHADER_WRITE.union(Access::COLOR_ATTACHMENT_WRITE),
-    dst_stages: PipelineStages::FRAGMENT_SHADER.union(PipelineStages::COLOR_ATTACHMENT_OUTPUT),
+/// color and depth/stencil attachments against fragment functions' storage
+/// accesses of them. No by-region flag: a storage access is not a
+/// framebuffer-space stage, so [`Command::RegionBarrier`] would not order
+/// it. A memory barrier with framebuffer-space source stages is only valid
+/// outside a pass instance, so it ends the instance before it runs.
+pub(crate) const ATTACHMENT_PATHS: Barrier = Barrier {
+    src_stages: PipelineStages::FRAGMENT_SHADER
+        .union(PipelineStages::COLOR_ATTACHMENT_OUTPUT)
+        .union(PipelineStages::EARLY_FRAGMENT_TESTS)
+        .union(PipelineStages::LATE_FRAGMENT_TESTS),
+    src_access: Access::SHADER_WRITE
+        .union(Access::COLOR_ATTACHMENT_WRITE)
+        .union(Access::DEPTH_STENCIL_ATTACHMENT_READ)
+        .union(Access::DEPTH_STENCIL_ATTACHMENT_WRITE),
+    dst_stages: PipelineStages::FRAGMENT_SHADER
+        .union(PipelineStages::COLOR_ATTACHMENT_OUTPUT)
+        .union(PipelineStages::EARLY_FRAGMENT_TESTS)
+        .union(PipelineStages::LATE_FRAGMENT_TESTS),
     dst_access: Access::SHADER_READ
         .union(Access::SHADER_WRITE)
         .union(Access::COLOR_ATTACHMENT_READ)
-        .union(Access::COLOR_ATTACHMENT_WRITE),
+        .union(Access::COLOR_ATTACHMENT_WRITE)
+        .union(Access::DEPTH_STENCIL_ATTACHMENT_READ)
+        .union(Access::DEPTH_STENCIL_ATTACHMENT_WRITE),
 };
 
 /// The most bytes of imageblock data a pass allocates.
@@ -466,8 +500,23 @@ impl CommandBuffer {
         self.recorder.pause_statistics();
         let begin = self.recorder.commands().len();
         self.recorder
-            .push(Command::BeginRendering(rendering(&pass, true, true)));
+            .push(Command::BeginRendering(rendering(&pass, true, true, 0)));
         self.recorder.resume_statistics(resolver, false)?;
+        // A clear writes the attachment's tile memory, as the blend unit
+        // does; a load leaves the image as it was. A memoryless attachment
+        // is never reloaded, so ending the instance cannot keep its clear.
+        let attachment_paths = core::array::from_fn(|index| {
+            let clear = pass.color.get(index).is_some_and(|color| {
+                color.as_ref().is_some_and(|color| {
+                    !color.memoryless && color.load_op == AttachmentLoadOp::Clear
+                })
+            });
+            if clear {
+                AttachmentPath::Blend
+            } else {
+                AttachmentPath::None
+            }
+        });
         let mut state = RenderState {
             pass,
             begins: alloc::vec![begin],
@@ -491,7 +540,8 @@ impl CommandBuffer {
             },
             samples,
             timestamp_resets: Vec::new(),
-            attachment_paths: [AttachmentPath::Blend; MAX_COLOR_ATTACHMENTS],
+            attachment_paths,
+            ending_storage: Vec::new(),
             tile: super::tile::TileState::default(),
             tests: super::fragment_tests::TestState::default(),
             depth_range: [0.0, 1.0],
@@ -577,11 +627,13 @@ impl CommandBuffer {
             }
         }
         self.recorder.pause_statistics();
-        // The store operations follow the functions' storage writes.
-        if state.attachment_paths.contains(&AttachmentPath::Storage) {
-            self.recorder.push(Command::RegionBarrier(ATTACHMENT_PATHS));
-        }
         self.recorder.push(Command::EndRendering);
+        // The store operations follow the functions' storage writes. The
+        // barrier runs after the instance ends, as a global barrier with
+        // framebuffer-space source stages cannot be recorded inside one.
+        if state.attachment_paths.contains(&AttachmentPath::Storage) {
+            self.recorder.push(Command::Barrier(ATTACHMENT_PATHS));
+        }
         self.recorder.resume_statistics(resolver, false)?;
         for &(sample, boundary) in &state.samples {
             if let (CounterSample::Statistic(destination), false) = (sample, boundary.starts()) {
@@ -590,13 +642,19 @@ impl CommandBuffer {
         }
 
         let last = state.begins.len() - 1;
+        let storage = storage_attachment_mask(&state.attachment_paths);
+        state.ending_storage.push(storage);
         let commands = self.recorder.commands();
         // What the pass's work may have written; the IOSurface planes'
         // conversions cover only that (`extended_planes`).
         let (drawn, draws_only) = drawn_area(&commands[state.begins[0]..], state.pass.extent);
         for (instance, &index) in state.begins.iter().enumerate() {
-            commands[index] =
-                Command::BeginRendering(rendering(&state.pass, instance == 0, instance == last));
+            commands[index] = Command::BeginRendering(rendering(
+                &state.pass,
+                instance == 0,
+                instance == last,
+                state.ending_storage[instance],
+            ));
         }
         if !state.timestamp_resets.is_empty() {
             let resets =
@@ -611,11 +669,65 @@ impl CommandBuffer {
             let at = state.begins[0];
             commands.splice(at..at, resets.collect::<Vec<_>>());
         }
+        self.record_plane_passes(resolver, &state, &drawn)?;
         self.average_samples(resolver, &state.pass)?;
         self.narrow_plane_decodes(resolver, &state, DrawnArea::bounds(&drawn))?;
         self.extended_planes(resolver, &state.pass, false, Some(&drawn), draws_only)?;
         self.follow_depth(resolver, &state.pass)?;
         self.resolve_visibility(resolver, state.visibility)
+    }
+
+    /// Records the plane loads as candidates before the first render instance.
+    /// The final store action is now known. No segment can end inside the
+    /// pass, so the queue can plan its load and store together.
+    fn record_plane_passes(
+        &mut self,
+        resolver: &mut dyn Resolver,
+        state: &RenderState,
+        drawn: &[[u32; 4]],
+    ) -> Result<()> {
+        let mut recorded = Vec::new();
+        for (index, planes) in state.pass.inputs.extended_planes.iter().enumerate() {
+            let Some(planes) = planes else { continue };
+            let Some(attachment) = planes.surface else {
+                continue;
+            };
+            let stores = state.pass.color[index].as_ref().is_some_and(|color| {
+                !color.memoryless && color.store_op == AttachmentStoreOp::Store
+            });
+            let decode = if attachment.note.is_some()
+                && planes.loads
+                && let Some((arguments, count)) = decode_conversion(planes, None)?
+            {
+                let upload = self.recorder.upload(
+                    resolver,
+                    &arguments.encode(),
+                    TexelArguments::ALIGNMENT,
+                )?;
+                Some((upload.address, count))
+            } else {
+                None
+            };
+            recorded.push(Command::PlanePass(Box::new(PlanePass {
+                attachment,
+                storage: planes.storage,
+                extent: planes.extent,
+                working_created: planes.working_created,
+                loads: planes.loads,
+                narrows: narrows(planes),
+                stores,
+                writes_rows: stores && (!narrows(planes) || !drawn.is_empty()),
+                write_surface: attachment.note,
+                decode,
+                copy_rows: planes.copy_rows,
+                refreshes: planes.refreshes,
+            })));
+        }
+        if !recorded.is_empty() {
+            let at = state.begins[0];
+            self.recorder.commands().splice(at..at, recorded);
+        }
+        Ok(())
     }
 
     /// Converts each two-plane extended-range attachment's half floats
@@ -644,6 +756,9 @@ impl CommandBuffer {
         let mut decodes = Vec::new();
         for (index, planes) in pass.inputs.extended_planes.iter().enumerate() {
             let Some(planes) = planes else { continue };
+            if begins && planes.surface.is_some_and(|surface| surface.note.is_some()) {
+                continue;
+            }
             // A store action set after the pass began decides its end.
             let stores = pass.color[index].as_ref().is_some_and(|color| {
                 !color.memoryless && color.store_op == AttachmentStoreOp::Store
@@ -714,7 +829,7 @@ impl CommandBuffer {
                     ));
                     ordered = true;
                 }
-                let counts = &mut self.planes.counts;
+                let counts = &mut self.plane_counts;
                 if begins {
                     decodes.push((self.recorder.commands().len(), index));
                     counts.decoded += 1;
@@ -811,7 +926,7 @@ impl CommandBuffer {
             else {
                 return Err(Error::Invalid("a pass's plane decode moved"));
             };
-            let counts = &mut self.planes.counts;
+            let counts = &mut self.plane_counts;
             counts.decoded_texels = counts.decoded_texels - u64::from(*before) + u64::from(*count);
             *slot = command;
         }
@@ -1446,31 +1561,37 @@ fn follows_depth(pass: &RenderPassPlan<ImageView>) -> Option<FollowedStencil> {
 
 /// The `VkRenderingInfo` of one instance of a pass: only the first loads
 /// as Metal asked and only the last stores and resolves as Metal asked.
-fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rendering {
+fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool, storage: u32) -> Rendering {
     // A stencil resolve following the depth resolve reads the stored depth
     // and stencil samples once the pass ends.
     let follows = follows_depth(pass).is_some();
     let attachment =
-        |attachment: &RenderingAttachment<ImageView>, depth_stencil: bool| Attachment {
-            view: attachment.view.texture,
-            // The average samples kernel resolves an averaged attachment and a
-            // stencil following the depth resolve.
-            resolve: if last && !attachment.averaged && !attachment.follows_depth {
-                attachment.resolve.map(|(mode, view)| (mode, view.texture))
-            } else {
-                None
-            },
-            load_op: if first {
-                attachment.load_op
-            } else {
-                AttachmentLoadOp::Load
-            },
-            store_op: if last && !(follows && depth_stencil) {
-                attachment.store_op
-            } else {
-                AttachmentStoreOp::Store
-            },
-            clear: attachment.clear,
+        |attachment: &RenderingAttachment<ImageView>, depth_stencil: bool, storage: bool| {
+            Attachment {
+                view: attachment.view.texture,
+                // The average samples kernel resolves an averaged attachment and a
+                // stencil following the depth resolve.
+                resolve: if last && !attachment.averaged && !attachment.follows_depth {
+                    attachment.resolve.map(|(mode, view)| (mode, view.texture))
+                } else {
+                    None
+                },
+                load_op: if first {
+                    attachment.load_op
+                } else {
+                    AttachmentLoadOp::Load
+                },
+                // A storage path writes the image directly, so the instance's
+                // tile store would only write stale contents over it.
+                store_op: if storage {
+                    AttachmentStoreOp::None
+                } else if last && !(follows && depth_stencil) {
+                    attachment.store_op
+                } else {
+                    AttachmentStoreOp::Store
+                },
+                clear: attachment.clear,
+            }
         };
     Rendering {
         extent: pass.extent,
@@ -1478,13 +1599,21 @@ fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rende
         color: pass
             .color
             .iter()
-            .map(|color| color.as_ref().map(|color| attachment(color, false)))
+            .enumerate()
+            .map(|(index, color)| {
+                color
+                    .as_ref()
+                    .map(|color| attachment(color, false, storage & 1 << index != 0))
+            })
             .collect(),
-        depth: pass.depth.as_ref().map(|depth| attachment(depth, true)),
+        depth: pass
+            .depth
+            .as_ref()
+            .map(|depth| attachment(depth, true, false)),
         stencil: pass
             .stencil
             .as_ref()
-            .map(|stencil| attachment(stencil, true)),
+            .map(|stencil| attachment(stencil, true, false)),
         note: pass.note,
     }
 }
@@ -1987,13 +2116,18 @@ impl CommandBuffer {
         let render = render(&mut self.encoder)?;
         end_query(&mut self.recorder, &mut render.visibility);
         self.recorder.pause_statistics();
-        // The instance's store operations follow its storage writes, and the
-        // next one's load operations are the blend unit's.
-        if render.attachment_paths.contains(&AttachmentPath::Storage) {
-            self.recorder.push(Command::RegionBarrier(ATTACHMENT_PATHS));
-        }
-        render.attachment_paths = [AttachmentPath::Blend; MAX_COLOR_ATTACHMENTS];
+        let storage = storage_attachment_mask(&render.attachment_paths);
+        render.ending_storage.push(storage);
+        render.attachment_paths = [AttachmentPath::None; MAX_COLOR_ATTACHMENTS];
         self.recorder.push(Command::EndRendering);
+        // The instance's store operations follow its storage writes, and the
+        // next one's load operations read the stored image. A memory barrier,
+        // not a by-region one: a storage access is not a framebuffer-space
+        // stage, and framebuffer-space source stages require it outside the
+        // pass instance.
+        if storage != 0 {
+            self.recorder.push(Command::Barrier(ATTACHMENT_PATHS));
+        }
         between(&mut self.recorder);
         let index = self.recorder.commands().len();
         // Patched with the final attachment operations at endEncoding.
@@ -2001,6 +2135,7 @@ impl CommandBuffer {
             &render.pass,
             false,
             false,
+            0,
         )));
         render.begins.push(index);
         self.recorder.resume_statistics(resolver, false)
@@ -2408,9 +2543,9 @@ impl CommandBuffer {
     }
 
     /// A draw accessing a color attachment by one path follows the pass
-    /// instance's accesses of it by the other: the blend unit's and its
-    /// load operation's, or fragment functions' storage accesses, which
-    /// follow each other through their interlock.
+    /// instance's accesses of it by the other: the blend unit's, or fragment
+    /// functions' storage accesses, which follow each other through their
+    /// interlock.
     fn order_attachments(&mut self, resolver: &mut dyn Resolver) -> Result<()> {
         let render = render(&mut self.encoder)?;
         let Some(pipeline) = render.pipeline.as_ref() else {
@@ -2418,32 +2553,85 @@ impl CommandBuffer {
         };
         let storage = storage_attachments(pipeline);
         let blended = blended_attachments(pipeline);
-        self.place_color_copies(resolver, storage)?;
-        self.order_attachment_paths(storage, blended)
+        self.order_attachment_paths(resolver, storage, blended)
     }
 
-    /// Orders a draw that accesses the `storage` attachments as storage
-    /// and writes the `blended` ones through the blend unit.
-    pub(super) fn order_attachment_paths(&mut self, storage: u32, blended: u32) -> Result<()> {
-        let render = render(&mut self.encoder)?;
+    /// Orders a draw that accesses the `storage` attachments as storage and
+    /// writes the `blended` ones through the blend unit.
+    ///
+    /// The blend unit writes an attachment's tile memory, which a fragment
+    /// function's storage access does not read: it reads the image. Where one
+    /// path follows the other, the instance ends, storing what the blend unit
+    /// wrote, and resumes with one that loads the stored attachment, so the
+    /// storage access sees it. The instance's load operation itself leaves the
+    /// image as it was, so a storage access follows the pass's own load
+    /// without ending it.
+    ///
+    /// A visibility query the ended instance counts ends with it. The resumed
+    /// instance begins another at the same offset, and a resolve sums the
+    /// queries of one offset, so the split keeps the count.
+    ///
+    /// A linear attachment's storage accesses read a copy, which must follow
+    /// the same instance end: filling it before the split would copy the
+    /// image the blend unit's writes have not reached yet. So the split comes
+    /// first, and only then is the copy placed.
+    ///
+    /// Two storage accesses follow each other in the image, not tile memory,
+    /// but a draw's writes are not visible to the next one without a barrier:
+    /// one orders each storage draw after the storage draw before it. The
+    /// barrier is a memory barrier, not a by-region one: a fragment function's
+    /// storage access is not a framebuffer-space stage, which only by-region
+    /// dependencies order. Such a barrier is only valid outside the pass
+    /// instance, so the instance ends and resumes around it too.
+    pub(super) fn order_attachment_paths(
+        &mut self,
+        resolver: &mut dyn Resolver,
+        storage: u32,
+        blended: u32,
+    ) -> Result<()> {
         let blended = blended & !storage;
-        let waits = (0..MAX_COLOR_ATTACHMENTS).any(|index| {
-            let path = render.attachment_paths[index];
-            storage & 1 << index != 0 && path == AttachmentPath::Blend
-                || blended & 1 << index != 0 && path == AttachmentPath::Storage
-        });
-        if waits {
-            render.attachment_paths = [AttachmentPath::None; MAX_COLOR_ATTACHMENTS];
+        let (split, barrier, storage_path) = {
+            let render = render(&mut self.encoder)?;
+            let mut split = false;
+            let mut barrier = false;
+            for index in 0..MAX_COLOR_ATTACHMENTS {
+                let path = render.attachment_paths[index];
+                if storage & 1 << index != 0 {
+                    match path {
+                        AttachmentPath::Blend => split = true,
+                        AttachmentPath::Storage => barrier = true,
+                        AttachmentPath::None => {}
+                    }
+                } else if blended & 1 << index != 0 && path == AttachmentPath::Storage {
+                    split = true;
+                }
+            }
+            let storage_path = render.attachment_paths.contains(&AttachmentPath::Storage);
+            (split, barrier, storage_path)
+        };
+        // The instance ends whichever paths meet, and around the barrier that
+        // orders two storage draws, a visibility query counting or not: a
+        // barrier inside the instance orders the accesses but does not store
+        // the blend unit's tile memory, so the storage access would still
+        // read the image it had before the blend draw. A global barrier with
+        // framebuffer-space source stages is also only valid outside it.
+        // `outside_pass` already emits the barrier when a storage path was
+        // open; otherwise the split itself needs one to publish the store.
+        if split || barrier {
+            self.outside_pass(resolver, |recorder| {
+                if !storage_path {
+                    recorder.push(Command::Barrier(ATTACHMENT_PATHS));
+                }
+            })?;
         }
+        self.place_color_copies(resolver, storage)?;
+        let render = render(&mut self.encoder)?;
         for (index, path) in render.attachment_paths.iter_mut().enumerate() {
             if storage & 1 << index != 0 {
                 *path = AttachmentPath::Storage;
             } else if blended & 1 << index != 0 && *path == AttachmentPath::None {
                 *path = AttachmentPath::Blend;
             }
-        }
-        if waits {
-            self.recorder.push(Command::RegionBarrier(ATTACHMENT_PATHS));
         }
         Ok(())
     }
@@ -2769,5 +2957,26 @@ mod drawn_tests {
             [8, 4, 32, 16]
         );
         assert_eq!(DrawnArea::bounds(&[]), [0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::ATTACHMENT_PATHS;
+    use crate::metal::vulkan::{Access, PipelineStages};
+
+    /// Attachment path barriers order depth/stencil tests and accesses as
+    /// well as color ones, since a fragment function's storage or depth
+    /// write can meet either path across an instance split.
+    #[test]
+    fn attachment_paths_cover_depth_and_stencil() {
+        let stages =
+            PipelineStages::EARLY_FRAGMENT_TESTS.union(PipelineStages::LATE_FRAGMENT_TESTS);
+        let access =
+            Access::DEPTH_STENCIL_ATTACHMENT_READ.union(Access::DEPTH_STENCIL_ATTACHMENT_WRITE);
+        assert!(ATTACHMENT_PATHS.src_stages.contains(stages));
+        assert!(ATTACHMENT_PATHS.dst_stages.contains(stages));
+        assert!(ATTACHMENT_PATHS.src_access.contains(access));
+        assert!(ATTACHMENT_PATHS.dst_access.contains(access));
     }
 }

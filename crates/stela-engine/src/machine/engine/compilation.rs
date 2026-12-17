@@ -77,13 +77,12 @@ pub(super) fn grow_table(
 impl<H: Host, D: Devices> Machine<H, D> {
     pub(super) fn fetch_block(&mut self, pc: u64, single: bool) -> Result<Fetched, Stop> {
         self.linked_at_install = None;
-        let (context, context_id) = self.fetch_variant(single);
+        let context_id = self.fetch_variant(single);
         // The numbers of the fetch's variant in either page guard, for every
-        // page the fetch takes ([`Self::numbered_page_variant`]).
-        let mut numbers: PageNumbers = [None; 2];
-        numbers[usize::from(context.guarded_page)] = Some(context_id);
+        // page the fetch takes. The context's variant is always unguarded.
+        let mut numbers = [Some(context_id), None];
         let el = self.cpu.pstate.el | u8::from(self.cpu.pstate.guarded) << 4;
-        let contexts = self.numbered_contexts(el, context, context_id);
+        let contexts = self.numbered_contexts(el, context_id);
         self.chain.set_contexts(contexts);
         if !self.dropped_refills.is_empty() || !self.refills.is_empty() {
             let refilling = self.host.counter();
@@ -91,6 +90,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.refill_dropped(contexts);
             }
             if !self.refills.is_empty() {
+                let context = self.variants[context_id.0 as usize];
                 self.refill_pages(el, context, &mut numbers);
             }
             self.statistics.refill_ticks += self.host.counter().wrapping_sub(refilling);
@@ -118,8 +118,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         } else if let Some((key, slot, held_in)) = self.current_entry(pc) {
             // A refilled entry this fetch reaches is its page's demand.
             self.note_refill_hit(pc, slot, held_in);
-            let table = &self.code.table;
-            let target = table.find(table.slot(pc, key), pc, key);
+            let target = self.code.table.lookup(pc, key);
             if target.pc != pc || target.key != key {
                 FetchPath::TableMiss
             } else if target.targets & (1 << btype) == 0 {
@@ -141,6 +140,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
             FetchPath::ItlbMiss
         };
         self.statistics.fetch_paths[path as usize] += 1;
+        self.fetch_slow(pc, single, el, context_id, numbers)
+    }
+
+    /// Fetch without an admitted table hit. Keep walk and compilation state
+    /// off the stack of the path that enters an already translated block.
+    #[inline(never)]
+    fn fetch_slow(
+        &mut self,
+        pc: u64,
+        single: bool,
+        el: u8,
+        context_id: VariantId,
+        mut numbers: PageNumbers,
+    ) -> Result<Fetched, Stop> {
         let generation = self.translation_generation;
         let walking = self.host.counter();
         let walked = self.fetch_physical(pc);
@@ -154,12 +167,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // non-global fetch): the page is recorded, and dispatchers look
         // up, in their successors.
         if self.translation_generation != generation {
-            let contexts = self.numbered_contexts(el, context, context_id);
+            let contexts = self.numbered_contexts(el, context_id);
             self.chain.set_contexts(contexts);
         }
         let current = Variant {
             guarded_page: self.fetch_guarded(pc),
-            ..context
+            ..self.variants[context_id.0 as usize]
         };
         let (variant, variant_id) = self.numbered_page_variant(current, physical, &mut numbers);
         // The block another context, address space or fetch of the frame
@@ -167,8 +180,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if !single && let Some(id) = variant_id {
             let key = self.block_key(physical, id);
             self.numbered_leaf(pc, key, physical, current, &mut numbers);
-            let table = &self.code.table;
-            let target = table.find(table.slot(pc, key), pc, key);
+            let target = self.code.table.lookup(pc, key);
             // Every release of a block forgets its entries; the block is
             // checked anyway, on this path of a fresh translation.
             let named = (target.pc == pc && target.key == key)
@@ -283,13 +295,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
     fn current_entry(&self, pc: u64) -> Option<(u64, usize, u64)> {
         let half = chain::half(pc);
         let contexts = self.chain.contexts();
+        let salts = self.chain.salts();
         let page = pc & !(FETCH_PAGE - 1);
-        let held = |context: u64| {
-            let slot = self.itlb.page_slot(pc, context);
+        let held = |context, salt| {
+            let slot = self.itlb.page_slot_with_salt(page, salt);
             let held = self.itlb.find(slot, page, context);
             (held.pc == page && held.key == context).then_some((held.entry, slot, context))
         };
-        held(contexts[half]).or_else(|| if half == 0 { held(contexts[1]) } else { None })
+        held(contexts[half], salts[half]).or_else(|| {
+            if half == 0 {
+                held(contexts[1], salts[1])
+            } else {
+                None
+            }
+        })
     }
 
     /// An engine fetch reached the ITLB's entry of the page of `pc` in
@@ -1414,12 +1433,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
-    /// [`Self::current_variant`] of a fetch (`single` or not, in no guarded
-    /// page) and its number, kept while what they derive from holds: the
+    /// The number of [`Self::current_variant`] of a fetch (`single` or not,
+    /// in no guarded page), kept while what it derives from holds: the
     /// memory checks and native System features as derived last (a change
     /// of either derives them anew, which moves `derived_version`), FP's
     /// trap, SVCR.SM, the timing tier and the registry.
-    pub(super) fn fetch_variant(&mut self, single: bool) -> (Variant, VariantId) {
+    pub(super) fn fetch_variant(&mut self, single: bool) -> VariantId {
         let fp = self.floating_point_enabled();
         if self.memory_checks.is_none() {
             self.memory_checks();
@@ -1439,16 +1458,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .then(|| self.cpu.svcr() & 1 != 0),
             timing: self.cpu.pstate.dit && self.timing_target().is_some(),
         };
-        if let Some((held, variant, id)) = self.fetch_variant
+        if let Some((held, id)) = self.fetch_variant
             && held == inputs
         {
-            debug_assert_eq!(variant, self.current_variant(single, false));
-            return (variant, id);
+            debug_assert_eq!(
+                self.current_variant(single, false),
+                self.variants[id.0 as usize]
+            );
+            return id;
         }
         let variant = self.current_variant(single, false);
         let id = self.variant_id(variant);
-        self.fetch_variant = Some((inputs, variant, id));
-        (variant, id)
+        self.fetch_variant = Some((inputs, id));
+        id
     }
 
     /// `variant`'s id, added to [`Self::variants`] the first time by

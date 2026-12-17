@@ -132,17 +132,34 @@ impl Scanout for KmsScanout {
         self.monitor
     }
 
+    fn ready_for_cpu(&mut self) -> bool {
+        self.display
+            .as_mut()
+            .is_none_or(|(name, display)| self.composition.ready_for_cpu(name, display))
+    }
+
     fn present(&mut self, rows: &[u8]) -> Result<()> {
+        if !self.ready_for_cpu() {
+            return Err(refuse!(
+                "the GPU is still composing into the scanout buffer"
+            ));
+        }
         self.presented = true;
-        let Some((name, display)) = &mut self.display else {
+        let Some((_, display)) = &mut self.display else {
             // Shown nowhere: a display taken later asks every row of the
             // next frame, its buffers holding none.
             self.look();
             return Ok(());
         };
-        self.composition.settle(name, display, self.tsc_hz);
+        // The CPU writes the hidden buffer, replacing the pending frame, and
+        // this presentation queues the flip. A frame refused for its size
+        // writes nothing, so the pending frame stays whole and flips at the
+        // next flush.
         console::release();
         let presented = display.present(rows);
+        if !matches!(presented, Err(DisplayError::FrameSize { .. })) {
+            self.composition.replaced_by_cpu(self.tsc_hz);
+        }
         self.blank &= presented.is_err();
         finish_present(display, presented)
     }
@@ -154,13 +171,38 @@ impl Scanout for KmsScanout {
         damage: Option<Range<usize>>,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<()>,
     ) -> Result<bool> {
+        if !self.ready_for_cpu() {
+            return Err(refuse!(
+                "the GPU is still composing into the scanout buffer"
+            ));
+        }
         self.presented = true;
-        let Some((name, display)) = &mut self.display else {
+        let Some((_, display)) = &mut self.display else {
             self.look();
             return Ok(true);
         };
-        self.composition.settle(name, display, self.tsc_hz);
-        let prepared = display.prepare_rows(damage, fill)?;
+        // Rows are about to be written into the hidden buffer over the
+        // pending frame, whose flip this presentation queues. A fill that
+        // fails before changing any row leaves the pending frame whole, so it
+        // still flips at the next flush; one that fails after changing rows
+        // leaves a partial replacement that cannot flip, and the next
+        // presentation redraws every row it touched.
+        let mut changed = false;
+        let prepared = display.prepare_rows(damage, &mut |y: usize, row: &mut [u8]| {
+            let filled = fill(y, row);
+            changed |= filled.is_ok();
+            filled
+        });
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if changed {
+                    self.composition.replaced_by_cpu(self.tsc_hz);
+                }
+                return Err(error);
+            }
+        };
+        self.composition.replaced_by_cpu(self.tsc_hz);
         console::release();
         let presented = prepared.present();
         self.blank &= presented.is_err();

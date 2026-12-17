@@ -138,6 +138,17 @@ __attribute__((objc_root_class)) @interface NSObject {
 @property(readonly) NSUInteger count;
 @end
 
+@interface NSEnumerator : NSObject
+- (id)nextObject;
+@end
+
+@interface NSMapTable : NSObject
++ (instancetype)weakToStrongObjectsMapTable;
+- (void)setObject:(id)object forKey:(id)key;
+- (id)objectForKey:(id)key;
+- (NSEnumerator *)keyEnumerator;
+@end
+
 @interface NSValue : NSObject
 + (instancetype)valueWithNonretainedObject:(id)object;
 @property(readonly) id nonretainedObjectValue;
@@ -239,6 +250,7 @@ extern const mach_port_t kIOMainPortDefault;
 
 CFTypeRef CFRetain(CFTypeRef object);
 void CFRelease(CFTypeRef object);
+#define kIOSurfaceLockReadOnly 0x00000001u
 kern_return_t IOSurfaceLock(IOSurfaceRef surface, uint32_t options, uint32_t *seed);
 kern_return_t IOSurfaceUnlock(IOSurfaceRef surface, uint32_t options, uint32_t *seed);
 void *IOSurfaceGetBaseAddress(IOSurfaceRef surface);

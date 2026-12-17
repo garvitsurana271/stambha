@@ -1905,7 +1905,7 @@ mod tests {
             [COMMAND_COMPLETE, 10, 1, 0x09, 0x10, 0, 1, 2, 3, 4, 5, 0x02]
         );
         let fallback = hci.fallback().expect("fell back");
-        assert_eq!(fallback.to_string(), "0x1009 no answer in 1000 ms");
+        assert_eq!(fallback.to_string(), "0x1009 no answer in 2000 ms");
         command(&mut hci, &[0x03, 0x0c, 0]).unwrap();
         assert_eq!(hci.take(), None, "nothing goes out again");
         assert_eq!(

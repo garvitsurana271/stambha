@@ -86,8 +86,10 @@ pub use notes::Note;
 pub use policy::ChipCommand;
 
 /// System counts the host's controller has to answer a forwarded command:
-/// one second.
-pub const DEADLINE: u64 = FREQUENCY_HZ;
+/// two seconds, Linux's `HCI_CMD_TIMEOUT`. An AX210 holding a link in
+/// sniff mode (2048 slots, 1.28 s) left LE Set Scan Enable and Inquiry
+/// Cancel unanswered for a second, and the lend fell back on the second.
+pub const DEADLINE: u64 = 2 * FREQUENCY_HZ;
 
 /// Commands that wait behind the one in flight; more stall the guest's
 /// control transfer until one is answered.
@@ -343,6 +345,9 @@ pub struct Bridge {
     /// Scan steps in a row the controller left unanswered
     /// ([`SCAN_TIMEOUTS`]).
     scan_timeouts: u8,
+    /// The scan step last left unanswered, and the system count it was
+    /// sent at, so a late answer is logged with its delay.
+    late: Option<(u16, u64)>,
     /// The guest's scan parameters and the controller's scan.
     scan: scan::Scan,
     /// The controller's connections and their data.
@@ -513,6 +518,7 @@ impl Bridge {
             came_up: false,
             credits: 1,
             scan_timeouts: 0,
+            late: None,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
             signals: l2cap::Signals::default(),
@@ -994,6 +1000,16 @@ impl Bridge {
                 _ => {}
             }
             let completion = Completion::of(event);
+            if let Some((opcode, sent)) = completion
+                .as_ref()
+                .and_then(|c| self.late.take_if(|l| l.0 == c.opcode))
+            {
+                let ms = now.saturating_sub(sent) * 1000 / FREQUENCY_HZ;
+                let status = completion.as_ref().map_or(0, |c| c.status);
+                self.note(Some(Note(alloc::format!(
+                    "scan: the controller answered step {opcode:#06x} {ms} ms after it was sent, status {status:#04x}"
+                ))));
+            }
             let pending = completion.as_ref().and_then(|completion| {
                 self.pending
                     .take_if(|p| p.unsent.is_none() && p.chip_opcode == completion.opcode)
@@ -1290,6 +1306,10 @@ impl Bridge {
             return Vec::new();
         };
         self.scan_timeouts += 1;
+        self.late = Some((
+            pending.chip_opcode,
+            pending.deadline.saturating_sub(DEADLINE),
+        ));
         self.scan.uncertain();
         self.credits = 1;
         let sent = if pending.unsent.is_some() {

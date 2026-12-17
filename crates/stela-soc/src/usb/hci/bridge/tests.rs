@@ -234,7 +234,7 @@ fn a_deadline_gives_the_shadows_answer_and_falls_back_for_good() {
     );
     assert_eq!(
         bridge.fallen().unwrap().to_string(),
-        "0x0c03 no answer in 1000 ms"
+        "0x0c03 no answer in 2000 ms"
     );
     // The late answer, and every event after, is dropped.
     assert!(

@@ -170,6 +170,15 @@ const REFUSED_VOICE: usize = 8;
 /// The guest's ACL packets sent at which the first data line is logged.
 pub const DATA_NOTED: u64 = 64;
 
+/// Scan steps in a row the controller may leave unanswered before the
+/// bridge falls back. The scan is the guest's background search, which
+/// the shadow answers anyway; a step with no answer (an AX210 with an
+/// A2DP link open gave none to an LE Set Scan Enable) leaves the controller's
+/// scan unknown and its credit back, as Linux's `hci_cmd_timeout` sets
+/// `cmd_cnt` to one, so its connections are kept. Only a controller that
+/// answers no scan step at all is taken for gone.
+pub const SCAN_TIMEOUTS: u8 = 3;
+
 /// [`DEADLINE`] in milliseconds, as the log says it.
 pub const DEADLINE_MS: u64 = DEADLINE * 1000 / FREQUENCY_HZ;
 
@@ -331,6 +340,9 @@ pub struct Bridge {
     /// The commands the controller takes now, as its last Command Complete
     /// or Command Status said (Num_HCI_Command_Packets, Vol 4 Part E 4.4).
     credits: u8,
+    /// Scan steps in a row the controller left unanswered
+    /// ([`SCAN_TIMEOUTS`]).
+    scan_timeouts: u8,
     /// The guest's scan parameters and the controller's scan.
     scan: scan::Scan,
     /// The controller's connections and their data.
@@ -500,6 +512,7 @@ impl Bridge {
             unsorted_reset: None,
             came_up: false,
             credits: 1,
+            scan_timeouts: 0,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
             signals: l2cap::Signals::default(),
@@ -1217,6 +1230,7 @@ impl Bridge {
             self.pending = Some(pending);
             return self.fall(cause, now);
         }
+        self.scan_timeouts = 0;
         let started = self.scan.chip.is_none();
         self.scan.answered(&step, steps.request);
         if started && self.scan.chip.is_some() {
@@ -1250,13 +1264,46 @@ impl Bridge {
     /// once it has.
     pub fn advance(&mut self, now: u64) -> Vec<Step> {
         let mut steps = Vec::new();
-        if self.pending.as_ref().is_some_and(|p| p.deadline <= now) {
-            steps = self.fall(Cause::Timeout, now);
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now) {
+            steps = if matches!(pending.kind, Kind::Scan(_))
+                && self.scan_timeouts + 1 < SCAN_TIMEOUTS
+            {
+                self.scan_unanswered(now)
+            } else {
+                self.fall(Cause::Timeout, now)
+            };
         }
         let later = self.shadow.advance(now);
         if self.fallen.is_some() {
             steps.extend(guest(later));
         }
+        steps
+    }
+
+    /// The scan step in flight had no answer by its deadline: the guest
+    /// gets the shadow's answer to its command, the controller's scan is
+    /// unknown, so the next start stops it first, and its credit comes
+    /// back. A late answer is dropped as one to a command no longer in
+    /// flight, or taken for the next step of the same command.
+    fn scan_unanswered(&mut self, now: u64) -> Vec<Step> {
+        let Some(pending) = self.pending.take() else {
+            return Vec::new();
+        };
+        self.scan_timeouts += 1;
+        self.scan.uncertain();
+        self.credits = 1;
+        let sent = if pending.unsent.is_some() {
+            "never sent: no credit"
+        } else {
+            "sent"
+        };
+        self.note(Some(Note(alloc::format!(
+            "scan: step {:#06x} of the guest's {:#06x} had no answer in {DEADLINE_MS} ms ({sent}); the scan is unknown and the controller stays lent ({} of {SCAN_TIMEOUTS})",
+            pending.chip_opcode, pending.opcode, self.scan_timeouts
+        ))));
+        self.counters.passed += 1;
+        let mut steps = guest(pending.shadow);
+        steps.extend(self.next(now));
         steps
     }
 

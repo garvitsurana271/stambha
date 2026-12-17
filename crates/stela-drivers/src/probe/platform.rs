@@ -170,8 +170,8 @@ pub(super) fn attach_i8042(
         };
         Ok(Some((config, firmware_id)))
     };
-    let start = |config: ps2::Config,
-                 firmware_id: Option<&str>|
+    let open = |config: ps2::Config,
+                firmware_id: Option<&str>|
      -> Result<ps2::Controller, ps2::Error> {
         // SAFETY: the namespace lists an i8042 at the standard ports, or the
         // FADT says the board has one there, and the mount's NativeServices
@@ -182,6 +182,29 @@ pub(super) fn attach_i8042(
         controller.initialize()?;
         Ok(controller)
     };
+    let mut passthrough_failures = Vec::new();
+    let start =
+        |config: ps2::Config, firmware_id: Option<&str>| -> Result<ps2::Controller, ps2::Error> {
+            let mut controller = open(config, firmware_id)?;
+            // Linux `synaptics_pt_create`: a Synaptics touchpad with a
+            // pass-through port (capability bit 7) has a pointer behind it, a
+            // ThinkPad's TrackPoint, whose packets arrive wrapped in the
+            // touchpad's stream. Negotiate it so its motion and buttons reach
+            // the guest instead of being dropped with the wrapped records.
+            let passthrough = config.mouse
+                && controller
+                    .synaptics_capabilities()
+                    .is_some_and(|capabilities| capabilities.capabilities & 0x80 != 0);
+            if passthrough && let Err(error) = controller.initialize_synaptics_mouse() {
+                // A failed child probe leaves the owner faulted; start the
+                // controller again without it, so the keyboard and touchpad
+                // still work.
+                passthrough_failures.push(error);
+                drop(controller);
+                controller = open(config, firmware_id)?;
+            }
+            Ok(controller)
+        };
     let label = |direct: bool| {
         if direct {
             "i8042 (FADT 8042 flag, no ACPI device)"
@@ -200,6 +223,12 @@ pub(super) fn attach_i8042(
         }
     };
     let (attached, dropped) = start_ports(config, firmware_id.as_deref(), start);
+    for error in passthrough_failures {
+        devices.platform_failures.push((
+            String::from("i8042 pass-through pointer (TrackPoint)"),
+            PlatformError::Ps2(error),
+        ));
+    }
     for (port, error) in dropped {
         // Linux's direct probe finds no controller and stays quiet.
         if direct && error.kind == ps2::ErrorKind::NoController {

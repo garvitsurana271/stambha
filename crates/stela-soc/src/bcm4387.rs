@@ -116,6 +116,9 @@ const H2D_MAILBOX_1: [u32; 2] = [0x144, 0xa24];
 /// for both core generations (`BRCMF_PCIE_MB_INT_D2H0_DB0`/`DB1` and the
 /// `_64_` ones).
 const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
+/// The least time between two of the chip's interrupts while it has work:
+/// 1 ms, up to 1000 a second.
+const INTERRUPT_HOLDOFF: u64 = crate::counter::FREQUENCY_HZ / 1000;
 
 /// What the chip asks of the host's radio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +182,13 @@ pub struct Bcm4387 {
     /// An interrupt message waits to be sent ([`Self::raise`]).
     message: bool,
     doorbell: bool,
+    /// The machine's counter at the last transfer ([`Function::note_time`]).
+    now: u64,
+    /// No completions are posted, and so no interrupt raised, before this
+    /// counter: [`INTERRUPT_HOLDOFF`] after the last one. A model no
+    /// transfer gave a time (`now` 0, as in tests stepped by hand) is not
+    /// held.
+    quiet_until: u64,
     dongle: Option<msgbuf::Dongle>,
     mac: [u8; 6],
     /// The host station's address, once the boot's network gave it.
@@ -227,6 +237,8 @@ impl Bcm4387 {
             mailbox_status: 0,
             mailbox_mask: 0,
             message: false,
+            now: 0,
+            quiet_until: 0,
             doorbell: false,
             dongle: None,
             mac,
@@ -888,10 +900,20 @@ impl Function for Bcm4387 {
         ));
     }
 
+    fn note_time(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// Interrupt moderation, as a real chip's firmware does under load:
+    /// within [`INTERRUPT_HOLDOFF`] of the last interrupt, the work waits,
+    /// so the completions of that time go out under one message. macOS's
+    /// handler (`AppleBCMWLANBusInterfacePCIe::InterruptOccurred_Impl`)
+    /// reads every ring each time, and each run of it is costly translated.
     fn pending(&self) -> bool {
         self.dongle
             .as_ref()
             .is_some_and(|dongle| self.doorbell || dongle.has_work())
+            && (self.now == 0 || self.now >= self.quiet_until)
     }
 
     fn service(&mut self, memory: &mut dyn HostMemory) -> Result<(), Refusal> {
@@ -907,6 +929,10 @@ impl Function for Bcm4387 {
         self.dongle = Some(dongle);
         if raised {
             self.raise();
+            self.quiet_until = self.now.saturating_add(INTERRUPT_HOLDOFF);
+            if let Some(dongle) = self.dongle.as_mut() {
+                dongle.interrupts = dongle.interrupts.wrapping_add(1);
+            }
         }
         for line in lines {
             self.note(line);

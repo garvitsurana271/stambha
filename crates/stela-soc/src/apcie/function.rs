@@ -48,6 +48,9 @@ pub trait Function: Any {
     /// PERST#, a link down or a Function Level Reset its configuration space
     /// initiated reset the function to its power-on state.
     fn reset(&mut self) {}
+    /// The machine's counter at the transfer about to ask
+    /// [`Function::pending`], for a function that paces its work.
+    fn note_time(&mut self, _now: u64) {}
     /// Whether the function has DMA work for [`Function::service`].
     fn pending(&self) -> bool {
         false

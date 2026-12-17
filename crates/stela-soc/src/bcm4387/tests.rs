@@ -841,3 +841,70 @@ fn frames_flow_both_ways_once_joined() {
 
 mod fallback;
 mod guest;
+
+/// Interrupt moderation: within 1 ms of an interrupt the chip's work
+/// waits, and what came in meanwhile goes out under the next one.
+#[test]
+fn completions_within_a_millisecond_share_one_interrupt() {
+    let mut host = Host::new();
+    let shared = host.boot();
+    host.rings(shared);
+    let mut ssid = vec![0u8; 36];
+    ssid[..4].copy_from_slice(&4u32.to_le_bytes());
+    ssid[4..8].copy_from_slice(b"Home");
+    let mut pmk = vec![0u8; 68];
+    pmk[..2].copy_from_slice(&32u16.to_le_bytes());
+    pmk[4..36].fill(0x5a);
+    assert_eq!(host.ioctl(134, &4u32.to_le_bytes(), 0).0, 0);
+    assert_eq!(host.ioctl(165, &0x80u32.to_le_bytes(), 0).0, 0);
+    assert_eq!(host.ioctl(268, &pmk, 0).0, 0);
+    assert_eq!(host.ioctl(26, &ssid, 0).0, 0);
+    let _ = host.chip.take_request();
+    host.chip.joined(Some(&Bss {
+        bssid: [0xa0, 1, 2, 3, 4, 5],
+        ssid: b"Home".to_vec(),
+        band: Band::Ghz5,
+        channel: 36,
+        rssi: -50,
+        capability: 0x11,
+        beacon_period: 100,
+        ies: Vec::new(),
+    }));
+    for id in 0..4u32 {
+        let mut post = vec![0u8; 32];
+        post[0] = 0x11;
+        post[4..8].copy_from_slice(&(5 + id).to_le_bytes());
+        post[10..12].copy_from_slice(&2048u16.to_le_bytes());
+        post[24..32].copy_from_slice(&(RX + u64::from(id) * 0x800).to_le_bytes());
+        host.submit(1, RINGS[1], 512, 32, &post);
+    }
+    host.doorbell();
+    let _ = host.chip.take_message();
+    let incoming = [
+        MAC.as_slice(),
+        &[0xa0, 1, 2, 3, 4, 5],
+        &[0x08, 0x00],
+        b"reply",
+    ]
+    .concat();
+    let ms = crate::counter::FREQUENCY_HZ / 1000;
+    let start = 1_000 * ms;
+    // A frame at a quiet time goes out at once, with its interrupt.
+    host.chip.note_time(start);
+    assert!(host.chip.deliver(&incoming));
+    assert!(host.chip.pending());
+    host.chip.service(&mut host.memory).unwrap();
+    assert!(host.chip.take_message());
+    assert_eq!(host.completions(2).len(), 1);
+    // Two more within the millisecond wait for it to pass.
+    host.chip.note_time(start + ms / 4);
+    assert!(host.chip.deliver(&incoming));
+    assert!(host.chip.deliver(&incoming));
+    assert!(!host.chip.pending());
+    host.chip.note_time(start + ms);
+    assert!(host.chip.pending());
+    host.chip.service(&mut host.memory).unwrap();
+    assert!(host.chip.take_message());
+    assert!(!host.chip.take_message());
+    assert_eq!(host.completions(2).len(), 2);
+}

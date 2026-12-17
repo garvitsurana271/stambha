@@ -140,6 +140,7 @@ impl AppleDevices {
             let Some(function) = apcie.function_mut(port) else {
                 continue;
             };
+            function.note_time(now);
             if !function.pending() {
                 continue;
             }

@@ -329,6 +329,8 @@ pub struct Dongle {
     traffic: Traffic,
     pub(super) linked: bool,
     pub(super) raise: bool,
+    /// Interrupts the chip raised for this dongle's completions.
+    pub(super) interrupts: u64,
     pub(super) host_mailbox: bool,
     pub(super) log: Vec<String>,
 }
@@ -422,6 +424,7 @@ impl Dongle {
             traffic: Traffic::default(),
             linked: false,
             raise: false,
+            interrupts: 0,
             host_mailbox: false,
             log: Vec::new(),
         }
@@ -954,9 +957,10 @@ impl Dongle {
             line.push(';');
         }
         line.push_str(&format!(
-            " {} frames sent, {} received, {} receive buffers\n",
+            " {} frames sent, {} received, {} interrupts, {} receive buffers\n",
             self.traffic.sent,
             self.traffic.received,
+            self.interrupts,
             self.rx_buffers.len()
         ));
         Some(line)

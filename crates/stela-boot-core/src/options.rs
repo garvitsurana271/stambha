@@ -573,6 +573,13 @@ pub const PACK_PRELOAD: &str = "--pack-preload";
 /// never writes, so the options revision stays 13.
 pub const HOST_CURSOR: &str = "--host-cursor";
 
+/// Admits ACPI `_CST` System I/O C2/C3 states (`--io-cstates`, off by
+/// default): on AMD platforms whose deeper idle states (CC6) are declared as
+/// System I/O ports rather than MWAIT hints, opting in lets idle cores enter
+/// them. A hand-written opt-in setup never writes, so the options revision
+/// stays 13.
+pub const IO_CSTATES: &str = "--io-cstates";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -974,6 +981,9 @@ pub struct System {
     /// Show the pointer at the host's position ([`HOST_CURSOR`]): `None`
     /// unless given, which leaves it off ([`Self::host_cursor`]).
     pub host_cursor: Option<bool>,
+    /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
+    /// default until tested across more firmware.
+    pub io_cstates: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1175,6 +1185,7 @@ impl Default for System {
             tier2_check: false,
             pack_preload: None,
             host_cursor: None,
+            io_cstates: false,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -1905,6 +1916,7 @@ impl fmt::Display for System {
             HOST_CURSOR,
             self.host_cursor.map(|on| if on { "on" } else { "off" }),
         )?;
+        line.flag(IO_CSTATES, self.io_cstates)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

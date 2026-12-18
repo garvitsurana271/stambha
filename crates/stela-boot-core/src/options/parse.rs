@@ -132,6 +132,7 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateHostCursor);
                 }
             }
+            IO_CSTATES => options.io_cstates = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

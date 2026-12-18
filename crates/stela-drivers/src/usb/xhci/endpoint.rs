@@ -250,6 +250,24 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_in_companion_with_no_bytes_per_interval_gets_its_burst_like_linux() {
+        // The AX88179A (0b95:1790) CDC configurations: interrupt IN 0x81,
+        // 16-byte packets, bInterval 11, companion wBytesPerInterval 0.
+        let configuration = [
+            9, 2, 31, 0, 1, 1, 0, 0x80, 50, //
+            9, 4, 0, 0, 1, 2, 13, 0, 0, //
+            7, 5, 0x81, 3, 16, 0, 11, //
+            6, 0x30, 0, 0, 0, 0,
+        ];
+        let interfaces = crate::usb::descriptor::interfaces(&configuration);
+        let ep = interfaces[0].endpoints[0];
+        assert_eq!(ep.companion.unwrap().bytes_per_interval, 16);
+        for speed in [SUPER_SPEED, SUPER_SPEED_PLUS] {
+            assert_eq!(Context::new(&ep, speed).unwrap().tx_info, 16 | 16 << 16);
+        }
+    }
+
+    #[test]
     fn advertised_stream_capability_does_not_enable_streams_in_an_ordinary_context() {
         for attributes in 1..=16 {
             let mut ep = endpoint(2, 1024, 0);

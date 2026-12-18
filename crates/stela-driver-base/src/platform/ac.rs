@@ -27,7 +27,11 @@ impl<'a> AcAdapter<'a> {
 
     /// Whether the adapter supplies power, from `_PSR`.
     pub fn refresh(&mut self) -> Result<bool, acpi::Error> {
-        let online = state(self.handle.evaluate(Some("_PSR"), &[])?)?;
+        let online = state(
+            self.handle
+                .session()
+                .with_interpreter_slack(|| self.handle.evaluate(Some("_PSR"), &[]))?,
+        )?;
         self.online = Some(online);
         Ok(online)
     }

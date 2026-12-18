@@ -1048,6 +1048,12 @@ pub struct Handle<'a> {
     session: &'a Session,
     raw: *mut c_void,
 }
+impl<'a> Handle<'a> {
+    /// The ACPI session owning this namespace handle.
+    pub fn session(&self) -> &'a Session {
+        self.session
+    }
+}
 impl core::fmt::Debug for Handle<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("AcpiHandle").field(&self.raw).finish()

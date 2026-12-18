@@ -329,6 +329,24 @@ impl Provider {
         value: u64,
     ) -> bool {
         if !self.config_writes.get() {
+            // Runtime AMD AML (`\_SB.ALIB`, e.g. from `AC0._PSR`) uses the AMD
+            // Root Complex Host Bridge (`00:00.0`) SMN indirect registers
+            // `0xA0`/`0xA4` to notify SMU of AC/DC state. Admit only that exact
+            // verified pair; refuse every other post-census ECAM write.
+            if ecam_memory::write(
+                &self.ecam,
+                physical,
+                bytes,
+                value,
+                |address, offset, width, piece| {
+                    pci.write_amd_root_smn(address, offset, width, piece)
+                        .map_err(|error| (address, offset, error))
+                },
+            )
+            .is_ok()
+            {
+                return true;
+            }
             self.report(
                 Gap::EcamWrite,
                 format_args!(
@@ -1500,7 +1518,7 @@ impl HostAcpi {
             "device initialization",
             "devices are described as far as it got",
             true,
-            |session| session.initialize_devices(),
+            |session| session.with_interpreter_slack(|| session.initialize_devices()),
         ) {
             Some(Ok(())) => {
                 output::arguments(format_args!("ACPI firmware devices initialized (_INI)\n"));
@@ -2173,7 +2191,7 @@ impl HostAcpi {
                     // SAFETY: as above.
                     let smi_writes = || unsafe { &*self.provider }.smi_writes.get().count;
                     let before = smi_writes();
-                    let result = event.dispatch();
+                    let result = self.session.with_interpreter_slack(|| event.dispatch());
                     let smis = smi_writes().saturating_sub(before);
                     if governor.first(number) {
                         match result {

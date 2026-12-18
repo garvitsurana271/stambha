@@ -480,6 +480,48 @@ impl Source {
         written
     }
 
+    /// Write an AMD Root Complex (`00:00.0`, vendor `0x1022`, Host Bridge
+    /// class `0x0600`) indirect SMN mailbox register (`0xA0` index / `0xA4`
+    /// data) on behalf of runtime firmware AML (e.g. `\_SB.ALIB` called by
+    /// `AC0._PSR` on AMD laptops). Never admits writes to any other PCI
+    /// function, non-AMD bridge, or standard PCI header/BAR register.
+    pub(crate) fn write_amd_root_smn(
+        &self,
+        address: Address,
+        offset: u16,
+        width: u16,
+        value: u32,
+    ) -> Result<(), Error> {
+        const AMD_VENDOR_ID: u32 = 0x1022;
+        const HOST_BRIDGE_CLASS: u32 = 0x0600;
+        if address
+            != (Address {
+                segment: 0,
+                bus: 0,
+                device: 0,
+                function: 0,
+            })
+            || width != 4
+            || !matches!(offset, 0xA0 | 0xA4)
+        {
+            return Err(Error::Busy);
+        }
+        let vendor = self.read_firmware_config(address, 0x00, 2)?;
+        let class = self.read_firmware_config(address, 0x0A, 2)?;
+        if vendor != AMD_VENDOR_ID || class != HOST_BRIDGE_CLASS {
+            return Err(Error::Busy);
+        }
+        let (_, span) = self.config_page(address)?;
+        // SAFETY: `00:00.0` is an AMD Host Bridge (not owned by any guest or
+        // Linux PCI device driver); offsets `0xA0`/`0xA4` are SMN indirect
+        // index/data registers used by AMD `\_SB.ALIB`. Synchronous BSP write.
+        let mut scope = unsafe { ConfigScope::open_as(self, span, Protection::ReadWrite) }?;
+        let written = scope.write(usize::from(offset), width, value);
+        // SAFETY: the only access was the synchronous scalar write above.
+        unsafe { scope.retire() }?;
+        written
+    }
+
     /// Map one exact read-only function for a kept native observer.
     /// # Safety
     /// The original firmware and competing configuration writers are excluded

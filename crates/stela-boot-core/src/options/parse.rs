@@ -132,6 +132,7 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateHostCursor);
                 }
             }
+            STORE_ESP => options.store_esp = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

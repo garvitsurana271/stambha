@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 28] {
+fn forks() -> [Fork; 29] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -340,6 +340,12 @@ fn forks() -> [Fork; 28] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--store-esp"],
+            set: |o, _| o.store_esp = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -402,6 +408,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         // No line setup or the stick writes gives the guest a speaker;
         // the boot's defaults do (apply_feature_defaults).
         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
+        assert!(!options.store_esp);
     }
 }
 

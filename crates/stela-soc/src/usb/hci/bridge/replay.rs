@@ -175,7 +175,8 @@ impl Rig {
         let request = setup(0x20, 0, 0, 0, command.len() as u16);
         transfer(&mut self.hci, request, command).expect("the function takes it");
         let mut events = self.read();
-        for _ in 0..3000 {
+        // Past the last deadline, eight seconds of turns.
+        for _ in 0..9000 {
             if events.iter().any(|e| answers(e, op)) {
                 return events;
             }

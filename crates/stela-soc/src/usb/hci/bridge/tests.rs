@@ -217,13 +217,36 @@ fn credits_alone_and_stale_answers_are_dropped() {
     assert_eq!(bridge.fallen(), None);
 }
 
+/// A command answered after [`DEADLINE`] but before [`LAST_DEADLINE`], as an
+/// AX210 holding a link in sniff mode answers: the guest gets the
+/// controller's own answer, and the controller stays lent.
+#[test]
+fn a_slow_answer_keeps_the_controller_lent() {
+    let mut bridge = Bridge::new(ADDRESS);
+    chip(bridge.command(&packet(0x0402, &[]), 100));
+    assert!(bridge.advance(100 + DEADLINE).is_empty());
+    assert_eq!(bridge.fallen(), None);
+    let answer = events(bridge.chip_event(&complete(0x0402, 1, 0, &[]), 100 + 3 * FREQUENCY_HZ));
+    assert_eq!(answer, [complete(0x0402, 1, 0, &[])]);
+    assert_eq!(bridge.fallen(), None);
+    assert_eq!(bridge.deadline(), None);
+    // The next command has the first deadline again.
+    chip(bridge.command(&packet(0x0c03, &[]), 200 + 3 * FREQUENCY_HZ));
+    assert_eq!(bridge.deadline(), Some(200 + 3 * FREQUENCY_HZ + DEADLINE));
+}
+
 #[test]
 fn a_deadline_gives_the_shadows_answer_and_falls_back_for_good() {
     let mut bridge = Bridge::new(ADDRESS);
     chip(bridge.command(&packet(0x0c03, &[]), 100));
     assert_eq!(bridge.deadline(), Some(100 + DEADLINE));
     assert!(bridge.advance(100 + DEADLINE - 1).is_empty());
-    let answer = events(bridge.advance(100 + DEADLINE));
+    // Past the first deadline the command is slow and waited for.
+    assert!(bridge.advance(100 + DEADLINE).is_empty());
+    assert_eq!(bridge.fallen(), None);
+    assert_eq!(bridge.deadline(), Some(100 + LAST_DEADLINE));
+    assert!(bridge.advance(100 + LAST_DEADLINE - 1).is_empty());
+    let answer = events(bridge.advance(100 + LAST_DEADLINE));
     assert_eq!(answer, [complete(0x0c03, 1, 0, &[])]);
     assert_eq!(
         bridge.fallen(),
@@ -234,7 +257,7 @@ fn a_deadline_gives_the_shadows_answer_and_falls_back_for_good() {
     );
     assert_eq!(
         bridge.fallen().unwrap().to_string(),
-        "0x0c03 no answer in 2000 ms"
+        "0x0c03 no answer in 8000 ms"
     );
     // The late answer, and every event after, is dropped.
     assert!(
@@ -728,7 +751,7 @@ fn the_causes_name_the_deadline_and_restarts_the_bridge_uses() {
     assert_eq!(DEADLINE_MS * FREQUENCY_HZ, DEADLINE * 1000);
     assert_eq!(
         Cause::Timeout.to_string(),
-        alloc::format!("no answer in {DEADLINE_MS} ms")
+        alloc::format!("no answer in {LAST_DEADLINE_MS} ms")
     );
     assert!(
         Cause::Restarted
@@ -985,7 +1008,8 @@ fn a_command_waits_for_the_controllers_credit() {
     events(bridge.chip_event(&complete(0x1009, 0, 0, &CHIP_ADDRESS), 0));
     // None comes: the deadline falls back.
     assert!(bridge.command(&packet(0x0c14, &[]), 10).is_empty());
-    let answer = events(bridge.advance(10 + DEADLINE));
+    assert!(bridge.advance(10 + DEADLINE).is_empty());
+    let answer = events(bridge.advance(10 + LAST_DEADLINE));
     assert_eq!(answer[0][3..6], [0x14, 0x0c, 0]);
     assert_eq!(bridge.fallen().unwrap().cause, Cause::Timeout);
 }
@@ -1323,6 +1347,8 @@ fn a_fallback_during_a_voice_reject_gives_the_guest_nothing_for_it() {
     let mut request = vec![0x04, 10, 1, 2, 3, 4, 5, 6, 0x04, 0x04, 0x24, 2];
     assert_eq!(opcode(&chip(bridge.chip_event(&request, 0))), 0x042a);
     assert!(events(bridge.advance(DEADLINE)).is_empty());
+    assert_eq!(bridge.fallen(), None);
+    assert!(events(bridge.advance(LAST_DEADLINE)).is_empty());
     assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Timeout));
     // Afterwards nothing goes to the controller.
     request[11] = 0;

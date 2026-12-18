@@ -72,7 +72,25 @@ impl InputDevice {
             Self::Virtio(device) => format!("virtio-input {:?}", device.name),
             Self::Usb(device) => format!("USB {}", device.name),
             Self::Ehci(device) => format!("USB {}", device.name),
-            Self::Ps2(_) => String::from("i8042 PS/2"),
+            Self::Ps2(controller) => {
+                let controller = controller.borrow();
+                let mut name = String::from("i8042 PS/2");
+                if let Some(capabilities) = controller.synaptics_capabilities() {
+                    name.push_str(" (Synaptics touchpad");
+                    if capabilities.capabilities & 0x80 != 0 {
+                        match controller.synaptics_child_protocol() {
+                            Some(protocol) => {
+                                name.push_str(&format!(", pass-through pointer as {protocol:?}"))
+                            }
+                            None => name.push_str(", pass-through pointer not started"),
+                        }
+                    }
+                    name.push(')');
+                } else if let Some(protocol) = controller.mouse_protocol() {
+                    name.push_str(&format!(" (mouse as {protocol:?})"));
+                }
+                name
+            }
             Self::I2cHid(device) => device.name.clone(),
             Self::Touchpad(device) => device.name.clone(),
             Self::Ish(device) => device.name.clone(),

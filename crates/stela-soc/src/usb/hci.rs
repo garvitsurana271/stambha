@@ -1899,13 +1899,15 @@ mod tests {
         assert!(hci.take().is_some());
         assert_eq!(hci.ready_at(EVENTS), Some(100 + bridge::DEADLINE));
         hci.set_time(100 + bridge::DEADLINE);
+        assert_eq!(hci.ready_at(EVENTS), Some(100 + bridge::LAST_DEADLINE));
+        hci.set_time(100 + bridge::LAST_DEADLINE);
         assert_eq!(hci.ready_at(EVENTS), Some(0));
         assert_eq!(
             read(&mut hci, EVENTS, EVENT_PACKET).concat(),
             [COMMAND_COMPLETE, 10, 1, 0x09, 0x10, 0, 1, 2, 3, 4, 5, 0x02]
         );
         let fallback = hci.fallback().expect("fell back");
-        assert_eq!(fallback.to_string(), "0x1009 no answer in 1000 ms");
+        assert_eq!(fallback.to_string(), "0x1009 no answer in 8000 ms");
         command(&mut hci, &[0x03, 0x0c, 0]).unwrap();
         assert_eq!(hci.take(), None, "nothing goes out again");
         assert_eq!(
@@ -1971,6 +1973,7 @@ mod tests {
         hci.set_time(0);
         command(&mut hci, &[0x09, 0x10, 0]).unwrap();
         hci.set_time(bridge::DEADLINE);
+        hci.set_time(bridge::LAST_DEADLINE);
         assert!(hci.fallback().is_some());
         assert_eq!(hci.take(), None, "the command queued before is dropped");
         command(&mut hci, &[0x03, 0x0c, 0]).unwrap();

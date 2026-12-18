@@ -283,14 +283,44 @@ fn a_refused_scan_step_falls_back_with_the_modules_answer() {
         );
         assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Malformed));
     }
-    // A step left unanswered falls back at its own deadline.
+    // A step left unanswered: at its own deadline the guest gets the
+    // module's answer and the controller stays lent; the controller's late
+    // answer is dropped, and the next change stops the unknown scan first.
     let mut bridge = Bridge::new(ADDRESS);
     chip(bridge.command(&h(START), 0));
     chip(bridge.chip_event(&h(PARAMETERS_SET), 10));
     assert!(events(bridge.advance(10 + DEADLINE - 1)).is_empty());
     let answer = events(bridge.advance(10 + DEADLINE));
     assert_eq!(answer, [h("0e 04 01 29 fe 00")]);
-    assert_eq!(bridge.fallen().map(|f| f.cause), Some(Cause::Timeout));
+    assert_eq!(bridge.fallen(), None);
+    assert!(
+        bridge
+            .chip_event(&h("0e 04 01 0c 20 00"), 20 + DEADLINE)
+            .is_empty()
+    );
+    let stop = chip(bridge.command(&h(STOP), 30 + DEADLINE));
+    assert_eq!(stop, h("0c 20 02 00 00"));
+    assert_eq!(bridge.fallen(), None);
+}
+
+/// A controller that answers no scan step at all is taken for gone: the
+/// third unanswered step in a row falls back, the guest getting the
+/// module's answer as before.
+#[test]
+fn the_third_unanswered_scan_step_in_a_row_falls_back() {
+    let mut bridge = Bridge::new(ADDRESS);
+    let mut now = 0;
+    chip(bridge.command(&h(START), now));
+    chip(bridge.chip_event(&h(PARAMETERS_SET), now));
+    for (n, command) in [START, STOP, START].into_iter().enumerate() {
+        if n > 0 {
+            chip(bridge.command(&h(command), now));
+        }
+        now += DEADLINE;
+        assert_eq!(events(bridge.advance(now)), [h("0e 04 01 29 fe 00")], "{n}");
+        let fell = bridge.fallen().map(|f| f.cause);
+        assert_eq!(fell, (n == 2).then_some(Cause::Timeout), "{n}");
+    }
 }
 
 /// A scan change cut short by the guest's reconfiguration leaves the

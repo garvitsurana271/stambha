@@ -175,7 +175,8 @@ impl Rig {
         let request = setup(0x20, 0, 0, 0, command.len() as u16);
         transfer(&mut self.hci, request, command).expect("the function takes it");
         let mut events = self.read();
-        for _ in 0..3000 {
+        // Past the last deadline, eight seconds of turns.
+        for _ in 0..9000 {
             if events.iter().any(|e| answers(e, op)) {
                 return events;
             }
@@ -658,15 +659,14 @@ fn extended_reports_reach_macos_as_legacy_ones_and_duplicates_pass_unfiltered() 
 }
 
 /// The fallback at each step of a scan change: whichever of the
-/// controller's scan commands it leaves unanswered, refuses or fails at,
-/// bluetoothd gets the module's answer to its command, and the controller
-/// is sent nothing more.
+/// controller's scan commands it refuses or fails at, bluetoothd gets the
+/// module's answer to its command, and the controller is sent nothing
+/// more.
 #[test]
 fn the_bridge_falls_back_at_any_scan_step_with_the_modules_answer() {
     // The start's parameters and enable, and the stop's disable.
     for (op, nth) in [(0x200b, 2), (0x200c, 3), (0x200c, 4)] {
         for cause in [
-            Cause::Timeout,
             Cause::ScanRefused {
                 step: op,
                 status: 0x1f,
@@ -698,6 +698,38 @@ fn the_bridge_falls_back_at_any_scan_step_with_the_modules_answer() {
             rig.command(&INQUIRY);
             assert_eq!(rig.chip.received.len(), sent, "nothing more");
         }
+    }
+}
+
+/// A scan step the controller leaves unanswered, at any step of a scan
+/// change: bluetoothd gets the module's answer to its command after the
+/// deadline, the controller stays lent and takes the next scan change, its
+/// scan stopped first, as an AX210 holding an A2DP link needs.
+#[test]
+fn a_scan_step_with_no_answer_keeps_the_controller_lent() {
+    for (op, nth) in [(0x200b, 2), (0x200c, 3), (0x200c, 4)] {
+        let mut chip = Chip::new();
+        chip.advertisers = advertisers();
+        chip.stall = Some((op, nth));
+        let mut rig = Rig::started(chip);
+        rig.command(&MAIN_CORE);
+        let start = rig.command(&SCAN_START);
+        assert_eq!(start[0], [0x0e, 4, 1, 0x29, 0xfe, 0], "{op:#06x} {nth}");
+        let stop = rig.command(&SCAN_STOP);
+        let answer = stop.iter().find(|e| answers(e, 0xfe29)).unwrap();
+        assert_eq!(answer, &[0x0e, 4, 1, 0x29, 0xfe, 0], "{op:#06x} {nth}");
+        assert_eq!(rig.hci.fallback(), None, "{op:#06x} {nth}: still lent");
+        let sent = rig.chip.received.len();
+        rig.command(&SCAN_START);
+        assert!(
+            rig.chip.received.len() > sent,
+            "{op:#06x} {nth}: the next start reaches it"
+        );
+        assert!(
+            rig.chip.scanning.is_some(),
+            "{op:#06x} {nth}: it scans again"
+        );
+        assert_eq!(rig.hci.fallback(), None, "{op:#06x} {nth}: still lent");
     }
 }
 

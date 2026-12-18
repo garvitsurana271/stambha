@@ -86,8 +86,10 @@ pub use notes::Note;
 pub use policy::ChipCommand;
 
 /// System counts the host's controller has to answer a forwarded command:
-/// one second.
-pub const DEADLINE: u64 = FREQUENCY_HZ;
+/// two seconds, Linux's `HCI_CMD_TIMEOUT`. An AX210 holding a link in
+/// sniff mode (2048 slots, 1.28 s) left LE Set Scan Enable and Inquiry
+/// Cancel unanswered for a second, and the lend fell back on the second.
+pub const DEADLINE: u64 = 2 * FREQUENCY_HZ;
 
 /// Commands that wait behind the one in flight; more stall the guest's
 /// control transfer until one is answered.
@@ -170,13 +172,34 @@ const REFUSED_VOICE: usize = 8;
 /// The guest's ACL packets sent at which the first data line is logged.
 pub const DATA_NOTED: u64 = 64;
 
+/// Scan steps in a row the controller may leave unanswered before the
+/// bridge falls back. The scan is the guest's background search, which
+/// the shadow answers anyway; a step with no answer (an AX210 with an
+/// A2DP link open gave none to an LE Set Scan Enable) leaves the controller's
+/// scan unknown and its credit back, as Linux's `hci_cmd_timeout` sets
+/// `cmd_cnt` to one, so its connections are kept. Only a controller that
+/// answers no scan step at all is taken for gone.
+pub const SCAN_TIMEOUTS: u8 = 3;
+
+/// System counts the host's controller has to answer a command other than a
+/// scan step before the bridge falls back: eight seconds. Past
+/// [`DEADLINE`] the command is logged as slow and waited for, since an
+/// AX210 holding a link in sniff mode answered LE Set Scan Enable 2038 and
+/// 3139 ms after it was sent (T480 boot 31): a slow answer delays its one
+/// command instead of ending every connection. A scan step is answered by
+/// the shadow at [`DEADLINE`] instead ([`SCAN_TIMEOUTS`]).
+pub const LAST_DEADLINE: u64 = 8 * FREQUENCY_HZ;
+
+/// [`LAST_DEADLINE`] in milliseconds, as the log says it.
+pub const LAST_DEADLINE_MS: u64 = LAST_DEADLINE * 1000 / FREQUENCY_HZ;
+
 /// [`DEADLINE`] in milliseconds, as the log says it.
 pub const DEADLINE_MS: u64 = DEADLINE * 1000 / FREQUENCY_HZ;
 
 impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout => write!(f, "no answer in {DEADLINE_MS} ms"),
+            Self::Timeout => write!(f, "no answer in {LAST_DEADLINE_MS} ms"),
             Self::Refused(status) => write!(f, "status {status:#04x} where the model succeeds"),
             Self::Malformed => f.write_str("an answer of another kind or length than the model's"),
             Self::HostFailed => f.write_str("the host controller failed"),
@@ -285,6 +308,9 @@ struct Pending {
     deadline: u64,
     /// The command, while it waits for one of the controller's credits.
     unsent: Option<ChipCommand>,
+    /// Whether it passed [`DEADLINE`] and is waited for until
+    /// [`LAST_DEADLINE`].
+    slow: bool,
 }
 
 impl Pending {
@@ -331,6 +357,12 @@ pub struct Bridge {
     /// The commands the controller takes now, as its last Command Complete
     /// or Command Status said (Num_HCI_Command_Packets, Vol 4 Part E 4.4).
     credits: u8,
+    /// Scan steps in a row the controller left unanswered
+    /// ([`SCAN_TIMEOUTS`]).
+    scan_timeouts: u8,
+    /// The scan step last left unanswered, and the system count it was
+    /// sent at, so a late answer is logged with its delay.
+    late: Option<(u16, u64)>,
     /// The guest's scan parameters and the controller's scan.
     scan: scan::Scan,
     /// The controller's connections and their data.
@@ -500,6 +532,8 @@ impl Bridge {
             unsorted_reset: None,
             came_up: false,
             credits: 1,
+            scan_timeouts: 0,
+            late: None,
             scan: scan::Scan::default(),
             acl: acl::Acl::default(),
             signals: l2cap::Signals::default(),
@@ -730,6 +764,7 @@ impl Bridge {
             shadow,
             deadline: now.saturating_add(DEADLINE),
             unsent: None,
+            slow: false,
         };
         self.counters.forwarded += 1;
         // With no credit the command waits for the controller to give one
@@ -837,6 +872,7 @@ impl Bridge {
             shadow: Vec::new(),
             deadline: now.saturating_add(DEADLINE),
             unsent: None,
+            slow: false,
         };
         self.counters.forwarded += 1;
         let steps = if self.credits == 0 {
@@ -981,6 +1017,16 @@ impl Bridge {
                 _ => {}
             }
             let completion = Completion::of(event);
+            if let Some((opcode, sent)) = completion
+                .as_ref()
+                .and_then(|c| self.late.take_if(|l| l.0 == c.opcode))
+            {
+                let ms = now.saturating_sub(sent) * 1000 / FREQUENCY_HZ;
+                let status = completion.as_ref().map_or(0, |c| c.status);
+                self.note(Some(Note(alloc::format!(
+                    "scan: the controller answered step {opcode:#06x} {ms} ms after it was sent, status {status:#04x}"
+                ))));
+            }
             let pending = completion.as_ref().and_then(|completion| {
                 self.pending
                     .take_if(|p| p.unsent.is_none() && p.chip_opcode == completion.opcode)
@@ -991,6 +1037,14 @@ impl Bridge {
                 self.counters.dropped += 1;
                 return self.send_held();
             };
+            if pending.slow {
+                let sent = pending.deadline.saturating_sub(LAST_DEADLINE);
+                let ms = now.saturating_sub(sent) * 1000 / FREQUENCY_HZ;
+                self.note(Some(Note(alloc::format!(
+                    "slow: the controller answered {:#06x} {ms} ms after it was sent, status {:#04x}; the controller stays lent",
+                    pending.chip_opcode, completion.status
+                ))));
+            }
             return self.answer(pending, &completion, now);
         }
         if self.resync {
@@ -1217,6 +1271,7 @@ impl Bridge {
             self.pending = Some(pending);
             return self.fall(cause, now);
         }
+        self.scan_timeouts = 0;
         let started = self.scan.chip.is_none();
         self.scan.answered(&step, steps.request);
         if started && self.scan.chip.is_some() {
@@ -1250,13 +1305,73 @@ impl Bridge {
     /// once it has.
     pub fn advance(&mut self, now: u64) -> Vec<Step> {
         let mut steps = Vec::new();
-        if self.pending.as_ref().is_some_and(|p| p.deadline <= now) {
-            steps = self.fall(Cause::Timeout, now);
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now) {
+            let scan = matches!(pending.kind, Kind::Scan(_));
+            if scan && self.scan_timeouts + 1 < SCAN_TIMEOUTS {
+                steps = self.scan_unanswered(now);
+            } else if !scan && !pending.slow {
+                self.wait_longer();
+            } else {
+                steps = self.fall(Cause::Timeout, now);
+            }
         }
         let later = self.shadow.advance(now);
         if self.fallen.is_some() {
             steps.extend(guest(later));
         }
+        steps
+    }
+
+    /// The command in flight, not a scan step, had no answer in [`DEADLINE`]:
+    /// it is logged as slow and waited for until [`LAST_DEADLINE`].
+    fn wait_longer(&mut self) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        pending.slow = true;
+        pending.deadline = pending.deadline.saturating_add(LAST_DEADLINE - DEADLINE);
+        let (opcode, chip_opcode, sent) = (
+            pending.opcode,
+            pending.chip_opcode,
+            if pending.unsent.is_some() {
+                "never sent: no credit"
+            } else {
+                "sent"
+            },
+        );
+        self.note(Some(Note(alloc::format!(
+            "slow: {chip_opcode:#06x} for the guest's {opcode:#06x} had no answer in {DEADLINE_MS} ms ({sent}); waiting up to {LAST_DEADLINE_MS} ms before falling back"
+        ))));
+    }
+
+    /// The scan step in flight had no answer by its deadline: the guest
+    /// gets the shadow's answer to its command, the controller's scan is
+    /// unknown, so the next start stops it first, and its credit comes
+    /// back. A late answer is dropped as one to a command no longer in
+    /// flight, or taken for the next step of the same command.
+    fn scan_unanswered(&mut self, now: u64) -> Vec<Step> {
+        let Some(pending) = self.pending.take() else {
+            return Vec::new();
+        };
+        self.scan_timeouts += 1;
+        self.late = Some((
+            pending.chip_opcode,
+            pending.deadline.saturating_sub(DEADLINE),
+        ));
+        self.scan.uncertain();
+        self.credits = 1;
+        let sent = if pending.unsent.is_some() {
+            "never sent: no credit"
+        } else {
+            "sent"
+        };
+        self.note(Some(Note(alloc::format!(
+            "scan: step {:#06x} of the guest's {:#06x} had no answer in {DEADLINE_MS} ms ({sent}); the scan is unknown and the controller stays lent ({} of {SCAN_TIMEOUTS})",
+            pending.chip_opcode, pending.opcode, self.scan_timeouts
+        ))));
+        self.counters.passed += 1;
+        let mut steps = guest(pending.shadow);
+        steps.extend(self.next(now));
         steps
     }
 

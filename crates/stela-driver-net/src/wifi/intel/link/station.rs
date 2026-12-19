@@ -2874,8 +2874,15 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         };
         let peer =
             commands::station_config(peer_version, peer_state(context, explicit_mfp, true, seat));
+        let bssid = context.bssid().0;
         let client = &mut self.client;
         client.command(commands::BEACON_FILTER, commands::beacon_filter(filter));
+        // Group-addressed frames for the guest bridged on this station: its
+        // IPv6 neighbor solicitations go to addresses the host never joins.
+        client.command(
+            commands::MULTICAST_FILTER,
+            commands::multicast_filter(bssid),
+        );
         client.command(commands::MAC_CONFIG, commands::mac_config(mac_version, mac));
         client.command(commands::STATION_CONFIG, peer);
         client.steps.push_back(Step::Command {

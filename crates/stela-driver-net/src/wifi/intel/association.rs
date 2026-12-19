@@ -111,6 +111,12 @@ pub const BEACON_FILTER: Id = Id {
     opcode: 0xd2,
     version: 0,
 };
+/// `MCAST_FILTER_CMD`.
+pub const MULTICAST_FILTER: Id = Id {
+    group: 0,
+    opcode: 0xd0,
+    version: 0,
+};
 
 const ACTION_ADD: u32 = 1;
 const ACTION_MODIFY: u32 = 2;
@@ -1202,6 +1208,21 @@ pub fn cancel_channel_switch(id: u32) -> Vec<u8> {
     id.to_le_bytes().to_vec()
 }
 
+/// `MCAST_FILTER_CMD` (`iwl_mcast_filter_cmd`) for MAC 0 joined to `bssid`,
+/// passing every group-addressed frame, as `iwl_mvm_recalc_multicast` does
+/// for an interface with `IFF_ALLMULTI`: `filter_own` 1, `port_id` 0, no
+/// address list, `pass_all` 1, the BSSID and two reserved bytes. The
+/// station carries a guest whose addresses the host never learns, so its
+/// IPv6 solicited-node multicast (a router resolving the guest's global
+/// address, RFC 4861 section 7.2.2) must reach it unfiltered.
+pub fn multicast_filter(bssid: [u8; 6]) -> Vec<u8> {
+    let mut bytes = alloc::vec![0u8; 12];
+    bytes[0] = 1;
+    bytes[3] = 1;
+    bytes[4..10].copy_from_slice(&bssid);
+    bytes
+}
+
 /// `IWL_BF_CMD_CONFIG_DEFAULTS` enabling the filter: `bytes` is the firmware's
 /// 44 or 60 byte body.
 pub fn beacon_filter(bytes: usize) -> Vec<u8> {
@@ -1454,6 +1475,15 @@ mod tests {
         let slow = power(3, false, 1000, 10);
         assert_eq!(slow.len(), 20);
         assert_eq!(u16::from_le_bytes([slow[6], slow[7]]), 31);
+    }
+
+    #[test]
+    fn the_multicast_filter_passes_every_group_address_for_the_bss() {
+        let bytes = multicast_filter([0x08, 0x33, 0xed, 0x86, 0x62, 0x26]);
+        assert_eq!(
+            bytes,
+            [1, 0, 0, 1, 0x08, 0x33, 0xed, 0x86, 0x62, 0x26, 0, 0]
+        );
     }
 
     #[test]

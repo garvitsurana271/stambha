@@ -76,7 +76,14 @@ pub(crate) fn start(number: u16) -> &'static str {
     runtime::reset(ResetType::COLD, Status::SUCCESS, None)
 }
 
-/// The device path of the device `stela.efi` was loaded from.
+/// The device path `stela.efi` was loaded from: the device it sits on, and
+/// the file itself.
+///
+/// The file is what tells this image from another loader on the same
+/// partition. A PC's EFI partition holds Windows Boot Manager beside
+/// `\EFI\stela\stela.efi`, and a path that names only the partition made
+/// every one of them look like this image, so the menu left the PC's own
+/// systems out (`LoadOption::starts_from`).
 fn own_path() -> Option<Vec<u8>> {
     let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?;
     let device = image.device()?;
@@ -92,5 +99,14 @@ fn own_path() -> Option<Vec<u8>> {
         )
     }
     .ok()?;
-    Some(path.as_bytes().into())
+    let mut own = path.as_bytes().to_vec();
+    if let Some(file) = image.file_path() {
+        // The device's own path ends with its end node, which the image's
+        // file path brings its own of.
+        if own.ends_with(&[0x7f, 0xff, 0x04, 0x00]) {
+            own.truncate(own.len() - 4);
+        }
+        own.extend_from_slice(file.as_bytes());
+    }
+    Some(own)
 }

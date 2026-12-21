@@ -387,8 +387,34 @@ impl Source {
             let words = slot.words.ok_or_else(|| {
                 alloc::format!("the PCI census could not read {}'s BARs", slot.address)
             })?;
-            let (claims, windows) = placement::decoded(&words, slot.header.bridge.is_some());
-            claimed.extend(claims);
+            let (mut bounded, windows) = placement::decoded(&words, slot.header.bridge.is_some());
+            // A function behind a bridge not above `address` decodes only
+            // inside that bridge's exact forwarding windows (claimed below), so
+            // its alignment-based `assigned_extent` cannot exceed them and
+            // over-claim neighboring space. A sibling under an `above` bridge
+            // is clipped to that bridge's forwarding windows for the same
+            // reason.
+            let mut covered_by_bridge = false;
+            let mut parent = slot.route;
+            while let topology::Parent::Bridge(bridge) = parent {
+                if !above.contains(&bridge) {
+                    covered_by_bridge = true;
+                    break;
+                }
+                let bridge_slot = find(bridge)?;
+                let bridge_words = bridge_slot.words.ok_or_else(|| {
+                    alloc::format!("the PCI census could not read {}'s BARs", bridge)
+                })?;
+                let forwarded: Vec<core::ops::Range<u64>> = placement::decoded(&bridge_words, true)
+                    .1
+                    .map(|bridge_windows| bridge_windows.ranges().collect())
+                    .unwrap_or_default();
+                bounded = placement::intersect(&bounded, &forwarded);
+                parent = bridge_slot.route;
+            }
+            if !covered_by_bridge {
+                claimed.extend(bounded);
+            }
             if let Some(windows) = windows
                 && !above.contains(&slot.address)
             {

@@ -495,7 +495,11 @@ fn graph(control: &Interface) -> Result<Graph, Error> {
             entities.push(entity);
         }
     }
-    if !header || total != advertised || entities.is_empty() {
+    // Each descriptor's own length was checked above. A header that counts
+    // fewer bytes than follow it is a firmware's slip that macOS, iOS and
+    // Linux all bind through (a Steinberg IXO12 says 64 and has 75); one
+    // that promises more than are there is still malformed.
+    if !header || total < advertised || entities.is_empty() {
         return Err(Error::Descriptor("UAC2 AC header total length"));
     }
     let graph = Graph {

@@ -5,7 +5,10 @@
 //! once where the sound goes, names each start and stop of the guest's
 //! stream, and gives the counters every report while they move.
 //!
-//! The host output is an HD Audio analog stream: with `--audio` the probe
+//! The host output is an HD Audio analog stream, or, with `--usb-audio`,
+//! a USB audio interface the probe bound when one starts a stream before
+//! them ([`start_usb_output`], `stela_boot_core::usb_audio_output`): with
+//! `--audio` the probe
 //! binds each HD Audio controller (the mount's cold grant retires its
 //! original users, `stela_drivers::probe::native::hda`), and the device
 //! start opens a live playback stream on the first that has a speaker,
@@ -20,9 +23,11 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 use stela_boot_core::guest_audio::{self, HIGH_FRAMES, HostOutput, Router, Stream};
+use stela_boot_core::usb_audio_output::{Playback, UsbOutput};
 use stela_drivers::{
     audio::PcmFormat,
     probe::native::hda::{Host, Output, OutputError, OutputRole},
+    usb::audio::{Error as UsbAudioError, Format, Progress, UsbAudio},
 };
 use stela_soc::usb::audio::{CHANNELS, Counters as GuestCounters, RING_FRAMES};
 
@@ -37,7 +42,8 @@ pub(super) fn hda_controllers(count: usize) {
 
 /// The output the device start opened, or why none, for the guest's
 /// service to take ([`GuestAudio::new`]).
-static HDA_OUTPUT: AtomicPtr<Result<HdaOutput, String>> = AtomicPtr::new(ptr::null_mut());
+static HOST_OUTPUT: AtomicPtr<Result<Box<dyn HostOutput>, String>> =
+    AtomicPtr::new(ptr::null_mut());
 
 /// With `--audio`, during the device start in the loader's root `root`:
 /// take the first of `hosts` that starts an analog output, logging each
@@ -64,14 +70,14 @@ pub(super) fn start_hda_output(hosts: &mut Vec<Host>, root: u64) {
                 ));
                 let host = hosts.remove(index);
                 let frame = frame_bytes(started.format);
-                keep(Ok(HdaOutput {
+                keep(Ok(Box::new(HdaOutput {
                     host,
                     output: started,
                     root,
                     frame,
                     queued: 0,
                     pending: Vec::new(),
-                }));
+                })));
                 return;
             }
             Err(error) => {
@@ -94,8 +100,86 @@ pub(super) fn start_hda_output(hosts: &mut Vec<Host>, root: u64) {
     keep(Err(why));
 }
 
-fn keep(output: Result<HdaOutput, String>) {
-    let previous = HDA_OUTPUT.swap(Box::into_raw(Box::new(output)), Ordering::AcqRel);
+/// With `--audio`, during the device start in the loader's root `root`:
+/// start the first of the USB audio functions the probe bound that plays
+/// the guest's sound, logging each attempt, and keep it for the guest's
+/// service. Whether one started; without one the HD Audio controllers are
+/// tried ([`start_hda_output`]).
+pub(super) fn start_usb_output(functions: &mut Vec<UsbAudio>, root: u64) -> bool {
+    let mut index = 0;
+    while !functions.is_empty() {
+        let device = functions.remove(0);
+        let interface = device.binding().graph.control_interface;
+        let location = format!("function {index} interface {interface}");
+        index += 1;
+        let device = RootedUsb {
+            device,
+            root,
+            // The device start runs in the root already.
+            direct: true,
+        };
+        match UsbOutput::start(device, &location) {
+            Ok(mut started) => {
+                started.device_mut().direct = false;
+                let format = started.format();
+                output::arguments(format_args!(
+                    "HOST USB AUDIO {location} output: {} rate={} bits={} channels={}\n",
+                    started.describe(),
+                    format.rate,
+                    format.bits,
+                    format.channels,
+                ));
+                keep(Ok(Box::new(started)));
+                return true;
+            }
+            // The function is dropped, which stops it.
+            Err(why) => output::arguments(format_args!(
+                "HOST USB AUDIO {location} output: none: {why}\n"
+            )),
+        }
+    }
+    false
+}
+
+/// A USB audio function reached through the loader's root `root`, as its
+/// controller's registers and DMA are: each call enters it, and answers
+/// `None` when another processor holds the host drivers. `direct` calls it
+/// as it is, for the device start, which runs in the root.
+struct RootedUsb {
+    device: UsbAudio,
+    root: u64,
+    direct: bool,
+}
+
+impl RootedUsb {
+    fn call<R>(&mut self, f: impl FnOnce(&mut UsbAudio) -> R) -> Option<R> {
+        if self.direct {
+            return Some(f(&mut self.device));
+        }
+        // SAFETY: the loader root `storage::open` captured, which maps the
+        // controller's registers and DMA pages for the whole run.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(f(&mut self.device))
+    }
+}
+
+impl Playback for RootedUsb {
+    fn formats(&self) -> Vec<Format> {
+        self.device.binding().formats.clone()
+    }
+    fn start(&mut self, index: usize, rate: u32, pcm: &[u8]) -> Option<Result<(), UsbAudioError>> {
+        self.call(|device| device.start_playback(index, rate, pcm, false))
+    }
+    fn poll(&mut self) -> Option<Result<Progress, UsbAudioError>> {
+        self.call(|device| device.poll())
+    }
+    fn write(&mut self, pcm: &[u8]) -> Option<Result<(), UsbAudioError>> {
+        self.call(|device| device.write_playback(pcm))
+    }
+}
+
+fn keep(output: Result<Box<dyn HostOutput>, String>) {
+    let previous = HOST_OUTPUT.swap(Box::into_raw(Box::new(output)), Ordering::AcqRel);
     if !previous.is_null() {
         // SAFETY: only `keep` stores, from `Box::into_raw`, and only
         // `GuestAudio::new` takes, by swapping in null.
@@ -211,7 +295,7 @@ pub(super) struct GuestAudio {
 impl GuestAudio {
     /// The service of a boot that cabled the speaker.
     pub(super) fn new() -> Self {
-        let kept = HDA_OUTPUT.swap(ptr::null_mut(), Ordering::AcqRel);
+        let kept = HOST_OUTPUT.swap(ptr::null_mut(), Ordering::AcqRel);
         let output: Result<Box<dyn HostOutput>, String> = if kept.is_null() {
             Err(guest_audio::no_output(
                 HDA_CONTROLLERS.load(Ordering::Relaxed),
@@ -219,10 +303,7 @@ impl GuestAudio {
         } else {
             // SAFETY: `keep` stored it from `Box::into_raw`; the swap above
             // took it, once.
-            match *unsafe { Box::from_raw(kept) } {
-                Ok(output) => Ok(Box::new(output)),
-                Err(why) => Err(why),
-            }
+            *unsafe { Box::from_raw(kept) }
         };
         let mut audio = Self {
             router: Router::new(output),

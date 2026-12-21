@@ -1828,6 +1828,8 @@ pub struct Selection<'a> {
     /// `--audio`: the HD Audio controllers are bound and one analog output
     /// started for the guest's sound (`super::audio`).
     pub audio: bool,
+    /// `--usb-audio`: a USB audio interface plays before HD Audio.
+    pub usb_audio: bool,
 }
 
 /// Open the explicitly selected partitions in the loader's identity root
@@ -1868,6 +1870,7 @@ pub unsafe fn open(
         device_skips,
         device_needs,
         audio,
+        usb_audio,
     } = *selection;
     if let Some(serial) = usb_disks
         .iter()
@@ -1960,10 +1963,13 @@ pub unsafe fn open(
         }
     }
     // HD Audio controllers stay attached for the boot. Only `--audio` binds
-    // them (`Observer::host_audio`); then the first one that starts an
-    // analog output plays the guest's sound (`super::audio`).
+    // them (`Observer::host_audio`); then the first HD Audio controller that
+    // starts an analog output plays the guest's sound, or, with
+    // `--usb-audio`, a USB audio interface that starts a stream before them
+    // (`super::audio`).
     super::audio::hda_controllers(devices.hda_hosts.len());
-    if audio {
+    let usb = audio && usb_audio && super::audio::start_usb_output(&mut devices.audio, root);
+    if audio && !usb {
         super::audio::start_hda_output(&mut devices.hda_hosts, root);
     }
     Vec::leak(core::mem::take(&mut devices.hda_hosts));

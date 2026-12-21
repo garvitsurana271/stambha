@@ -352,6 +352,7 @@ impl ParseState<'_> {
             WIFI_NATIVE_PORT => options.wifi_native_port = true,
             NO_WIFI_NATIVE => options.no_wifi_native = true,
             AUDIO => flag(&mut options.audio, Error::DuplicateAudio)?,
+            USB_AUDIO => flag(&mut options.usb_audio, Error::DuplicateUsbAudio)?,
             NO_AUDIO => flag(&mut options.no_audio, Error::DuplicateNoAudio)?,
             NO_BLUETOOTH_LEND => flag(
                 &mut options.no_bluetooth_lend,

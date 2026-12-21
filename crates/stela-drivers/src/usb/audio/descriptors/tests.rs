@@ -23,6 +23,81 @@ fn binding() -> Binding {
     Binding::parse(&all[0], &all, &c, HIGH_SPEED).unwrap()
 }
 
+/// A Steinberg IXO12's (0499:1761) first configuration, as Windows'
+/// UsbTreeView decoded it: a stereo USB-streaming input terminal straight to
+/// a line output, a stereo line input straight to a USB-streaming output,
+/// one programmable clock, and 32-bit stereo playback with explicit
+/// feedback.
+fn steinberg_ixo12() -> Vec<u8> {
+    let hex: Vec<u8> = include_str!("../../../../tests/reference/uac2-steinberg-ixo12.hex")
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .collect();
+    hex.chunks(2)
+        .map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// Where the IXO12's AC header keeps its wTotalLength.
+const IXO12_HEADER_TOTAL: usize = 9 + 8 + 9 + 6;
+
+#[test]
+fn steinberg_ixo12_parses_though_its_header_undercounts() {
+    let c = steinberg_ixo12();
+    assert_eq!(c.len(), usize::from(le16(&c, 2)));
+    // Its AC header says 64 bytes, and the header with the five units and
+    // terminals after it take 75: macOS, iOS and Linux bind it anyway.
+    assert_eq!(le16(&c, IXO12_HEADER_TOTAL), 64);
+    let all = interfaces(&c);
+    let b = Binding::parse(&all[0], &all, &c, HIGH_SPEED).unwrap();
+    assert!(b.unsupported.is_empty());
+    assert_eq!(b.settings(), vec![(0, 0), (1, 0), (2, 0)]);
+    let playback: Vec<&Format> = b
+        .formats
+        .iter()
+        .filter(|f| f.direction == Direction::Playback)
+        .collect();
+    assert_eq!(playback.len(), 1);
+    let out = playback[0];
+    assert_eq!(
+        (
+            out.interface,
+            out.alternate,
+            out.channels,
+            out.subslot,
+            out.bits
+        ),
+        (1, 1, 2, 4, 32)
+    );
+    assert_eq!(
+        (out.data.address, out.terminal, out.clock),
+        (0x02, 0x20, 0x10)
+    );
+    assert!(matches!(out.sync, Sync::Explicit(feedback) if feedback.address == 0x82));
+    let capture = b
+        .formats
+        .iter()
+        .find(|f| f.direction == Direction::Capture)
+        .unwrap();
+    assert_eq!(
+        (capture.interface, capture.alternate, capture.channels),
+        (2, 1, 2)
+    );
+    assert_eq!(b.graph.terminal_clock(0x20, Direction::Playback), Ok(0x10));
+}
+
+#[test]
+fn an_ac_header_that_overcounts_its_descriptors_stays_refused() {
+    // Promised descriptors that are not there are still malformed.
+    let mut c = steinberg_ixo12();
+    c[IXO12_HEADER_TOTAL..IXO12_HEADER_TOTAL + 2].copy_from_slice(&96u16.to_le_bytes());
+    let all = interfaces(&c);
+    assert_eq!(
+        Binding::parse(&all[0], &all, &c, HIGH_SPEED).err(),
+        Some(Error::Descriptor("UAC2 AC header total length"))
+    );
+}
+
 #[test]
 fn board_codec_function_parses_with_its_extension_unit() {
     let c = board_codec();

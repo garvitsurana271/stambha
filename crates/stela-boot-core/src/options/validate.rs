@@ -24,6 +24,11 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
     if options.trackpad.is_some() && !options.input {
         return Err(Error::Constraint(Constraint::TrackpadDependency));
     }
+    // --input brings --audio once the feature defaults apply, and
+    // --no-audio takes it away.
+    if options.usb_audio && (options.no_audio || !(options.audio || options.input)) {
+        return Err(Error::Constraint(Constraint::UsbAudioDependency));
+    }
     core_trial(options)
 }
 

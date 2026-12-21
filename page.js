@@ -40,7 +40,8 @@
     const add = (kind, text) => notes.push([kind, text]);
     if (GPU[gpu]) add('ok', `${GPU[gpu]}: supported, with GPU acceleration.`);
     else if (gpu === 'oldnv') add('no', 'NVIDIA cards older than the GTX 16 series aren’t supported.');
-    else if (gpu === 'amd' || gpu === 'intel') add('warn', 'AMD Radeon RX 6000 and RX 7000 and Intel built-in graphics are experimental in 0.6.2: they reach the desktop, but some apps may draw wrong.');
+    else if (gpu === 'amd') add('warn', 'AMD Radeon RX 6000 and RX 7000 are experimental in 0.6.2: they reach the desktop, but some apps may draw wrong.');
+    else if (gpu === 'intel') add('warn', 'Intel Iris Xe and UHD built-in graphics are experimental in 0.6.2: they reach Setup Assistant, but some apps may draw wrong.');
     else add('ask', 'Check Task Manager → Performance → GPU to see your card.');
     if (type === 'laptop') {
       if (mux === 'yes') add('ok', 'Switch it to NVIDIA-only mode before you start Stambha.');
@@ -94,9 +95,9 @@
   // ---------- FAQ ----------
   const FAQ = [
     ['Is this a Hackintosh?', 'No. A Hackintosh runs the Intel version of macOS with patches and kexts. Stambha runs the Apple-silicon version, unmodified, by translating its Arm code to your PC’s x86 processor as it runs.'],
-    ['How fast is it?', 'Stambha 0.6.0 is about 1.5x faster than Stela 0.5.0, and speed is the focus of the next release. It is still slower than a real Mac, since it translates macOS’s Arm code as it runs.'],
+    ['How fast is it?', 'Stambha 0.6.0 is about 1.5x faster than Stela 0.5.0 — a comparison with the previous version, not with a Mac. It is still slower than a real Mac, since it translates macOS’s Arm code as it runs, and speed is the focus of the next release.'],
     ['Will it touch Windows?', 'The installer only uses empty (unallocated) space: it never resizes, moves or deletes a partition, checks every write, and has a Check only dry run that writes nothing. You make the empty space yourself in Windows Disk Management.'],
-    ['AMD or Intel graphics?', 'Experimental in 0.6.2, in the same download: Radeon RX 6000 and RX 7000 cards and Intel Iris Xe and UHD built-in graphics reach the macOS desktop, but some apps may draw wrong. NVIDIA GTX 16 and RTX 20 to 50 work best.'],
+    ['AMD or Intel graphics?', 'Experimental in 0.6.2, in the same download: Radeon RX 6000 and RX 7000 cards reach the macOS desktop, and Intel Iris Xe and UHD built-in graphics reach Setup Assistant, but some apps may draw wrong. NVIDIA GTX 16 and RTX 20 to 50 work best.'],
     ['Does it work on laptops?', 'Yes. Laptops with an NVIDIA-only (MUX) mode work best. The touchpad works and Wi-Fi works on the Realtek RTL8852CE; battery, brightness keys, lid and Bluetooth are coming next.'],
     ['Which Wi-Fi works?', 'Realtek RTL8852CE works today, for installing over Wi-Fi with no cable. Intel AX211 (PCI ID 8086:51f1) and MediaTek MT7925 are experimental in 0.6.2. Other Wi-Fi chips aren’t supported yet: use Ethernet or a USB Ethernet adapter.'],
     ['How long does an install take?', 'About an hour over a decent connection. Keep the charger in and the network up.'],

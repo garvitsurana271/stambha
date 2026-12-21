@@ -67,7 +67,7 @@ const QUIET_MILLIS: u64 = 30_000;
 /// The pipelines the store's volume holds, as the handoff file's pages:
 /// run before boot services end. `None` without a store or its file.
 pub fn read() -> Option<Region> {
-    for handle in boot::find_handles::<SimpleFileSystem>().ok()? {
+    for handle in translations::store_handles()? {
         let Ok(mut volume) = boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else {
             continue;
         };

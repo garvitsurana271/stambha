@@ -184,10 +184,9 @@ pub(super) fn bound(root: &mut Directory) -> Option<u64> {
         .find_map(|line| line.strip_prefix(BYTES_KEY)?.trim().parse().ok())
 }
 
-/// The GPT partition GUID of the volume on `handle`.
-pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
+fn volume_device_path(handle: uefi::Handle) -> Option<boot::ScopedProtocol<DevicePath>> {
     // SAFETY: the path is only read, while no driver changes this handle.
-    let path = unsafe {
+    unsafe {
         boot::open_protocol::<DevicePath>(
             boot::OpenProtocolParams {
                 handle,
@@ -197,7 +196,34 @@ pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
             boot::OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .ok()
+}
+
+fn is_usb_volume(handle: uefi::Handle) -> bool {
+    let Some(path) = volume_device_path(handle) else {
+        return false;
+    };
+    path.node_iter().any(|node| {
+        matches!(
+            node.as_enum(),
+            Ok(DevicePathNodeEnum::MessagingUsb(_)
+                | DevicePathNodeEnum::MessagingUsbWwid(_)
+                | DevicePathNodeEnum::MessagingUsbClass(_))
+        )
+    })
+}
+
+/// Filesystem volume handles ordered with non-USB (internal) volumes first so
+/// an attached USB drive does not shadow a faster internal translation store.
+pub(super) fn store_handles() -> Option<Vec<uefi::Handle>> {
+    let mut handles: Vec<_> = boot::find_handles::<SimpleFileSystem>().ok()?;
+    handles.sort_by_key(|&handle| is_usb_volume(handle));
+    Some(handles)
+}
+
+/// The GPT partition GUID of the volume on `handle`.
+pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
+    let path = volume_device_path(handle)?;
     path.node_iter().find_map(|node| match node.as_enum() {
         Ok(DevicePathNodeEnum::MediaHardDrive(drive)) => match drive.partition_signature() {
             PartitionSignature::Guid(guid) => Some(guid.to_bytes()),
@@ -261,7 +287,7 @@ pub struct Opened {
 /// runs. `None` when no volume has a store.
 pub fn read(budget: u64, background: bool) -> Option<Opened> {
     let translator = translations::translator_id();
-    for handle in boot::find_handles::<SimpleFileSystem>().ok()? {
+    for handle in store_handles()? {
         let Ok(mut volume) = boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else {
             continue;
         };

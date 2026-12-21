@@ -479,7 +479,7 @@ static void air_slice(const void **bytes, NSUInteger *length)
 
 - (void)setTexture:(StelaGPUTexture *)texture atIndex:(NSUInteger)index
 {
-	[self store:texture ? texture->_resourceID : 0 atIndex:index];
+	[self store:texture ? [texture gpuResourceID]._impl : 0 atIndex:index];
 }
 
 - (void)setTextures:(const id __unsafe_unretained[])textures withRange:(NSRange)range

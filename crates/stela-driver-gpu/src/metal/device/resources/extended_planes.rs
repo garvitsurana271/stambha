@@ -21,7 +21,7 @@
 //! captures, blur copies) then run at the GPU's memory speed rather than
 //! across the bus. The copy holds what the planes hold whoever samples it,
 //! named or through an argument buffer (its aligned copies,
-//! [`Device::aligned_copy_commands`]): a command buffer refreshes it first
+//! [`Device::plan_aligned_copies`]): a command buffer refreshes it first
 //! when the CPU wrote the surface, whose new seed the guest reports of every
 //! live copied texture, and one that wrote the surface through another
 //! texture or a buffer refreshes it at its end; a pass after another
@@ -34,14 +34,18 @@
 //! does not render, keeps no copy and samples the planes in guest RAM:
 //! correct, since they hold what the surface does, but across the bus,
 //! which the profile counts (`in_place` in GPU PASSES).
-use super::{Backing, Device, TestedCopyObject, TextureId, TextureObject};
+use super::{
+    Backing, Device, SurfaceNote, TestedCopyObject, TextureId, TextureObject,
+    aligned_copies::{CopyFill, RowCopy},
+};
 use crate::metal::{
     abi::TextureUsage,
     binding::{HeapArray, NULL_DESCRIPTOR, ResourceId, TexelArguments},
     capabilities::FormatCapabilities,
-    command_buffer::BufferRef,
+    command_buffer::{BufferRef, Segment},
     error::{Error, Result, ensure},
-    pass::{AttachmentView, ExtendedPlanes, PlaneCopy, TestedCopy},
+    hazard::FULL,
+    pass::{AttachmentView, ExtendedPlanes, PlaneAttachment, PlaneCopy, PlanePass, TestedCopy},
     pixel_format::{Encoding, PixelFormat, Planes},
     resource::{self, CpuAccess, PlaneLayout, TextureDescriptor},
     shader::Compiler,
@@ -50,12 +54,13 @@ use crate::metal::{
         ImageType, ImageUsage, ImageViewType, MemoryProperties, SampleCounts,
         backend::BufferAllocation,
         backend::{Backend, Descriptor, Object},
+        command::Command,
         object::{
             BufferInfo, ImageInfo, ImageView, ImageViewInfo, MemoryRequest, SubresourceRange,
         },
     },
 };
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
 /// An IOSurface texture's planes and what its working image holds.
 ///
@@ -64,11 +69,9 @@ use alloc::vec::Vec;
 /// stores encodes it into them, which the display, the CPU and shaders then
 /// read. The planes change under the working image when the CPU writes the
 /// surface, which changes its seed (`IOSurfaceGetSeed`, as the guest reports
-/// it with each pass, [`AttachmentRequest::surface`]), or when another
+/// it at commit), or when another
 /// texture over the same surface encodes into them, which counts in the
 /// surface's generation. Without a report the planes are decoded every time.
-///
-/// [`AttachmentRequest::surface`]: crate::metal::device::queue::AttachmentRequest::surface
 #[derive(Clone, Copy, Debug)]
 pub(in crate::metal::device) struct PlaneState {
     planes: [PlaneLayout; 2],
@@ -76,9 +79,16 @@ pub(in crate::metal::device) struct PlaneState {
     surface: Option<(u32, u32)>,
     /// The surface's generation the working image holds, as the texture's
     /// last stored pass encoded it.
-    synced: Option<u64>,
+    synced: Option<PlaneSync>,
     /// The planes' device copy, which shaders sample in their place.
     copy: Option<PlaneCopy>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaneSync {
+    storage: ResourceId,
+    generation: u64,
+    serial: u64,
 }
 
 /// What a pass does with an extended-range attachment
@@ -89,78 +99,72 @@ pub(in crate::metal::device) struct PlaneActions {
     pub loads: bool,
     /// It stores them.
     pub stores: bool,
-    /// Its store action was set before it began.
-    pub settled: bool,
     /// The attachment's IOSurface ID and seed, as the guest reported them.
     pub surface: Option<(u32, u32)>,
 }
 
-/// What a command buffer's passes change of the extended-range textures'
-/// [`PlaneState`]s and their surfaces' generations, which its commit applies
-/// once it reaches the queue ([`Device::apply_plane_changes`]). A command
-/// buffer dropped or failed (a replay answered Pending while a pipeline
-/// compiles, or faulting) changes nothing, so the replay made again plans
-/// its decodes from the state as it was.
-#[derive(Clone, Debug, Default)]
-pub struct PlaneChanges {
-    /// Textures' states as the command buffer's passes leave them.
-    states: Vec<(u32, PlaneState)>,
-    /// Each surface whose generation the passes read: the device's
-    /// generation when first read, and the stores that advance it.
-    surfaces: Vec<(u32, u64, u64)>,
+/// Changes planned for the segments that are ready to submit. Only accepted
+/// work publishes them, and a background refusal clears its working images.
+#[derive(Debug, Default)]
+pub(in crate::metal::device) struct PlaneChanges {
+    images: Vec<PlaneUpdate>,
+    /// How many stores advance each surface's generation.
+    stores: Vec<(u32, u64)>,
     /// Stores of unreported surfaces, which advance every generation.
     unreported: u64,
-    /// Each surface the passes stored and the texture they stored through,
-    /// whose device copies of the surface's planes the store leaves current
-    /// ([`PlaneCopy`]); another texture's are refreshed before its next pass.
-    writers: Vec<(u32, u32)>,
-    /// What its passes convert, which the commit adds to the profile's
-    /// report.
-    pub(crate) counts: crate::metal::device::pass_times::PlaneCounts,
+    /// The last writer of each surface since the last unreported store.
+    writers: Vec<PlaneWriter>,
+    counts: crate::metal::device::pass_times::PlaneCounts,
+    /// Traces of the passes that load a working image, for the platform's
+    /// log: whether a decode was recorded and whether it was skipped because
+    /// the image already held the planes.
+    probes: Vec<alloc::string::String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaneUpdate {
+    attachment: PlaneAttachment,
+    storage: ResourceId,
+    synced: Option<PlaneSync>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaneWriter {
+    note: SurfaceNote,
+    copies: [Option<RowCopy>; 2],
 }
 
 impl PlaneChanges {
-    fn state(&self, id: u32) -> Option<PlaneState> {
-        self.states
+    fn image(&self, texture: TextureId) -> Option<&PlaneUpdate> {
+        self.images
             .iter()
-            .find(|(known, _)| *known == id)
-            .map(|&(_, state)| state)
+            .find(|image| image.attachment.texture == texture)
     }
 
-    fn set_state(&mut self, id: u32, state: PlaneState) {
-        match self.states.iter_mut().find(|(known, _)| *known == id) {
-            Some(slot) => slot.1 = state,
-            None => self.states.push((id, state)),
-        }
+    fn generation(&self, surface: u32, base: u64) -> u64 {
+        let stores = self.stores.iter().find(|&&(id, _)| id == surface);
+        base + self.unreported + stores.map_or(0, |&(_, count)| count)
     }
 
-    /// `surface`'s generation after the passes so far, from `device`'s.
-    fn generation(&mut self, surface: u32, device: u64) -> u64 {
-        let at = match self
-            .surfaces
-            .iter()
-            .position(|&(known, ..)| known == surface)
-        {
-            Some(at) => at,
-            None => {
-                self.surfaces.push((surface, device, 0));
-                self.surfaces.len() - 1
-            }
+    fn store(&mut self, writer: Option<PlaneWriter>) {
+        let Some(writer) = writer else {
+            self.unreported += 1;
+            self.writers.clear();
+            return;
         };
-        let (_, base, stores) = self.surfaces[at];
-        base + stores + self.unreported
-    }
-
-    /// Advances `surface`'s generation by a store; answers the new one.
-    fn store(&mut self, surface: u32, device: u64) -> u64 {
-        self.generation(surface, device);
-        let slot = self
-            .surfaces
+        let surface = writer.note.surface;
+        match self.stores.iter_mut().find(|(id, _)| *id == surface) {
+            Some((_, count)) => *count += 1,
+            None => self.stores.push((surface, 1)),
+        }
+        match self
+            .writers
             .iter_mut()
-            .find(|(known, ..)| *known == surface)
-            .expect("the surface was just read");
-        slot.2 += 1;
-        slot.1 + slot.2 + self.unreported
+            .find(|known| known.note.surface == surface)
+        {
+            Some(known) => *known = writer,
+            None => self.writers.push(writer),
+        }
     }
 }
 
@@ -683,48 +687,295 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         Ok(created)
     }
 
-    /// Applies a committed command buffer's [`PlaneChanges`]: its stores
-    /// advance the surfaces' generations and its passes leave the textures'
-    /// states. A texture destroyed since keeps none. Were a generation the
-    /// passes read advanced meanwhile by another commit, no state of theirs
-    /// holds the planes. Generations of surfaces no texture follows any
-    /// longer are dropped.
-    pub(in crate::metal::device) fn apply_plane_changes(&mut self, changes: PlaneChanges) {
+    /// Resolves the ready segment against the current queue order. A pass
+    /// can reuse the working image after an accepted store, or after a store
+    /// in the same segment, which cannot be refused independently.
+    pub(in crate::metal::device) fn prepare_plane_passes(
+        &self,
+        segment: &mut Segment,
+        connection: u64,
+        serial: u64,
+        leading: &[CopyFill],
+    ) -> PlaneChanges {
+        let mut changes = PlaneChanges::default();
+        if !segment
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::PlanePass(_)))
+        {
+            return changes;
+        }
+        let commands = core::mem::take(&mut segment.commands);
+        segment.commands.reserve(commands.len());
+        for command in commands {
+            match command {
+                Command::PlanePass(pass) => self.prepare_plane_pass(
+                    &mut segment.commands,
+                    *pass,
+                    connection,
+                    serial,
+                    leading,
+                    &mut changes,
+                ),
+                command => segment.commands.push(command),
+            }
+        }
+        changes
+    }
+
+    fn prepare_plane_pass(
+        &self,
+        commands: &mut Vec<Command>,
+        pass: PlanePass,
+        connection: u64,
+        serial: u64,
+        leading: &[CopyFill],
+        changes: &mut PlaneChanges,
+    ) {
+        let PlanePass {
+            attachment,
+            storage,
+            extent,
+            working_created,
+            loads,
+            narrows,
+            stores,
+            writes_rows,
+            write_surface,
+            decode,
+            copy_rows,
+            refreshes,
+        } = pass;
+        let PlaneAttachment {
+            texture,
+            note,
+            whole,
+        } = attachment;
+        // The guest's fresh seed report at submission may follow the seed
+        // captured at commit, after a CPU write and event signal.
+        let note =
+            note.map(|(surface, seed)| (surface, self.surface_seed(connection, surface, seed)));
+        let attachment = PlaneAttachment { note, ..attachment };
+        let write_surface = write_surface
+            .map(|(surface, seed)| (surface, self.surface_seed(connection, surface, seed)));
+        let can_refuse = self.backend.can_refuse_in_background();
+        let base = |surface| {
+            self.resources
+                .extended_generations
+                .get(&surface)
+                .copied()
+                .unwrap_or(0)
+        };
+        let current = note.and_then(|(surface, _)| {
+            let matches = |&sync: &PlaneSync| {
+                sync.storage == storage
+                    && sync.generation == changes.generation(surface, base(surface))
+            };
+            if let Some(previous) = changes.image(texture) {
+                previous
+                    .synced
+                    .filter(|sync| previous.attachment.note == note && matches(sync))
+            } else {
+                self.resources
+                    .extended_planes
+                    .get(&texture.0)
+                    .and_then(|state| {
+                        state.synced.filter(|sync| {
+                            state.surface == note
+                                && matches(sync)
+                                && (!can_refuse || !self.queue.pending(sync.serial))
+                        })
+                    })
+            }
+        });
+        if let Some((surface, seed)) = note {
+            changes.probes.push(format!(
+                "PROBE XR10 texture={} surface={surface} seed={seed} whole={} ext={}x{} \
+                 made={} loads={} narrows={} stores={} writes={} decode={} texels={} \
+                 current={} storage={}",
+                texture.0,
+                whole as u8,
+                extent[0],
+                extent[1],
+                working_created as u8,
+                loads as u8,
+                narrows as u8,
+                stores as u8,
+                writes_rows as u8,
+                decode.is_some() as u8,
+                decode.map_or(0, |(_, texels)| texels),
+                current.is_some() as u8,
+                storage.0,
+            ));
+        }
+        let note = note.map(|(surface, seed)| SurfaceNote {
+            texture: Some(texture),
+            surface,
+            seed,
+        });
+        // An intervening alias store can make the opening upload stale,
+        // even at an unchanged seed.
+        let mut refreshed = false;
+        if let Some(note) = note {
+            let writer = changes
+                .writers
+                .iter()
+                .find(|writer| writer.note.surface == note.surface);
+            let mut refreshes = copy_rows
+                .into_iter()
+                .flatten()
+                .filter(|&rows| match writer {
+                    Some(writer) => writer.note != note || !writer.copies.contains(&Some(rows)),
+                    None => {
+                        changes.unreported != 0
+                            || self.plane_copy_needs_refresh(texture, note, rows, leading)
+                    }
+                })
+                .peekable();
+            if refreshes.peek().is_some() {
+                commands.push(Command::Barrier(FULL));
+                for rows in refreshes {
+                    commands.push(rows.refresh());
+                    changes.counts.copied += 1;
+                    changes.counts.copied_texels +=
+                        u64::from(rows.region.extent[0]) * u64::from(rows.region.extent[1]);
+                }
+                commands.push(Command::Barrier(FULL));
+                refreshed = true;
+            }
+        }
+        if let Some((arguments, count)) = decode.filter(|_| current.is_none()) {
+            if !refreshed {
+                commands.push(Command::Barrier(FULL));
+            }
+            commands.push(Command::StoreTexels { arguments, count });
+            commands.push(Command::Barrier(FULL));
+            changes.counts.decoded += 1;
+            changes.counts.decoded_texels += u64::from(count);
+        }
+        if writes_rows {
+            changes.store(write_surface.map(|(surface, seed)| PlaneWriter {
+                note: SurfaceNote {
+                    texture: Some(texture),
+                    surface,
+                    seed,
+                },
+                copies: if copy_rows.iter().any(Option::is_some) {
+                    copy_rows
+                } else {
+                    refreshes
+                },
+            }));
+        }
+        let synced = if !stores {
+            None
+        } else if !writes_rows && current.is_some() {
+            current
+        } else {
+            note.filter(|_| whole || current.is_some())
+                .map(|note| PlaneSync {
+                    storage,
+                    serial,
+                    generation: changes.generation(note.surface, base(note.surface)),
+                })
+        };
+        let update = PlaneUpdate {
+            attachment,
+            storage,
+            synced,
+        };
+        match changes
+            .images
+            .iter_mut()
+            .find(|image| image.attachment.texture == texture)
+        {
+            Some(image) => *image = update,
+            None => changes.images.push(update),
+        }
+    }
+
+    /// Publishes only the ready segments accepted by the driver; held passes
+    /// are invisible until their waits are satisfied. A released texture
+    /// keeps no state even if its slot has already been reused.
+    pub(in crate::metal::device) fn apply_plane_changes(
+        &mut self,
+        serial: u64,
+        changes: PlaneChanges,
+    ) {
         let PlaneChanges {
-            states,
-            surfaces,
+            images,
+            stores,
             unreported,
-            writers: _,
+            writers,
             counts,
+            probes,
         } = changes;
         self.note_plane_counts(counts);
-        if states.is_empty() && surfaces.is_empty() && unreported == 0 {
+        for probe in probes {
+            // The seed changes as the guest rewrites a surface's planes,
+            // but names the same state: the hash leaves it out, so a
+            // re-encoded surface does not spend the boot's trace budget.
+            let hashed = match probe.find(" seed=") {
+                Some(at) => {
+                    let end = probe[at + 6..]
+                        .find(' ')
+                        .map_or(probe.len(), |end| at + 6 + end);
+                    [&probe[..at], &probe[end..]].concat()
+                }
+                None => probe.clone(),
+            };
+            let hash = hashed.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            });
+            if self.resources.plane_probes.len() >= Self::PLANE_PROBES
+                || self.resources.plane_probe_hashes.len() >= Self::PLANE_PROBE_STATES
+                || !self.resources.plane_probe_hashes.insert(hash)
+            {
+                continue;
+            }
+            self.resources.plane_probes.push(probe);
+        }
+        if images.is_empty() {
             return;
         }
+        if unreported != 0 || !stores.is_empty() {
+            // The command buffer's final refreshes may still be held. Until
+            // then, another queue must refresh copies of any written aliases.
+            self.dirty_plane_aliases(|surface, rows| {
+                (unreported != 0 || stores.iter().any(|&(id, _)| surface == Some(id)))
+                    && !writers.iter().any(|writer| {
+                        surface == Some(writer.note.surface) && writer.copies.contains(&Some(rows))
+                    })
+            });
+            for writer in writers {
+                self.submitted_plane_write(serial, writer.note, writer.copies);
+            }
+        }
         let generations = &mut self.resources.extended_generations;
-        let moved = surfaces.iter().any(|&(surface, base, _)| {
-            generations.get(&surface).copied().unwrap_or_default() != base
-        });
         if unreported != 0 {
             for generation in generations.values_mut() {
                 *generation += unreported;
             }
         }
-        for &(surface, base, stores) in &surfaces {
-            if stores != 0 || unreported != 0 {
-                let generation = generations.entry(surface).or_insert(base);
-                *generation = (*generation).max(base + stores + unreported);
-                if moved {
-                    *generation += 1;
-                }
-            }
+        for (surface, count) in stores {
+            *generations.entry(surface).or_insert(unreported) += count;
         }
-        for (id, state) in states {
-            if let Some(kept) = self.resources.extended_planes.get_mut(&id) {
-                *kept = PlaneState {
-                    synced: state.synced.filter(|_| !moved),
-                    ..state
-                };
+        for image in images {
+            let id = image.attachment.texture.0;
+            if self.resources.textures.get(id).is_ok_and(|texture| {
+                texture
+                    .tested_copies
+                    .iter()
+                    .any(|copy| copy.copy.id == image.storage)
+            }) && let Some(kept) = self.resources.extended_planes.get_mut(&id)
+            {
+                kept.surface = image.attachment.note;
+                kept.synced = image.synced;
+                if let Some((surface, _)) = kept.surface {
+                    // Even a load with no draws can establish a current
+                    // image; an unreported store must invalidate it too.
+                    generations.entry(surface).or_insert(unreported);
+                }
             }
         }
         let planes = &self.resources.extended_planes;
@@ -735,6 +986,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .is_some_and(|(followed, _)| followed == *surface)
             })
         });
+    }
+
+    /// A refused submission did not establish the state it planned to leave.
+    pub(in crate::metal::device) fn refuse_plane_changes(&mut self, serial: u64) {
+        for state in self.resources.extended_planes.values_mut() {
+            if state.synced.is_some_and(|sync| sync.serial == serial) {
+                state.synced = None;
+            }
+        }
     }
 
     /// What a pass converts of its color attachment `id`, attached as
@@ -752,12 +1012,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         view: AttachmentView<()>,
         extent: [u32; 2],
         actions: PlaneActions,
-        changes: &mut PlaneChanges,
     ) -> Result<Option<ExtendedPlanes>> {
         let PlaneActions {
             loads,
             stores,
-            settled,
             surface,
         } = actions;
         let texture = self.resources.textures.get(id.0)?;
@@ -789,75 +1047,26 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let narrow = |value: u64| {
             u32::try_from(value).map_err(|_| Error::Invalid("a plane's rows exceed 4 GiB"))
         };
+        // Whether the working image is made here, holding the load action's
+        // value alone: a stale image of zero alpha would then be the tile
+        // memory the pass reads, not what its planes held.
+        let working_created = !texture
+            .tested_copies
+            .iter()
+            .any(|object| object.view == view && object.aspect == ImageAspects::COLOR);
         let working = self.extended_working(id, view)?;
         let planes = kept.planes;
-        // The state as this command buffer's earlier passes leave it; its
-        // commit applies what this pass changes ([`PlaneChanges`]).
-        let state = changes.state(id.0).unwrap_or(kept);
-        let generations = &self.resources.extended_generations;
-        let device = |surface: u32| generations.get(&surface).copied().unwrap_or_default();
-        // The working image holds the planes when nothing wrote them since
-        // this texture's last stored pass: neither the CPU (the seed is the
-        // same) nor another texture (the generation is).
-        let generation = surface.map(|(surface, _)| changes.generation(surface, device(surface)));
-        let current = surface.is_some()
-            && state.surface == surface
-            && state.synced.is_some()
-            && state.synced == generation
-            && view.range.base_array_layer == 0;
-        // The device copy holds the planes as the command buffer began
-        // ([`Self::aligned_copy_commands`]) unless another texture wrote
-        // them since, or the guest did not name the surface, whose commits
-        // then refresh no copy: it is refreshed before the pass.
-        let copy_stale = kept.copy.is_some()
-            && surface.is_none_or(|(surface, _)| {
-                changes
-                    .writers
-                    .iter()
-                    .any(|&(written, writer)| written == surface && writer != id.0)
-            });
-        // A pass that stores writes the planes under every other texture's
-        // image: of its surface, or of any surface when the guest did not
-        // name it. Its own image then holds what it encodes, all of the
-        // planes where it held them before, or decodes or clears them all.
-        let synced = match surface {
-            Some((surface, _)) if stores => {
-                let generation = changes.store(surface, device(surface));
-                if let Some(writer) = changes
-                    .writers
-                    .iter_mut()
-                    .find(|(written, _)| *written == surface)
-                {
-                    writer.1 = id.0;
-                } else {
-                    changes.writers.push((surface, id.0));
-                }
-                (settled && (current || extent == size)).then_some(generation)
-            }
-            None if stores => {
-                changes.unreported += 1;
-                None
-            }
-            _ => None,
-        };
-        changes.set_state(
-            id.0,
-            PlaneState {
-                surface,
-                synced,
-                ..state
-            },
-        );
         Ok(Some(ExtendedPlanes {
             storage: working.id,
             encoding,
             extent,
             layers: 1,
+            working_created,
             color: address + planes[0].offset,
             color_bytes_per_row: narrow(planes[0].bytes_per_row)?,
             alpha: address + planes[1].offset,
             alpha_bytes_per_row: narrow(planes[1].bytes_per_row)?,
-            loads: loads && !current,
+            loads,
             stores,
             // What it does not draw keeps the planes' codes, whether its
             // image held them or it decodes them.
@@ -865,10 +1074,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A surface followed decodes all of it, after which its image
             // holds the planes.
             decodes_whole: surface.is_some(),
-            // The mirror holds what the planes do where the image did, or
-            // once the pass decodes them all: its encode then writes only
-            // the texels whose codes changed. Otherwise it writes all it
-            // encodes, and the mirror with them. Over unified memory the
+            // A load either reuses a current image and mirror or decodes
+            // them both first. Other passes write what they encode and
+            // refresh the mirror. Over unified memory the
             // planes lie in the memory the mirror does: comparing reads
             // as much as the writes it saves, and keeping it writes more,
             // so no mirror is kept and encodes write the planes.
@@ -877,7 +1085,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             mirror: match surface {
                 _ if kept.copy.is_some() => TexelArguments::MIRROR_COPY,
                 _ if self.capabilities.has_unified_memory => 0,
-                Some(_) if current || loads => TexelArguments::MIRROR_COMPARE,
+                Some(_) if loads => TexelArguments::MIRROR_COMPARE,
                 Some(_) => TexelArguments::MIRROR_WRITE,
                 None => 0,
             },
@@ -891,8 +1099,28 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             refreshes: self.plane_refreshes(id),
             copy: kept.copy,
             copy_rows: self.device_copy_rows(id),
-            copy_stale,
+            copy_stale: kept.copy.is_some() && surface.is_none(),
+            surface: Some(PlaneAttachment {
+                texture: id,
+                note: surface,
+                whole: extent == size,
+            }),
         }))
+    }
+
+    /// The most distinct extended-range pass traces a boot keeps: enough to
+    /// name each surface and the turns its working image was reused, without
+    /// letting continuous drawing fill the ring.
+    const PLANE_PROBES: usize = 256;
+    /// The most distinct traces a boot writes: their states change at a
+    /// surface's first load and store, and the log's family budget holds
+    /// about this many lines at once.
+    const PLANE_PROBE_STATES: usize = 256;
+
+    /// The extended-range pass traces taken since the last call, which the
+    /// platform's log writes without its distinct-note table.
+    pub(crate) fn take_plane_probes(&mut self) -> Vec<alloc::string::String> {
+        core::mem::take(&mut self.resources.plane_probes)
     }
 }
 
@@ -905,8 +1133,9 @@ mod tests {
             MultisampleStencilResolveFilter, ResourceOptions, StorageMode, StoreAction,
             StoreActionOptions, SwizzleChannels, TextureType, VisibilityResultType,
         },
+        command_buffer::CommandBuffer,
         device::{
-            fixture::device,
+            fixture::{TestDevice, device},
             queue::{AttachmentRequest, RenderPassRequest},
         },
         pipeline::MAX_COLOR_ATTACHMENTS,
@@ -1076,13 +1305,15 @@ mod tests {
 
     /// The conversions an empty pass of `request` runs, in order: a decode
     /// of all the planes, or an encode of all of them.
-    fn conversions(
-        device: &mut crate::metal::device::fixture::TestDevice,
-        request: &RenderPassRequest,
-    ) -> Vec<&'static str> {
+    fn encoded_pass(device: &mut TestDevice, request: &RenderPassRequest) -> CommandBuffer {
         let mut commands = device.new_command_buffer();
         device.begin_render(&mut commands, request).unwrap();
         commands.end_encoding(&mut device.resolver()).unwrap();
+        commands
+    }
+
+    fn conversions(device: &mut TestDevice, request: &RenderPassRequest) -> Vec<&'static str> {
+        let commands = encoded_pass(device, request);
         device.commit(commands).unwrap();
         let segment = &device.backend().submissions.last().unwrap()[0];
         segment
@@ -1132,13 +1363,16 @@ mod tests {
         let clear = reported(first, LoadAction::Clear, Some((7, 2)));
         assert_eq!(conversions(&mut device, &clear), ["encode"]);
         assert!(conversions(&mut device, &load(first, 2)).is_empty());
-        // Another texture over the surface decodes it, and once it stores,
-        // the first texture's image no longer holds the planes.
+        // An empty load on another texture does not change the rows. A
+        // clear that writes them invalidates the first texture's image.
         let second = device
             .new_extended_plane_texture(buffer, &surface_texture(format), PLANES)
             .unwrap();
         assert_eq!(conversions(&mut device, &load(second, 2)), ["decode"]);
         assert!(conversions(&mut device, &load(second, 2)).is_empty());
+        assert!(conversions(&mut device, &load(first, 2)).is_empty());
+        let clear = reported(second, LoadAction::Clear, Some((7, 2)));
+        assert_eq!(conversions(&mut device, &clear), ["encode"]);
         assert_eq!(conversions(&mut device, &load(first, 2)), ["decode"]);
         assert!(conversions(&mut device, &load(first, 2)).is_empty());
         // A pass that does not store leaves its image apart from the planes.
@@ -1146,11 +1380,10 @@ mod tests {
         kept.color_attachments[0].as_mut().unwrap().store_action = StoreAction::DontCare;
         assert!(conversions(&mut device, &kept).is_empty());
         assert_eq!(conversions(&mut device, &load(first, 2)), ["decode"]);
-        // Without a report, every loading pass decodes what it drew, and
-        // writes the planes under every image.
+        // Without a report, a store can write the planes under any image.
         assert_eq!(
-            conversions(&mut device, &pass(second, LoadAction::Load)),
-            ["part"]
+            conversions(&mut device, &pass(second, LoadAction::Clear)),
+            ["encode"]
         );
         assert_eq!(conversions(&mut device, &load(first, 2)), ["decode"]);
         device.destroy_texture(second).unwrap();
@@ -1204,13 +1437,20 @@ mod tests {
         assert_eq!(decodes, 1);
         assert!(conversions(&mut device, &load(3)).is_empty());
         // Surfaces no texture follows keep no generation.
+        assert_eq!(
+            conversions(
+                &mut device,
+                &reported(first, LoadAction::Clear, Some((7, 3)))
+            ),
+            ["encode"]
+        );
         let second = device
             .new_extended_plane_texture(buffer, &surface_texture(format), PLANES)
             .unwrap();
         for surface in 100..110 {
             conversions(
                 &mut device,
-                &reported(second, LoadAction::Load, Some((surface, 1))),
+                &reported(second, LoadAction::Clear, Some((surface, 1))),
             );
         }
         assert_eq!(
@@ -1227,13 +1467,254 @@ mod tests {
         assert!(device.resources.extended_generations.is_empty());
     }
 
-    /// A followed surface's working image with no device copy mirrors its
-    /// planes in a second layer: an encode compares with it where the image
-    /// held the planes or the pass decoded them all, so only texels whose
-    /// codes changed are written; otherwise it writes everything it
-    /// encodes, and the mirror.
     #[test]
-    fn encodes_compare_with_the_planes_mirror_once_it_holds_them() {
+    fn a_held_xr10_store_does_not_make_a_working_image_current() {
+        let mut device = device();
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let format = PixelFormat::Rgb10A8_2pXr10;
+        let texture = device
+            .new_extended_plane_texture(buffer, &surface_texture(format), PLANES)
+            .unwrap();
+        let surface = Some((7, 1));
+        let event = device.new_event().unwrap();
+        let semaphore = device.event_semaphore(event).unwrap();
+        let mut waiting = device.new_command_buffer();
+        waiting
+            .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+            .unwrap();
+        device
+            .begin_render(&mut waiting, &reported(texture, LoadAction::Clear, surface))
+            .unwrap();
+        waiting.end_encoding(&mut device.resolver()).unwrap();
+        device.commit_on(1, 1, waiting).unwrap();
+        assert!(device.holds());
+
+        // Another queue can load the planes before the clear runs.
+        let load = reported(texture, LoadAction::Load, surface);
+        assert_eq!(conversions(&mut device, &load), ["decode"]);
+        device.set_signaled_value(event, 1).unwrap();
+        assert!(conversions(&mut device, &load).is_empty());
+    }
+
+    #[test]
+    fn a_held_xr10_load_refreshes_and_decodes_after_an_alias_store() {
+        let mut device = device();
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let desc = surface_texture(PixelFormat::Rgb10A8_2pXr10);
+        let first = device
+            .new_extended_plane_texture(buffer, &desc, PLANES)
+            .unwrap();
+        let alias = device
+            .new_extended_plane_texture(buffer, &desc, PLANES)
+            .unwrap();
+        let surface = Some((7, 1));
+        let load = reported(first, LoadAction::Load, surface);
+        let clear = |texture| reported(texture, LoadAction::Clear, surface);
+        assert_eq!(conversions(&mut device, &clear(first)), ["encode"]);
+
+        // Submit a first segment, so the loading segment resumes without
+        // the command buffer's opening uploads.
+        let event = device.new_event().unwrap();
+        let wait = device.event_semaphore(event).unwrap();
+        let mut reader = encoded_pass(&mut device, &load);
+        reader
+            .encode_wait_for_event(&mut device.resolver(), wait, 1)
+            .unwrap();
+        device.begin_render(&mut reader, &load).unwrap();
+        reader.end_encoding(&mut device.resolver()).unwrap();
+        device.commit_on(1, 1, reader).unwrap();
+
+        // The alias writes before the held load, but its final alias
+        // refreshes are themselves held. The load must not read an old copy.
+        let tail = device.new_event().unwrap();
+        let mut writer = encoded_pass(&mut device, &clear(alias));
+        let wait_tail = device.event_semaphore(tail).unwrap();
+        writer
+            .encode_wait_for_event(&mut device.resolver(), wait_tail, 1)
+            .unwrap();
+        writer.surfaces.push(SurfaceNote {
+            texture: Some(alias),
+            surface: 7,
+            seed: 1,
+        });
+        device.commit_on(1, 2, writer).unwrap();
+        assert!(!device.device_copy_holds_rows(first));
+        assert!(device.device_copy_holds_rows(alias));
+
+        device.set_signaled_value(event, 1).unwrap();
+        let commands = &device.backend().submissions.last().unwrap()[0].commands;
+        let order: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::CopyBufferToImage { .. } => Some("refresh"),
+                Command::StoreTexels { .. } => Some("decode"),
+                Command::BeginRendering(_) => Some("load"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["refresh", "refresh", "decode", "load"]);
+        device.set_signaled_value(tail, 1).unwrap();
+        assert!(conversions(&mut device, &load).is_empty());
+    }
+
+    #[test]
+    fn a_refused_xr10_store_does_not_make_a_working_image_current() {
+        let mut device = device();
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let desc = surface_texture(PixelFormat::Rgb10A8_2pXr10);
+        let texture = device
+            .new_extended_plane_texture(buffer, &desc, PLANES)
+            .unwrap();
+        let surface = Some((7, 1));
+        let clear = reported(texture, LoadAction::Clear, surface);
+        let load = reported(texture, LoadAction::Load, surface);
+
+        let commands = encoded_pass(&mut device, &clear);
+        device.backend().submit_error = Some(Error::OutOfMemory);
+        assert_eq!(device.commit(commands), Err(Error::OutOfMemory));
+        assert_eq!(conversions(&mut device, &load), ["decode"]);
+        assert!(conversions(&mut device, &load).is_empty());
+    }
+
+    #[test]
+    fn a_store_in_an_accepted_xr10_prefix_survives_refusal_of_its_tail() {
+        let mut device = device();
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let desc = surface_texture(PixelFormat::Rgb10A8_2pXr10);
+        let texture = device
+            .new_extended_plane_texture(buffer, &desc, PLANES)
+            .unwrap();
+        let surface = Some((7, 1));
+        let clear = reported(texture, LoadAction::Clear, surface);
+        let load = reported(texture, LoadAction::Load, surface);
+
+        let mut commands = encoded_pass(&mut device, &clear);
+        let event = device.new_event().unwrap();
+        let wait = device.event_semaphore(event).unwrap();
+        commands
+            .encode_wait_for_event(&mut device.resolver(), wait, 1)
+            .unwrap();
+        let serial = device.commit_on(1, 1, commands).unwrap();
+        assert!(conversions(&mut device, &load).is_empty());
+
+        device.backend().submit_error = Some(Error::OutOfMemory);
+        assert_eq!(device.set_signaled_value(event, 1), Err(Error::OutOfMemory));
+        assert_eq!(
+            device.take_submit_failure(1, serial),
+            Some(Error::OutOfMemory)
+        );
+        assert!(device.device_copy_holds_rows(texture));
+        assert!(conversions(&mut device, &load).is_empty());
+    }
+
+    #[test]
+    fn a_ready_xr10_segment_refills_after_a_possibly_refused_prefix() {
+        let mut device = device();
+        device.backend().background_refusals = true;
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let texture = device
+            .new_extended_plane_texture(
+                buffer,
+                &surface_texture(PixelFormat::Rgb10A8_2pXr10),
+                PLANES,
+            )
+            .unwrap();
+        let event = device.new_event().unwrap();
+        let wait = device.event_semaphore(event).unwrap();
+        device.set_signaled_value(event, 1).unwrap();
+
+        let surface = Some((7, 1));
+        let mut commands =
+            encoded_pass(&mut device, &reported(texture, LoadAction::Clear, surface));
+        commands
+            .encode_wait_for_event(&mut device.resolver(), wait, 1)
+            .unwrap();
+        device
+            .begin_render(&mut commands, &reported(texture, LoadAction::Load, surface))
+            .unwrap();
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        commands.surfaces.push(SurfaceNote {
+            texture: Some(texture),
+            surface: 7,
+            seed: 1,
+        });
+
+        device.backend().refuse_next = Some(Error::OutOfMemory);
+        let serial = device.commit(commands).unwrap();
+        let submissions = &device.backend().submissions;
+        assert_eq!(submissions.len(), 2);
+        let commands = &submissions[1][0].commands;
+        let order: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::CopyBufferToImage { .. } => Some("refresh"),
+                Command::StoreTexels { .. } => Some("decode"),
+                Command::BeginRendering(_) => Some("load"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["refresh", "refresh", "decode", "load"]);
+        device.backend().finish();
+        device.poll().unwrap();
+        assert_eq!(
+            device.take_submit_failure(0, serial),
+            Some(Error::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn a_background_refusal_does_not_leave_an_xr10_image_current() {
+        for read_while_pending in [false, true] {
+            let mut device = device();
+            device.backend().background_refusals = true;
+            let buffer = device
+                .new_buffer(5_251_264, options(StorageMode::Shared))
+                .unwrap();
+            let desc = surface_texture(PixelFormat::Rgb10A8_2pXr10);
+            let texture = device
+                .new_extended_plane_texture(buffer, &desc, PLANES)
+                .unwrap();
+            let surface = Some((7, 1));
+            let clear = reported(texture, LoadAction::Clear, surface);
+            let load = reported(texture, LoadAction::Load, surface);
+
+            let commands = encoded_pass(&mut device, &clear);
+            device.backend().refuse_next = Some(Error::OutOfMemory);
+            let serial = device.commit(commands).unwrap();
+            assert_eq!(device.surface_copy(7, [0, 0, 1280, 800]), None);
+            if read_while_pending {
+                assert_eq!(conversions(&mut device, &load), ["decode"]);
+            }
+            device.backend().finish();
+            device.poll().unwrap();
+            assert_eq!(
+                device.take_submit_failure(0, serial),
+                Some(Error::OutOfMemory)
+            );
+            if !read_while_pending {
+                assert_eq!(conversions(&mut device, &load), ["decode"]);
+                device.backend().finish();
+                device.poll().unwrap();
+            }
+            assert!(conversions(&mut device, &load).is_empty());
+        }
+    }
+
+    /// A followed surface's working image with no device copy mirrors its
+    /// planes in a second layer: a loading pass uses the mirror the decode
+    /// established. A clear writes all its codes and resets the mirror.
+    #[test]
+    fn a_loading_pass_compares_with_the_mirror() {
         let mut device = device();
         let buffer = device
             .new_buffer(5_251_264, options(StorageMode::Shared))
@@ -1262,29 +1743,23 @@ mod tests {
         };
         let mut stamps = Vec::new();
         let mut plan = |loads, surface| {
-            let mut changes = PlaneChanges::default();
             let actions = PlaneActions {
                 loads,
                 stores: true,
-                settled: true,
                 surface,
             };
             let planes = device
-                .extended_pass_planes(texture, view, [1280, 800], actions, &mut changes)
+                .extended_pass_planes(texture, view, [1280, 800], actions)
                 .unwrap()
                 .unwrap();
-            device.apply_plane_changes(changes);
             stamps.push(planes.stamp);
             (planes.loads, planes.mirror)
         };
         let (write, compare) = (TexelArguments::MIRROR_WRITE, TexelArguments::MIRROR_COMPARE);
-        // The first loading pass decodes all of the planes into both layers.
         assert_eq!(plan(true, Some((7, 1))), (true, compare));
-        // A clear over an image that holds them.
-        assert_eq!(plan(false, Some((7, 1))), (false, compare));
-        // The CPU wrote the surface: a clear writes all it encodes.
+        assert_eq!(plan(false, Some((7, 1))), (false, write));
         assert_eq!(plan(false, Some((7, 2))), (false, write));
-        assert_eq!(plan(true, Some((7, 2))), (false, compare));
+        assert_eq!(plan(true, Some((7, 2))), (true, compare));
         // Unreported surfaces keep no mirror.
         assert_eq!(plan(true, None), (true, 0));
         // Passes that load a followed surface, decoding it or not, mark
@@ -1357,13 +1832,11 @@ mod tests {
         let actions = |loads| PlaneActions {
             loads,
             stores: true,
-            settled: true,
             surface: Some((7, 1)),
         };
-        let mut changes = PlaneChanges::default();
         for loads in [true, false] {
             let planes = device
-                .extended_pass_planes(texture, view, extent, actions(loads), &mut changes)
+                .extended_pass_planes(texture, view, extent, actions(loads))
                 .unwrap()
                 .unwrap();
             assert_eq!(planes.mirror, TexelArguments::MIRROR_COPY);
@@ -1376,20 +1849,22 @@ mod tests {
         let other = device
             .new_extended_plane_texture(buffer, &rendered, PLANES)
             .unwrap();
-        device
-            .extended_pass_planes(other, view, extent, actions(true), &mut changes)
-            .unwrap();
-        let planes = device
-            .extended_pass_planes(texture, view, extent, actions(true), &mut changes)
-            .unwrap()
-            .unwrap();
-        assert!(planes.copy_stale);
-        let planes = device
-            .extended_pass_planes(texture, view, extent, actions(true), &mut changes)
-            .unwrap()
-            .unwrap();
-        assert!(!planes.copy_stale);
-        device.apply_plane_changes(changes);
+        let mut commands = device.new_command_buffer();
+        for (id, load) in [
+            (other, LoadAction::Clear),
+            (texture, LoadAction::Clear),
+            (texture, LoadAction::Load),
+        ] {
+            let request = reported(id, load, Some((7, 1)));
+            device.begin_render(&mut commands, &request).unwrap();
+            commands.end_encoding(&mut device.resolver()).unwrap();
+        }
+        device.commit(commands).unwrap();
+        let commands = &device.backend().submissions.last().unwrap()[0].commands;
+        let copies = commands.iter().skip_while(|command| !matches!(command, Command::EndRendering)).filter(|command| {
+            matches!(command, Command::CopyBufferToImage { dst, .. } if images.contains(&Some(*dst)))
+        });
+        assert_eq!(copies.count(), 2);
         // Only sampled, or over unified memory: no copy.
         let sampled = TextureDescriptor {
             usage: TextureUsage::SHADER_READ,
@@ -1517,33 +1992,28 @@ mod tests {
         };
         let extent = [1280, 800];
         for (loads, seed) in [(true, 1), (false, 1), (true, 1), (false, 2)] {
-            let mut changes = PlaneChanges::default();
             let actions = PlaneActions {
                 loads,
                 stores: true,
-                settled: true,
                 surface: Some((7, seed)),
             };
             let planes = device
-                .extended_pass_planes(texture, view, extent, actions, &mut changes)
+                .extended_pass_planes(texture, view, extent, actions)
                 .unwrap()
                 .unwrap();
-            device.apply_plane_changes(changes);
             assert_eq!(planes.mirror, 0);
             assert!(planes.copy.is_none());
         }
         // The same texture, made with no device copy, on a device of its
         // own memory compares with the mirror.
         device.capabilities.has_unified_memory = false;
-        let mut changes = PlaneChanges::default();
         let actions = PlaneActions {
             loads: true,
             stores: true,
-            settled: true,
             surface: Some((7, 2)),
         };
         let planes = device
-            .extended_pass_planes(texture, view, extent, actions, &mut changes)
+            .extended_pass_planes(texture, view, extent, actions)
             .unwrap()
             .unwrap();
         assert_eq!(planes.mirror, TexelArguments::MIRROR_COMPARE);

@@ -160,14 +160,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
     #[cfg(test)]
     pub(super) fn context(&mut self, el: u8, variant: Variant, half: usize) -> u64 {
         let id = self.variant_id(variant);
-        self.numbered_context(el, variant, id, half)
+        self.numbered_context(el, id, half)
     }
 
     /// The number of the context a fetch in `half` runs in now: the EL with
-    /// the guarded level, the variant (`variant`, numbered `id`) and the
-    /// half's translation inputs ([`contexts::Key`]). ITLB entries name it.
-    /// The recent contexts compare variants by their numbers.
-    fn numbered_context(&mut self, el: u8, variant: Variant, id: VariantId, half: usize) -> u64 {
+    /// the guarded level, the variant numbered `id`, and the half's
+    /// translation inputs ([`contexts::Key`]). ITLB entries name it.
+    fn numbered_context(&mut self, el: u8, id: VariantId, half: usize) -> u64 {
         let epoch = self.fetch_epoch(half);
         if let Some(recent) = self.recent[half]
             .iter()
@@ -176,8 +175,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
         {
             return recent.number;
         }
+        self.lookup_context(el, id, half)
+    }
+
+    /// Find or make a context once its recent entry misses. The cached path
+    /// needs only the variant number, without loading the full variant.
+    #[inline(never)]
+    fn lookup_context(&mut self, el: u8, id: VariantId, half: usize) -> u64 {
         let (controls, hcr) = self.half_inputs(half, el);
         let frame = self.context_frame(controls, hcr);
+        let variant = self.variants[id.0 as usize];
         let key = context_key(&controls, frame, el, variant);
         // A context kept across a TLBI of everything is verified before its
         // number is given to anything (`tlbi_keep.rs`); one that cannot be
@@ -305,19 +312,17 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// forgot.
     pub(super) fn contexts(&mut self, el: u8, variant: Variant) -> [u64; 2] {
         let id = self.variant_id(variant);
-        self.numbered_contexts(el, variant, id)
+        self.numbered_contexts(el, id)
     }
 
     /// [`Self::contexts`] of `variant`, numbered `id`.
-    pub(super) fn numbered_contexts(
-        &mut self,
-        el: u8,
-        variant: Variant,
-        id: VariantId,
-    ) -> [u64; 2] {
+    pub(super) fn numbered_contexts(&mut self, el: u8, id: VariantId) -> [u64; 2] {
         loop {
             let generation = self.translation_generation;
-            let contexts = [0, 1].map(|half| self.numbered_context(el, variant, id, half));
+            let contexts = [
+                self.numbered_context(el, id, 0),
+                self.numbered_context(el, id, 1),
+            ];
             if self.translation_generation == generation {
                 return contexts;
             }

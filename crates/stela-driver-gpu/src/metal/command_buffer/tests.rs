@@ -37,15 +37,15 @@ use crate::metal::{
     resource::TextureDescriptor,
     shader::{
         Access as ShaderAccess, AttributeUse, BufferUse, CompiledShader, DYNAMIC_BICUBIC,
-        NumericClass, Patch, PatchDomain, Provenance, tests::interface,
+        NumericClass, Patch, PatchDomain, Provenance, TextureUse, tests::interface,
     },
     vertex::{
         Attribute, Layout, STRIDE_DYNAMIC, StageInLayout, StageInStep, StageInputDescriptor,
         StepFunction, VertexDescriptor, VertexFormat,
     },
     vulkan::{
-        Access, AttachmentLoadOp, AttachmentStoreOp, CullMode, PipelineBindPoint, PipelineStages,
-        ShaderStages,
+        Access, AttachmentLoadOp, AttachmentStoreOp, BlendFactor, CullMode, PipelineBindPoint,
+        PipelineStages, ShaderStages,
         backend::Requirements,
         command::{Barrier, BufferCopy, BufferImageCopy, GeneratedCommands},
         object::{
@@ -1543,6 +1543,158 @@ fn visibility_results(kind: VisibilityResultType) {
 }
 
 #[test]
+fn a_storage_draw_after_a_blend_draw_splits_a_counting_pass() {
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let visibility = buffer(8, 64);
+    let mut plan = pass(&color, StoreAction::Store, true);
+    // A raw texel view of the attachment, which its storage reads use.
+    plan.inputs.textures[0] = ResourceId::texture(0, 5, 1);
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    commands
+        .begin_render(
+            &mut resolver,
+            plan,
+            Some((visibility, VisibilityResultType::Reset)),
+            Vec::new(),
+        )
+        .unwrap();
+    commands
+        .set_render_buffer(Stage::Vertex, Some(buffer(3, 256)), 0, 2)
+        .unwrap();
+    commands
+        .set_visibility_result_mode(VisibilityResultMode::Counting, 0)
+        .unwrap();
+    // A blended draw, then one reading the same attachment as storage.
+    commands
+        .set_render_pipeline_state(&render_state(1))
+        .unwrap();
+    commands
+        .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+        .unwrap();
+    let mut storage = render_state(1);
+    storage.interfaces[1].storage_attachments = 1;
+    commands.set_render_pipeline_state(&storage).unwrap();
+    commands
+        .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let commands = &recording.segments[0].commands;
+
+    // The instance ends so the blend result is stored before the storage
+    // read, and resumes with another query at the same offset, which the
+    // resolve sums with the first.
+    let begins: Vec<usize> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| matches!(command, Command::BeginRendering(_)))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(begins.len(), 2, "the instance splits");
+    let first_end = commands
+        .iter()
+        .position(|command| *command == Command::EndRendering)
+        .unwrap();
+    assert!(matches!(
+        commands[..first_end].last(),
+        Some(Command::EndQuery { .. })
+    ));
+    assert!(
+        commands[first_end..begins[1]]
+            .iter()
+            .any(|command| matches!(command, Command::Barrier(barrier) if *barrier == crate::metal::command_buffer::render::ATTACHMENT_PATHS)),
+        "the stored blend result is visible before the resumed instance"
+    );
+    assert_eq!(
+        count(commands, |command| matches!(
+            command,
+            Command::BeginQuery { .. }
+        )),
+        2
+    );
+    assert_eq!(
+        count(commands, |command| matches!(
+            command,
+            Command::EndQuery { .. }
+        )),
+        2
+    );
+    let second = &commands[begins[1]..];
+    let resumed = second
+        .iter()
+        .position(|command| matches!(command, Command::BeginQuery { .. }))
+        .unwrap();
+    assert!(resumed > 0, "the resumed instance begins its own query");
+}
+
+#[test]
+fn storage_attachment_instances_disable_their_tile_stores() {
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let mut plan = pass(&color, StoreAction::Store, false);
+    // A raw texel view of the attachment, which its storage accesses use.
+    plan.inputs.textures[0] = ResourceId::texture(0, 5, 1);
+    plan.color[0].as_mut().unwrap().load_op = AttachmentLoadOp::Load;
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    commands
+        .begin_render(&mut resolver, plan, None, Vec::new())
+        .unwrap();
+    commands
+        .set_render_buffer(Stage::Vertex, Some(buffer(3, 256)), 0, 2)
+        .unwrap();
+    let mut storage = render_state(1);
+    storage.interfaces[1].storage_attachments = 1;
+    let blended = render_state(1);
+    let draw = |commands: &mut CommandBuffer, resolver: &mut MockResolver| {
+        commands
+            .draw_primitives(resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+            .unwrap()
+    };
+    // Storage writes the image directly; its instances must not store stale
+    // tile memory over those writes, including the final instance. The blend
+    // instance between them stores normally.
+    commands.set_render_pipeline_state(&storage).unwrap();
+    draw(&mut commands, &mut resolver);
+    draw(&mut commands, &mut resolver);
+    commands.set_render_pipeline_state(&blended).unwrap();
+    draw(&mut commands, &mut resolver);
+    commands.set_render_pipeline_state(&storage).unwrap();
+    draw(&mut commands, &mut resolver);
+    commands.end_encoding(&mut resolver).unwrap();
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let commands = &recording.segments[0].commands;
+    let stores: Vec<AttachmentStoreOp> = commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::BeginRendering(rendering) => rendering
+                .color
+                .first()
+                .and_then(|color| color.as_ref())
+                .map(|color| color.store_op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stores,
+        [
+            AttachmentStoreOp::None,
+            AttachmentStoreOp::None,
+            AttachmentStoreOp::Store,
+            AttachmentStoreOp::None,
+        ]
+    );
+    assert_eq!(
+        count(commands, |command| matches!(
+            command,
+            Command::Barrier(barrier) if *barrier == crate::metal::command_buffer::render::ATTACHMENT_PATHS
+        )),
+        4,
+        "each split and the end of the storage path is ordered"
+    );
+}
+
+#[test]
 fn amplified_draws_repeat_per_view() {
     let color = texture(PixelFormat::Rgba8Unorm);
     let mut resolver = MockResolver::default();
@@ -2012,6 +2164,158 @@ fn encoders_after_writes_wait_for_them() {
             dst_stages: PipelineStages::ALL_TRANSFER,
             dst_access: Access::TRANSFER_READ | Access::TRANSFER_WRITE,
         })
+    );
+}
+
+#[test]
+fn a_mask_written_by_a_pass_is_visible_to_compute_and_fragment_shaders() {
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let mask = ResourceId::texture(1, 0, 1);
+    commands
+        .begin_render(
+            &mut resolver,
+            pass(&color, StoreAction::Store, false),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+
+    let sample = TextureUse {
+        index: 0,
+        access: ShaderAccess::READ,
+        texture_type: TextureType::D2,
+        numeric: NumericClass::Float,
+    };
+    let mut reader = kernel_state(false);
+    reader.interface.buffers.clear();
+    reader.interface.textures = alloc::vec![sample];
+    commands.begin_compute(DispatchType::Serial).unwrap();
+    commands.set_compute_pipeline_state(&reader).unwrap();
+    commands.set_compute_texture(mask, 0).unwrap();
+    commands
+        .dispatch_threadgroups(
+            &mut resolver,
+            [1, 1, 1],
+            Size {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        )
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+
+    let mut composite = pass(&color, StoreAction::Store, false);
+    let target = composite.color[0].as_mut().unwrap();
+    target.view.texture = ImageView(8);
+    target.load_op = AttachmentLoadOp::Load;
+    commands
+        .begin_render(&mut resolver, composite, None, Vec::new())
+        .unwrap();
+    let mut state = render_state(1);
+    state.interfaces[1].textures = alloc::vec![sample];
+    let blend = &mut state.plan.info.color_blend[0];
+    blend.blend_enable = true;
+    blend.src_color = BlendFactor::SrcAlpha;
+    blend.dst_color = BlendFactor::OneMinusSrcAlpha;
+    commands.set_render_pipeline_state(&state).unwrap();
+    commands
+        .set_render_buffer(Stage::Vertex, Some(buffer(3, 256)), 0, 2)
+        .unwrap();
+    commands
+        .set_render_texture(Stage::Fragment, mask, 0)
+        .unwrap();
+    commands
+        .set_scissor_rects(&[ScissorRect {
+            x: 16,
+            y: 8,
+            width: 32,
+            height: 16,
+        }])
+        .unwrap();
+    commands
+        .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let commands = &recording.segments[0].commands;
+    let mask_end = commands
+        .iter()
+        .position(|command| matches!(command, Command::EndRendering))
+        .unwrap();
+    let dispatch = commands
+        .iter()
+        .position(|command| matches!(command, Command::Dispatch(_)))
+        .unwrap();
+    let composite = commands[dispatch..]
+        .iter()
+        .position(|command| matches!(command, Command::BeginRendering(_)))
+        .unwrap()
+        + dispatch;
+    let orders_mask_read = |commands: &[Command], stage| {
+        commands.iter().any(|command| {
+            matches!(command, Command::Barrier(barrier)
+            if barrier.src_stages.contains(PipelineStages::ALL_GRAPHICS)
+                && barrier.src_access.contains(Access::MEMORY_WRITE)
+                && barrier.dst_stages.intersects(stage | PipelineStages::ALL_COMMANDS)
+                && barrier.dst_access.intersects(Access::SHADER_READ | Access::MEMORY_READ))
+        })
+    };
+    assert!(orders_mask_read(
+        &commands[mask_end..dispatch],
+        PipelineStages::COMPUTE_SHADER
+    ));
+    assert!(orders_mask_read(
+        &commands[mask_end..composite],
+        PipelineStages::FRAGMENT_SHADER | PipelineStages::ALL_GRAPHICS
+    ));
+}
+
+#[test]
+fn publishing_writes_to_the_host_does_not_order_later_gpu_reads() {
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let source = buffer(4, 64);
+    commands.begin_blit().unwrap();
+    commands
+        .fill_buffer(&mut resolver, source, 0, 64, 0xff)
+        .unwrap();
+    commands.synchronize().unwrap();
+    commands
+        .copy_buffer(source, 0, buffer(5, 64), 0, 64)
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let commands = &recording.segments[0].commands;
+    let fill = commands
+        .iter()
+        .position(|command| matches!(command, Command::FillBuffer { .. }))
+        .unwrap();
+    let copy = commands
+        .iter()
+        .position(|command| matches!(command, Command::CopyBuffer { .. }))
+        .unwrap();
+    assert_eq!(
+        commands[fill + 1..copy],
+        [
+            Command::Barrier(Barrier {
+                src_stages: PipelineStages::ALL_COMMANDS,
+                src_access: Access::MEMORY_WRITE,
+                dst_stages: PipelineStages::HOST,
+                dst_access: Access::HOST_READ,
+            }),
+            Command::Barrier(Barrier {
+                src_stages: PipelineStages::ALL_TRANSFER,
+                src_access: Access::TRANSFER_WRITE,
+                dst_stages: PipelineStages::ALL_TRANSFER,
+                dst_access: Access::TRANSFER_READ | Access::TRANSFER_WRITE,
+            }),
+        ]
     );
 }
 
@@ -2766,7 +3070,7 @@ fn large_surface_encodes_write_the_device_copy_and_copy_it_into_the_rows() {
                 .unwrap();
         }
         commands.end_encoding(&mut resolver).unwrap();
-        let counts = commands.planes.counts;
+        let counts = commands.plane_counts;
         let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
         let commands = &recording.segments[0].commands;
         let after = commands

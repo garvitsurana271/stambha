@@ -261,6 +261,7 @@ impl fmt::Display for PassNote {
         let store = match self.store {
             AttachmentStoreOp::Store => "store",
             AttachmentStoreOp::DontCare => "dontcare",
+            AttachmentStoreOp::None => "none",
         };
         write!(
             formatter,

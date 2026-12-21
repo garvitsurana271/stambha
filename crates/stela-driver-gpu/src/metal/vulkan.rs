@@ -567,6 +567,7 @@ raw_enum! {
     pub enum AttachmentStoreOp: u32 {
         Store = 0,
         DontCare = 1,
+        None = 1_000_301_000,
     }
 }
 

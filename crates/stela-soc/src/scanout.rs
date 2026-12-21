@@ -229,6 +229,13 @@ pub trait Scanout {
     fn monitor(&self) -> Option<MonitorId> {
         None
     }
+
+    /// Whether the CPU can write the scanout now. If the GPU is still
+    /// composing into it, DCP tries the swap again at the next refresh.
+    fn ready_for_cpu(&mut self) -> bool {
+        true
+    }
+
     /// Present one completed frame: `rows` are its pixels top to bottom, each
     /// `width` pixels of the scanout's format, already composed and clipped
     /// to the mode. Called once per completed swap, before the swap completes.
@@ -412,11 +419,9 @@ pub struct GpuStats {
     /// Layers the GPU composed from a copy of their planes in its own
     /// memory rather than from guest RAM.
     pub copied: u32,
-    /// GPU compositions still running when the CPU drew the next frame
-    /// into the same buffer, past the wait it gives them: their late rows
-    /// are older than the CPU's, so the sink draws each buffer whole again
-    /// once they end.
-    pub overdrawn: u32,
+    /// CPU frames deferred because the GPU was still composing into the
+    /// hidden buffer.
+    pub cpu_deferred: u32,
 }
 
 /// One surface plane the model reads pixels from: its format, size and the

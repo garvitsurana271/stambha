@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 /// The protocol version a connection negotiates. A major version changes
 /// records; a minor version only adds operations.
 pub const MAJOR: u32 = 4;
-pub const MINOR: u32 = 1;
+pub const MINOR: u32 = 2;
 
 /// A fixed-width wire record.
 ///
@@ -843,6 +843,19 @@ records! {
         pub value: u64,
     }
 
+    /// `ReportSurfaceSeeds`: the current seeds of the guest's active
+    /// IOSurfaces, so held work uses them when a CPU write and event signal
+    /// precede its submission.
+    pub struct SurfaceSeedsRequest {
+        pub seeds: Span,
+    }
+
+    /// An IOSurface's identity and current seed.
+    pub struct SurfaceSeedRecord {
+        pub surface: u32,
+        pub seed: u32,
+    }
+
     /// `waitUntilSignaledValue:timeoutMS:` of an event, in nanoseconds.
     pub struct WaitEventRequest {
         pub event: u64,
@@ -1286,6 +1299,8 @@ operations! {
     /// serial `value` whose submission the driver refused, answered once,
     /// as its commit would have answered it; `Ok` for one that ran.
     CommandFailure = 0x0410 => Value, Empty;
+    /// Reports the current seeds of the guest's active IOSurfaces.
+    ReportSurfaceSeeds = 0x0411 => SurfaceSeedsRequest, Empty;
     NewIndirectCommandBuffer = 0x0501 => NewIndirectRequest, Handle;
     /// `gpuResourceID`, which makes the buffer GPU-resident.
     IndirectResourceId = 0x0502 => Handle, Value;

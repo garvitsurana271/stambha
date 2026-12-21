@@ -126,6 +126,252 @@ fn buffer(device: &mut TestDevice, length: u64) -> BufferId {
     device.new_buffer(length, shared()).unwrap()
 }
 
+fn video_frame(device: &mut TestDevice) -> TextureId {
+    let buffer = buffer(device, 4 << 20);
+    let surface = descriptor(
+        PixelFormat::Ycbcr8_420_2p,
+        1920,
+        1080,
+        TextureUsage::SHADER_READ,
+    );
+    let planes = [
+        PlaneLayout {
+            offset: 0,
+            bytes_per_row: 1920,
+        },
+        PlaneLayout {
+            offset: 2 << 20,
+            bytes_per_row: 1920,
+        },
+    ];
+    device
+        .new_two_plane_texture(buffer, &surface, planes, u32::from_be_bytes(*b"420v"))
+        .unwrap()
+}
+
+#[test]
+fn a_held_seed_report_does_not_make_a_video_frame_current() {
+    let mut device = device();
+    let frame = video_frame(&mut device);
+    let note = SurfaceNote {
+        texture: Some(frame),
+        surface: 42,
+        seed: 1,
+    };
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    let mut waiting = device.new_command_buffer();
+    waiting
+        .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+        .unwrap();
+    waiting.seeds.push(note);
+    device.commit_on(1, 1, waiting).unwrap();
+    assert!(device.backend().submissions.is_empty());
+
+    // A different Metal queue can sample it indirectly before the first runs.
+    let mut reading = device.new_command_buffer();
+    reading.seeds.push(note);
+    device.commit_on(1, 2, reading).unwrap();
+    assert_eq!(row_copies(&mut device).len(), 2);
+
+    device.set_signaled_value(event, 1).unwrap();
+    assert_eq!(device.backend().submissions.len(), 2);
+    assert!(row_copies(&mut device).is_empty(), "already uploaded");
+
+    // A new seed on the waiting queue uploads after its wait, when no other
+    // queue has copied it first.
+    let mut waiting = device.new_command_buffer();
+    waiting
+        .encode_wait_for_event(&mut device.resolver(), semaphore, 2)
+        .unwrap();
+    waiting.seeds.push(SurfaceNote { seed: 2, ..note });
+    device.commit_on(1, 1, waiting).unwrap();
+    assert_eq!(device.backend().submissions.len(), 2);
+    device.set_signaled_value(event, 2).unwrap();
+    assert_eq!(
+        device.backend().submissions.last().unwrap()[0].waits,
+        [(semaphore, 2)]
+    );
+    assert_eq!(row_copies(&mut device).len(), 2);
+}
+
+/// A writer held behind an event may submit after another queue registers
+/// and fills an alias over its surface. Its tail, planned at commit, did not
+/// name that alias; it refreshes it from the rows after its writeback so a
+/// later same-seed read does not keep the alias's stale image.
+#[test]
+fn a_held_writer_refreshes_an_alias_registered_before_it_submits() {
+    use crate::metal::device::fixture::{MockBackend, device_on};
+    use core::sync::atomic::AtomicU32;
+    let mut backend = MockBackend::new();
+    backend.marker = Some(alloc::boxed::Box::new(AtomicU32::new(0)));
+    let mut device = device_on(backend);
+    let buffer = buffer(&mut device, 1 << 16);
+    let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    let odd = descriptor(PixelFormat::Bgra8Unorm, 1004, 10, usage);
+    let copy = (0, 1004, [1004, 10, 1]);
+    let writer = device
+        .new_texture_from_buffer(buffer, &odd, copy.0, 4016)
+        .unwrap();
+    let note = |texture| SurfaceNote {
+        texture: Some(texture),
+        surface: 5,
+        seed: 1,
+    };
+    // Report the writer once so its copy is filled at the seed.
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note(writer));
+    device.commit(commands).unwrap();
+    assert_eq!(row_copies(&mut device), [(true, copy.0, copy.1, copy.2)]);
+
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    let mut commands = device.new_command_buffer();
+    commands
+        .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+        .unwrap();
+    device
+        .begin_render(&mut commands, &pass(writer, LoadAction::Load))
+        .unwrap();
+    commands.end_encoding(&mut device.resolver()).unwrap();
+    commands.surfaces.push(note(writer));
+    device.commit_on(1, 1, commands).unwrap();
+    assert_eq!(device.backend().submissions.len(), 1, "the writer is held");
+
+    // Another queue registers and fills an alias while the writer waits.
+    let alias = device
+        .new_texture_from_buffer(buffer, &odd, copy.0, 4016)
+        .unwrap();
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note(alias));
+    device.commit_on(1, 2, commands).unwrap();
+    assert_eq!(row_copies(&mut device), [(true, copy.0, copy.1, copy.2)]);
+
+    // Releasing the writer copies its image back into the rows, then
+    // refreshes the alias from them before the command buffer completes.
+    device.set_signaled_value(event, 1).unwrap();
+    assert_eq!(
+        row_copies(&mut device),
+        [
+            (false, copy.0, copy.1, copy.2),
+            (true, copy.0, copy.1, copy.2),
+        ]
+    );
+    // The completion marker follows the refreshed alias, so a host reading
+    // it cannot take the writebacks as complete before the refresh ran.
+    let alias_image = device.resources.aligned_copies[&alias.0][0].rows.image;
+    let commands = &device.backend().submissions.last().unwrap()[0].commands;
+    let mark = commands
+        .iter()
+        .position(|command| matches!(command, Command::FillBuffer { .. }))
+        .expect("the completion marker writes its serial");
+    assert!(
+        commands[..mark].iter().any(|command| matches!(
+            command,
+            Command::CopyBufferToImage { dst, .. } if *dst == alias_image
+        )),
+        "the alias refresh precedes the completion marker and targets the alias"
+    );
+    // At the same seed the alias now holds the rows: it copies nothing.
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note(alias));
+    device.commit_on(1, 2, commands).unwrap();
+    assert!(row_copies(&mut device).is_empty());
+    device.destroy_texture(alias).unwrap();
+    device.destroy_texture(writer).unwrap();
+}
+
+/// Deferred aligned uploads are inserted after the spans are shaped; their
+/// copies still count in the span's texels and name it as a transfer.
+#[test]
+fn deferred_aligned_uploads_are_attributed_to_the_profile() {
+    let mut device = device();
+    device.set_pass_profile(true);
+    let buffer = buffer(&mut device, 1 << 16);
+    let odd = descriptor(PixelFormat::R8Unorm, 40, 3, TextureUsage::SHADER_READ);
+    let texture = device
+        .new_texture_from_buffer(buffer, &odd, 16, 48)
+        .unwrap();
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(SurfaceNote {
+        texture: Some(texture),
+        surface: 3,
+        seed: 1,
+    });
+    let serial = device.commit(commands).unwrap();
+    device.backend().queries_ready = true;
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(serial));
+    let passes = device.take_pass_times().unwrap();
+    assert_eq!(
+        (passes.copies.total, passes.copied_texels.total),
+        (1, 40 * 3)
+    );
+    let entry = passes.entries.get("transfer:-").expect("upload span");
+    assert_eq!((entry.count, entry.texels), (1, 40 * 3));
+    assert_eq!(passes.entries.len(), 1);
+}
+
+#[test]
+fn a_refused_upload_does_not_make_a_video_frame_current() {
+    let mut device = device();
+    let frame = video_frame(&mut device);
+    let note = SurfaceNote {
+        texture: Some(frame),
+        surface: 42,
+        seed: 1,
+    };
+    let mut failed = device.new_command_buffer();
+    failed.seeds.push(note);
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert_eq!(device.commit(failed), Err(Error::OutOfMemory));
+
+    let mut retry = device.new_command_buffer();
+    retry.seeds.push(note);
+    device.commit(retry).unwrap();
+    assert_eq!(row_copies(&mut device).len(), 2);
+}
+
+#[test]
+fn an_upload_rejected_after_submission_is_retried() {
+    let mut device = device();
+    device.backend().background_refusals = true;
+    let note = SurfaceNote {
+        texture: Some(video_frame(&mut device)),
+        surface: 42,
+        seed: 1,
+    };
+    let mut failed = device.new_command_buffer();
+    failed.seeds.push(note);
+    device.backend().refuse_next = Some(Error::OutOfMemory);
+    let serial = device.commit(failed).unwrap();
+
+    // A later command buffer cannot publish a seed based on an upload that
+    // may fail, even before the device hears which submission was refused.
+    let mut reading = device.new_command_buffer();
+    reading.seeds.push(note);
+    let next = device.commit(reading).unwrap();
+    assert_eq!(row_copies(&mut device).len(), 2);
+
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(next));
+    assert_eq!(
+        device.take_submit_failure(0, serial),
+        Some(Error::OutOfMemory)
+    );
+    let mut retry = device.new_command_buffer();
+    retry.seeds.push(note);
+    let retried = device.commit(retry).unwrap();
+    assert_eq!(row_copies(&mut device).len(), 2);
+
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(retried));
+    let mut reading = device.new_command_buffer();
+    reading.seeds.push(note);
+    device.commit(reading).unwrap();
+    assert!(row_copies(&mut device).is_empty(), "confirmed upload");
+}
+
 /// WindowServer's '&b38' screen surfaces of a 3440 or 1680 wide screen,
 /// over unified memory: the alpha plane's row is the width in bytes, which
 /// an integrated GPU's 256-byte linear rows cannot take. The texture is
@@ -172,6 +418,207 @@ fn screen_surfaces_of_odd_widths_sample_their_alpha_through_an_aligned_copy() {
         commit_empty(&mut device);
         assert_eq!(row_copies(&mut device), [], "{width}");
     }
+}
+
+/// A command buffer split into held segments keeps the upload its first
+/// segment submitted for its serial, while retrying an earlier serial's
+/// pending upload and refreshing a CPU write made while the work is held.
+#[test]
+fn a_held_suffix_does_not_refresh_the_upload_its_serial_already_made() {
+    let mut device = device();
+    device.backend().background_refusals = true;
+    let buffer = buffer(&mut device, 1 << 16);
+    let odd = descriptor(PixelFormat::R8Unorm, 40, 3, TextureUsage::SHADER_READ);
+    let texture = device
+        .new_texture_from_buffer(buffer, &odd, 16, 48)
+        .unwrap();
+    let note = SurfaceNote {
+        texture: Some(texture),
+        surface: 3,
+        seed: 1,
+    };
+    // Report it once so the copy changes only where used and changed.
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note);
+    device.commit(commands).unwrap();
+    let region = Region {
+        slice: 0,
+        level: 0,
+        origin: [0; 3],
+        size: [40, 1, 1],
+    };
+    let tight = Strides {
+        bytes_per_row: 40,
+        bytes_per_image: 0,
+    };
+    // The CPU writes the rows while serial 1's work is held.
+    device
+        .replace_region(texture, &region, &[0; 40], tight)
+        .unwrap();
+    let (_, fills) = device.aligned_uploads(1, Vec::new());
+    assert!(!fills.is_empty());
+    device.submitted_aligned_fills(1, fills);
+    // The same serial's later segment does not refresh what it uploaded.
+    let (uploads, fills) = device.aligned_uploads(1, Vec::new());
+    assert!(uploads.is_empty());
+    assert!(fills.is_empty());
+    // An earlier serial's refill is retried by a serial that has not
+    // already uploaded these rows.
+    let (uploads, fills) = device.aligned_uploads(2, Vec::new());
+    assert!(!uploads.is_empty());
+    device.submitted_aligned_fills(2, fills);
+    // The same serial's later segment does not upload it again either.
+    let (uploads, fills) = device.aligned_uploads(2, Vec::new());
+    assert!(uploads.is_empty());
+    assert!(fills.is_empty());
+    // A CPU write through `write_aligned_rows` while held refreshes it too,
+    // even though serial 1 already uploaded the copy before.
+    device
+        .replace_region(texture, &region, &[1; 40], tight)
+        .unwrap();
+    let (uploads, _) = device.aligned_uploads(1, Vec::new());
+    assert!(!uploads.is_empty());
+}
+
+/// A later segment emits no upload or fill for rows submitted by another
+/// pending serial, preserving draws the earlier segment may already have made.
+#[test]
+fn a_held_segment_keeps_rows_submitted_by_another_pending_serial() {
+    let mut device = device();
+    device.backend().background_refusals = true;
+    let buffer = buffer(&mut device, 1 << 16);
+    let odd = descriptor(PixelFormat::R8Unorm, 40, 3, TextureUsage::SHADER_READ);
+    let texture = device
+        .new_texture_from_buffer(buffer, &odd, 16, 48)
+        .unwrap();
+    let note = SurfaceNote {
+        texture: Some(texture),
+        surface: 3,
+        seed: 1,
+    };
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note);
+    device.commit(commands).unwrap();
+    device.commit(device.new_command_buffer()).unwrap();
+    assert_eq!(device.backend().submissions.len(), 2);
+    let region = Region {
+        slice: 0,
+        level: 0,
+        origin: [0; 3],
+        size: [40, 1, 1],
+    };
+    let tight = Strides {
+        bytes_per_row: 40,
+        bytes_per_image: 0,
+    };
+    // Serial 1 uploads the CPU-written rows while held.
+    device
+        .replace_region(texture, &region, &[0; 40], tight)
+        .unwrap();
+    let (_, fills) = device.aligned_uploads(1, Vec::new());
+    assert!(!fills.is_empty());
+    device.submitted_aligned_fills(1, fills);
+    // A second CPU write, then serial 2's newer upload takes over the rows.
+    device
+        .replace_region(texture, &region, &[1; 40], tight)
+        .unwrap();
+    let (_, fills) = device.aligned_uploads(2, Vec::new());
+    assert!(!fills.is_empty());
+    device.submitted_aligned_fills(2, fills);
+    // Serial 1's later segment keeps its own uploaded image intact rather
+    // than refreshing rows over draws it may already have made.
+    let (uploads, fills) = device.aligned_uploads(1, Vec::new());
+    assert!(uploads.is_empty());
+    assert!(fills.is_empty());
+}
+
+/// A held writer's texture slot may be reused by a new alias over the same
+/// surface before the writer submits. The alias does not hold the writer's
+/// rows, even though the slot matches, so the tail must refresh its image.
+#[test]
+fn a_held_writer_refreshes_an_alias_that_reused_its_texture_slot() {
+    use crate::metal::device::fixture::{MockBackend, device_on};
+    use core::sync::atomic::AtomicU32;
+    let mut backend = MockBackend::new();
+    backend.marker = Some(alloc::boxed::Box::new(AtomicU32::new(0)));
+    let mut device = device_on(backend);
+    let buffer = buffer(&mut device, 1 << 16);
+    let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    let odd = descriptor(PixelFormat::Bgra8Unorm, 1004, 10, usage);
+    let copy = (0, 1004, [1004, 10, 1]);
+    let writer = device
+        .new_texture_from_buffer(buffer, &odd, copy.0, 4016)
+        .unwrap();
+    let writer_image = device.resources.aligned_copies[&writer.0][0].rows.image;
+    let note = |texture| SurfaceNote {
+        texture: Some(texture),
+        surface: 5,
+        seed: 1,
+    };
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note(writer));
+    device.commit(commands).unwrap();
+
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    let mut commands = device.new_command_buffer();
+    commands
+        .encode_wait_for_event(&mut device.resolver(), semaphore, 1)
+        .unwrap();
+    device
+        .begin_render(&mut commands, &pass(writer, LoadAction::Load))
+        .unwrap();
+    commands.end_encoding(&mut device.resolver()).unwrap();
+    commands.surfaces.push(note(writer));
+    device.commit_on(1, 1, commands).unwrap();
+
+    // Destroy the held writer and let a new alias take its freed slot.
+    device.destroy_texture(writer).unwrap();
+    let alias = device
+        .new_texture_from_buffer(buffer, &odd, copy.0, 4016)
+        .unwrap();
+    assert_eq!(alias, writer);
+    let alias_image = device.resources.aligned_copies[&alias.0][0].rows.image;
+    assert_ne!(alias_image, writer_image);
+    let mut commands = device.new_command_buffer();
+    commands.surfaces.push(note(alias));
+    device.commit_on(1, 2, commands).unwrap();
+
+    // Releasing the writer copies its rows back, then refreshes the alias's
+    // new image even though its texture slot matches the old sole writer.
+    device.set_signaled_value(event, 1).unwrap();
+    let commands = &device.backend().submissions.last().unwrap()[0].commands;
+    let mark = commands
+        .iter()
+        .position(|command| matches!(command, Command::FillBuffer { .. }))
+        .expect("the completion marker writes its serial");
+    let writeback = commands
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                Command::CopyImageToBuffer { src, .. } if *src == writer_image
+            )
+        })
+        .expect("the writer's image is copied back to its rows");
+    let alias_refresh = commands
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                Command::CopyBufferToImage { dst, .. } if *dst == alias_image
+            )
+        })
+        .expect("the reused alias image is refreshed");
+    assert!(
+        writeback < alias_refresh,
+        "writeback precedes alias refresh"
+    );
+    assert!(
+        alias_refresh < mark,
+        "the reused slot's alias is refreshed before the completion marker"
+    );
+    device.destroy_texture(alias).unwrap();
 }
 
 /// A buffer texture whose rows the GPU addresses in place is its linear
@@ -437,14 +884,12 @@ fn a_large_sampled_surface_is_copied_only_where_used_and_changed() {
 
 /// The lock screen's aerial video frame: a 3840x2160 10-bit 4:2:0 surface
 /// of 7680-byte rows, its chroma plane 16 KiB aligned past the luma, in a
-/// 27,872,768-byte buffer, as testers' logs show it. Its device copy takes
-/// every row of both planes at their own offsets, the chroma plane's row of
-/// 1920 two-word texels, so no row of either is left as the copy's zeros
-/// (green, as YCbCr) by the layout.
+/// 27,872,768-byte buffer, as testers' logs show it. A discrete GPU copies
+/// every row of both planes at their own offsets. On a unified-memory GPU
+/// these rows already fit, so sampling a new frame needs no copies.
 #[test]
-fn a_4k_ten_bit_video_frame_copies_both_planes_whole() {
-    let mut device = device();
-    let buffer = buffer(&mut device, 27_872_768);
+fn a_4k_ten_bit_video_frame_copies_both_aligned_planes_only_on_a_discrete_gpu() {
+    let length = 27_872_768;
     let surface = descriptor(
         PixelFormat::Ycbcr10_420_2p,
         3840,
@@ -462,27 +907,30 @@ fn a_4k_ten_bit_video_frame_copies_both_planes_whole() {
             bytes_per_row: 7680,
         },
     ];
-    let texture = device
-        .new_two_plane_texture(buffer, &surface, planes, u32::from_be_bytes(*b"x420"))
-        .unwrap();
-    assert!(device.has_aligned_copy(texture));
-    let mut commands = device.new_command_buffer();
-    commands.surfaces.push(SurfaceNote {
-        texture: Some(texture),
-        surface: 7,
-        seed: 1,
-    });
-    device.commit(commands).unwrap();
-    assert_eq!(
-        row_copies(&mut device),
-        [
-            (true, 0, 3840, [3840, 2160, 1]),
-            (true, chroma, 1920, [1920, 1080, 1]),
-        ]
-    );
     // The last chroma row ends inside the surface.
-    assert!(chroma + 7680 * 1080 <= 27_872_768);
-    device.destroy_texture(texture).unwrap();
+    assert!(chroma + 7680 * 1080 <= length);
+    let copies = [
+        (true, 0, 3840, [3840, 2160, 1]),
+        (true, chroma, 1920, [1920, 1080, 1]),
+    ];
+    for (unified, expected) in [(false, copies.as_slice()), (true, &[])] {
+        let mut device = device();
+        device.capabilities.has_unified_memory = unified;
+        let buffer = buffer(&mut device, length);
+        let texture = device
+            .new_two_plane_texture(buffer, &surface, planes, u32::from_be_bytes(*b"x420"))
+            .unwrap();
+        assert_eq!(device.has_aligned_copy(texture), !unified);
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.push(SurfaceNote {
+            texture: Some(texture),
+            surface: 7,
+            seed: 1,
+        });
+        device.commit(commands).unwrap();
+        assert_eq!(row_copies(&mut device), expected);
+        device.destroy_texture(texture).unwrap();
+    }
 }
 
 /// jon's and dev64's lock screens showed the aerial video's lower rows as
@@ -608,6 +1056,7 @@ fn small_surfaces_stay_in_their_rows() {
 #[test]
 fn a_sampled_surface_of_unaligned_rows_is_copied_only_where_used_and_changed() {
     let mut device = device();
+    device.capabilities.has_unified_memory = true;
     let buffer = buffer(&mut device, 8 << 20);
     let surface = descriptor(
         PixelFormat::Ycbcr10_420_2p,

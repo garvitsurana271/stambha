@@ -11,7 +11,11 @@
 use super::{SharedService, Spin, answer, answer_pending, read_call, read_record};
 use crate::metal::{
     device::resources::ReadBack,
-    service::{Service, StartedReadBack, wire::Status},
+    error::Error,
+    service::{
+        Service, StartedReadBack,
+        wire::{Fault, Status},
+    },
     shader::Compiler,
     vulkan::backend::Backend,
 };
@@ -106,6 +110,13 @@ pub(super) enum Step {
     From(usize),
 }
 
+/// Whether a read-back's copy completed, was refused, or its device went.
+enum Done {
+    Finished(bool),
+    Refused(Error),
+    Lost,
+}
+
 impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// Finishes the read-back of the call at `record` when its copy
     /// completed, outside every lock, or answers it `Pending` when the copy
@@ -141,14 +152,21 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         };
         let epoch = waiting.epoch;
         match self.read_back_done(epoch, &started.read_back) {
-            Some(true) => {}
-            Some(false) => {
+            Done::Finished(true) => {}
+            Done::Finished(false) => {
                 self.wait(key, epoch, State::Copying(started));
                 answer_pending(record, call, caller)?;
                 return Ok(Step::Answered(Status::Pending));
             }
+            // The driver refused the copy: answer its failure.
+            Done::Refused(error) => {
+                self.retire_read_back(epoch, started.read_back);
+                let status = Fault::from(error).status;
+                answer(record, call, status, caller)?;
+                return Ok(Step::Answered(status));
+            }
             // The device was lost or replaced: the call's turn answers it.
-            None => {
+            Done::Lost => {
                 self.retire_read_back(epoch, started.read_back);
                 return Ok(Step::Not);
             }
@@ -190,8 +208,18 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     }
 
     /// Whether `read_back`'s copy completed ([`Self::serial_done`]).
-    fn read_back_done(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
-        self.serial_done(epoch, read_back.serial())
+    fn read_back_done(&self, epoch: u64, read_back: &ReadBack) -> Done {
+        let (key, serial) = (read_back.key(), read_back.serial());
+        let mut failure = None;
+        let done = self.serial_done(epoch, serial, |device| {
+            failure = device.take_submit_failure(key, serial);
+            Ok(())
+        });
+        match (done, failure) {
+            (Ok(true), Some(error)) => Done::Refused(error),
+            (Ok(finished), _) => Done::Finished(finished),
+            (Err(_), _) => Done::Lost,
+        }
     }
 
     /// Keeps the call of `key` waiting in `state`: past [`WAITING`] calls

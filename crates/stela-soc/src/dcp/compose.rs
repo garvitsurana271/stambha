@@ -141,7 +141,8 @@ pub(crate) fn layer_spans(layer: &Layer) -> Option<Vec<Range<u64>>> {
 pub(crate) struct Composition {
     pub sink: Box<dyn Scanout>,
     pub composed: Composed,
-    pub result: Result<()>,
+    /// `Ok(false)` if the GPU still owns the buffer the CPU needs.
+    pub result: Result<bool>,
     pub missed: bool,
     /// Why the sink left the frame to the CPU, when it did.
     pub declined: Option<&'static str>,
@@ -203,12 +204,14 @@ impl Compose {
         let (result, declined) = match offered {
             Ok(GpuPresent::Taken) => {
                 composed.forget();
-                (Ok(()), None)
+                (Ok(true), None)
             }
-            Ok(GpuPresent::Declined(reason)) => (
-                scanout::present(sink.as_mut(), &layers, damage, read, &mut composed),
+            Ok(GpuPresent::Declined(reason)) if sink.ready_for_cpu() => (
+                scanout::present(sink.as_mut(), &layers, damage, read, &mut composed)
+                    .map(|()| true),
                 Some(reason),
             ),
+            Ok(GpuPresent::Declined(_)) => (Ok(false), None),
             Err(error) => (Err(error), None),
         };
         done.put(Composition {

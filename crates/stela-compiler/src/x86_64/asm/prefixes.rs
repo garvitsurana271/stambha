@@ -42,7 +42,9 @@ impl Asm<'_> {
         self.code.extend_from_slice(encoding.as_slice());
     }
 
-    /// [`Self::modrm_scaled`] into `out`.
+    /// [`Self::modrm_scaled`] into `out`. Inline so the normal scale of 1
+    /// needs no division when encoding a memory operand.
+    #[inline(always)]
     fn modrm_into(&self, out: &mut Encoding, reg: u8, rm: Rm, scale: u8) {
         let reg = (reg & 7) << 3;
         match rm {
@@ -74,7 +76,8 @@ impl Asm<'_> {
                 );
                 // RBP and R13 have no mod-00 form; RSP and R12 need a SIB.
                 let scale = i32::from(scale);
-                let short = displacement % scale == 0 && i8::try_from(displacement / scale).is_ok();
+                let disp8 = displacement / scale;
+                let short = i8::try_from(disp8).is_ok() && disp8 * scale == displacement;
                 let mode = match width {
                     Disp::Dword => 2,
                     Disp::Byte => {
@@ -104,7 +107,7 @@ impl Asm<'_> {
                     }
                 }
                 match mode {
-                    1 => out.push((displacement / scale) as u8),
+                    1 => out.push(disp8 as u8),
                     2 => out.extend(&displacement.to_le_bytes()),
                     _ => {}
                 }

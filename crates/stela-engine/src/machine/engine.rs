@@ -1103,9 +1103,9 @@ pub struct Machine<H: Host, D: Devices> {
     /// How many times `memory_checks` and `native_system` were derived
     /// anew, which every change of either follows.
     derived_version: u64,
-    /// A fetch's variant and its number, with what they were derived from
+    /// The number of a fetch's variant, with what it was derived from
     /// ([`Machine::fetch_variant`]).
-    fetch_variant: Option<(FetchInputs, Variant, VariantId)>,
+    fetch_variant: Option<(FetchInputs, VariantId)>,
     /// Whether blocks that branch back to their own start run their
     /// iterations inside themselves (`NativeSystem::self_loops`): on, but
     /// for tests that compare both forms.

@@ -4,6 +4,7 @@ use super::*;
 use crate::Result;
 use alloc::rc::Rc;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_contracts::refuse;
 
 const MODE: Mode = Mode {
@@ -1713,7 +1714,7 @@ fn pacing_reports_rate_gaps_stalls_lateness_and_queue_depth() {
             && line.contains(" overlapped=1/1 ")
             && line.ends_with(
                 " composed=gpu:0/cpu:0 gpu_frames=flipped:0/replaced:0 gpu_ms=0.00/0.00 \
-                 gpu_copied_layers=0 gpu_overdrawn=0"
+                 gpu_copied_layers=0 gpu_cpu_deferred=0"
             ),
         "{line}"
     );
@@ -3112,7 +3113,7 @@ fn a_display_taken_after_the_frame_on_screen_shows_it_without_a_new_swap() {
     state.borrow_mut().0 = true;
     assert!(methods.refresh_deadline().is_some());
     assert!(methods.frame_ready(period + 1));
-    methods.present(period + 1, fill).unwrap();
+    assert!(methods.present(period + 1, fill).unwrap());
     assert_eq!(state.borrow().1, [32, 32]);
     assert_eq!(methods.completed.len(), completed);
     assert!(!methods.frame_ready(period + 2));
@@ -3136,7 +3137,7 @@ fn a_frame_on_screen_that_cannot_be_read_again_waits_for_the_next_swap() {
     // The surface is gone: the present is not an error, is said once, and
     // is not tried again while the display waits.
     state.borrow_mut().0 = true;
-    methods.present(period + 1, |_, _| false).unwrap();
+    assert!(!methods.present(period + 1, |_, _| false).unwrap());
     assert_eq!(state.borrow().1, [32]);
     assert!(!methods.frame_ready(period + 2));
     assert!(
@@ -3369,14 +3370,19 @@ struct GpuScreen {
     offers: Offers,
     frames: alloc::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     declines: Option<&'static str>,
+    ready_for_cpu: alloc::sync::Arc<AtomicBool>,
 }
 impl Scanout for GpuScreen {
     fn mode(&self) -> Mode {
         MODE
     }
     fn present(&mut self, rows: &[u8]) -> Result<()> {
+        assert!(self.ready_for_cpu());
         self.frames.lock().unwrap().push(rows.to_vec());
         Ok(())
+    }
+    fn ready_for_cpu(&mut self) -> bool {
+        self.ready_for_cpu.load(Ordering::Relaxed)
     }
     fn try_present_gpu(
         &mut self,
@@ -3404,6 +3410,7 @@ fn a_composed_present_goes_to_the_gpu_and_falls_back_to_the_cpu_reported_once() 
             offers: alloc::sync::Arc::clone(&offers),
             frames: alloc::sync::Arc::clone(&frames),
             declines,
+            ready_for_cpu: alloc::sync::Arc::new(AtomicBool::new(declines.is_some())),
         };
         let mut methods = Methods::new(Box::new(screen), interface());
         let mut ram = guest_ram();
@@ -3455,6 +3462,55 @@ fn a_composed_present_goes_to_the_gpu_and_falls_back_to_the_cpu_reported_once() 
                 assert_eq!(reports, [format!("IOMFB composes on the CPU: {reason}")]);
             }
         }
+    }
+}
+
+#[test]
+fn a_busy_gpu_keeps_the_cpu_fallback_swap_queued_until_the_next_vblank() {
+    use stela_contracts::dma::Memory;
+
+    for outside_lock in [false, true] {
+        let ready = alloc::sync::Arc::new(AtomicBool::new(false));
+        let frames = alloc::sync::Arc::default();
+        let screen = GpuScreen {
+            offers: Offers::default(),
+            frames: alloc::sync::Arc::clone(&frames),
+            declines: Some("the GPU cannot compose this frame"),
+            ready_for_cpu: alloc::sync::Arc::clone(&ready),
+        };
+        let mut methods = Methods::new(Box::new(screen), interface());
+        let mut ram = guest_ram();
+        let mut present = |methods: &mut Methods, now| {
+            if outside_lock {
+                methods
+                    .compose(now, DART_PAGE, resolve)
+                    .unwrap()
+                    .run(&mut ram);
+                methods.finish_compose(0).unwrap()
+            } else {
+                methods
+                    .present(now, |dva, bytes| {
+                        ram.read_progress(GUEST + dva, bytes).is_ok()
+                    })
+                    .unwrap()
+            }
+        };
+
+        let swap = start_swap(&mut methods);
+        let input = submission(swap, &[(0, 4, 2, 0x1000)]);
+        assert_eq!(returned(methods.call(*b"A407", &input, 0xc)), [0; 12]);
+        assert!(!present(&mut methods, 0));
+        assert!(!methods.frame_ready(0), "no retry in the same vblank");
+        assert!(methods.frame_pending());
+        assert!(methods.completed.is_empty());
+        assert!(frames.lock().unwrap().is_empty());
+
+        ready.store(true, Ordering::Relaxed);
+        let next = methods.next_refresh;
+        assert!(present(&mut methods, next));
+        assert_eq!(frames.lock().unwrap().len(), 1);
+        complete(&mut methods, swap, true);
+        assert!(!methods.frame_pending());
     }
 }
 

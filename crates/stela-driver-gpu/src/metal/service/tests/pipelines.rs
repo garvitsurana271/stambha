@@ -2,12 +2,16 @@ use super::{
     GuestMemory, Memory, TestService, call, connect, new_function, new_library,
     render_pipeline_request, service, status,
 };
-use crate::metal::service::wire::{
-    ArchiveDataRequest, BufferResponse, ComputePipelineResponse, Empty, FunctionHandleRequest,
-    FunctionHandleResponse, Handle, Length, LinkedFunctionsRecord, NewArchiveRequest,
-    NewComputePipelineRequest, NewFunctionTableRequest, NewRenderPipelineRequest,
-    NewStitchedLibraryRequest, Operation, PipelineArchivesRecord, RenderPipelineResponse,
-    SetFunctionsRequest, Span, Status,
+use crate::metal::{
+    abi::BlendFactor,
+    pixel_format::PixelFormat,
+    service::wire::{
+        ArchiveDataRequest, BufferResponse, ComputePipelineResponse, Empty, FunctionHandleRequest,
+        FunctionHandleResponse, Handle, Length, LinkedFunctionsRecord, NewArchiveRequest,
+        NewComputePipelineRequest, NewFunctionTableRequest, NewRenderPipelineRequest,
+        NewStitchedLibraryRequest, Operation, PipelineArchivesRecord, RenderPipelineResponse,
+        SetFunctionsRequest, Span, Status,
+    },
 };
 use core::num::NonZeroU64;
 
@@ -338,6 +342,32 @@ fn render_pipelines_decode_their_targets_and_stages() {
 
     let mut masked = request;
     masked.targets.color_attachments[0].write_mask = 1 << 4;
+    // A two-plane extended-range target whose function blends as storage:
+    // its line names the format, the factors and the storage attachment.
+    let mut blended = request;
+    let attachment = &mut blended.targets.color_attachments[0];
+    attachment.pixel_format = PixelFormat::Rgb10A8_2pXr10.raw();
+    attachment.blending_enabled = 1;
+    attachment.source_rgb_blend_factor = BlendFactor::SourceAlpha.raw();
+    attachment.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha.raw();
+    attachment.source_alpha_blend_factor = BlendFactor::One.raw();
+    attachment.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha.raw();
+    call::<_, RenderPipelineResponse>(
+        &mut service,
+        connection,
+        Operation::NewRenderPipeline,
+        &blended,
+        memory,
+    )
+    .unwrap();
+    let noted = service.noted.take().unwrap();
+    assert!(
+        noted.contains(
+            "0:Rgb10A8_2pXr10 blend=(SourceAlpha,OneMinusSourceAlpha,Add;\
+             One,OneMinusSourceAlpha,Add) mask=0xf ext=3 storage=1"
+        ),
+        "{noted}"
+    );
     assert_eq!(
         status(call::<_, RenderPipelineResponse>(
             &mut service,

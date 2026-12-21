@@ -791,9 +791,9 @@ pub struct CommandBuffer {
     features: DynamicFeatures,
     pipelines: Vec<BoundPipeline>,
     workload: Workload,
-    /// What its passes change of the extended-range textures' planes,
-    /// applied once it is committed.
-    pub(crate) planes: super::device::resources::PlaneChanges,
+    /// The conversions recorded outright. The queue adds conversions it
+    /// decides when submitting the passes.
+    pub(crate) plane_counts: super::device::pass_times::PlaneCounts,
     /// The textures with aligned copies it writes, which its end copies
     /// back into their rows.
     pub(crate) aligned_writes: Vec<super::device::TextureId>,
@@ -816,7 +816,7 @@ impl CommandBuffer {
             features,
             pipelines: Vec::new(),
             workload: Workload::default(),
-            planes: Default::default(),
+            plane_counts: Default::default(),
             aligned_writes: Vec::new(),
             written: Vec::new(),
             surfaces: Vec::new(),
@@ -824,18 +824,12 @@ impl CommandBuffer {
         }
     }
 
-    /// Brackets the finished commands: `lead` runs first, after the
-    /// opening barrier, and `tail` last, before the completion signal.
-    pub(crate) fn surround(&mut self, lead: Vec<Command>, tail: Vec<Command>) {
-        if !lead.is_empty() {
-            let first = &mut self.recorder.segments[0].commands;
-            first.splice(1..1, lead);
-        }
-        if !tail.is_empty() {
+    /// Adds the writebacks and alias refreshes before the completion signal.
+    /// The queue inserts the opening uploads when it submits.
+    pub(crate) fn append_copy_writebacks(&mut self, mut commands: Vec<Command>) {
+        if !commands.is_empty() {
             self.recorder.push(Command::Barrier(FULL));
-            for command in tail {
-                self.recorder.push(command);
-            }
+            self.recorder.commands().append(&mut commands);
         }
     }
 
@@ -964,6 +958,24 @@ impl CommandBuffer {
         // completion signal; it orders after everything before it.
         if self.recorder.mappings.is_empty() {
             self.recorder.segments = merge_unwaited(core::mem::take(&mut self.recorder.segments));
+        }
+        if !self.surfaces.is_empty() {
+            for command in self
+                .recorder
+                .segments
+                .iter_mut()
+                .flat_map(|segment| &mut segment.commands)
+            {
+                if let Command::PlanePass(pass) = command
+                    && pass.writes_rows
+                    && pass.write_surface.is_none()
+                {
+                    pass.write_surface = self.surfaces.iter().find_map(|note| {
+                        (note.texture == Some(pass.attachment.texture))
+                            .then_some((note.surface, note.seed))
+                    });
+                }
+            }
         }
         Ok(())
     }

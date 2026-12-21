@@ -56,19 +56,67 @@ fn a_display_composition_completes_as_the_gpu_finishes_it() {
     assert_eq!(target.len(), 2);
     let (serial, copied) = shared.compose_display(&target, 1, &frame()).unwrap();
     assert_eq!(copied, 0);
-    assert_eq!(shared.display_composed(&target, serial), Some(false));
+    assert_eq!(shared.display_composed(&target, serial, &[]), Ok(false));
+    {
+        let mut turn = shared.try_turn().unwrap();
+        turn.device().backend().semaphore_error = Some(Error::OutOfMemory);
+    }
+    assert_eq!(
+        shared.display_composed(&target, serial, &[]),
+        Ok(false),
+        "a failed poll cannot release the scanout buffer"
+    );
+    {
+        let mut turn = shared.try_turn().unwrap();
+        turn.device().backend().semaphore_error = Some(Error::OutOfMemory);
+    }
+    shared.interrupted();
+    assert_eq!(shared.display_composed(&target, serial, &[]), Ok(false));
     {
         let mut turn = shared.try_turn().unwrap();
         turn.device().backend().finish();
     }
     // The GPU's interrupt, which the platform's waiter takes.
     shared.interrupted();
-    assert_eq!(shared.display_composed(&target, serial), Some(true));
+    assert_eq!(shared.display_composed(&target, serial, &[]), Ok(true));
     assert!(matches!(
         shared.compose_display(&target, 2, &frame()),
         Err(Error::Invalid(_))
     ));
     shared.release_display(target);
+}
+
+#[test]
+fn a_refused_composition_cannot_flip_even_when_its_completion_signals() {
+    let shared = Shared::new(service(), HOST);
+    let target = shared.share_scanouts(&[(3, 128)]).unwrap();
+    let refuse_frame = || {
+        let mut turn = shared.try_turn().unwrap();
+        turn.device().backend().refuse_next = Some(Error::OutOfMemory);
+    };
+    refuse_frame();
+    let (first, _) = shared.compose_display(&target, 0, &frame()).unwrap();
+    let (next, _) = shared.compose_display(&target, 0, &frame()).unwrap();
+    assert_eq!(shared.display_composed(&target, next, &[first]), Ok(false));
+    {
+        let mut turn = shared.try_turn().unwrap();
+        turn.device().backend().finish();
+    }
+    // The replacement rewrote all rows of the refused frame.
+    assert_eq!(shared.display_composed(&target, next, &[first]), Ok(true));
+    assert!(!shared.try_turn().unwrap().device().has_submit_failures());
+
+    refuse_frame();
+    let (last, _) = shared.compose_display(&target, 0, &frame()).unwrap();
+    {
+        let mut turn = shared.try_turn().unwrap();
+        turn.device().backend().finish();
+    }
+    assert_eq!(
+        shared.display_composed(&target, last, &[]),
+        Err(Error::OutOfMemory)
+    );
+    assert!(!shared.try_turn().unwrap().device().has_submit_failures());
 }
 
 /// A lost device takes none of a display's buffers, so the platform closes
@@ -110,8 +158,8 @@ fn a_busy_service_refuses_a_composition_past_the_wait_bound() {
         Err(Error::Unsupported(_))
     ));
     assert_eq!(
-        shared.display_composed(&target, 1),
-        Some(false),
+        shared.display_composed(&target, 1, &[]),
+        Ok(false),
         "a held service is not waited for"
     );
     drop(held);

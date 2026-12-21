@@ -277,6 +277,33 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         (self.submitted, self.completed)
     }
 
+    /// Notes the current seeds of the guest's active IOSurfaces. Work still
+    /// held for an event uses them when it submits, after a CPU write and
+    /// event signal that followed its commit.
+    pub fn report_surface_seeds(
+        &mut self,
+        connection: u64,
+        seeds: impl IntoIterator<Item = (u32, u32)>,
+    ) {
+        self.resources
+            .fresh_surface_seeds
+            .insert(connection, seeds.into_iter().collect());
+    }
+
+    /// The latest seed of IOSurface `surface`, or `reported` before any
+    /// fresh report.
+    pub fn surface_seed(&self, connection: u64, surface: u32, reported: u32) -> u32 {
+        if surface == 0 {
+            return reported;
+        }
+        self.resources
+            .fresh_surface_seeds
+            .get(&connection)
+            .and_then(|seeds| seeds.get(&surface))
+            .copied()
+            .unwrap_or(reported)
+    }
+
     /// Gives the device and its backend the platform's tick counter, which
     /// times the phases of the calls a [`Recorder`] names.
     pub fn set_clock(&mut self, ticks: fn() -> u64) {

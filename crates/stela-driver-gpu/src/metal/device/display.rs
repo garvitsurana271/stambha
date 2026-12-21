@@ -30,6 +30,8 @@ use stela_contracts::gate::MemoryRange;
 /// The Metal queue of the device's display compositions, which no guest
 /// queue's held work delays.
 const DISPLAY_QUEUE: u64 = u64::MAX - 1;
+/// Display compositions have no guest connection to answer their refusals.
+pub(crate) const DISPLAY_KEY: u64 = 0;
 
 /// The usage of the buffers the compose kernel addresses.
 const ADDRESSED: BufferUsage =
@@ -233,7 +235,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .and_then(|()| commands.compose(&mut self.resolver(), &arguments))
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         match recorded {
-            Ok(()) => self.commit_on(0, DISPLAY_QUEUE, commands),
+            Ok(()) => self.commit_answering_refusal(DISPLAY_KEY, DISPLAY_QUEUE, commands),
             Err(error) => {
                 self.discard(commands);
                 Err(error)

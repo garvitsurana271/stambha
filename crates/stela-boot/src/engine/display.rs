@@ -421,6 +421,12 @@ impl Scanout for MirroredScanout {
         self.scanout.monitor()
     }
 
+    /// A scanout whose GPU still owns its buffer is not ready here either:
+    /// the inner guard defers the swap rather than failing the present.
+    fn ready_for_cpu(&mut self) -> bool {
+        self.scanout.ready_for_cpu()
+    }
+
     fn present(&mut self, rows: &[u8]) -> Result<()> {
         timed(|| {
             self.fit(rows.len());

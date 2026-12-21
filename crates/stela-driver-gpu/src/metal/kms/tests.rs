@@ -777,6 +777,41 @@ fn a_present_where_a_request_must_wait_only_fills_and_queues() {
 }
 
 #[test]
+fn a_failed_cpu_fill_does_not_flip_the_partial_replacement_of_a_queued_frame() {
+    let mut card = Card::new(vec![mode(2, 2, PREFERRED)]);
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    display.drm.immediate = false;
+    display.draw_rows(None);
+    display.present_drawn().unwrap();
+    assert!(display.queued());
+
+    let failed = display.prepare_rows(Some(0..2), |y, row| {
+        if y == 1 {
+            return Err(stela_contracts::refuse!("could not read row"));
+        }
+        row.fill(1);
+        Ok(())
+    });
+    assert!(failed.is_err());
+    display.drm.immediate = true;
+    display.flush().unwrap();
+    assert_eq!(display.drm.flip_requests, 0);
+
+    let mut filled = Vec::new();
+    display
+        .prepare_rows(Some(0..1), |y, row| {
+            filled.push(y);
+            row.fill(2);
+            Ok(())
+        })
+        .unwrap()
+        .present()
+        .unwrap();
+    assert_eq!(filled, [0, 1], "retry still redraws every damaged row");
+    assert_eq!(display.drm.flip_requests, 1);
+}
+
+#[test]
 fn each_buffer_is_filled_with_its_own_stale_rows_and_the_damage() {
     let mut card = Card::new(vec![mode(2, 8, PREFERRED)]);
     let mut display = Display::take(&mut card, (2, 8)).unwrap();

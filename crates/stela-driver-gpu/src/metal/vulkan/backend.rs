@@ -469,6 +469,10 @@ pub trait Backend {
     /// elsewhere): the backend may recycle what those held, as after a
     /// [`Self::semaphore_value`] that answered `value`.
     fn timeline_passed(&mut self, _semaphore: Semaphore, _value: u64) {}
+    /// Whether a successful `submit` can still be refused by the driver.
+    fn can_refuse_in_background(&self) -> bool {
+        false
+    }
     /// The failure of a submission the driver refused while keeping the
     /// device, named by `value` on `semaphore`, which it still signaled
     /// after its waits; taken once. `None` for every other submission.

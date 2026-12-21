@@ -1968,10 +1968,9 @@ impl AppleDevices {
                     memory,
                     access: &mut access,
                 };
-                coprocessor.present(now, &mut port).map_err(|reason| {
+                self.frame_presented |= coprocessor.present(now, &mut port).map_err(|reason| {
                     DeviceError::TransferRefused(refuse!("DCPEXT swap surface").because(reason))
                 })?;
-                self.frame_presented = true;
             }
             self.service_dcp_link(index, cpu, memory, now)?;
         }

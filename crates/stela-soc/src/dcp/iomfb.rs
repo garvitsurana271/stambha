@@ -595,7 +595,7 @@ impl core::fmt::Display for Pacing {
         write!(
             f,
             " composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
-             gpu_copied_layers={} gpu_overdrawn={}",
+             gpu_copied_layers={} gpu_cpu_deferred={}",
             self.gpu_composed,
             self.cpu_composed,
             gpu.flipped,
@@ -603,7 +603,7 @@ impl core::fmt::Display for Pacing {
             gpu.total_ns as f64 / 1e6 / f64::from(gpu.flipped + gpu.replaced).max(1.0),
             gpu.longest_ns as f64 / 1e6,
             gpu.copied,
-            gpu.overdrawn,
+            gpu.cpu_deferred,
         )?;
         let Some(first) = self.swaps.first() else {
             return Ok(());
@@ -1544,21 +1544,26 @@ impl Methods {
     /// unreachable), hand the rows its damage covers to the scanout and
     /// queue the completion of every latched swap, oldest first. A swap is
     /// never completed before the pixels it shows are consumed; a failed
-    /// present keeps every swap and the latch for a retry.
+    /// present keeps every swap and the latch for a retry. If the GPU still
+    /// owns the scanout, leave the swaps queued for the next vblank.
     pub fn present(
         &mut self,
         now: u64,
         mut read: impl FnMut(u64, &mut [u8]) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.look_at_cursor(&mut read);
         let Some(batch) = self.batch(now) else {
-            return Ok(());
+            return Ok(false);
         };
         self.in_place = false;
         let scanout = self
             .scanout
             .as_mut()
             .expect("no batch while a compose has the scanout");
+        if !scanout.ready_for_cpu() {
+            self.defer_batch(&batch);
+            return Ok(false);
+        }
         let presented = scanout::present(
             scanout.as_mut(),
             &batch.layers,
@@ -1567,14 +1572,24 @@ impl Methods {
             &mut self.frame,
         );
         if batch.count == 0 && batch.ahead == 0 && !batch.cursor {
-            return self.repainted(presented);
+            let shown = presented.is_ok();
+            self.repainted(presented)?;
+            return Ok(shown);
         }
         presented?;
         // Both the surface DMA and host sink can refuse. The submitted swaps
         // own their surfaces until presentation succeeds, or the AP explicitly
         // aborts/shuts down; neither failure consumes them or queues D594.
         self.presented(batch);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Leave the swaps and their surfaces queued for the next vblank. A
+    /// vblank that passed during this compose may have opened another latch.
+    fn defer_batch(&mut self, batch: &Batch) {
+        if self.latched == Some(batch.due) {
+            self.latched = None;
+        }
     }
 
     /// What the vblank the display last passed latches at counter `now`,
@@ -1701,9 +1716,9 @@ impl Methods {
     /// Take back what a finished compose left, if it did: the scanout and
     /// its rows, then the present finished as in place. `Ok(true)` when it
     /// presented, `Ok(false)` when nothing finished or a read missed the
-    /// resolved pages (the latch stays open for a present in place), and
-    /// the present's refusal. A compose in flight is waited for at most
-    /// `spins` spin-loop hints.
+    /// resolved pages (the latch stays open for a present in place), or if
+    /// the CPU is waiting for the GPU's buffer. A compose in flight is waited
+    /// for at most `spins` spin-loop hints.
     pub fn finish_compose(&mut self, spins: u64) -> Result<bool> {
         let Some((_, done)) = &self.composing else {
             return Ok(false);
@@ -1719,7 +1734,7 @@ impl Methods {
         else {
             return Ok(false);
         };
-        let on_gpu = declined.is_none() && result.is_ok();
+        let on_gpu = declined.is_none() && matches!(result, Ok(true));
         if let Some(reason) = declined
             && self.cpu_composes.insert(reason)
         {
@@ -1733,8 +1748,12 @@ impl Methods {
             self.in_place = true;
             return Ok(false);
         }
+        if let Ok(false) = result {
+            self.defer_batch(&batch);
+            return Ok(false);
+        }
         if batch.count == 0 && batch.ahead == 0 && !batch.cursor {
-            return self.repainted(result).map(|()| false);
+            return self.repainted(result.map(|_| ())).map(|()| false);
         }
         result?;
         if !batch.cursor {

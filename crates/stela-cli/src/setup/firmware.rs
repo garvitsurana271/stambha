@@ -316,8 +316,27 @@ impl Sources {
     }
 }
 
+/// The exact bytes of a file the CLI carries, which needs no download:
+/// NVIDIA's driver licence ([`nvidia::carried`]), and the wireless regulatory
+/// database with its signature and licence (ISC, 8 KB in all). Their only
+/// source is git.kernel.org, whose web pages answer 403 to whole networks it
+/// sees crawlers on, and without them no stick could be made there.
+fn carried(artifact: &Artifact) -> Option<&'static [u8]> {
+    if artifact.source != recipes::WIRELESS_REGDB
+        || artifact.revision != recipes::WIRELESS_REGDB_REVISION
+    {
+        return nvidia::carried(artifact);
+    }
+    match artifact.member {
+        "regulatory.db" => Some(include_bytes!("firmware/regdb/regulatory.db")),
+        "regulatory.db.p7s" => Some(include_bytes!("firmware/regdb/regulatory.db.p7s")),
+        "LICENSE" => Some(include_bytes!("firmware/regdb/LICENSE")),
+        _ => None,
+    }
+}
+
 fn download(client: &Client, sources: &Sources, artifact: &Artifact) -> Result<Vec<u8>> {
-    if let Some(bytes) = nvidia::carried(artifact) {
+    if let Some(bytes) = carried(artifact) {
         artifact.verify(bytes)?;
         return Ok(bytes.to_vec());
     }
@@ -1631,6 +1650,26 @@ mod tests {
             assert!(read_cached(&alias, &artifact).is_err());
         }
     }
+    #[test]
+    fn the_regulatory_database_is_carried_with_its_pinned_bytes() {
+        for recipe in recipes::REGULATORY {
+            for artifact in [&recipe.image, recipe.license] {
+                let bytes = carried(artifact).unwrap_or_else(|| panic!("{}", artifact.member));
+                artifact.verify(bytes).unwrap();
+                assert_eq!(
+                    download(&client(), &Sources::default(), artifact).unwrap(),
+                    bytes
+                );
+            }
+        }
+        // Another revision's file is not the one carried.
+        let other = Artifact {
+            revision: "another",
+            ..recipes::REGULATORY[0].image
+        };
+        assert!(carried(&other).is_none());
+    }
+
     #[test]
     fn dry_run_plans_pins_without_cache_or_destination_writes() {
         let dir = tempfile::tempdir().unwrap();

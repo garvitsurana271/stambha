@@ -83,6 +83,10 @@ Rust standard library and          MIT OR Apache-2.0 (MIT used)       stela.efi,
 RustCrypto portions in
 stela-crypto (Graydon Hoare,
 Mozilla Foundation, RustCrypto)
+wireless-regdb (Luis R. Rodriguez, ISC                                stela
+Johannes Berg, Michael Green; in
+crates/stela-cli/src/setup/
+firmware/regdb)
 xnu headers                        APSL-2.0 and per-file notices      StelaGPU.kext
 Rust crates from crates.io         MIT, MIT OR Apache-2.0, ISC,       stela.efi, stela,
 (Cargo.lock lists them)            BSD-3-Clause, 0BSD, Zlib,          stela-gpu-maintenance

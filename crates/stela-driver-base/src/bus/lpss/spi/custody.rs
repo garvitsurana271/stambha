@@ -73,7 +73,7 @@ impl<R: Registers, T: Timer> Spi<R, T> {
             pxa2xx::PreparedController::new(Owner::new(registers), timer, timeout_us);
         if prepared.check_timer().is_err() {
             return Err(Failure {
-                error: Error::Configuration,
+                error: Error::Configuration(Configuration::Timer),
                 owner: prepared.into_kept(),
             });
         }

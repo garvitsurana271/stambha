@@ -98,10 +98,10 @@ unsigned int stela_libc_core(void)
 	return current_core;
 }
 
-/* The boot's default: Intel's CCS compression off. */
+/* The boot's default: Intel's CCS compression on. */
 int stela_libc_intel_ccs(void)
 {
-	return 0;
+	return 1;
 }
 
 /* One host processor: a thread runs through at its start. */

@@ -726,3 +726,95 @@ fn memory_policy_keeps_type_specific_scope_flags_and_unrounded_addresses() {
         fail(&table(&[&bad]), ErrorKind::BlockLength);
     }
 }
+
+#[test]
+fn discrete_gpu_unit_and_vram_scope_resolve_the_same_dgpu_requester() {
+    // A discrete GPU behind a root port is named by a Select entry in the IOMMU
+    // unit and scoped by a per-device IVMD carrying its VRAM range: the two
+    // descriptions must resolve to one requester, independent of block order.
+    const DGPU: RequesterId = RequesterId {
+        segment: 0,
+        device_id: 0x0100,
+    };
+    let mut all_devices = vec![0; IVMD_HEADER];
+    all_devices[0] = 0x20;
+    all_devices[1] = 0x03;
+    put16(&mut all_devices, 2, IVMD_HEADER as u16);
+    put64(&mut all_devices, 16, 0);
+    put64(&mut all_devices, 24, 0x8_0000_0000);
+    let mut vram = vec![0; IVMD_HEADER];
+    vram[0] = 0x21;
+    vram[1] = 0x0b;
+    put16(&mut vram, 2, IVMD_HEADER as u16);
+    put16(&mut vram, 4, DGPU.device_id);
+    put16(&mut vram, 8, DGPU.segment);
+    put64(&mut vram, 16, 0xc_0000_0000);
+    put64(&mut vram, 24, 0x4_0000_0000);
+    let entries = [entry(2, DGPU.device_id, 0, None), entry(2, 0x0200, 0, None)].concat();
+    let unit = hardware(0x40, DGPU.segment, 0x0010, &entries);
+    for order in [
+        [unit.as_slice(), all_devices.as_slice(), vram.as_slice()],
+        [vram.as_slice(), unit.as_slice(), all_devices.as_slice()],
+        [all_devices.as_slice(), vram.as_slice(), unit.as_slice()],
+    ] {
+        let raw = table(&order);
+        let parsed = Ivrs::parse(&raw, usize::MAX).unwrap();
+        assert!(parsed.skipped().is_empty());
+        let unit = parsed.units().next().unwrap();
+        assert_eq!(
+            (unit.id(), unit.version()),
+            (
+                RequesterId {
+                    segment: 0,
+                    device_id: 0x0010
+                },
+                HardwareVersion::Type40
+            )
+        );
+        let selected: Vec<_> = unit
+            .entries()
+            .filter(|item| matches!(item.kind, DeviceKind::Select(_)))
+            .map(|item| item.kind)
+            .collect();
+        assert_eq!(
+            selected,
+            [
+                DeviceKind::Select(DGPU),
+                DeviceKind::Select(RequesterId {
+                    segment: 0,
+                    device_id: 0x0200
+                })
+            ]
+        );
+        let definitions: Vec<_> = parsed.memory_definitions().collect();
+        assert_eq!(definitions.len(), 2);
+        let system = definitions
+            .iter()
+            .copied()
+            .find(|memory| matches!(memory.scope(), MemoryScope::AllDevices))
+            .unwrap();
+        let scoped = definitions
+            .iter()
+            .copied()
+            .find(|memory| matches!(memory.scope(), MemoryScope::Device(_),))
+            .unwrap();
+        assert_eq!(system.scope(), MemoryScope::AllDevices);
+        assert_eq!((system.start(), system.length()), (0, 0x8_0000_0000));
+        assert_eq!(system.raw(), all_devices);
+        assert_eq!(
+            scoped.scope(),
+            MemoryScope::Device(DGPU),
+            "the VRAM record must scope the same requester the unit names"
+        );
+        assert_eq!(
+            (scoped.segment(), scoped.device_id()),
+            (Some(DGPU.segment), DGPU.device_id)
+        );
+        assert_eq!(
+            (scoped.start(), scoped.length(), scoped.end()),
+            (0xc_0000_0000, 0x4_0000_0000, 0x10_0000_0000)
+        );
+        assert_eq!(scoped.raw(), vram);
+        assert_eq!(scoped.raw().as_ptr(), raw[scoped.offset()..].as_ptr());
+    }
+}

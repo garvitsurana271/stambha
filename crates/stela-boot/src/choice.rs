@@ -206,7 +206,25 @@ fn startup_disk(
         return (recorded, false);
     }
     let found = crate::installer::installed();
-    let ready: Vec<bool> = found.iter().map(|disk| starts(Some(disk))).collect();
+    // Stored once, so a stop after the walk's done line and before the
+    // resolve's result is the readiness check of the partitions found.
+    output::arguments(format_args!(
+        "STAMBHA SETTINGS resolve: found {} partitions\n",
+        found.len()
+    ));
+    output::flush_log();
+    let ready: Vec<bool> = found
+        .iter()
+        .map(|partition| {
+            // The readiness check reads NVRAM and the partition; a stop in
+            // it leaves the partition it was last on in the log.
+            output::arguments(format_args!(
+                "STAMBHA SETTINGS resolve: ready {partition}\n"
+            ));
+            output::flush_log();
+            starts(Some(partition))
+        })
+        .collect();
     match adopt(false, &ready) {
         Adopted::One(index) => {
             output::arguments(format_args!(
@@ -252,9 +270,19 @@ pub fn resolve(volume: &mut FileSystem, options: Vec<u8>, pending: &Pending) -> 
     let Ok(text) = core::str::from_utf8(&options) else {
         return options;
     };
+    // The step's subphases, each stored at once, so a stop in the step
+    // leaves the last one on the USB with the walk's own disk lines.
+    let trace = |what: &str| {
+        output::arguments(format_args!("STAMBHA SETTINGS resolve: {what}\n"));
+        output::flush_log();
+    };
+    trace("choices");
     // The disk the startup choices take ([`startup_disk`]), so that the
-    // default boot is checked on the macOS this PC holds.
-    let disk = match read(volume) {
+    // default boot is checked on the macOS this PC holds: either choice
+    // reads the disk record.
+    let choices = read(volume);
+    trace("record");
+    let disk = match choices {
         Some(choices) => startup_disk(volume, &choices, pending).0,
         None => chosen_disk(volume),
     };

@@ -194,6 +194,23 @@ fn spi_ids_select_source_clock_and_not_i2c_profiles() {
     );
 }
 
+/// The SPI functions of a 100-series PCH carry the touchpad and keyboard of
+/// a 2016-2017 MacBook Pro; both take the Sunrisepoint source clock.
+#[test]
+fn the_spi_functions_of_a_100_series_pch_take_the_sunrisepoint_clock() {
+    for device in [0xa160, 0xa166] {
+        let profile = Profile::select(Identity {
+            vendor: 0x8086,
+            device,
+            subsystem_vendor: 0x8086,
+            subsystem_device: 0x7270,
+        })
+        .unwrap();
+        assert_eq!(profile.family(), pxa2xx::Profile::Sunrisepoint);
+        assert_eq!(profile.root_clock_hz(), 120_000_000);
+    }
+}
+
 #[test]
 fn kept_private_reset_remap_fractional_clock_and_real_pio_compose_before_retirement() {
     for (device, root) in [
@@ -539,7 +556,7 @@ fn unchanged_linux_spi_pci_inventory_reset_remap_and_clock_functions_match_nativ
                 let owner = prepare_owner(r, 1);
                 if num(3) > u64::from(u32::MAX) {
                     let (error, returned) = owner.err().unwrap();
-                    assert_eq!(error, Error::Configuration);
+                    assert!(matches!(error, Error::Configuration(_)));
                     assert!(returned.phase == Phase::Unmodified);
                     let _retained = returned;
                     assert_eq!(h.borrow().drops, 0);

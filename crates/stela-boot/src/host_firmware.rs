@@ -185,12 +185,21 @@ fn read_file(mut file: RegularFile, expected: Option<usize>, limit: usize) -> Re
 /// Absence alone is optional. Any unreadable/malformed present manifest or
 /// missing/corrupt resource is a boot refusal, with no alternate-volume search.
 pub fn read(root: &mut Directory) -> Result<Resources> {
+    // The read's subphases, each stored at once: a stall here leaves the
+    // last line stored on the USB, as the step's `host-firmware` line does.
+    let trace = |what: &str| {
+        output::arguments(format_args!("STAMBHA SETTINGS host-firmware: {what}\n"));
+        output::flush_log();
+    };
+    trace("smbios");
     let smbios = smbios::capture();
+    trace("wifi");
     let mut wifi =
         [stela_boot_core::host_resources::wifi::Capture::default(); VARIABLE_DESCRIPTORS.len()];
     for (slot, descriptor) in wifi.iter_mut().zip(&VARIABLE_DESCRIPTORS) {
         *slot = wifi::capture(descriptor.variable)?;
     }
+    trace("manifest");
     let exact = match open(root, manifest::MANIFEST_PATH)? {
         Some(file) => Some(read_file(file, None, MAX_MANIFEST_BYTES)?),
         None => None,
@@ -214,6 +223,7 @@ pub fn read(root: &mut Directory) -> Result<Resources> {
             .saturating_sub(older.map(|image| image.length).sum::<usize>())
             .saturating_sub(observed as usize),
     };
+    trace("bundle");
     let bundled = bundle::read(root, room);
     if exact.is_none() && bundled.is_none() {
         output::arguments(format_args!("HOST FIRMWARE manifest=absent\n"));
@@ -222,6 +232,7 @@ pub fn read(root: &mut Directory) -> Result<Resources> {
             smbios,
             ..Resources::absent()
         };
+        trace("catalog");
         // SAFETY: freshly captured immutable permanent pages, identity mapped.
         let _ = unsafe {
             resources.catalog(|physical| physical, Some("before-ebs"), output::arguments)
@@ -284,6 +295,7 @@ pub fn read(root: &mut Directory) -> Result<Resources> {
         ..Resources::absent()
     };
     resources.images[..regions.len()].copy_from_slice(&regions);
+    trace("catalog");
     let started = output::now();
     // SAFETY: only this loader owns these permanent pages; identity alias is
     // currently mapped by firmware. Drop metadata before engine relocation.

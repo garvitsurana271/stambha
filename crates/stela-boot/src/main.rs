@@ -18,7 +18,7 @@ pub type Result<T, E = Refusal> = core::result::Result<T, E>;
 use core::{arch::asm, panic::PanicInfo};
 use stela_boot_core::apic;
 use uefi::{
-    Status,
+    Guid, Status,
     boot::{AllocateType, MemoryType},
     mem::memory_map::MemoryMap,
 };
@@ -240,6 +240,100 @@ static MOUNT_INTERFACE: [u8; stela_loader::mount_interface::MARKER_BYTES] =
 #[used]
 static HOST_FIRMWARE_INTERFACE: [u8; 21] = stela_loader::host_firmware::MOUNT_CAPABILITY;
 
+/// Apple's firmware protocol for switching the OS identity: it lets an
+/// application tell the firmware it is macOS, so the firmware powers the
+/// integrated GPU on. The interface has a version number and two methods:
+/// setting the OS vendor string and setting the OS version string.
+#[repr(C)]
+struct AppleSetOs {
+    version: u64,
+    set_os_version: unsafe extern "win64" fn(*const u8) -> Status,
+    set_os_vendor: unsafe extern "win64" fn(*const u8) -> Status,
+}
+
+// SAFETY: the GUID is the Apple firmware's own protocol identifier.
+unsafe impl uefi::Identify for AppleSetOs {
+    const GUID: Guid = Guid::from_bytes([
+        0x95, 0xda, 0xc5, 0xc5, 0x5c, 0x7d, 0xe6, 0x45, 0xb2, 0xf1, 0x3f, 0xd5, 0x2b, 0xb1, 0x00,
+        0x77,
+    ]);
+}
+impl uefi::proto::Protocol for AppleSetOs {}
+
+/// Tell Apple's firmware that the OS is macOS, so the firmware powers the
+/// integrated GPU on. The firmware only shows the Intel GPU when it sees an
+/// Apple OS; without this it powers the iGPU off and the native probe never
+/// finds it. This calls the firmware's own protocol, which is what the
+/// `apple_set_os.efi` utility does. A refusal is reported and the boot
+/// continues; the GPU switch takes effect at the next start.
+fn apple_set_os() {
+    use uefi::boot::get_handle_for_protocol;
+    use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams};
+
+    let handle = match get_handle_for_protocol::<AppleSetOs>() {
+        Ok(h) => h,
+        Err(error) => {
+            output::arguments(format_args!(
+                "FIRMWARE apple_set_os not found: {:?}; the firmware's GPU switch stays as it was\n",
+                error.status()
+            ));
+            return;
+        }
+    };
+
+    let vendor = c"Apple Inc.";
+    let version = c"Mac OS X 10.9";
+
+    // SAFETY: the protocol pointer is valid until boot services end, and the
+    // string pointers are valid static slices.
+    unsafe {
+        let protocol = uefi::boot::open_protocol::<AppleSetOs>(
+            OpenProtocolParams {
+                handle,
+                agent: uefi::boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        );
+        let protocol = match protocol {
+            Ok(p) => p,
+            Err(error) => {
+                output::arguments(format_args!(
+                    "FIRMWARE apple_set_os not opened: {:?}; the firmware's GPU switch stays as it \
+                     was\n",
+                    error.status()
+                ));
+                return;
+            }
+        };
+        let interface = &*protocol;
+
+        if interface.version != 0 {
+            let status = (interface.set_os_version)(version.as_ptr().cast());
+            if status.is_error() {
+                output::arguments(format_args!(
+                    "FIRMWARE apple_set_os version not set: {:?}\n",
+                    status
+                ));
+            }
+        }
+
+        let status = (interface.set_os_vendor)(vendor.as_ptr().cast());
+        if status == Status::SUCCESS {
+            output::arguments(format_args!(
+                "FIRMWARE apple_set_os: the firmware sees macOS, the integrated GPU gets power at \
+                 the next start\n"
+            ));
+        } else {
+            output::arguments(format_args!(
+                "FIRMWARE apple_set_os vendor not set: {:?}; the firmware's GPU switch stays as it \
+                 was\n",
+                status
+            ));
+        }
+    }
+}
+
 /// Turn off the watchdog firmware arms before it starts a boot program,
 /// which resets the machine unless boot services end within 5 minutes: the
 /// menu, the disk chooser, a slow stick and install verification all take
@@ -283,6 +377,7 @@ fn main() -> Status {
         ));
     }
     stop_firmware_watchdog();
+    apple_set_os();
     let heap_bytes =
         initial_heap_bytes().unwrap_or_else(|error| output::early_fatal(error.as_str()));
     let heap = uefi::boot::allocate_pages(

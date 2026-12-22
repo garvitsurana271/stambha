@@ -588,7 +588,7 @@ mod tests {
             "\n    ]\n}",
             "requirement(",
         );
-        assert_eq!(metal.len(), 18, "{metal:?}");
+        assert_eq!(metal.len(), 17, "{metal:?}");
         let mut program = names(
             &read("crates/stela-driver-gpu/src/intel/tests/anv_device.c"),
             "} requirements[] = {",

@@ -2,7 +2,7 @@
 //! One host keyboard or pointer, whatever its transport: probe returns them
 //! in one list and each is polled the same way for [`Input`] changes and sent
 //! the guest's lock-key LEDs.
-use super::{Input, hid_i2c, ish, ps2, touchpad, virtio::VirtioInput};
+use super::{Input, hid_i2c, ish, ps2, spi_hid, touchpad, virtio::VirtioInput};
 use crate::{Clock, block::BlockError, bus::i2c::Bus, usb::hid::UsbInput};
 use alloc::boxed::Box;
 use alloc::{format, string::String, vec::Vec};
@@ -21,6 +21,8 @@ pub enum InputDevice {
     Touchpad(Box<touchpad::TouchpadInput>),
     /// An Intel ISH with a keyboard or pointer client.
     Ish(Box<ish::IshInput>),
+    /// An Apple SPI keyboard/trackpad on LPSS SPI functions.
+    SpiHid(Box<spi_hid::Driver>),
 }
 
 /// What [`InputDevice::ps2_counters`] reports of an i8042.
@@ -51,6 +53,7 @@ pub enum InputError {
     I2cHid(hid_i2c::Error),
     Touchpad(touchpad::Error),
     Ish(ish::Error),
+    Spi(crate::bus::lpss::spi::Error),
 }
 
 impl core::fmt::Display for InputError {
@@ -61,6 +64,7 @@ impl core::fmt::Display for InputError {
             Self::I2cHid(error) => write!(f, "{error}"),
             Self::Touchpad(error) => write!(f, "{error}"),
             Self::Ish(error) => write!(f, "Intel ISH {error:?}"),
+            Self::Spi(error) => write!(f, "SPI HID {error:?}"),
         }
     }
 }
@@ -76,6 +80,7 @@ impl InputDevice {
             Self::I2cHid(device) => device.name.clone(),
             Self::Touchpad(device) => device.name.clone(),
             Self::Ish(device) => device.name.clone(),
+            Self::SpiHid(device) => device.name(),
         }
     }
 
@@ -117,6 +122,7 @@ impl InputDevice {
             Self::I2cHid(device) => device.poll(inputs).map_err(InputError::I2cHid),
             Self::Touchpad(device) => device.poll(inputs).map_err(InputError::Touchpad),
             Self::Ish(device) => device.poll(inputs).map_err(InputError::Ish),
+            Self::SpiHid(device) => device.poll(inputs).map_err(InputError::Spi),
         }
     }
 
@@ -126,6 +132,10 @@ impl InputDevice {
     pub fn set_touch_frames(&mut self, on: bool) -> bool {
         match self {
             Self::I2cHid(device) => device.set_touch_frames(on),
+            // The Apple SPI touchpad reports every contact in one frame already,
+            // so it has no mode to switch into. Left out, a laptop's own pad is
+            // refused here and never feeds the guest a frame at all.
+            Self::SpiHid(device) => device.set_touch_frames(on),
             _ => false,
         }
     }
@@ -148,6 +158,7 @@ impl InputDevice {
     pub fn touch_surface(&self) -> Option<super::multitouch::Surface> {
         match self {
             Self::I2cHid(device) => device.touch_surface(),
+            Self::SpiHid(device) => device.touch_surface(),
             _ => None,
         }
     }
@@ -158,6 +169,13 @@ impl InputDevice {
     pub fn set_leds(&mut self, leds: u8) -> Result<(), InputError> {
         match self {
             Self::Virtio(_) | Self::Touchpad(_) => Ok(()),
+            Self::SpiHid(device) => {
+                // Bit 1 is Caps Lock.
+                device
+                    .set_capsl_led(leds & 0x02 != 0)
+                    .map_err(InputError::Spi)?;
+                Ok(())
+            }
             Self::Usb(device) => device.set_leds(u16::from(leds)).map_err(InputError::Usb),
             Self::Ehci(device) => device.set_leds(u16::from(leds)).map_err(InputError::Usb),
             Self::Ps2(controller) if controller.borrow().has_keyboard() => controller
@@ -167,6 +185,17 @@ impl InputDevice {
             Self::Ps2(_) => Ok(()),
             Self::I2cHid(device) => device.set_leds(u16::from(leds)).map_err(InputError::I2cHid),
             Self::Ish(device) => device.set_leds(u16::from(leds)).map_err(InputError::Ish),
+        }
+    }
+
+    /// Set the keyboard backlight brightness for an SPI HID keyboard.
+    /// Brightness is 0..=255; 0 turns the backlight off.
+    pub fn set_backlight(&mut self, brightness: u8) -> Result<(), InputError> {
+        match self {
+            Self::SpiHid(device) => device
+                .set_backlight(u16::from(brightness))
+                .map_err(InputError::Spi),
+            _ => Ok(()),
         }
     }
 
@@ -202,7 +231,69 @@ impl InputDevice {
             Self::Ehci(device) => device.last_report(),
             Self::I2cHid(device) => device.last_report(),
             Self::Ish(device) => device.last_report(),
-            Self::Virtio(_) | Self::Ps2(_) | Self::Touchpad(_) => &[],
+            Self::Virtio(_) | Self::Ps2(_) | Self::Touchpad(_) | Self::SpiHid(_) => &[],
+        }
+    }
+
+    /// What a USB HID interface negotiated to be read as, said once at its
+    /// start for the log; `None` for any other device.
+    pub fn negotiation(&self) -> Option<&str> {
+        match self {
+            Self::Usb(device) => Some(device.negotiation()),
+            _ => None,
+        }
+    }
+
+    /// Reports decoded since the device started, for diagnostics; `0` for a
+    /// device that sends no HID reports.
+    pub fn received(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.received(),
+            _ => 0,
+        }
+    }
+
+    /// Reports the descriptor rejected since the device started, for
+    /// diagnostics; `0` for a device that sends no HID reports.
+    pub fn rejected(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.rejected(),
+            _ => 0,
+        }
+    }
+
+    /// Transfers answered with no descriptor to decode them against, for
+    /// diagnostics; `0` for a device that is not a USB HID interface. Each one
+    /// leaves the decoded and rejected counts both at zero, so an interface that
+    /// decodes nothing because it has nothing to decode against is told apart
+    /// from one whose endpoint transfers nothing only by this count.
+    pub fn boot_reports(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.boot_reports(),
+            _ => 0,
+        }
+    }
+
+    /// Polls whose queued transfer the controller reported not yet complete,
+    /// for diagnostics; `0` for a device that is not a USB HID interface. A
+    /// device whose endpoint transfers nothing leaves its TD out and every poll
+    /// counts one of these.
+    pub fn incomplete(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.incomplete(),
+            _ => 0,
+        }
+    }
+
+    /// Transfers the controller completed with no payload, for diagnostics;
+    /// `0` for a device that is not a USB HID interface. A transfer with nothing
+    /// in it decodes to no report and leaves the decoded and rejected counts both
+    /// at zero, so this tells an endpoint that completes empty from one that
+    /// never completes at all.
+    pub fn empty_completions(&self) -> u64 {
+        match self {
+            Self::Usb(device) => device.empty_completions(),
+            _ => 0,
         }
     }
 
@@ -220,7 +311,7 @@ impl InputDevice {
             Self::Virtio(device) => device
                 .broken
                 .then(|| String::from("the virtio device asked for a reset")),
-            Self::Ps2(_) | Self::Touchpad(_) => None,
+            Self::Ps2(_) | Self::Touchpad(_) | Self::SpiHid(_) => None,
         }
     }
 
@@ -234,6 +325,7 @@ impl InputDevice {
             Self::I2cHid(device) => device.device().needs_reset(),
             Self::Touchpad(device) => device.stopped(),
             Self::Ish(device) => device.stopped(),
+            Self::SpiHid(_) => false,
         }
     }
 }

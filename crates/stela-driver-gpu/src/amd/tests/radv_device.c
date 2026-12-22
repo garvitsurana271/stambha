@@ -36,6 +36,11 @@
 #include "radv_device_shader.h"
 #include "vk_internal_exts.h"
 
+/* The robustness2 and maintenance5 feature structures the Metal backend's
+ * probe chains (and their structure types) exist in Mesa's bundled Vulkan
+ * headers already, as `VkPhysicalDeviceRobustness2FeaturesEXT` and `VkPhysicalDeviceMaintenance5FeaturesKHR`
+ * (the latter an alias); the driver answers them like any other chained
+ * structure. */
 #define CHECK(condition)                                                                       \
 	do {                                                                                   \
 		if (!(condition)) {                                                            \
@@ -223,6 +228,91 @@ int main(int argc, char **argv)
 	CHECK(properties.properties.vendorID == 0x1002);
 	CHECK(properties.properties.deviceType == expected_type);
 	CHECK(driver.driverID == VK_DRIVER_ID_MESA_RADV);
+
+	/* The Metal device refuses a physical device missing any feature its
+	 * binding ABI or command model relies on (the `vkGetPhysicalDeviceFeatures2`
+	 * chain it probes); run that refusal over this device before a pipeline
+	 * could be built, so a device the backend would refuse fails the test. */
+	LOAD(instance, vkGetPhysicalDeviceFeatures2);
+	/* The backend's probe links only features its binding reads, all from
+	 * structures it enables, in one chain, every member false to start. */
+	VkPhysicalDeviceFeatures2 features = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+	};
+	VkPhysicalDeviceVulkan12Features vulkan12 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+	};
+	VkPhysicalDeviceVulkan13Features vulkan13 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+	};
+	VkPhysicalDeviceRobustness2FeaturesEXT robustness = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+	};
+	VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+	};
+	VkPhysicalDeviceConditionalRenderingFeaturesEXT conditional = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+	};
+	VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+	};
+	features.pNext = &vulkan12;
+	vulkan12.pNext = &vulkan13;
+	vulkan13.pNext = &robustness;
+	robustness.pNext = &unused;
+	unused.pNext = &conditional;
+	conditional.pNext = &maintenance5;
+	/* `vkGetPhysicalDeviceFeatures2` fills the chain; there is no result to
+	 * check. */
+	vkGetPhysicalDeviceFeatures2(physical, &features);
+	/* The topology property the probe reads is a device property, not a
+	 * feature; fetch it through its own structure. */
+	VkPhysicalDeviceProperties2 topology = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+	};
+	VkPhysicalDeviceExtendedDynamicState3PropertiesEXT topology_properties = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT,
+	};
+	topology.pNext = &topology_properties;
+	vkGetPhysicalDeviceProperties2(physical, &topology);
+	/* The backend's `requirements`: a miss here is one it refuses at open,
+	 * so name it. */
+	[[maybe_unused]] const struct {
+		const char *name;
+		VkBool32 present;
+	} required[] = {
+		{"bufferDeviceAddress", vulkan12.bufferDeviceAddress},
+		{"timelineSemaphore", vulkan12.timelineSemaphore},
+		{"synchronization2", vulkan13.synchronization2},
+		{"dynamicRendering", vulkan13.dynamicRendering},
+		{"descriptorIndexing",
+		 vulkan12.descriptorIndexing && vulkan12.runtimeDescriptorArray},
+		{"descriptorBindingPartiallyBound", vulkan12.descriptorBindingPartiallyBound},
+		{"descriptorBindingUpdateAfterBind", vulkan12.descriptorBindingSampledImageUpdateAfterBind &&
+						 vulkan12.descriptorBindingStorageImageUpdateAfterBind &&
+						 vulkan12.descriptorBindingUniformTexelBufferUpdateAfterBind &&
+						 vulkan12.descriptorBindingStorageTexelBufferUpdateAfterBind &&
+						 vulkan12.descriptorBindingUpdateUnusedWhilePending},
+		{"shaderImageArrayNonUniformIndexing",
+		 vulkan12.shaderSampledImageArrayNonUniformIndexing &&
+			 vulkan12.shaderStorageImageArrayNonUniformIndexing},
+		{"extendedDynamicState",
+		 properties.properties.apiVersion >= VK_API_VERSION_1_3},
+		{"maintenance5", vulkan13.maintenance4 && maintenance5.maintenance5},
+		{"vulkanMemoryModel", vulkan12.vulkanMemoryModel},
+		{"storageImageWithoutFormat",
+		 features.features.shaderStorageImageReadWithoutFormat &&
+			 features.features.shaderStorageImageWriteWithoutFormat},
+		{"independentBlend", features.features.independentBlend},
+		{"nullDescriptor", robustness.nullDescriptor},
+		{"conditionalRendering", conditional.conditionalRendering},
+		{"dynamicRenderingUnusedAttachments", unused.dynamicRenderingUnusedAttachments},
+		{"dynamicPrimitiveTopologyUnrestricted", topology_properties.dynamicPrimitiveTopologyUnrestricted},
+		{"hostQueryReset", vulkan12.hostQueryReset},
+	};
+	for (size_t required_i = 0; required_i < sizeof(required) / sizeof(required[0]); required_i++)
+		CHECK(required[required_i].present);
 
 	/* The hook answers one set per stage, and none past Mesa's stages. */
 	const void *options[STAGES];

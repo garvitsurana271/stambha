@@ -594,13 +594,20 @@ pub struct Requirement {
 /// ([`RenderPipelinePlan::topology_variants`]).
 ///
 /// [`RenderPipelinePlan::topology_variants`]: crate::metal::pipeline::RenderPipelinePlan::topology_variants
-pub fn requirements(features: &Features) -> [Requirement; 18] {
+///
+/// Nor is `shaderFloat16`: the half codes the layer moves are two-byte
+/// texel, buffer and output storage, and its half-float math lowers to
+/// single precision. The feature promises the hardware's fast 16-bit
+/// arithmetic, which the compiled shaders do not need, so a device that
+/// stores but does not fast-math halves still runs them; GFX8, where RADV
+/// leaves the flag off by default, does so. The device enables it when
+/// offered.
+pub fn requirements(features: &Features) -> [Requirement; 17] {
     let requirement = |name, present| Requirement { name, present };
     [
         requirement("bufferDeviceAddress", features.buffer_device_address),
         requirement("timelineSemaphore", features.timeline_semaphore),
         requirement("synchronization2", features.synchronization2),
-        requirement("shaderFloat16", features.shader_float16),
         requirement("dynamicRendering", features.dynamic_rendering),
         requirement(
             "descriptorIndexing",

@@ -26,7 +26,7 @@ fixture(const char *name)
 
 int main(void)
 {
-   const char *names[] = {"polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "gfx1201"};
+   const char *names[] = {"polaris11", "polaris12", "vega10", "raven", "navi10", "navi21", "navi31", "phoenix", "gfx1201"};
    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
       const struct amdgpu_device *dev = fixture(names[i]);
       /* Same raw AddrCreate inputs read by the original ac_surface_test.h.
@@ -74,6 +74,6 @@ int main(void)
    }
    printf("AMD public Addrlib ABI: UINT32=%zu UINT64=%zu BOOL32=%zu CREATE_IN=%zu CREATE_OUT=%zu\n",
           sizeof(UINT_32), sizeof(UINT_64), sizeof(BOOL_32), sizeof(ADDR_CREATE_INPUT), sizeof(ADDR_CREATE_OUTPUT));
-   puts("AMD hosted surface: 8 retained-fixture layout cases passed; physical mappings unverified");
+   puts("AMD hosted surface: 9 retained-fixture layout cases passed; physical mappings unverified");
    return 0;
 }

@@ -316,7 +316,7 @@ impl HostUsb {
                     .map(|input| InputDevice::Usb(alloc::boxed::Box::new(input))),
             );
             for device in &added.devices {
-                output::arguments(format_args!("USB added {}\n", device.location));
+                output::arguments(format_args!("USB added {}\n", device.summary()));
             }
             if !changes.added.devices.is_empty() {
                 self.kept.push(Kept {

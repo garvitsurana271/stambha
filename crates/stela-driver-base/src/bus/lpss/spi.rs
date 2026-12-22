@@ -21,8 +21,39 @@ pub use profiles::Profile;
 pub enum Error {
     Platform(super::Error),
     Spi(pxa2xx::Error),
-    Configuration,
+    /// A register or the chip selects said this controller could not be
+    /// prepared, and which of the four checks refused: the name says where.
+    Configuration(Configuration),
     ProgressExhausted,
+}
+
+/// Which check refused to prepare the controller. Each one reads a different
+/// register or a different number, so they are told apart by name rather than
+/// all answering the same bare value. The ones that read a register carry what
+/// it returned, so a refusal says not only which register failed but what was
+/// read there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Configuration {
+    /// The chip selects asked for, against what this profile allows.
+    ChipSelects(u8, u8),
+    /// The SSP capabilities register at 0x2fc, whose type field must read the
+    /// SSP's own value, and what it returned.
+    Capabilities(u32),
+    /// The physical base the mapping holds, which must be a page-aligned
+    /// address with room for the window, and that base.
+    Base(u64),
+    /// The input clock the fractional divider yields, which must be a real
+    /// rate rather than zero.
+    Clock(u64),
+    /// The timer the board's timing contract holds, which must complete the
+    /// durations prepare asks it for.
+    Timer,
+    /// The identity's vendor, which is Intel's on every controller this
+    /// driver prepares, and the vendor read.
+    Vendor(u16),
+    /// The identity's device, which no profile table here names, and the
+    /// device read.
+    Device(u16),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -60,7 +91,10 @@ impl<R: Registers> Owner<R> {
             4
         };
         if chip_selects == 0 || chip_selects > maximum {
-            return Err(Error::Configuration);
+            return Err(Error::Configuration(Configuration::ChipSelects(
+                chip_selects,
+                maximum,
+            )));
         }
         self.description = Some(pxa2xx::Description {
             profile: profile.family(),
@@ -70,11 +104,11 @@ impl<R: Registers> Owner<R> {
         (|| {
             let caps = self.read(0x2fc)?;
             if caps == u32::MAX || caps & (15 << 4) != 2 << 4 {
-                return Err(Error::Configuration);
+                return Err(Error::Configuration(Configuration::Capabilities(caps)));
             }
             let base = self.registers.as_ref().unwrap().physical_base();
             if base == 0 || !base.is_multiple_of(4096) || base.checked_add(0x300).is_none() {
-                return Err(Error::Configuration);
+                return Err(Error::Configuration(Configuration::Base(base)));
             }
             let clock = self.read(0x200)?;
             // All bits belong to gates or M/N: 0xffffffff is a valid unity
@@ -89,7 +123,7 @@ impl<R: Registers> Owner<R> {
             self.description.as_mut().unwrap().input_clock_hz = u32::try_from(hz)
                 .ok()
                 .filter(|hz| *hz != 0)
-                .ok_or(Error::Configuration)?;
+                .ok_or(Error::Configuration(Configuration::Clock(hz)))?;
             self.phase = Phase::Touched;
             self.verified(0x204, 0)?;
             self.verified(0x204, 7)?;

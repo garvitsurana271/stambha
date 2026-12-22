@@ -997,6 +997,42 @@ fn upkeep_runs_where_the_platform_asks_holding_no_turn_and_bounded() {
     assert_eq!(WAKES.load(Ordering::SeqCst), 2, "nothing left to ask for");
 }
 
+/// The call that holds the turn may be this processor's own, waiting in the
+/// driver with a lock the upkeep's frees take.
+#[test]
+fn an_interrupt_during_a_call_leaves_the_upkeep_until_it_leaves() {
+    use crate::metal::device::fixture::MockOutside;
+    use alloc::sync::Arc;
+    use core::sync::atomic::AtomicUsize;
+    static WAKES: AtomicUsize = AtomicUsize::new(0);
+    let outside = Arc::new(MockOutside::default());
+    let mut service = service();
+    service.device().backend().outside = Some(outside.clone());
+    let shared = SharedService::new(
+        service,
+        ServiceHost {
+            wake: || {
+                WAKES.fetch_add(1, Ordering::SeqCst);
+            },
+            ..HOST
+        },
+    );
+    let connection = connect(&mut shared.try_turn().unwrap());
+    shared.set_outside_stack(0x8000);
+    outside.chores.store(1, Ordering::SeqCst);
+    let mut memory = Memory::default();
+    let call = gate_call(&mut memory, Operation::AllocatedSize, &[], 8);
+    GateService::serve(&shared, connection, call, &mut memory).unwrap();
+    assert_eq!(WAKES.load(Ordering::SeqCst), 1, "the call asked for it");
+    let held = shared.try_turn().unwrap();
+    shared.interrupted();
+    assert_eq!(outside.upkept.load(Ordering::SeqCst), 0, "not in the call");
+    drop(held);
+    assert_eq!(WAKES.load(Ordering::SeqCst), 2, "the call asks for a look");
+    shared.interrupted();
+    assert_eq!(outside.upkept.load(Ordering::SeqCst), 1);
+}
+
 /// The platform's upkeep does nothing while another caller holds the
 /// outside lock; that caller asks again once it leaves.
 #[test]

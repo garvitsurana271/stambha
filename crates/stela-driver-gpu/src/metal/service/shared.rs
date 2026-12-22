@@ -2282,9 +2282,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// holds the service, once it leaves.
     pub fn interrupted(&self) {
         self.stale.store(true, Ordering::SeqCst);
-        if let Some(mut turn) = self.try_turn() {
-            turn.look();
-        }
+        let Some(mut turn) = self.try_turn() else {
+            // The call may be this processor's own, waiting in the driver
+            // for the Linux work that led here: ANV submits holding the
+            // device's mutex, which the upkeep's frees take. The look the
+            // call asks for as it leaves runs the upkeep.
+            return;
+        };
+        turn.look();
+        drop(turn);
         // The platform looks where a host kernel call costs least, which is
         // where the work after the turns costs least too.
         if self.upkeep_asked.load(Ordering::Acquire) {

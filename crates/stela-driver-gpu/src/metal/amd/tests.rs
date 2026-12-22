@@ -83,6 +83,43 @@ fn a_discrete_gpu_reports_its_link_and_where_it_is() {
     assert!(external.removable);
 }
 
+/// GC 12.0.0, the graphics of the Radeon RX 9000 series (Navi 44, the RX
+/// 9060 XT) and its name in amdgpu's interface; the first generation with a
+/// 128-byte row-pitch alignment.
+const GC_12_0_0: u32 = 152;
+const GC_12_0_0_NAME: Option<&str> = Some("GC_12_0_0");
+
+#[test]
+fn a_gfx12_gpu_addresses_128_byte_rows_in_place() {
+    let navi = admit_named(
+        &radv(PhysicalDeviceType::DiscreteGpu),
+        GC_12_0_0,
+        GC_12_0_0_NAME,
+        attachment(false),
+    )
+    .unwrap();
+    assert_eq!(navi.architecture, "GC_12_0_0");
+    // GFX12 addresses a 128-byte row pitch in place (`ac_surface_get_pitch_align`);
+    // the base address stays 256-byte aligned.
+    assert_eq!(navi.linear_row_alignment, 128);
+    assert_eq!(navi.linear_offset_alignment, 256);
+}
+
+#[test]
+fn a_gfx11_gpu_keeps_its_256_byte_rows() {
+    // The existing RAPHAEL (GC 10.3.6, GFX11) expectation: unchanged by the
+    // GFX12 row-pitch alignment.
+    let platform = admit_named(
+        &radv(PhysicalDeviceType::DiscreteGpu),
+        RAPHAEL,
+        NAME,
+        attachment(false),
+    )
+    .unwrap();
+    assert_eq!(platform.linear_row_alignment, 256);
+    assert_eq!(platform.linear_offset_alignment, 256);
+}
+
 #[test]
 fn other_vendors_drivers_families_and_devices_are_refused() {
     let mut nvidia = radv(PhysicalDeviceType::DiscreteGpu);

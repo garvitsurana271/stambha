@@ -40,15 +40,39 @@ pub enum Refusal {
 /// addrlib lays out a linear image with a row pitch of 256 bytes' worth of
 /// elements on GFX9 to GFX11, 128 on GFX12 and at most 128 before GFX9
 /// (`ac_surface_get_pitch_align`); an explicit pitch must be a multiple of
-/// it. 256 bytes satisfies every generation. GFX10 alone takes no pitch but
-/// its own (`ac_surface_override_offset_stride`), so there an explicitly
-/// pitched linear image whose pitch is not the 256-byte-aligned row is
-/// refused by RADV.
+/// it. Stela drives no generation before GFX9, so its row alignment is 128
+/// on GFX12 and 256 otherwise. GFX10 alone takes no pitch but its own
+/// (`ac_surface_override_offset_stride`), so there an explicitly pitched
+/// linear image whose pitch is not the 256-byte-aligned row is refused by
+/// RADV.
 const LINEAR_ROW_ALIGNMENT: u64 = 256;
+/// GFX12's row-pitch alignment (`ac_surface_get_pitch_align`): the hardware
+/// addresses 128-byte rows in place, so Stela skips its aligned copy for such
+/// rows.
+const LINEAR_ROW_ALIGNMENT_GFX12: u64 = 128;
 /// An image descriptor holds its base address in 256-byte units
 /// (`ac_build_texture_descriptor`), so a linear image starts 256-byte
 /// aligned in its memory.
 const LINEAR_OFFSET_ALIGNMENT: u64 = 256;
+
+/// The row-pitch alignment of a linear image on the family `name`
+/// (`ac_surface_get_pitch_align`): 128 bytes on GFX12, 256 on GFX9 to GFX11.
+/// Stela drives no generation before GFX9, so the answer is 128 on GFX12 and
+/// 256 otherwise. The generation is the family name's major version, which
+/// Mesa reads as the graphics IP block's major (`ac_gpu_info`).
+fn linear_row_alignment(name: &str) -> u64 {
+    let generation = name
+        .strip_prefix("GC_")
+        .and_then(|rest| rest.split('_').next())
+        .and_then(|major| major.parse::<u8>().ok())
+        .unwrap_or(0);
+    if generation >= 12 {
+        LINEAR_ROW_ALIGNMENT_GFX12
+    } else {
+        LINEAR_ROW_ALIGNMENT
+    }
+}
+
 /// RADV binds sparse resources in the GPU's 64 KiB pages
 /// (`RADV_SPARSE_BUFFER_ALIGNMENT`, the image mip tail's size), Vulkan's
 /// standard sparse block shapes' size.
@@ -110,7 +134,7 @@ pub fn admit_named(
         // later compute accelerators, which have no outputs either way.
         headless: false,
         removable: attachment.external,
-        linear_row_alignment: LINEAR_ROW_ALIGNMENT,
+        linear_row_alignment: linear_row_alignment(name),
         linear_offset_alignment: LINEAR_OFFSET_ALIGNMENT,
         sparse_page_bytes: SPARSE_PAGE_BYTES,
         heaps: HeapLayout::Disjoint,

@@ -116,7 +116,7 @@ impl Composition {
         if let Some(reason) = self.refused {
             return GpuPresent::Declined(reason);
         }
-        let frame_layers = match display_layers(layers, physical) {
+        let frame_layers = match display_layers(layers, physical, true) {
             Ok(frame_layers) => frame_layers,
             Err(reason) => return GpuPresent::Declined(reason),
         };
@@ -324,7 +324,7 @@ impl Composition {
             .map(|buffer| (buffer.fd, buffer.bytes as u64))
             .collect();
         match service.share_scanouts(&descriptors) {
-            Ok(target) => {
+            (Ok(target), _) => {
                 let again = self.lost.take().is_some();
                 self.shared = Some(Shared {
                     service,
@@ -346,17 +346,17 @@ impl Composition {
                 }
                 Ok(())
             }
-            Err(Error::DeviceLost) => {
-                // A lost device took none of the descriptors. Its reopened
-                // successor takes the buffers, exported anew.
-                for (fd, _) in descriptors {
-                    client::close_descriptor(fd);
+            (Err(error), consumed) => {
+                // Whatever the error, only the descriptors the driver took
+                // (the consumed prefix) stay open; close the unconsumed
+                // suffix so a failed import does not leak them.
+                for (fd, _) in descriptors.iter().skip(consumed) {
+                    client::close_descriptor(*fd);
                 }
-                self.lost = Some(generation);
-                Err(LOST)
-            }
-            Err(error) => {
-                // The descriptors stay open: the driver may have taken some.
+                if matches!(error, Error::DeviceLost) {
+                    self.lost = Some(generation);
+                    return Err(LOST);
+                }
                 self.report(name, "imports no scanout buffer", error);
                 Err(self.refuse("the display's GPU imports no scanout buffer"))
             }
@@ -387,10 +387,14 @@ impl Composition {
 }
 
 /// `layers` as the compose kernel reads them: their planes' guest pages
-/// by `physical`, or why the kernel cannot read them.
-fn display_layers(
+/// by `physical`, or why the kernel cannot read them. With `device_copies`
+/// a two-plane layer's surface ID lets the kernel read the GPU's own copy
+/// of its planes instead; without, it reads the guest's pages in place, as
+/// the CPU composer does.
+pub(super) fn display_layers(
     layers: &[Layer],
     physical: &dyn Fn(u64) -> Option<u64>,
+    device_copies: bool,
 ) -> Result<Vec<DisplayLayer>, &'static str> {
     if layers.len() > 4 {
         return Err("the GPU composes four layers at most");
@@ -428,7 +432,7 @@ fn display_layers(
                 premultiplied: layer.premultiplied,
                 source: rect(layer.source),
                 destination: rect(layer.destination),
-                surface: layer.id,
+                surface: if device_copies { layer.id } else { 0 },
             })
         })
         .collect()

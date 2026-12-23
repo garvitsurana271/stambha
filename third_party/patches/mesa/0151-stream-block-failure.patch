@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0900
+Subject: [PATCH] hasvk: hand out no state when a state stream's block fails
+
+The bounded state pools of Gen7.5 can refuse a block once their address window
+is full; anv_state_stream_alloc stored the refusal as its current block and
+returned a state whose map is NULL, which command recording writes through.
+Return ANV_STATE_NULL instead.
+
+---
+ src/intel/vulkan_hasvk/anv_allocator.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index 0a4da18d..56eea5d6 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -1312,6 +1312,11 @@ anv_state_stream_alloc(struct anv_state_stream *stream,
+ 
+       stream->block = anv_state_pool_alloc_no_vg(stream->state_pool,
+                                                  block_size, PAGE_SIZE);
++      if (stream->block.map == NULL) {
++         /* The pool's window is full: hand out nothing rather than a
++          * state whose map is NULL, which a caller would write through. */
++         return ANV_STATE_NULL;
++      }
+       util_dynarray_append(&stream->all_blocks, stream->block);
+       VG(VALGRIND_MAKE_MEM_NOACCESS(stream->block.map, block_size));
+ 

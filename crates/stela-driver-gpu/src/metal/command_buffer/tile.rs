@@ -14,7 +14,7 @@ use super::{BufferRef, CommandBuffer, ComputePipelineState, Resolver, Slot, rend
 use crate::metal::{
     binding::{DispatchArguments, PushConstants, ResourceId},
     capabilities::{MAX_BUFFER_BINDINGS, Size},
-    error::{Error, Result, ensure},
+    error::{Error, Result, ensure, require},
     hazard::{RENDER_PASS, Use},
     pipeline::{TileTarget, tile_variant},
     shader::Specialization,
@@ -146,6 +146,15 @@ impl CommandBuffer {
             ensure(
                 attachment.is_none() || pass.color.get(index).is_some_and(Option::is_some),
                 "the tile pipeline's color attachments are the pass's",
+            )?;
+            // The tile target's storage metadata compiles for an IOSurface's
+            // full-float working image of a two-plane extended-range
+            // attachment: a texture's own half floats cannot bind it.
+            require(
+                attachment.is_none()
+                    || pass.inputs.extended_planes[index].is_none_or(|planes| planes.working),
+                "tile functions of a two-plane extended-range attachment that is not an \
+                 IOSurface working image",
             )?;
         }
         ensure(

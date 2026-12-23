@@ -108,6 +108,15 @@ impl Session {
     pub fn ledger(&self) -> &[Value] {
         &self.ledger
     }
+    /// Restart the protocol in place (stale stream), keeping the ledger:
+    /// callers slice the ledger by a cursor taken before the restart.
+    pub fn restart_preserving_ledger(&mut self) {
+        let ledger = core::mem::take(&mut self.ledger);
+        let ledger_bytes = self.ledger_bytes;
+        *self = Self::new();
+        self.ledger = ledger;
+        self.ledger_bytes = ledger_bytes;
+    }
     pub fn outstanding(&self) -> usize {
         self.outstanding.len()
     }

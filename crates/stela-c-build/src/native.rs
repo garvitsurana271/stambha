@@ -22,7 +22,12 @@ pub fn configure() -> cc::Build {
     for flag in crate::UNHARDENED {
         build.flag(flag);
     }
-    build.flag("-mno-red-zone").flag("-mgeneral-regs-only");
+    // No debug info in the image: none is read from it, and the sections
+    // made the final link of a 600 MB binary for an 86 MB one.
+    build
+        .flag("-mno-red-zone")
+        .flag("-mgeneral-regs-only")
+        .flag("-g0");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("uefi") {
         // Native Linux code assumes LP64, as on Linux. Cygwin's target keeps
         // that data model while emitting COFF with the UEFI Win64 C ABI;

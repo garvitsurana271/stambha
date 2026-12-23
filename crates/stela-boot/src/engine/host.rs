@@ -1052,7 +1052,7 @@ pub fn statistics() -> Statistics {
 /// does, but never exits to a hypervisor, which intercepts every CPUID: a
 /// block install and each link would otherwise pay a VM exit (Linux
 /// `iret_to_self`).
-fn serialize_code() {
+pub(crate) fn serialize_code() {
     // SAFETY: CPL0 in long mode, with no red zone. The frame IRETQ pops
     // holds the current SS, RSP, RFLAGS and CS and the next instruction, so
     // it changes nothing but the stack below RSP.

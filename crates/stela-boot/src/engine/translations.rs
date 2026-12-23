@@ -1635,9 +1635,19 @@ fn split_preload(
     Some((resident, remainder))
 }
 
-/// Make the store of the handoff file `region` the engine's: the GPT
-/// partition to open for writing it, when it can be written.
-pub fn install(region: &'static mut [u8]) -> Option<Guid> {
+/// What [`install`] found of the store's volume: the partition to open for
+/// the files beside the pack, and whether this boot's pack is written.
+pub struct Installed {
+    /// The volume's GPT partition, when the loader found one.
+    pub partition: Option<Guid>,
+    /// Whether this boot's pack is written to the file.
+    pub writable: bool,
+}
+
+/// Make the store of the handoff file `region` the engine's: the volume to
+/// open for the pack and the pipeline store, and whether the pack is
+/// written.
+pub fn install(region: &'static mut [u8]) -> Option<Installed> {
     let head = PLACEMENT_BYTES + SLOT_BYTES as usize;
     if region.len() < head || region[..8] != PLACEMENT_MAGIC {
         return None;
@@ -1825,26 +1835,45 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
             });
         }
         install_parts(translator, segments, 0, None);
+        // The store's volume, which `set_partition` may already hold, is
+        // kept: installing the pack replaces the boot, not its partition.
+        let partition = boot.as_mut().and_then(|boot| boot.partition.take());
+        output::arguments(format_args!(
+            "TRANSLATIONS install partition={}\n",
+            partition.is_some()
+        ));
         *boot = Some(Boot {
             translator,
-            partition: None,
+            partition,
         });
         AVAILABLE.shared_bound.store(0, Ordering::Release);
         AVAILABLE.capabilities.store(readable, Ordering::Release);
     });
     let partition = Guid(contents[16..32].try_into().expect("a GUID"));
-    (flags & WRITABLE != 0).then_some(partition)
+    // The partition is kept even when this boot's pack is not written: the
+    // files beside it (the pipeline store) are written when its volume is
+    // known, and only this PC's pack budget decides the pack's flags.
+    Some(Installed {
+        partition: partition
+            .0
+            .iter()
+            .any(|byte| *byte != 0)
+            .then_some(partition),
+        writable: flags & WRITABLE != 0,
+    })
 }
 
 /// Whether the store's partition is staged ([`super::storage::try_stage`]):
 /// its commands then queue, and processors step its I/O in bounded steps.
 static PARTITION_STAGED: AtomicBool = AtomicBool::new(false);
+/// A missing staged partition was logged once.
+static STAGED_MISSING: AtomicBool = AtomicBool::new(false);
 
-/// Keep `partition`, the store's volume, for the writes, staged when a
-/// slot is free, and find the pack file's device extents while its drivers
-/// may still be called directly: the writes while the guest runs only
-/// queue.
-pub fn set_partition(partition: Box<dyn BlockDevice>) {
+/// Keep `partition`, the store's volume, for the files beside the pack,
+/// staged when a slot is free. When `writable`, the pack is this boot's to
+/// write: its extents are found while its drivers may still be called
+/// directly, and the writes while the guest runs only queue.
+pub fn set_partition(partition: Box<dyn BlockDevice>, writable: bool) {
     let partition = match super::storage::try_stage(partition) {
         Ok(staged) => {
             PARTITION_STAGED.store(true, Ordering::Release);
@@ -1853,16 +1882,24 @@ pub fn set_partition(partition: Box<dyn BlockDevice>) {
         Err(unstaged) => unstaged,
     };
     let translator = BOOT.with(|boot| {
-        let boot = boot.as_mut()?;
+        // The store's volume is kept even when the loader read no pack
+        // (`install` returned none): the pipeline store still wants it.
+        let boot = boot.get_or_insert_with(|| Boot {
+            translator: translations::translator_id(),
+            partition: None,
+        });
         boot.partition = Some(partition);
-        AVAILABLE
-            .capabilities
-            .fetch_or(WRITE_PACK, Ordering::Release);
-        Some(boot.translator)
+        output::arguments(format_args!("STORE partition set writable={writable}\n"));
+        if writable {
+            AVAILABLE
+                .capabilities
+                .fetch_or(WRITE_PACK, Ordering::Release);
+        }
+        boot.translator
     });
-    let Some(translator) = translator else {
+    if !writable {
         return;
-    };
+    }
     let extents = with_store_file(&pack_name(&translator), |_, extents| extents.to_vec());
     WRITER.with(|held| match extents {
         Ok(extents) => held.extents = Some(extents),
@@ -1883,6 +1920,10 @@ pub fn with_store_file<R>(
 ) -> Result<R, String> {
     BOOT.with(|boot| {
         let boot = boot.as_mut().ok_or("no translation store")?;
+        output::arguments(format_args!(
+            "STORE {name} partition={}\n",
+            boot.partition.is_some()
+        ));
         let partition = boot
             .partition
             .take()
@@ -1909,10 +1950,14 @@ pub fn lend_staged_partition<R>(f: impl FnOnce(&mut dyn BlockDevice) -> R) -> Op
     if !PARTITION_STAGED.load(Ordering::Acquire) {
         return None;
     }
-    BOOT.with(|boot| {
+    let lent = BOOT.with(|boot| {
         let partition = boot.as_mut()?.partition.as_deref_mut()?;
         Some(f(partition))
-    })
+    });
+    if lent.is_none() && !STAGED_MISSING.swap(true, Ordering::Relaxed) {
+        output::arguments(format_args!("STORE staged partition is not open\n"));
+    }
+    lent
 }
 
 /// Milliseconds of `ticks` TSC ticks.
@@ -2819,11 +2864,16 @@ fn report_preload() {
 /// At a quiescent point (the guest restarts or powers off): the writer's
 /// stop ([`Writer::stop`]), carried out on the partition directly.
 pub fn write() {
+    // Whether this boot may write the pack, read before the capabilities
+    // are cleared: a loader that supplied a nonwritable partition (the RAM
+    // budget below the pack's floor) still records it for the store's files,
+    // but its pack must stay unchanged at shutdown.
+    let writable = available(WRITE_PACK)
+        && BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
     AVAILABLE.capabilities.store(0, Ordering::SeqCst);
     AVAILABLE.shared_bound.store(0, Ordering::Release);
     let started = output::now();
     let held = WRITER.holding(true, Option::take).flatten();
-    let writable = BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
     if let Some(mut held) = held.filter(|_| writable) {
         let stats = held.writer.stats();
         output::arguments(format_args!(

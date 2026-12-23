@@ -35,7 +35,14 @@ use stela_drivers::gpu::metal::deferred::Sliced;
 
 /// How long a slice runs before it gives its processor back at its next
 /// point: a guest interrupt on that processor waits about this long.
-pub(super) const SLICE_MICROS: u64 = 2000;
+///
+/// A call that waits for a compilation makes its job the guest's critical
+/// path: at 2 ms a cold `path_blit` pipeline (about 149 s of CPU in slices)
+/// took some 11 minutes of wall time at the 14–22% a busy guest leaves for
+/// deferred jobs, long enough for WindowServer's 50 s retries to exhaust the
+/// heap first. 10 ms still leaves XNU's half-second limit an order of
+/// magnitude, and gives a job several times the work per resumption.
+pub(super) const SLICE_MICROS: u64 = 10_000;
 
 /// `STELA_LIBC_PROCESSORS`: the C library's cores for host processors.
 pub(super) const LIBC_PROCESSORS: usize = 256;

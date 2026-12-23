@@ -822,6 +822,18 @@ impl Xhci {
                     if endpoint.rung { " rung" } else { "" },
                     if endpoint.waiting { " waiting" } else { "" },
                 );
+                // The transfer the guest last rang this endpoint for: where
+                // it is in its TD, so a transfer that stops advancing is
+                // visible in the boot log's periodic USB heartbeat.
+                if let Some(td) = &endpoint.td {
+                    let _ = write!(
+                        line,
+                        " tdprogress={}/{}+{}",
+                        td.index,
+                        td.trbs.len(),
+                        td.offset
+                    );
+                }
             }
             line.push(']');
         }

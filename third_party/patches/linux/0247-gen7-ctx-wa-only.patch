@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 23 Dec 2026 12:00:00 +0900
+Subject: [PATCH] fix(i915): skip the default context record only on Gen7
+
+__engines_record_defaults() returns early under CONFIG_STELA on every
+GPU, which skips intel_engine_emit_ctx_wa() and the capture of each
+engine's default_state. Only Gen7's context workarounds are written
+elsewhere (the masked register writes above); Skylake and later have no
+other path that writes theirs, so they record their defaults as usual.
+Gen7 jumps to the function's cleanup after its writes.
+---
+ drivers/gpu/drm/i915/gt/intel_gt.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
+index 45363b37181b88c5810daf7a0d8bb3c17de54e60..d4fe200a35c5584c309ae285247be4b023380317 100644
+--- a/drivers/gpu/drm/i915/gt/intel_gt.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt.c
+@@ -536,12 +536,12 @@
+ 	 * so leave it unset and let the probe continue.
+ 	 *
+ 	 * Skipping it also skips intel_engine_emit_ctx_wa(), the only path
+-	 * that writes the Gen7 context workarounds. The Haswell PRM requires
+-	 * PIXEL_SUBSPAN_COLLECT_OPT_DISABLE in CACHE_MODE_1 to be set, and
+-	 * nothing else sets it (it is not in the GT workaround list), so
+-	 * write it here, under the forcewake intel_gt_init() already holds,
+-	 * before the first render. The remaining context workarounds keep
+-	 * their priming-only loss.
++	 * that writes the context workarounds. Gen7's are written here, under
++	 * the forcewake intel_gt_init() already holds, before the first
++	 * render: the Haswell PRM requires PIXEL_SUBSPAN_COLLECT_OPT_DISABLE
++	 * in CACHE_MODE_1 to be set, and nothing else sets it (it is not in
++	 * the GT workaround list). Other generations record their defaults as
++	 * usual: no other path writes their context workarounds.
+ 	 */
+ 	if (GRAPHICS_VER(gt->i915) == 7) {
+ 		/*
+@@ -559,8 +559,8 @@
+ 		intel_uncore_rmw(gt->uncore, INSTPM, 0, instpm | instpm << 16);
+ 		intel_uncore_rmw(gt->uncore, CACHE_MODE_0_GEN7, cache0, cache0 << 16);
+ 		intel_uncore_rmw(gt->uncore, CACHE_MODE_1, 0, cache1 | cache1 << 16);
++		goto out;
+ 	}
+-	return 0;
+ #endif
+ 
+ 	/*

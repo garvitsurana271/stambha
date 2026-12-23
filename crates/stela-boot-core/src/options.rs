@@ -39,6 +39,14 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Leave the guest's modeled keyboard and pointer unplugged from the native
+/// hub (`--no-guest-hid`), so macOS cannot bind a DriverKit HID driver to
+/// its three `IOUSBHostInterface`s.
+pub const NO_GUEST_HID: &str = "--no-guest-hid";
+/// Do not link the StelaGPU kext into the guest's auxiliary kernel
+/// collection (`--no-guest-gpu-kext`), so `/arm-io/stela-gpu0` has no client
+/// holding the IORegistry root busy.
+pub const NO_GUEST_GPU_KEXT: &str = "--no-guest-gpu-kext";
 /// Tether a trusted iPhone's Personal Hotspot into the guest
 /// (`--iphone-tethering`). Every boot does by default now
 /// ([`System::apply_feature_defaults`]); the option is still taken, so a
@@ -410,6 +418,25 @@ pub const fn intel_ccs_line(on: bool) -> &'static str {
     }
 }
 
+/// Turns on the hasvk/ELK bring-up diagnostics (`STELA_TRACE=1` for Mesa;
+/// `--stela-trace`). The boot target has no environment for Mesa's
+/// `getenv` to read, so the compat libc that links Mesa (with the GPU
+/// stack, not in this crate) answers `STELA_TRACE` from this flag
+/// instead; without it every diagnostic gate stays off and the boot
+/// log carries none of the hasvk/ELK lines the bring-up relies on. A
+/// hand-written opt-in setup never writes, so the options revision stays.
+pub const STELA_TRACE: &str = "--stela-trace";
+
+/// The boot log's line of what [`STELA_TRACE`] chose.
+pub const fn stela_trace_line(on: bool) -> &'static str {
+    if on {
+        "GPU STELA TRACE on (--stela-trace): hasvk/ELK bring-up diagnostics are logged"
+    } else {
+        "GPU STELA TRACE off: hasvk/ELK bring-up diagnostics are silent; \
+         --stela-trace on the startup choice's line turns them on"
+    }
+}
+
 /// `--gpu-aspm`'s value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GpuAspm {
@@ -487,6 +514,12 @@ pub const HOST_CORE: &str = "--host-core";
 /// hand-written opt-in for debugging that setup never writes, so the
 /// options revision stays 13.
 pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
+
+/// Stops the run at the first crash (`--stop-on-crash`): a guest process
+/// the session reports crashed, or a GPU device that was lost. A
+/// hand-written opt-in for debugging that setup never writes, so the
+/// options revision stays 13.
+pub const STOP_ON_CRASH: &str = "--stop-on-crash";
 /// Keep the ITLB's lookup contexts across a TLBI of everything and verify
 /// each entry against the tables before any lookup uses it again, instead
 /// of forgetting them all (`--tlbi-keep on|off`, off unless given). A
@@ -760,13 +793,18 @@ pub struct System {
     /// partition instead (`SERIAL:GUID`).
     pub preboot: Option<Target>,
     /// Allow SIP-protected filesystem writes for this explicit maintenance boot.
+    /// `--bundle-repair`'s parse sets it too: the automatic repair is a
+    /// maintenance boot with protection off, recorded at its own trigger
+    /// rather than inferred from `bundle_repair` in the engine.
     pub maintenance_write: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
-    /// This boot is the automatic Metal plugin repair NVRAM asked for
-    /// (`--bundle-repair`, never from `stela.cfg`): single-user with
-    /// filesystem protection off, its console driven by the engine
-    /// (`bundle_repair`).
+    /// Run the repair maintenance driver at the console: the automatic
+    /// Metal plugin repair NVRAM asked for (`--bundle-repair`, never from
+    /// `stela.cfg`), and a plain `--single-user` boot, whose otherwise
+    /// unanswered shell the driver types commands into. Single-user with
+    /// filesystem protection off is the repair's alone, through
+    /// `maintenance_write`; `--single-user` keeps protection on.
     pub bundle_repair: bool,
     /// Keep the newest presented frame in host memory for a debugger to read:
     /// a passed-through GPU's picture otherwise leaves only through its port.
@@ -776,6 +814,8 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Log the hasvk/ELK bring-up diagnostics ([`STELA_TRACE`]).
+    pub stela_trace: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -943,6 +983,8 @@ pub struct System {
     pub host_core: Option<bool>,
     /// Run on after a guest kernel panic ([`KEEP_RUNNING_ON_PANIC`]).
     pub keep_running_on_panic: bool,
+    /// Stop at the first crash ([`STOP_ON_CRASH`]).
+    pub stop_on_crash: bool,
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
@@ -1043,6 +1085,12 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Cable the guest's modeled keyboard and pointer to the native hub
+    /// (`--no-guest-hid` leaves that port disconnected).
+    pub guest_hid: bool,
+    /// Whether the guest links the StelaGPU kext (`--no-guest-gpu-kext`
+    /// leaves that IORegistry node without a client).
+    pub guest_gpu_kext: bool,
     /// Bind a trusted iPhone's USB tethering interface, whose Personal
     /// Hotspot can then be the guest's network (`--iphone-tethering`). A
     /// parsed line keeps what it says; the boot turns it on unless
@@ -1114,6 +1162,7 @@ impl Default for System {
             scanout_mirror: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            stela_trace: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1164,6 +1213,7 @@ impl Default for System {
             no_acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
+            stop_on_crash: false,
             tlbi_keep: None,
             i915_guc: None,
             intel_gpu_driver: None,
@@ -1196,6 +1246,8 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            guest_hid: true,
+            guest_gpu_kext: true,
             iphone_tethering: false,
             no_iphone_tethering: false,
             battery: None,
@@ -1555,7 +1607,9 @@ impl System {
     /// plugin repair mend the installed system: none needs a battery, and a
     /// battery macOS read as empty or critical, which it shuts down at, or
     /// whose `lpem` powers the laptop off, would cut that work short. The
-    /// installed macOS takes one, in single-user and safe mode too.
+    /// installed macOS takes one, in safe mode too; a plain `--single-user`
+    /// boot selects the repair driver (see the parser) and is withheld
+    /// with it, as a repair.
     pub fn battery_withheld(&self, restoring: bool) -> Option<&'static str> {
         if restoring || self.install.is_some() || self.restore {
             Some("the macOS installer")
@@ -1784,10 +1838,20 @@ impl fmt::Display for System {
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
         line.flag(SINGLE_USER, self.single_user)?;
-        line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
+        // `--bundle-repair` is written only with its automatic-repair
+        // provenance (`maintenance_write`, set by that token's parse): a
+        // `bundle_repair` the parser derived from `--single-user` is
+        // written as `--single-user` alone and re-derived there, so the
+        // token never turns a single-user boot into a repair boot (with
+        // filesystem protection off) on the next parse.
+        line.flag(
+            boot_selection::BUNDLE_REPAIR_OPTION,
+            self.bundle_repair && self.maintenance_write,
+        )?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(STELA_TRACE, self.stela_trace)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,
@@ -1816,6 +1880,8 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(NO_GUEST_HID, !self.guest_hid)?;
+        line.flag(NO_GUEST_GPU_KEXT, !self.guest_gpu_kext)?;
         line.flag(IPHONE_TETHERING, self.iphone_tethering)?;
         line.flag(NO_IPHONE_TETHERING, self.no_iphone_tethering)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
@@ -1879,6 +1945,7 @@ impl fmt::Display for System {
             self.host_core.map(|on| if on { "on" } else { "off" }),
         )?;
         line.flag(KEEP_RUNNING_ON_PANIC, self.keep_running_on_panic)?;
+        line.flag(STOP_ON_CRASH, self.stop_on_crash)?;
         line.value(
             TLBI_KEEP,
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),

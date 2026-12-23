@@ -138,6 +138,7 @@ impl Air {
             decrypted,
             icv_error: false,
             signal_dbm: Some(-40),
+            channel: None,
         }));
     }
 
@@ -874,6 +875,7 @@ fn received_data_passes_its_replay_and_integrity_checks() {
             decrypted: true,
             icv_error: true,
             signal_dbm: None,
+            channel: None,
         }));
     wifi.carrier();
     assert_eq!(delivered(&mut wifi), []);

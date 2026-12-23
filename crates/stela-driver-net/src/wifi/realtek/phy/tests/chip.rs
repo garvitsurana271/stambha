@@ -774,6 +774,7 @@ impl OnChip {
                     self.produce([packet.len() as u32, 0, 1 << 28, 0, 0, 0], &[], &packet);
                 }
                 Incoming::Report(other) => panic!("no C2H encoding of {other:?}"),
+                Incoming::Scanned(_) => panic!("the host hops for this device"),
             }
         }
     }

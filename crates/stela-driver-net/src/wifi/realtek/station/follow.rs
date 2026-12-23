@@ -270,7 +270,7 @@ impl<D: Device> Rtl8822c<D> {
         Self::hardware(self.device.tune(&definition, false, eirp_mbm))?;
         self.tuned = Some(definition.control);
         let info = rate_info(context, definition.width, true, 0);
-        Self::hardware(self.device.command(commands::ra_info(info)))
+        Self::hardware(self.device.adapt_rates(context, info))
     }
 
     /// `ieee80211_send_nullfunc`, with its TX report asked for.

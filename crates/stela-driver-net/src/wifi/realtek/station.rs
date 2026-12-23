@@ -95,6 +95,8 @@ const ICV_BYTES: usize = 4;
 const RECEIVE_MICHAEL_KEY: usize = 24;
 /// `ieee80211_add_wmm_info_ie`, without U-APSD.
 const WMM_ELEMENT: [u8; 9] = [221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0];
+/// `SCAN_TIMEOUT`, iwlwifi's own watch over a scan its firmware runs.
+const DEVICE_SCAN_US: u64 = 20_000_000;
 /// `WLAN_CATEGORY_BACK`.
 const BLOCK_ACK_CATEGORY: u8 = 3;
 
@@ -108,6 +110,9 @@ pub struct Received {
     pub decrypted: bool,
     pub icv_error: bool,
     pub signal_dbm: Option<i8>,
+    /// Where it was heard, of a device that hops on its own. Without it, the
+    /// channel the radio was last tuned to.
+    pub channel: Option<(Band, u16)>,
 }
 
 /// What the device gave the host.
@@ -115,6 +120,19 @@ pub struct Received {
 pub enum Incoming {
     Frame(Received),
     Report(Report),
+    /// The device's own scan ended, whole or not.
+    Scanned(Outcome),
+}
+
+/// A scan a device runs on its own, [`Device::begin_scan`].
+pub struct ScanPlan<'a> {
+    pub channels: &'a [Channel],
+    /// The names to ask for; none at all only listens.
+    pub names: &'a [Vec<u8>],
+    /// The probe's elements after its name, by band, and those of any band.
+    pub elements_2ghz: Vec<u8>,
+    pub elements_5ghz: Vec<u8>,
+    pub elements: &'a [u8],
 }
 
 /// The key `rtw_sec_write_cam` writes to a CAM entry.
@@ -130,6 +148,34 @@ pub struct CamKey<'a> {
 /// What a radio's station needs of the hardware beneath it. Each operation is
 /// the hardware half of the mac80211 or rtw88 operation it names.
 pub trait Device {
+    /// The Linux driver this radio follows, as the log names it.
+    const NAME: &'static str = "rtw88";
+    /// Whether the station may ask for transmit Block Ack agreements, and join
+    /// data into A-MSDUs.
+    const AGGREGATES: bool = true;
+    /// The HT and VHT capabilities, as elements of an association request.
+    fn capabilities(band: Band) -> Vec<u8> {
+        capability_elements(band)
+    }
+    /// `channel`'s flags once the device's own limits join `flags`, the
+    /// country's. `None` where the device cannot stand at all.
+    fn restrict(&self, _channel: Channel, flags: u32) -> Option<u32> {
+        Some(flags)
+    }
+    /// `rtw_update_sta_info`'s rates of the AP `context` joined.
+    fn adapt_rates(&mut self, _context: &AssociationContext, info: RateInfo) -> Result<(), String> {
+        self.command(commands::ra_info(info))
+    }
+    /// Scan without the host, which then hears of the end by
+    /// [`Incoming::Scanned`]. False leaves the host to hop.
+    fn begin_scan(&mut self, _plan: &ScanPlan<'_>) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// A receive Block Ack agreement on `tid` from the sequence number
+    /// `start`, or its end. The host reorders either way.
+    fn set_block_ack(&mut self, _tid: u8, _start: Option<u16>) -> Result<(), String> {
+        Ok(())
+    }
     /// `rtw_set_channel`. While `scanning`, no calibration follows.
     fn tune(
         &mut self,
@@ -246,6 +292,8 @@ struct Hop {
     channels: Vec<Channel>,
     next: usize,
     leaves_at: u64,
+    /// The device hops, and has until `leaves_at` to say it ended.
+    device: bool,
 }
 
 /// What a run of the watchdog found.
@@ -346,7 +394,13 @@ fn rate_elements(band: Band) -> &'static [u8] {
 }
 
 /// `ieee80211_probereq_get`: the elements of a scan's probe on `band`.
-fn probe_request(local: Mac, ssid: &[u8], band: Band, extra: &[u8]) -> Vec<u8> {
+fn probe_request(
+    local: Mac,
+    ssid: &[u8],
+    band: Band,
+    capabilities: &[u8],
+    extra: &[u8],
+) -> Vec<u8> {
     let mut bytes = alloc::vec![0; 24];
     bytes[..2].copy_from_slice(&0x40u16.to_le_bytes());
     bytes[4..10].fill(0xff);
@@ -354,10 +408,14 @@ fn probe_request(local: Mac, ssid: &[u8], band: Band, extra: &[u8]) -> Vec<u8> {
     bytes[16..22].fill(0xff);
     bytes.extend_from_slice(&[0, ssid.len() as u8]);
     bytes.extend_from_slice(ssid);
-    bytes.extend_from_slice(rate_elements(band));
-    bytes.extend_from_slice(&capability_elements(band));
+    bytes.extend_from_slice(&probe_elements(band, capabilities));
     bytes.extend_from_slice(extra);
     bytes
+}
+
+/// What such a probe holds of `band` alone.
+fn probe_elements(band: Band, capabilities: &[u8]) -> Vec<u8> {
+    [rate_elements(band), capabilities].concat()
 }
 
 /// `rtw_update_sta_info`'s rate ID and what it tells firmware of the peer, on
@@ -604,7 +662,10 @@ pub struct Rtl8822c<D: Device> {
 impl<D: Device> Rtl8822c<D> {
     /// `device`, running at `address` under `country`, as a keeper's radio.
     pub fn new(device: D, address: Mac, country: Country, clock: Clock) -> Result<Self, Error> {
-        let channels = channels(&country);
+        let channels = channels(&country)
+            .into_iter()
+            .filter_map(|(channel, flags)| Some((channel, device.restrict(channel, flags)?)))
+            .collect();
         let watchdog_at = clock.now_us() + WATCHDOG_US;
         Ok(Self {
             device,
@@ -831,8 +892,8 @@ impl<D: Device> Rtl8822c<D> {
             Self::hardware(self.device.clear_key(key.entry))?;
         }
         self.power_save(false)?;
-        for agreement in &mut self.agreements {
-            *agreement = None;
+        for tid in 0..self.agreements.len() {
+            self.close_agreement(tid)?;
         }
         self.fragments.clear();
         self.changes.clear();
@@ -868,6 +929,19 @@ impl<D: Device> Rtl8822c<D> {
         Self::hardware(self.device.prepare_transmit())
     }
 
+    /// `ieee80211_scan_completed`.
+    fn end_scan(&mut self, outcome: Outcome) -> Result<(), Error> {
+        let Some(hop) = self.hop.take() else {
+            return Ok(());
+        };
+        Self::hardware(self.device.scanning(false))?;
+        self.scanner
+            .completed(hop.ticket, outcome)
+            .map_err(Error::Scan)?;
+        self.scanned = Some(hop.ticket);
+        Ok(())
+    }
+
     fn walk(&mut self, now: u64) -> Result<(), Error> {
         let Some(hop) = &self.hop else {
             return Ok(());
@@ -875,21 +949,20 @@ impl<D: Device> Rtl8822c<D> {
         if now < hop.leaves_at {
             return Ok(());
         }
-        let ticket = hop.ticket;
+        if hop.device {
+            return Err(Error::Hardware(String::from("the scan never ended")));
+        }
         let Some(channel) = hop.channels.get(hop.next).copied() else {
-            self.hop = None;
-            Self::hardware(self.device.scanning(false))?;
-            self.scanner
-                .completed(ticket, Outcome::Completed)
-                .map_err(Error::Scan)?;
-            self.scanned = Some(ticket);
-            return Ok(());
+            return self.end_scan(Outcome::Completed);
         };
         let request = self.scanner.request().ok_or(Error::Refused("scan"))?;
         let active = request.active() && self.probes(channel);
         let probes: Vec<Vec<u8>> = if active {
             let extra = request.extra_elements();
-            let probe = |ssid: &Vec<u8>| probe_request(self.address, ssid, channel.band, extra);
+            let probe = |ssid: &Vec<u8>| {
+                let capabilities = D::capabilities(channel.band);
+                probe_request(self.address, ssid, channel.band, &capabilities, extra)
+            };
             request.ssids().iter().map(probe).collect()
         } else {
             Vec::new()
@@ -933,7 +1006,7 @@ impl<D: Device> Rtl8822c<D> {
             && let Some(context) = &self.context
         {
             let info = rate_info(context, self.width(context), false, level);
-            Self::hardware(self.device.command(commands::ra_info(info)))?;
+            Self::hardware(self.device.adapt_rates(context, info))?;
         }
         self.watchdogs = self.watchdogs.wrapping_add(1);
         // `rtw_recalc_lps`, with `ieee80211_powersave_allowed`.
@@ -1092,7 +1165,7 @@ impl<D: Device> Rtl8822c<D> {
     /// `rtw_txq_check_agg` and `rtw_txq_ba_iter` of data just queued on `tid`.
     fn start_aggregation(&mut self, tid: u8) {
         let index = usize::from(tid);
-        if self.aggregating[index].is_some() || self.unaggregated[index] {
+        if !D::AGGREGATES || self.aggregating[index].is_some() || self.unaggregated[index] {
             return;
         }
         let now = self.clock.now_us();
@@ -1370,7 +1443,8 @@ impl<D: Device> Rtl8822c<D> {
             0 => peer,
             rate => peer.min(rate.into()),
         };
-        class == TxClass::Data
+        D::AGGREGATES
+            && class == TxClass::Data
             && self.tail_joins
             && context.channel().band != Band::Ghz2
             && !self.no_amsdu[usize::from(tid)]
@@ -1448,8 +1522,11 @@ impl<D: Device> Rtl8822c<D> {
                 Ok(())
             }
             Incoming::Report(_) => Ok(()),
+            Incoming::Scanned(outcome) => self.end_scan(outcome),
             // Nothing is heard before the radio first tunes.
-            Incoming::Frame(_) if self.tuned.is_none() => Ok(()),
+            Incoming::Frame(frame) if frame.channel.is_none() && self.tuned.is_none() => Ok(()),
+            // A scan leaves the country's channels only by the device's leave.
+            Incoming::Frame(frame) if self.stands(&frame).is_none() => Ok(()),
             Incoming::Frame(frame) => match self.mpdu(frame) {
                 Some(mpdu) => self.frame(mpdu, now),
                 // `ieee80211_rx_monitor`/`__ieee80211_rx_handle_packet`: a
@@ -1459,9 +1536,21 @@ impl<D: Device> Rtl8822c<D> {
         }
     }
 
-    /// The frame `received` holds, on the channel the radio stands on.
+    /// The channel `received` came on.
+    fn stands(&self, received: &Received) -> Option<Channel> {
+        match received.channel {
+            None => self.tuned,
+            Some((band, number)) => self
+                .channels
+                .iter()
+                .map(|(channel, _)| *channel)
+                .find(|channel| channel.band == band && channel.number == number),
+        }
+    }
+
+    /// The frame `received` holds, on the channel it came on.
     fn mpdu(&mut self, received: Received) -> Option<Mpdu> {
-        let channel = self.tuned?;
+        let channel = self.stands(&received)?;
         let radio = RadioStatus {
             band: channel.band,
             channel: channel.number,
@@ -1703,7 +1792,7 @@ impl<D: Device> Rtl8822c<D> {
             && frame.bytes().get(header.length) == Some(&BLOCK_ACK_CATEGORY)
         {
             if let Ok(action) = self.station.receive_block_ack(epoch, &frame, now) {
-                self.block_ack(action);
+                self.block_ack(action)?;
             }
             return Ok(());
         }
@@ -1798,7 +1887,7 @@ impl<D: Device> Rtl8822c<D> {
                     .station
                     .receive_authenticated_block_ack(&context, &frame, body, now)
                 {
-                    self.block_ack(action);
+                    self.block_ack(action)?;
                 }
             }
             0xd0 if matches!(body.first(), Some(0 | 9)) => self.switch_action(body, now),
@@ -1815,7 +1904,7 @@ impl<D: Device> Rtl8822c<D> {
         Ok(())
     }
 
-    fn block_ack(&mut self, action: ba::Action) {
+    fn block_ack(&mut self, action: ba::Action) -> Result<(), Error> {
         match action {
             ba::Action::Program {
                 ticket,
@@ -1831,6 +1920,10 @@ impl<D: Device> Rtl8822c<D> {
                         REORDER_TICKS_PER_SECOND,
                     ) {
                         Ok(reorder) => {
+                            Self::hardware(
+                                self.device
+                                    .set_block_ack(session.tid(), Some(session.start_sequence())),
+                            )?;
                             self.agreements[tid] = Some(reorder);
                             Completion::Accepted
                         }
@@ -1840,14 +1933,14 @@ impl<D: Device> Rtl8822c<D> {
                         }
                     }
                 } else {
-                    self.close_agreement(tid);
+                    self.close_agreement(tid)?;
                     Completion::Accepted
                 };
                 // SAFETY: the host alone holds an agreement's state, which now
                 // matches this ticket.
                 let completed = unsafe { self.station.complete_rx_block_ack(ticket, completion) };
                 if let Ok(action) = completed {
-                    self.block_ack(action);
+                    self.block_ack(action)?;
                 }
             }
             ba::Action::Transmit {
@@ -1875,13 +1968,16 @@ impl<D: Device> Rtl8822c<D> {
             ba::Action::Tx(action) => self.changes.push_back(action),
             ba::Action::None => {}
         }
+        Ok(())
     }
 
     /// `ieee80211_free_tid_rx`: what the agreement still held goes with it.
-    fn close_agreement(&mut self, tid: usize) {
+    fn close_agreement(&mut self, tid: usize) -> Result<(), Error> {
         if let Some(mut agreement) = self.agreements[tid].take() {
             agreement.stop();
+            Self::hardware(self.device.set_block_ack(tid as u8, None))?;
         }
+        Ok(())
     }
 
     /// `sta_rx_agg_reorder_timer_cb`, releasing what waited too long.
@@ -2035,7 +2131,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
     type Management = Arc<ManagementKey>;
     type Error = Error;
 
-    const NAME: &'static str = "rtw88";
+    const NAME: &'static str = D::NAME;
     /// rtw88 leaves `max_listen_interval` at mac80211's default.
     const LISTEN_INTERVAL: u16 = 5;
 
@@ -2116,7 +2212,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
 
     fn advertisement(&self, band: Band) -> Result<Advertisement, Error> {
         let mut elements = rate_elements(band).to_vec();
-        elements.extend_from_slice(&capability_elements(band));
+        elements.extend_from_slice(&D::capabilities(band));
         elements.extend_from_slice(&WMM_ELEMENT);
         let capabilities = Capabilities::parse(band, Role::Station, &elements)
             .map_err(|_| Error::Refused("advertisement"))?;
@@ -2153,11 +2249,24 @@ impl<D: Device> Radio for Rtl8822c<D> {
         self.scanner.submitted(ticket).map_err(Error::Scan)?;
         Self::hardware(self.device.filter_beacons(false))?;
         Self::hardware(self.device.scanning(true))?;
+        let request = self.scanner.request().ok_or(Error::Refused("scan"))?;
+        let device = Self::hardware(self.device.begin_scan(&ScanPlan {
+            channels: &channels,
+            names: if request.active() {
+                request.ssids()
+            } else {
+                &[]
+            },
+            elements_2ghz: probe_elements(Band::Ghz2, &D::capabilities(Band::Ghz2)),
+            elements_5ghz: probe_elements(Band::Ghz5, &D::capabilities(Band::Ghz5)),
+            elements: request.extra_elements(),
+        }))?;
         self.hop = Some(Hop {
             ticket,
             channels,
             next: 0,
-            leaves_at: now,
+            leaves_at: if device { now + DEVICE_SCAN_US } else { now },
+            device,
         });
         Ok(())
     }
@@ -2289,7 +2398,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
         let following = follow::Following::new(&context, self.clock.now_us());
         let info = rate_info(&context, following.width(), true, 0);
         self.following = Some(following);
-        Self::hardware(self.device.command(commands::ra_info(info)))?;
+        Self::hardware(self.device.adapt_rates(&context, info))?;
         Self::hardware(self.device.command(commands::media_status(MAC_ID, true)))?;
         Self::hardware(self.device.set_port(
             context.bssid(),

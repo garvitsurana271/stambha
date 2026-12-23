@@ -941,6 +941,7 @@ fn incoming(
         decrypted: facts.hardware_decrypted,
         icv_error: facts.icv_error,
         signal_dbm: signal.map(|signal| signal.power_dbm),
+        channel: None,
     };
     Some((Incoming::Frame(frame), signal))
 }
@@ -1084,6 +1085,8 @@ impl Device for Hardware {
                     ) => bluetooth.push(*report),
                     Incoming::Report(report) => dynamic.reported(report),
                     Incoming::Frame(frame) => dynamic.frame(&frame.bytes, signal, address, bssid),
+                    // This device never scans on its own.
+                    Incoming::Scanned(_) => {}
                 }
                 sink(item);
             })

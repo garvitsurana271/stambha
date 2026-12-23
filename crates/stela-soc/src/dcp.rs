@@ -595,7 +595,8 @@ impl Coprocessor {
     }
 
     /// When the display next needs a look: its next vblank, while anyone
-    /// listens for it, a swap waits or the scanout queued work.
+    /// listens for it, a swap waits or the scanout queued work, or a look
+    /// ahead of it for a flip the scanout wants asked for sooner.
     pub fn refresh_deadline(&self) -> Option<u64> {
         self.link.borrow().service().refresh_deadline()
     }

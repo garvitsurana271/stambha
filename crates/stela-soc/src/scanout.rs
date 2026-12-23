@@ -311,6 +311,18 @@ pub trait Scanout {
         false
     }
 
+    /// Whether a presented frame's flip is still to be asked for, on a lit
+    /// monitor whose sink wants it asked for before the monitor's next
+    /// blank (`--early-flip on`): its GPU composition runs, or the request
+    /// waits for another processor. The model then looks, and flushes, a
+    /// few times ahead of its next vblank. Unlike [`Self::queued`], work no
+    /// frame waits for, such as a connector look, is not counted. `false`
+    /// leaves the flip to whichever flush comes, the next vblank's at the
+    /// latest.
+    fn flip_pending(&self) -> bool {
+        false
+    }
+
     /// Finish what an earlier present queued, as far as this processor may:
     /// what must wait for another processor stays queued for a later flush.
     fn flush(&mut self) -> Result<()> {

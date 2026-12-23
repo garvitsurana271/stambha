@@ -157,6 +157,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateHybridScanout);
                 }
             }
+            EARLY_FLIP => {
+                let on = match value().ok_or(Error::EarlyFlip)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::EarlyFlip),
+                };
+                if options.early_flip.replace(on).is_some() {
+                    return Err(Error::DuplicateEarlyFlip);
+                }
+            }
             ASUS_MODE => {
                 let mode = AsusMode::parse(value().ok_or(Error::AsusMode)?)?;
                 if options.asus_mode.replace(mode).is_some() {

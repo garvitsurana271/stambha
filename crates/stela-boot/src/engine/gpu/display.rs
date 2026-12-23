@@ -10,7 +10,10 @@
 //! that lock, so a present only copies rows into a hidden buffer there and
 //! queues its page flip. The flip is requested on the boot CPU: by its own
 //! presents, or by the display's flush at the next vblank, which the home
-//! machine's device deadline brings there.
+//! machine's device deadline brings there. With `--early-flip on` that
+//! deadline also brings a few flushes before the monitor's next blank
+//! ([`Scanout::flip_pending`]), where a composition done within half a
+//! refresh otherwise waited for the next vblank and missed that blank.
 //!
 //! Hot-plug: once a second the same flush on the boot CPU reads the
 //! connectors as the driver last detected them, which its hot-plug
@@ -37,6 +40,21 @@ use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
 pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
+
+/// Whether a frame's flip is asked for soon after its composition completes
+/// (`--early-flip on`).
+static EARLY_FLIP: AtomicBool = AtomicBool::new(false);
+
+/// `--early-flip`, chosen before any display is taken.
+pub(in crate::engine) fn set_early_flip(on: bool) {
+    EARLY_FLIP.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY flips are asked for as compositions complete, before the monitor's next \
+             blank (--early-flip on); gpu_late in DCP PACING counts the ones that missed it\n"
+        ));
+    }
+}
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
@@ -241,6 +259,16 @@ impl Scanout for KmsScanout {
                 .as_ref()
                 .is_some_and(|(_, display)| display.queued())
             || self.composition.pending()
+    }
+
+    /// The lid's dark display takes no flip until it is lit again.
+    fn flip_pending(&self) -> bool {
+        EARLY_FLIP.load(Ordering::Relaxed)
+            && !self.panel.lid_dark()
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|(_, display)| display.queued() || self.composition.pending())
     }
 
     fn flush(&mut self) -> Result<()> {

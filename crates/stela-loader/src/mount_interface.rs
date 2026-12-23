@@ -55,6 +55,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--hybrid-scanout on|off`, a hand-written opt-in that
 /// composes an integrated GPU's panel on the discrete GPU: no line setup
 /// writes holds it.
+/// So does the fork's `--early-flip on|off`, a hand-written opt-in that
+/// asks for a composed frame's flip before the monitor's next blank: no
+/// line setup writes holds it.
 /// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
 /// hand-written options that turn the host's ACPI hardware mode on or off
 /// where a laptop runs it by default: no line setup writes holds them.

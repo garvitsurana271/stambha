@@ -170,6 +170,32 @@ fn a_hybrid_laptops_panel_is_copied_by_the_cpu_unless_hybrid_scanout_is_on() {
 }
 
 #[test]
+fn a_composed_frames_flip_waits_for_the_next_vblank_unless_early_flip_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.early_flip());
+    assert_eq!(plain.early_flip, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --early-flip on", true),
+        ("--system --early-flip off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.early_flip(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --early-flip", Error::EarlyFlip),
+        ("--system --early-flip yes", Error::EarlyFlip),
+        (
+            "--system --early-flip on --early-flip off",
+            Error::DuplicateEarlyFlip,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();

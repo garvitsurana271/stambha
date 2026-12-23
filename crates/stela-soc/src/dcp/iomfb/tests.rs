@@ -3731,3 +3731,310 @@ fn the_host_cursor_follows_every_vblank_while_the_guest_draws() {
         assert!(counts.given >= 2 * VBLANKS - 1, "{counts:?}");
     }
 }
+
+/// A 60 Hz display whose GPU composes the frames in `composes` ticks, taken
+/// in turn, and whose flips show at the monitor's blanks, as `KmsScanout` over DRM: the
+/// flip is asked for by a flush once the composition is complete, or by the
+/// next present; one asked while the last has not shown is busy and waits
+/// for a later flush.
+#[derive(Default)]
+struct FlipBench {
+    /// The counter, set before each look at the display.
+    now: u64,
+    composes: Vec<u64>,
+    /// The frames committed.
+    commits: usize,
+    /// Whether the sink wants its flips early (`--early-flip on`).
+    early: bool,
+    /// The frame being composed, by its commit, and when it completes.
+    composing: Option<(u64, u64)>,
+    /// The composed frame whose flip the driver has not taken.
+    queued: Option<u64>,
+    /// The blank the last flip taken shows at.
+    shows: u64,
+    /// Each frame shown: its commit and the blank it showed at.
+    shown: Vec<(u64, u64)>,
+    replaced: u32,
+}
+
+impl FlipBench {
+    const PERIOD: u64 = 400_000;
+    /// The monitor's blanks fall here and every period on: off the model's
+    /// first look, so the model has to lock to them.
+    const BLANK: u64 = 130_000;
+    /// How long before a blank the display engine needs a flip to show at
+    /// it: 0.2 ms, this simulation's assumption.
+    const ARM: u64 = 4_800;
+
+    fn flush(&mut self) {
+        if let Some((commit, completes)) = self.composing
+            && self.now >= completes
+        {
+            self.composing = None;
+            self.queued = Some(commit);
+        }
+        if self.now >= self.shows
+            && let Some(commit) = self.queued.take()
+        {
+            let ready = self.now + Self::ARM;
+            self.shows = Self::BLANK + (ready - Self::BLANK).div_ceil(Self::PERIOD) * Self::PERIOD;
+            self.shown.push((commit, self.shows));
+        }
+    }
+}
+
+struct FlipScreen(alloc::sync::Arc<std::sync::Mutex<FlipBench>>);
+impl Scanout for FlipScreen {
+    fn mode(&self) -> Mode {
+        MODE
+    }
+    fn present(&mut self, _: &[u8]) -> Result<()> {
+        panic!("the GPU composes every frame")
+    }
+    fn vblank_age_ns(&self) -> Option<u64> {
+        let now = self.0.lock().unwrap().now;
+        let age = (now + FlipBench::PERIOD - FlipBench::BLANK) % FlipBench::PERIOD;
+        Some((age * 1_000_000_000).div_ceil(COUNTER_HZ))
+    }
+    fn try_present_gpu(
+        &mut self,
+        _: &[scanout::Layer],
+        _: Option<core::ops::Range<usize>>,
+        _: &dyn Fn(u64) -> Option<u64>,
+    ) -> Result<scanout::GpuPresent> {
+        let mut bench = self.0.lock().unwrap();
+        bench.flush();
+        let replaced = bench.composing.is_some() || bench.queued.take().is_some();
+        bench.replaced += u32::from(replaced);
+        let composes = bench.composes[bench.commits % bench.composes.len()];
+        bench.commits += 1;
+        bench.composing = Some((bench.now, bench.now + composes));
+        Ok(scanout::GpuPresent::Taken)
+    }
+    fn queued(&self) -> bool {
+        let bench = self.0.lock().unwrap();
+        bench.composing.is_some() || bench.queued.is_some()
+    }
+    fn flip_pending(&self) -> bool {
+        self.0.lock().unwrap().early && self.queued()
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.0.lock().unwrap().flush();
+        Ok(())
+    }
+}
+
+/// What a run of [`flips`] made: the frames that showed at the first,
+/// second and later monitor blanks after their commit, the frames
+/// replaced, the average ticks from commit to blank, the display's looks
+/// for each frame, the frames whose blank did not follow the last frame's by
+/// as many periods as they were presented apart, and each frame's commit and
+/// blank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Flips {
+    first: usize,
+    second: usize,
+    later: usize,
+    replaced: u32,
+    latency: u64,
+    looks: u32,
+    uneven: usize,
+    shown: Vec<(u64, u64)>,
+}
+
+/// Presents a frame every `every` vblanks for 60 frames, composed in
+/// `composes` ticks in turn, looking at the display only when its deadline asks,
+/// 50 us late, as the home machine wakes for it.
+fn flips(composes: &[u64], every: u32, early: bool) -> Flips {
+    const FRAMES: u32 = 60;
+    const WAKE: u64 = COUNTER_HZ / 20_000;
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        now: 1000,
+        composes: composes.to_vec(),
+        early,
+        ..FlipBench::default()
+    }));
+    let mut methods = Methods::new(Box::new(FlipScreen(bench.clone())), interface());
+    methods.set_swap_tracing(false);
+    // A notification client keeps every vblank wanted.
+    methods.notified = true;
+    let mut ram = guest_ram();
+    methods.refresh(1000);
+    let (mut frames, mut looks) = (0, 0);
+    let mut vblank = methods.last_vblank;
+    let mut vblanks = 0u32;
+    while frames < FRAMES || methods.scanout.as_ref().unwrap().queued() {
+        let now = methods.refresh_deadline().expect("vblanks are wanted") + WAKE;
+        bench.lock().unwrap().now = now;
+        if methods.next_refresh <= now && frames < FRAMES {
+            vblanks += 1;
+            if vblanks.is_multiple_of(every) {
+                let id = start_swap(&mut methods);
+                let input = submission(id, &[(0, 4, 2, 0x1000)]);
+                returned(methods.call(*b"A407", &input, 0xc));
+            }
+        }
+        methods.refresh(now);
+        looks += 1;
+        if methods.last_vblank != vblank {
+            // Early looks never move the model's vblanks: each is still
+            // half a period after the monitor's.
+            vblank = methods.last_vblank;
+            let phase = (vblank.unwrap() - FlipBench::BLANK) % FlipBench::PERIOD;
+            assert!(phase.abs_diff(FlipBench::PERIOD / 2) <= 2, "{phase}");
+        }
+        if methods.frame_ready(now) {
+            let compose = methods.compose(now, DART_PAGE, resolve).unwrap();
+            compose.run(&mut ram);
+            assert!(methods.finish_compose(0).unwrap());
+            frames += 1;
+        }
+        while let Some(callback) = methods.take_callback() {
+            (callback.then)(&mut methods, &[]).unwrap();
+        }
+    }
+    let bench = bench.lock().unwrap();
+    let after = |commit: u64, blank: u64| (blank - commit) / FlipBench::PERIOD;
+    let count = |periods: core::ops::RangeInclusive<u64>| {
+        let shown = bench.shown.iter();
+        shown
+            .filter(|&&(commit, blank)| periods.contains(&after(commit, blank)))
+            .count()
+    };
+    let total: u64 = bench
+        .shown
+        .iter()
+        .map(|(commit, blank)| blank - commit)
+        .sum();
+    Flips {
+        first: count(0..=0),
+        second: count(1..=1),
+        later: count(2..=u64::MAX),
+        replaced: bench.replaced,
+        latency: total / bench.shown.len() as u64,
+        looks: looks / FRAMES,
+        uneven: bench
+            .shown
+            .windows(2)
+            .filter(|pair| pair[1].1 - pair[0].1 != u64::from(every) * FlipBench::PERIOD)
+            .count(),
+        shown: bench.shown.clone(),
+    }
+}
+
+/// Run with `--nocapture` for the table.
+#[test]
+fn an_early_flip_shows_a_short_composition_at_the_monitors_next_blank() {
+    std::println!("compose_ms every early first second later replaced commit_to_blank_ms looks");
+    for tenths in [10, 30, 50, 60, 70, 80, 100, 120, 140] {
+        let composes = COUNTER_HZ / 10_000 * tenths;
+        for every in [1, 3] {
+            let [off, on] = [false, true].map(|early| {
+                let flips = flips(&[composes], every, early);
+                std::println!(
+                    "{:4.1} {every} {early} {} {} {} {} {:.2} {}",
+                    tenths as f64 / 10.0,
+                    flips.first,
+                    flips.second,
+                    flips.later,
+                    flips.replaced,
+                    flips.latency as f64 * 1000.0 / COUNTER_HZ as f64,
+                    flips.looks,
+                );
+                flips
+            });
+            // Without it every frame waits for the next vblank, and so
+            // misses the blank half a period after its own.
+            assert_eq!((off.first, off.second, off.later), (0, 60, 0), "{tenths}");
+            // With it a composition done 1 ms before that blank shows at it,
+            // a whole period sooner, and a longer one as before.
+            let blanks = if tenths <= 70 { (60, 0, 0) } else { (0, 60, 0) };
+            assert_eq!((on.first, on.second, on.later), blanks, "{tenths}");
+            let sooner = if tenths <= 70 { FlipBench::PERIOD } else { 0 };
+            assert_eq!(off.latency - on.latency, sooner, "{tenths}");
+            assert_eq!((off.replaced, on.replaced), (0, 0));
+            assert_eq!((off.uneven, on.uneven), (0, 0));
+            // Never more than five looks for each vblank's one.
+            assert!(on.looks <= off.looks + 5, "{on:?} {off:?}");
+        }
+    }
+}
+
+/// Compositions either side of half a period: a flip asked for while the
+/// last has yet to show is busy, so an early flip cannot pass a late one.
+/// The frames that gain a blank among some that cannot are no longer evenly
+/// spaced; run with `--nocapture` for how many.
+#[test]
+fn no_frame_shows_later_with_early_flips_when_compositions_vary() {
+    std::println!("every early first second later replaced commit_to_blank_ms uneven");
+    let ms = COUNTER_HZ / 1000;
+    let mixed = [3 * ms, 12 * ms, 5 * ms, 6 * ms, 14 * ms, 3 * ms];
+    for every in [1, 2, 3] {
+        let [off, on] = [false, true].map(|early| {
+            let flips = flips(&mixed, every, early);
+            std::println!(
+                "{every} {early} {} {} {} {} {:.2} {}",
+                flips.first,
+                flips.second,
+                flips.later,
+                flips.replaced,
+                flips.latency as f64 * 1000.0 / COUNTER_HZ as f64,
+                flips.uneven,
+            );
+            flips
+        });
+        assert_eq!((off.first, off.second, off.later), (0, 60, 0), "{every}");
+        assert_eq!((off.replaced, on.replaced), (0, 0), "{every}");
+        assert_eq!((on.later, on.shown.len()), (0, 60), "{every}");
+        for (&(commit, before), &(same, after)) in off.shown.iter().zip(&on.shown) {
+            assert_eq!(commit, same);
+            assert!(after <= before, "{commit}: {after} {before}");
+        }
+        // Frames follow each other onto the screen, one to a blank.
+        assert!(on.shown.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert!(on.latency < off.latency, "{every}");
+    }
+}
+
+#[test]
+fn the_looks_for_an_early_flip_back_off_and_stop_before_the_monitors_blank() {
+    // A composition of a second: every look finds it running.
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        now: 1000,
+        composes: std::vec![COUNTER_HZ],
+        early: true,
+        ..FlipBench::default()
+    }));
+    let mut methods = Methods::new(Box::new(FlipScreen(bench.clone())), interface());
+    let mut ram = guest_ram();
+    methods.refresh(1000);
+    let id = start_swap(&mut methods);
+    returned(methods.call(*b"A407", &submission(id, &[(0, 4, 2, 0x1000)]), 0xc));
+    let vblank = methods.refresh_deadline().unwrap();
+    bench.lock().unwrap().now = vblank;
+    let compose = methods.compose(vblank, DART_PAGE, resolve).unwrap();
+    // The scanout is with the compose: only the vblanks are left.
+    assert!(methods.flip_look().is_none());
+    compose.run(&mut ram);
+    assert!(methods.finish_compose(0).unwrap());
+    let next = methods.next_refresh;
+    let mut looks = Vec::new();
+    while let Some(look) = methods.refresh_deadline().filter(|&look| look < next) {
+        bench.lock().unwrap().now = look;
+        methods.refresh(look);
+        looks.push(look - vblank);
+    }
+    let blank = next - vblank - FlipBench::PERIOD / 2;
+    assert_eq!(looks, [12_000, 24_000, 48_000, 96_000, blank - 24_000]);
+    // The vblank's own look follows, and the next period looks again.
+    assert_eq!(methods.refresh_deadline(), Some(next));
+    bench.lock().unwrap().now = next;
+    methods.refresh(next);
+    assert_eq!(methods.refresh_deadline(), Some(next + 12_000));
+    // A look that comes late takes every one it passed.
+    methods.refresh(next + 50_000);
+    assert_eq!(methods.refresh_deadline(), Some(next + 96_000));
+    // A sleeping display takes no flip, and is looked at once a vblank.
+    methods.display_state().borrow_mut().asleep = true;
+    assert_eq!(methods.flip_look(), None);
+}

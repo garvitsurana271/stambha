@@ -661,6 +661,22 @@ impl core::fmt::Display for Degraded {
     }
 }
 
+/// When, after a vblank, the display looks whether the frame presented at
+/// it can flip ([`Scanout::flip_pending`]): 0.5, 1, 2 and 4 ms, each wait
+/// twice the one before, so a short composition is seen soon after it ends
+/// and a long one costs few looks.
+const FLIP_LOOKS: [u64; 4] = [
+    COUNTER_HZ / 2000,
+    COUNTER_HZ / 1000,
+    COUNTER_HZ / 500,
+    COUNTER_HZ / 250,
+];
+/// The last of those looks falls this long before the monitor's next blank,
+/// 1 ms: the flip's request has that long to reach the display engine. One
+/// that does not shows at the blank after, where the next vblank's flush
+/// would have put it.
+const FLIP_MARGIN: u64 = COUNTER_HZ / 1000;
+
 /// The refresh period of `refresh` millihertz in counter ticks, rounded.
 fn refresh_ticks(refresh: u32) -> u64 {
     let refresh = u64::from(refresh.max(1));
@@ -892,6 +908,8 @@ pub struct Methods {
     /// The counter value of the next vblank; 0 before the display's first
     /// look, which starts the grid.
     next_refresh: u64,
+    /// The counter at the last look ([`Self::refresh`]).
+    looked: u64,
     /// The monitor's refresh period, in counter ticks.
     refresh_ticks: u64,
     /// The last vblank the display passed whose latch is still open: a
@@ -1077,6 +1095,7 @@ impl Methods {
             swap_info: VecDeque::new(),
             swap_info_sent: 0,
             next_refresh: 0,
+            looked: 0,
             refresh_ticks: refresh_ticks(refresh),
             latched: None,
             refresh: None,
@@ -1384,7 +1403,8 @@ impl Methods {
     /// The counter at which the display next needs a look: its next
     /// vblank, while the AP's notification clients listen for it on a lit
     /// display ([`Self::vsyncs`]), a swap waits for one or the scanout
-    /// holds work for a later flush.
+    /// holds work for a later flush. A flip still to be asked for brings
+    /// the look forward ([`Self::flip_look`]).
     pub fn refresh_deadline(&self) -> Option<u64> {
         let wanted = self.vsyncs()
             || (!self.frames.is_empty() && self.display.borrow().active())
@@ -1397,7 +1417,39 @@ impl Methods {
                 .scanout
                 .as_ref()
                 .is_some_and(|scanout| scanout.queued());
-        (wanted && !self.shut_down).then_some(self.next_refresh)
+        (wanted && !self.shut_down).then(|| self.flip_look().unwrap_or(self.next_refresh))
+    }
+
+    /// The next look for a flip the scanout wants asked for before the
+    /// monitor's next blank ([`Scanout::flip_pending`]), if one is left:
+    /// [`FLIP_LOOKS`] after the last vblank, then one [`FLIP_MARGIN`]
+    /// before that blank, which falls half a period before the next vblank
+    /// ([`next_vblank`]). A frame is latched at a vblank, so a composition
+    /// shorter than half a period can show at that blank, where the flush at
+    /// the next vblank asks for its flip only after it. From that blank on
+    /// the next vblank's flush is early enough for the one after. The looks
+    /// only flush: vblanks, latches and vsyncs keep their times. Each look
+    /// is taken once, whatever came of it, so a composition that does not
+    /// end costs five a period.
+    fn flip_look(&self) -> Option<u64> {
+        if !self.display.borrow().active()
+            || !self
+                .scanout
+                .as_ref()
+                .is_some_and(|scanout| scanout.flip_pending())
+        {
+            return None;
+        }
+        let vblank = self.last_vblank?;
+        let last = self
+            .next_refresh
+            .checked_sub(self.refresh_ticks / 2 + FLIP_MARGIN)?;
+        FLIP_LOOKS
+            .iter()
+            .map(|after| vblank + after)
+            .filter(|&look| look < last)
+            .chain([last])
+            .find(|&look| look > self.looked)
     }
 
     /// Advance the display to counter `now`: flush what the scanout queued,
@@ -1409,6 +1461,7 @@ impl Methods {
     /// told of them. The first look starts the grid.
     pub fn refresh(&mut self, now: u64) {
         self.observe(now);
+        self.looked = self.looked.max(now);
         if self.shut_down {
             return;
         }

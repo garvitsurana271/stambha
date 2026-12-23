@@ -333,6 +333,21 @@ impl Laptop {
 /// 13.
 pub const HYBRID_SCANOUT: &str = "--hybrid-scanout";
 
+/// Asks for the flip of a frame the display's GPU composed soon after its
+/// composition completes (`--early-flip on|off`). A frame is latched half a
+/// refresh before the monitor's next blank, but its flip was asked for at
+/// the next vblank unless macOS happened to touch the display controller,
+/// so a composition of a few milliseconds missed that blank and showed a
+/// whole refresh later. On, the display looks up to five times before the
+/// blank while a flip is still to be asked for. Compositions that outlast
+/// half a refresh gain nothing: mixed with shorter ones they space the
+/// frames less evenly, and with a frame every refresh one of them leaves
+/// those after it waiting for its flip, as late as without the option until
+/// a refresh passes without a frame. Off by default until proven on
+/// hardware: a hand-written opt-in setup never writes, so the options
+/// revision stays 13.
+pub const EARLY_FLIP: &str = "--early-flip";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -1041,6 +1056,9 @@ pub struct System {
     /// Whether the discrete GPU composes an integrated GPU's panel
     /// ([`HYBRID_SCANOUT`]); off unless given ([`Self::hybrid_scanout`]).
     pub hybrid_scanout: Option<bool>,
+    /// Whether a composed frame's flip is asked for before the monitor's
+    /// next blank ([`EARLY_FLIP`]); off unless given ([`Self::early_flip`]).
+    pub early_flip: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -1245,6 +1263,7 @@ impl Default for System {
             realtek_link_per_run: false,
             laptop: None,
             hybrid_scanout: None,
+            early_flip: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1456,6 +1475,12 @@ impl System {
     /// `--hybrid-scanout`, else off.
     pub fn hybrid_scanout(&self) -> bool {
         self.hybrid_scanout.unwrap_or(false)
+    }
+
+    /// Whether a composed frame's flip is asked for before the monitor's
+    /// next blank: `--early-flip`, else off.
+    pub fn early_flip(&self) -> bool {
+        self.early_flip.unwrap_or(false)
     }
 
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
@@ -1992,6 +2017,10 @@ impl fmt::Display for System {
         line.value(
             HYBRID_SCANOUT,
             self.hybrid_scanout.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            EARLY_FLIP,
+            self.early_flip.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;

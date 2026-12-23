@@ -492,6 +492,10 @@ impl Scanout for MirroredScanout {
         self.scanout.queued()
     }
 
+    fn flip_pending(&self) -> bool {
+        self.scanout.flip_pending()
+    }
+
     fn flush(&mut self) -> Result<()> {
         timed(|| self.scanout.flush())
     }

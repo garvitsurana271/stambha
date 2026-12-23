@@ -30,8 +30,8 @@ use super::pass_times::{
     SpanWork, TargetInfo,
 };
 use super::{
-    BufferId, ComputePipelineId, CounterBufferId, Device, EventId, RenderPipelineId, Slab,
-    TextureId,
+    BufferId, ComputePipelineId, CounterBufferId, Device, EventId, HeapArray, RenderPipelineId,
+    Slab, TextureId,
 };
 use crate::metal::{
     abi::{
@@ -142,6 +142,11 @@ struct InFlight {
     workload: Workload,
     /// The platform's ticks when it was committed.
     committed: u64,
+    /// The device-wide order of each submitted segment of this work: a
+    /// submission's order for every segment it carries. A later held suffix
+    /// has a newer order than work that ran in between, so a surface's
+    /// newest writer is its last encode in this order.
+    orders: Vec<u64>,
     /// `vkQueueSubmit2` calls its work took, and the Vulkan command
     /// buffers they submitted.
     submits: u64,
@@ -160,9 +165,28 @@ struct InFlight {
     /// truly completes, Stela must make its signals too, because the driver
     /// never did.
     refused: bool,
-    /// Every value its submissions signal, completion's included: the
-    /// driver names a submission it refused by one of them.
-    named: Vec<(Semaphore, u64)>,
+    /// The submission order of a refusal the driver reported after it was
+    /// accepted ([`Self::refused`]): its segments and later ones publish no
+    /// encode.
+    refused_order: Option<u64>,
+    /// Every value its submissions signal, completion's included, with the
+    /// order of the submission that signals it: the driver names a
+    /// submission it refused by one of them.
+    named: Vec<(Semaphore, u64, u64)>,
+    /// The extended-plane writers this submission's encodes publish when
+    /// it completes: each with the segment that encodes it, taken from its
+    /// plane changes at commit, so a held or refused submission never
+    /// displaces the current writer early, and a refused suffix leaves the
+    /// submitted prefix's encodes to publish.
+    encoded: Vec<(u32, u32, usize)>,
+    /// The newest generation of each surface its stores reach, published
+    /// completed when it does, for the same reason: the display reads only
+    /// generations the GPU finished writing.
+    stored: Vec<(u32, u64)>,
+    /// Segments submitted ahead of the recording's own: the separate
+    /// CPU-copy upload submission a held first segment makes. Recording
+    /// segment indexes start after them, in `orders` as in `segments`.
+    synthetic: u64,
 }
 
 /// Where a committed command buffer's completion shows.
@@ -403,6 +427,22 @@ struct Held {
     mappings: Vec<(usize, Mapping)>,
 }
 
+/// How often the device submits work the kernel driver never saw before it
+/// gives the device up as lost: at the 400 ms a host call waits for a task,
+/// past the 10 s one call into the firmware's AML may hold the boot
+/// processor, which runs those tasks.
+const UNSENT_TRIES: u32 = 30;
+
+/// A submission the kernel driver never saw ([`Error::NotTaken`]), tracked
+/// and promised as submitted: it goes to the queue before any other.
+#[derive(Debug)]
+struct Unsent {
+    held: Held,
+    /// What a refusal of it undoes.
+    state: SubmissionState,
+    tries: u32,
+}
+
 /// One commit's prepared work. Only indirect mapping updates split it.
 enum HeldBatch {
     One(Held),
@@ -425,6 +465,48 @@ impl HeldBatch {
     }
 }
 
+/// How far the timestamps in `pool`, a command buffer's with `marks` and
+/// the pipelines it `bound`, got: read without waiting.
+fn span_progress<B: Backend>(
+    backend: &mut B,
+    pipelines: &super::pipelines::Pipelines,
+    pool: QueryPool,
+    marks: &Marks,
+    bound: &[BoundPipeline],
+) -> crate::metal::fault_dump::Progress {
+    use crate::metal::fault_dump::Progress;
+    let count = marks.spans.len();
+    let mut stamps = alloc::vec![None; count + 1];
+    if let Err(error) = backend.query_progress(pool, 0, &mut stamps) {
+        return Progress::Unreadable(format!("{error:?}"));
+    }
+    match stamps.iter().take_while(|stamp| stamp.is_some()).count() {
+        0 => Progress::NotStarted,
+        written if written > count => Progress::Ended { count },
+        written => {
+            let index = written - 1;
+            let pipelines = marks.spans[index]
+                .iter()
+                .filter_map(|&at| bound.get(usize::from(at)))
+                .map(|&pipeline| {
+                    let label = match pipeline {
+                        BoundPipeline::Render(id) => format!("render {id}"),
+                        BoundPipeline::Compute(id) => format!("compute {id}"),
+                    };
+                    let entries = pipelines.entries(pipeline).unwrap_or_default();
+                    format!("{label} ({})", super::gpu_times::names(entries))
+                })
+                .collect();
+            Progress::Stopped {
+                index,
+                count,
+                shape: marks.shapes[index].hang_detail(),
+                pipelines,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Queue {
     /// Upload chunks with their memory; free ones are reused.
@@ -435,6 +517,9 @@ pub(super) struct Queue {
     counters: Slab<CounterBuffer>,
     /// Committed work not yet submitted, in commit order.
     held: VecDeque<Held>,
+    /// Submissions the kernel driver never saw and those tracked behind
+    /// them, in queue order.
+    unsent: VecDeque<Unsent>,
     /// Signals each indirect mapping update's step once its arguments are
     /// copied; created with the first.
     steps: Option<Semaphore>,
@@ -445,6 +530,9 @@ pub(super) struct Queue {
     late_value: u64,
     /// The newest serial submitted to signal the timeline.
     timeline_serial: u64,
+    /// The device-wide order work last reached the queue, across
+    /// connections and Metal queues ([`InFlight::orders`]).
+    submission_order: u64,
     /// The highest value submitted work or the CPU signals on each
     /// semaphore: a wait on no more than it is safe to submit.
     promised: Vec<(Semaphore, u64)>,
@@ -467,6 +555,11 @@ pub(super) struct Queue {
     /// serial, oldest first; none for one whose timestamps were not written
     /// (it ended in an error).
     times: VecDeque<(u64, Option<[u64; 2]>)>,
+    /// The latest command buffer the driver reported complete with a span
+    /// begun and never ended, and where it stopped, until a later one ends
+    /// whole: the work a GPU hung in. A reset of the hung context (i915)
+    /// signals its work's completion before a submission reports the loss.
+    ended_by_reset: Option<(u64, crate::metal::fault_dump::Progress)>,
     /// Where retired command buffers' time went, for the platform's report.
     clock: GpuClock,
     /// Per-pass timing without `--profile`'s global switch, for tests.
@@ -493,8 +586,12 @@ impl Queue {
     /// and has not been seen to finish, when one holds upload chunks or
     /// `deferred` says released objects wait: what a device out of memory
     /// waits for ([`super::reclaim`]). Held work, and work whose rest waits
-    /// for an event, is left out: no wait the device makes ends it.
+    /// for an event, is left out: no wait the device makes ends it. So is
+    /// everything while a submission has not reached the kernel driver.
     pub(super) fn retiring_serial(&self, deferred: bool) -> Option<u64> {
+        if !self.unsent.is_empty() {
+            return None;
+        }
         let running = self
             .in_flight
             .iter()
@@ -533,6 +630,14 @@ impl Queue {
             .iter()
             .filter(move |flight| flight.track != Track::Done && flight.carried.contains(&texture))
             .map(|flight| flight.key)
+    }
+
+    /// Drops a destroyed texture's pending encoded writers from every
+    /// flight, so retirement cannot reinstall it as a surface's writer.
+    pub(super) fn forget_writer(&mut self, texture: u32) {
+        for flight in &mut self.in_flight {
+            flight.encoded.retain(|&(_, writer, _)| writer != texture);
+        }
     }
 
     /// The connections with command buffers held for an event, oldest
@@ -593,7 +698,20 @@ pub struct RenderPassRequest {
 impl<B: Backend, C: Compiler> Device<B, C> {
     /// `commandBuffer` of any queue.
     pub fn new_command_buffer(&self) -> CommandBuffer {
-        CommandBuffer::new(DynamicFeatures::new(&self.capabilities))
+        let mut commands = CommandBuffer::new(DynamicFeatures::new(&self.capabilities));
+        commands.unused_attachments = self
+            .backend
+            .physical_device()
+            .features
+            .dynamic_rendering_unused_attachments;
+        commands.set_buffer_addresses(
+            self.backend
+                .physical_device()
+                .features
+                .buffer_device_address,
+        );
+        commands.set_require_bound(self.capabilities.architecture == "HASWELL");
+        commands
     }
 
     /// The services encoding calls need.
@@ -806,7 +924,39 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let texture = color.view.texture;
                 let viewed = viewed && !self.reads_attachment_through_copy(texture)?;
                 if viewed {
-                    plan.inputs.textures[index] = self.attachment_storage(texture, view)?;
+                    // Stela: a storage descriptor per color attachment per
+                    // pass filled the heap (91 live when the Language
+                    // Chooser opened), and the 240-entry binding table caps
+                    // it: storage cannot grow without starving sampled
+                    // images or samplers. The compositor creates a view for
+                    // every render target whether or not a fragment function
+                    // fetches it, so a descriptor the heap cannot give
+                    // binds the null one (boot 228: every viewed attachment
+                    // bound null, and the real fragment shaders' storage
+                    // writes were discarded with them — the screen stayed
+                    // black while the ELK-replaced diagnostic shaders, which
+                    // write the framebuffer directly, showed). Attachments
+                    // the heap does serve keep their raw storage view; the
+                    // averaged-attachment and fragment-test copies below
+                    // keep their own views regardless.
+                    plan.inputs.textures[index] =
+                        match self.attachment_storage_for_pass(texture, view) {
+                            Ok(super::resources::AttachmentStorage::Bound(id)) => id,
+                            // Haswell takes the null binding (above) only when
+                            // the descriptor heap cannot serve a viewed
+                            // attachment: its direct framebuffer outputs still
+                            // draw. Backend allocation failures propagate just
+                            // as on other devices.
+                            Ok(super::resources::AttachmentStorage::DescriptorsExhausted)
+                                if self.capabilities.architecture == "HASWELL" =>
+                            {
+                                ResourceId::NULL
+                            }
+                            Ok(super::resources::AttachmentStorage::DescriptorsExhausted) => {
+                                return Err(Error::OutOfMemory);
+                            }
+                            Err(error) => return Err(error),
+                        };
                 } else if crate::metal::resource::raw_texel_bytes_format(format).is_some() {
                     let copy = self.color_copy(texture, view)?;
                     plan.inputs.textures[index] = copy.id;
@@ -1109,6 +1259,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         };
         let start = self.timing.since(Phase::CommitUpload, start);
         self.submitted = serial;
+        let mut planes = planes;
+        let encoded = planes.take_encoded();
+        let stored = planes.take_stored();
         self.apply_plane_changes(planes);
         self.queue.in_flight.push_back(InFlight {
             serial,
@@ -1121,6 +1274,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             pipelines: recording.pipelines,
             workload: recording.workload,
             committed: self.timing.now(),
+            orders: Vec::new(),
             submits: 0,
             segments: 0,
             carries,
@@ -1128,6 +1282,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             signals: Vec::new(),
             named: Vec::new(),
             refused: false,
+            refused_order: None,
+            encoded,
+            stored,
+            synthetic: u64::from(leading.is_some()),
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -1447,7 +1605,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// command buffer's segments before its first wait nothing promises yet
     /// are submitted; the rest, and work whose arguments are unread, hold
     /// only their queue's later work.
+    ///
+    /// Work the kernel driver never saw goes first, and while it still does
+    /// not take it the rest stays held, in order.
     fn advance(&mut self) -> Result<()> {
+        while let Some(unsent) = self.queue.unsent.pop_front() {
+            if self.lost {
+                return Err(Error::DeviceLost);
+            }
+            match self.send(unsent) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(Error::DeviceLost) => return Err(Error::DeviceLost),
+                // Settled with its own command buffer
+                // ([`Self::take_submit_failure`]): it is no answer to
+                // whichever later call sent it again.
+                Err(_) => {}
+            }
+        }
         let mut blocked: Vec<[u64; 2]> = Vec::new();
         let mut index = 0;
         while index < self.queue.held.len() {
@@ -1493,6 +1668,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A refused submission is settled with its command buffer so
             // waits end; only a driver-reported loss loses the device.
             self.submit_and_settle(held)?;
+            if !self.queue.unsent.is_empty() {
+                return Ok(());
+            }
             // What it signals may have readied work passed over.
             if !blocked.is_empty() {
                 blocked.clear();
@@ -1508,6 +1686,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn submits_now(&self, held: &Held) -> bool {
         let order = [held.key, held.queue];
         !self.lost
+            && self.queue.unsent.is_empty()
             && held.step == 0
             && !self
                 .queue
@@ -1572,7 +1751,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// notes what its segments signal. Work that does not complete its
     /// command buffer signals the next late value last, which says when
     /// the submitted part is done.
-    fn track(&mut self, held: &mut Held) -> Result<()> {
+    fn track(&mut self, held: &mut Held, order: u64) -> Result<()> {
         let timeline = self.timeline;
         let completes = held
             .segments
@@ -1621,7 +1800,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .segments
             .iter()
             .flat_map(|segment| &segment.signals)
-            .copied();
+            .map(|&(semaphore, value)| (semaphore, value, order));
         if let Some(flight) = self
             .queue
             .in_flight
@@ -1655,20 +1834,55 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Drivers with a submit thread name a refused submission by its signals
     /// and still make them; ANV returns an allocation failure from execbuf
     /// without either, so the waits would otherwise never end. A driver that
-    /// reports actual loss still loses the device.
+    /// reports actual loss still loses the device. A submission the kernel
+    /// driver never saw is no failure: [`Self::advance`] makes it again.
     fn submit_and_settle(&mut self, held: Held) -> Result<()> {
         let state = self.submission_state(&held);
-        match self.submit_held(held) {
-            Ok(()) => Ok(()),
-            Err(error) if error == Error::DeviceLost => {
-                self.lost = true;
-                Err(error)
+        match self.prepare_held(held) {
+            Ok(held) => {
+                let tries = 0;
+                let unsent = Unsent { held, state, tries };
+                if self.queue.unsent.is_empty() {
+                    self.send(unsent).map(drop)
+                } else {
+                    self.queue.unsent.push_back(unsent);
+                    Ok(())
+                }
             }
-            Err(error) => {
-                self.refuse_submission(state, error);
-                Err(error)
-            }
+            Err(error) => Err(self.settle(state, error)),
         }
+    }
+
+    /// Submits prepared work; false when the kernel driver never saw it,
+    /// which keeps it first in line. The boot processor, which runs the
+    /// kernel driver, may be held for a second by one firmware method: on a
+    /// TECNO K15S (i5-13420H) each such loss ended WindowServer (stambha
+    /// issue #147).
+    fn send(&mut self, mut unsent: Unsent) -> Result<bool> {
+        match self.backend.submit(&unsent.held.segments) {
+            Ok(()) => {
+                self.share_submitted(unsent.held.serial);
+                Ok(true)
+            }
+            Err(Error::NotTaken) if unsent.tries + 1 < UNSENT_TRIES => {
+                unsent.tries += 1;
+                self.queue.unsent.push_front(unsent);
+                Ok(false)
+            }
+            Err(Error::NotTaken) => Err(self.settle(unsent.state, Error::DeviceLost)),
+            Err(error) => Err(self.settle(unsent.state, error)),
+        }
+    }
+
+    /// Settles a submission that failed with `error`, which it answers: a
+    /// loss loses the device, any other fails its command buffer.
+    fn settle(&mut self, state: SubmissionState, error: Error) -> Error {
+        if error == Error::DeviceLost {
+            self.lost = true;
+        } else {
+            self.refuse_submission(state, error);
+        }
+        error
     }
 
     /// The flight's counts, completion and named signals before `held` is
@@ -1717,12 +1931,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flight.submits = state.submits;
             flight.segments = state.segments;
             flight.named.truncate(state.named);
+            // A refused flight runs (part of) no encode: publication must
+            // skip it whichever refusal path this is.
+            flight.refused = true;
             if prior {
                 // The submitted part ends at its late signal; completion
                 // then reaches the refused part's local signals too. ANV
                 // made none of them, so the driver must be told to signal
                 // them when that completion arrives.
-                flight.refused = true;
                 flight.track = match state.track {
                     Track::Started(value) => Track::Late(value),
                     track => track,
@@ -1732,7 +1948,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 flight.track = Track::Done;
             }
         }
-        self.queue.timeline_serial = state.timeline_serial;
+        // Work tracked behind it may signal the timeline past that.
+        if self.queue.unsent.is_empty() {
+            self.queue.timeline_serial = state.timeline_serial;
+        }
         for (semaphore, value) in signals {
             self.note_reached_event(semaphore, value);
         }
@@ -1750,11 +1969,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Makes held segments' binds, reading indirect regions from the copies
-    /// of their arguments, and submits the segments. Metal leaves regions
+    /// of their arguments, and tracks the segments as submitted, for
+    /// [`Self::send`] to submit next. Metal leaves regions
     /// outside a texture undefined, as it does textures destroyed while in
     /// use, and counts past the buffer's end; none maps anything. A count
     /// past [`MAP_INDIRECT_MAPPINGS`] maps that many and is reported.
-    fn submit_held(&mut self, mut held: Held) -> Result<()> {
+    fn prepare_held(&mut self, mut held: Held) -> Result<Held> {
         for (segment, mapping) in core::mem::take(&mut held.mappings) {
             let request = match mapping {
                 Mapping::Request(request) => request,
@@ -1804,7 +2024,25 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 held.segments[segment].binds.extend(binds);
             }
         }
-        self.track(&mut held)?;
+        // The order the work reaches the device, not the order command
+        // buffers were committed: a later commit held for an event runs
+        // behind an earlier one, and the surface's newest writer is its last
+        // encode in this order. Each submission's segments take its own
+        // order: a held suffix that encodes runs after what was submitted
+        // between, and one that encodes nothing publishes nothing.
+        self.queue.submission_order += 1;
+        let submitted_order = self.queue.submission_order;
+        if let Some(flight) = self
+            .queue
+            .in_flight
+            .iter_mut()
+            .find(|flight| flight.serial == held.serial)
+        {
+            flight
+                .orders
+                .extend(core::iter::repeat_n(submitted_order, held.segments.len()));
+        }
+        self.track(&mut held, submitted_order)?;
         if let Some(flight) = self
             .queue
             .in_flight
@@ -1823,16 +2061,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .is_some_and(|segment| !segment.signals.is_empty()),
             "a submission ends with a signal"
         );
-        self.backend.submit(&held.segments)?;
-        self.share_submitted(held.serial);
-        Ok(())
+        Ok(held)
     }
 
     /// Waits for the held work through `serial` whose arguments are being
-    /// copied to be submitted; `false` when a step's wait times out. Work
-    /// waiting for an event stays held: only a signal readies it.
+    /// copied to be submitted; `false` when a step's wait times out, or
+    /// while the kernel driver takes no submission. Work waiting for an
+    /// event stays held: only a signal readies it.
     fn submit_held_through(&mut self, serial: u64, timeout: u64) -> Result<bool> {
         self.advance()?;
+        if !self.queue.unsent.is_empty() {
+            return Ok(false);
+        }
         let steps = self.queue.steps;
         while let Some(step) = self
             .queue
@@ -1850,6 +2090,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Ok(false);
             }
             self.advance()?;
+            if !self.queue.unsent.is_empty() {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -1974,7 +2217,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ///
     /// [`fault_dump::MAX_PROGRESS`]: crate::metal::fault_dump::MAX_PROGRESS
     pub(super) fn unfinished_progress(&mut self) -> Vec<(u64, crate::metal::fault_dump::Progress)> {
-        use crate::metal::fault_dump::{MAX_PROGRESS, Progress};
+        use crate::metal::fault_dump::MAX_PROGRESS;
         let mut progress = Vec::new();
         let unfinished = self
             .queue
@@ -1985,39 +2228,37 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let Some((pool, marks)) = &flight.times else {
                 continue;
             };
-            let count = marks.spans.len();
-            let mut stamps = alloc::vec![None; count + 1];
-            let found = match self.backend.query_progress(*pool, 0, &mut stamps) {
-                Err(error) => Progress::Unreadable(format!("{error:?}")),
-                Ok(()) => match stamps.iter().take_while(|stamp| stamp.is_some()).count() {
-                    0 => Progress::NotStarted,
-                    written if written > count => Progress::Ended { count },
-                    written => {
-                        let index = written - 1;
-                        let pipelines = marks.spans[index]
-                            .iter()
-                            .filter_map(|&bound| flight.pipelines.get(usize::from(bound)))
-                            .map(|&pipeline| {
-                                let label = match pipeline {
-                                    BoundPipeline::Render(id) => format!("render {id}"),
-                                    BoundPipeline::Compute(id) => format!("compute {id}"),
-                                };
-                                let entries = self.pipelines.entries(pipeline).unwrap_or_default();
-                                format!("{label} ({})", super::gpu_times::names(entries))
-                            })
-                            .collect();
-                        Progress::Stopped {
-                            index,
-                            count,
-                            shape: marks.shapes[index].hang_detail(),
-                            pipelines,
-                        }
-                    }
-                },
-            };
+            let found = span_progress(
+                &mut self.backend,
+                &self.pipelines,
+                *pool,
+                marks,
+                &flight.pipelines,
+            );
             progress.push((flight.serial, found));
         }
         progress
+    }
+
+    /// The command buffer the driver reported complete though the GPU never
+    /// ended it, and where it stopped, while none after it ended whole.
+    pub(super) fn ended_by_reset(&self) -> Option<&(u64, crate::metal::fault_dump::Progress)> {
+        self.queue.ended_by_reset.as_ref()
+    }
+
+    /// Notes command buffer `serial`, reported complete with timestamps
+    /// missing, where they show a span begun and never ended.
+    fn note_ended_by_reset(
+        &mut self,
+        serial: u64,
+        pool: QueryPool,
+        marks: &Marks,
+        bound: &[BoundPipeline],
+    ) {
+        let progress = span_progress(&mut self.backend, &self.pipelines, pool, marks, bound);
+        if matches!(progress, crate::metal::fault_dump::Progress::Stopped { .. }) {
+            self.queue.ended_by_reset = Some((serial, progress));
+        }
     }
 
     /// Submits ready held work, retires completed command buffers and
@@ -2074,15 +2315,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .any(|flight| flight.serial == serial && flight.track != Track::Done)
     }
 
+    /// Whether a submission the kernel driver never saw waits to go again.
+    pub fn unsent(&self) -> bool {
+        !self.queue.unsent.is_empty()
+    }
+
     /// Whether some connection's completion differs from the device's:
-    /// work is held, or completes on the late timeline.
+    /// work is held, or completes on the late timeline. Work the kernel
+    /// driver never saw is held too: only a poll submits it again.
     pub fn holds(&self) -> bool {
-        self.queue.in_flight.iter().any(|flight| {
-            matches!(
-                flight.track,
-                Track::Held | Track::Started(_) | Track::Late(_)
-            )
-        })
+        !self.queue.unsent.is_empty()
+            || self.queue.in_flight.iter().any(|flight| {
+                matches!(
+                    flight.track,
+                    Track::Held | Track::Started(_) | Track::Late(_)
+                )
+            })
     }
 
     /// The connections with command buffers held for an event, oldest
@@ -2226,11 +2474,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // Nothing outstanding can have completed, and this runs on every pump
         // of the boot processor: asking would enter the driver for nothing.
-        // What a bounded retirement left is destroyed now.
+        // Retire now what a bounded retirement left, and the descriptor
+        // releases a commit would otherwise give back only on the next one:
+        // an idle queue must not keep a texture from getting a descriptor.
         if self.queue.in_flight.is_empty() {
-            if self.destruction_left {
-                self.retire(self.completed)?;
-            }
+            self.retire(self.completed)?;
             return Ok(self.completed);
         }
         let lost = |error: &Error| *error == Error::DeviceLost;
@@ -2288,6 +2536,41 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 core::mem::take(&mut flight.named),
             ));
         }
+        // A submission the driver refused still signaled, after its waits
+        // and what of it ran: its command buffer fails, the device goes on.
+        // Recorded before the signals below, whose non-loss failure would
+        // otherwise return early and let a later poll retire the flight as
+        // if it had run, publishing its encode.
+        for (key, serial, named) in done {
+            let mut refusal = None;
+            let mut records = 0;
+            let mut refused_order = None;
+            for (semaphore, value, order) in named {
+                if let Some(error) = self.backend.submit_failure(semaphore, value) {
+                    refusal = refusal.or(Some(error));
+                    refused_order = Some(refused_order.map_or(order, |at: u64| at.min(order)));
+                    records += 1;
+                }
+            }
+            if let Some(error) = refusal {
+                // The refused submission's encodes may not have run:
+                // retirement must not publish them as the surface's writer,
+                // while an earlier submitted prefix still publishes.
+                if let Some(flight) = self
+                    .queue
+                    .in_flight
+                    .iter_mut()
+                    .find(|flight| flight.key == key && flight.serial == serial)
+                {
+                    flight.refused = true;
+                    if let Some(order) = refused_order {
+                        let at = flight.refused_order.unwrap_or(u64::MAX);
+                        flight.refused_order = Some(at.min(order));
+                    }
+                }
+                self.queue.refused.push((key, serial, error, records));
+            }
+        }
         for (semaphore, value) in refused_signals {
             // A destroyed event's semaphore has no promise and may already
             // have been handed to a new event; do not signal that.
@@ -2305,21 +2588,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         for (semaphore, value) in reached_events {
             self.note_reached_event(semaphore, value);
-        }
-        // A submission the driver refused still signaled, after its waits
-        // and what of it ran: its command buffer fails, the device goes on.
-        for (key, serial, named) in done {
-            let mut refusal = None;
-            let mut records = 0;
-            for (semaphore, value) in named {
-                if let Some(error) = self.backend.submit_failure(semaphore, value) {
-                    refusal = refusal.or(Some(error));
-                    records += 1;
-                }
-            }
-            if let Some(error) = refusal {
-                self.queue.refused.push((key, serial, error, records));
-            }
         }
         // Everything through the first command buffer whose submitted work
         // still runs; held segments run nothing yet. So `completed` may pass
@@ -2390,7 +2658,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .in_flight
             .iter()
             .any(|flight| flight.track == Track::Done);
-        if !done && completed <= self.completed && !self.destruction_left {
+        if !done
+            && completed <= self.completed
+            && !self.destruction_left
+            && self.deferred.is_empty()
+            && self.pending_nulls.is_empty()
+            && HeapArray::ALL
+                .iter()
+                .all(|&array| self.descriptors.retiring(array) == 0)
+        {
             return Ok(());
         }
         let seen = self.timing.now();
@@ -2419,11 +2695,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         while let Some(flight) = flights.pop_front() {
             // Before deferred destruction, which may free the memory.
             for range in flight.invalidations {
-                outcome = outcome.and(self.backend.invalidate_memory(
-                    range.memory,
-                    range.offset,
-                    range.length,
-                ));
+                let result =
+                    self.backend
+                        .invalidate_memory(range.memory, range.offset, range.length);
+                // A loss supersedes an earlier ordinary error, so the guard
+                // before the null flush sees it.
+                outcome = match (outcome, result) {
+                    (_, Err(Error::DeviceLost)) => Err(Error::DeviceLost),
+                    (outcome, result) => outcome.and(result),
+                };
             }
             // Before the pool is reset.
             if let Some((pool, marks)) = flight.times {
@@ -2433,6 +2713,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Ok(true) => {
                         let times = [read[0], read[read.len() - 1]];
                         self.keep_times(flight.serial, Some(times));
+                        self.queue
+                            .ended_by_reset
+                            .take_if(|(serial, _)| *serial < flight.serial);
                         let frequency = u128::from(self.capabilities.timestamp_frequency);
                         let ns =
                             |ticks: u64| (u128::from(ticks) * 1_000_000_000 / frequency) as u64;
@@ -2505,15 +2788,48 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             spans,
                         );
                     }
-                    Ok(false) => self.keep_times(flight.serial, None),
+                    Ok(false) => {
+                        self.keep_times(flight.serial, None);
+                        self.note_ended_by_reset(flight.serial, pool, &marks, &flight.pipelines);
+                    }
                     Err(error) => {
                         self.keep_times(flight.serial, None);
-                        outcome = outcome.and(Err(error));
+                        self.note_ended_by_reset(flight.serial, pool, &marks, &flight.pipelines);
+                        outcome = match (outcome, Err(error)) {
+                            (_, Err(Error::DeviceLost)) => Err(Error::DeviceLost),
+                            (outcome, result) => outcome.and(result),
+                        };
                     }
                 }
                 self.retire_query_pool(pool, QueryType::Timestamp, marks.queries);
             }
             self.queue.chunks.give(flight.chunks, self.submitted);
+            // Its encodes are the display's writers only now that the
+            // submission completed: held flights publish nothing. A refused
+            // flight's suffix never ran, but the recording segments submitted
+            // before it did: their encodes publish, and none of the refused
+            // submission's or later ones. The uploads' synthetic segments
+            // come first and encode nothing, so recording segment `s` is
+            // submitted segment `synthetic + s`.
+            let refused_from = flight.refused_order.unwrap_or(u64::MAX);
+            let ran: Vec<(u32, u32, u64)> = flight
+                .encoded
+                .iter()
+                .filter(|&&(_, _, segment)| (segment as u64) + flight.synthetic < flight.segments)
+                .map(|&(surface, texture, segment)| {
+                    let submitted = segment + flight.synthetic as usize;
+                    (
+                        surface,
+                        texture,
+                        flight.orders.get(submitted).copied().unwrap_or(u64::MAX),
+                    )
+                })
+                .filter(|&(_, _, order)| order < refused_from)
+                .collect();
+            self.publish_encoded(ran);
+            if !flight.refused {
+                self.publish_stored(flight.stored);
+            }
             retired += 1;
             for (query_type, pool) in flight.pools {
                 self.retire_query_pool(pool, query_type, POOL_QUERIES);
@@ -2526,12 +2842,47 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A held command buffer that finished frees what waited for it even
         // when `completed` passed it while it was held.
         self.completed = self.completed.max(completed);
+        // Freed descriptors are nulled before anything below destroys
+        // their views or frees their slots for reuse: recorded work that
+        // may still read them has finished retiring above. A failed null
+        // keeps its runs queued (and out of reuse below) without blocking
+        // unrelated retirement, and is noted rather than answered: it is
+        // cleanup, not a completion failure. A loss an
+        // earlier step (a query result's read) recorded stops the flush
+        // entirely: a lost device takes no descriptor write, and the runs,
+        // their views and samplers stay queued for lost-device cleanup.
+        let nulls = if matches!(&outcome, Err(Error::DeviceLost)) {
+            Err(Error::DeviceLost)
+        } else {
+            self.flush_pending_nulls()
+        };
+        // A lost device destroys nothing: its deferred objects, their
+        // slots and the queued nulls stay for lost-device cleanup, and the
+        // loss is reported even over an earlier, ordinary retirement
+        // error. `poll` records it once this returns.
+        if matches!(nulls, Err(Error::DeviceLost)) {
+            return Err(Error::DeviceLost);
+        }
+        // A null write's other failures are cleanup, not completion: the run
+        // stays queued for a later look (a retry is scheduled below), and the
+        // error must not read as a completion failure, which the platform
+        // takes as a lost device and fails every later call on.
+        if nulls.is_err() {
+            self.unsupported(
+                "a descriptor null could not be written, its run waiting for a later look",
+            );
+        }
         // Each release waits only for the command buffers that may read it
         // (`pins`), and whole memory for any that went to the GPU before it
         // too: another connection's held work does not keep it.
         // A bounded retirement (the boot processor's look, whose guest
         // waits meanwhile) stops destroying once its budget is spent and
         // leaves the rest, in order, for the next.
+        // A queued null write can land now unless the queue is blocked for it:
+        // then one more look retries it, and a blocked one waits for the
+        // completion that unblocks it, which raises a look of its own.
+        let nulls_waiting = !self.pending_nulls.is_empty()
+            && !matches!(self.backend.descriptor_write_blocked(), Ok(true));
         let (budget, began) = (self.destruction_budget, self.timing.now());
         let mut pinned = 0;
         self.destruction_left = false;
@@ -2539,13 +2890,23 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         for (release, object, allocated) in core::mem::take(&mut self.deferred) {
             let frees = self.frees_object(&release, object);
             let spent = budget != 0 && self.timing.now().wrapping_sub(began) >= budget;
-            if frees && !spent {
+            // A descriptor released in this flight still names this
+            // resource until its null write lands: retirement keeps the
+            // resource alive while that release has a queued null.
+            let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+            if frees && !spent && !null_pending {
                 self.destroy_now(object);
                 self.allocated -= allocated;
                 continue;
             }
-            if frees {
+            if frees && !null_pending {
                 self.destruction_left = true;
+            } else if frees && nulls_waiting {
+                // Its descriptor's null can land: another look retires it.
+                self.destruction_left = true;
+                if release.serial <= self.completed {
+                    pinned += allocated;
+                }
             } else if release.serial <= self.completed {
                 // Everything running at its release is done: held work
                 // keeps it.
@@ -2556,8 +2917,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.deferred = kept;
         self.share_completed();
         self.peak_pinned = self.peak_pinned.max(pinned);
-        self.descriptors
-            .retire_with(|release| !self.queue.reads(release));
+        // Runs whose nulls failed, or are still queued behind a blocked
+        // write, stay out of the free list this pass. Each release's runs
+        // return only after its own null has landed — so a later occupant's
+        // descriptor cannot be erased by a predecessor's deferred null — and
+        // another connection's pending null does not hold this one's back.
+        let queue = &self.queue;
+        let pending = &self.pending_nulls;
+        self.descriptors.retire_with(|release| {
+            !queue.reads(release) && !pending.iter().any(|(held, ..)| held == release)
+        });
         self.execution_sets.retire(self.freeable());
         outcome
     }
@@ -2862,6 +3231,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     flags: BufferCreate::EMPTY,
                 };
                 let request = MemoryRequest {
+                    device_address: true,
                     required: MemoryProperties::HOST_VISIBLE | MemoryProperties::HOST_COHERENT,
                     preferred: MemoryProperties::HOST_CACHED,
                     mapped: true,
@@ -3004,6 +3374,7 @@ const CHUNK_USAGE: BufferUsage = BufferUsage::SHADER_DEVICE_ADDRESS
 
 /// Upload chunks' memory.
 const CHUNK_MEMORY: MemoryRequest = MemoryRequest {
+    device_address: true,
     required: MemoryProperties::HOST_VISIBLE.union(MemoryProperties::HOST_COHERENT),
     preferred: MemoryProperties::DEVICE_LOCAL,
     mapped: true,
@@ -3061,8 +3432,10 @@ impl<B: Backend, C: Compiler> Resolver for DeviceResolver<'_, B, C> {
         state: &RenderPipelineState,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline> {
-        self.device.render_variant(state.id, bicubic, class)
+        self.device
+            .render_variant(state.id, bicubic, class, working)
     }
 
     fn mesh_pipeline(

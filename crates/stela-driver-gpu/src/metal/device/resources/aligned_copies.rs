@@ -206,10 +206,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Invalid("the rows lie past the memory"))?;
         let fits = resource::linear_layout_fits(&self.capabilities, place, layout.bytes_per_row);
         if fits && !sampled {
-            let image = self
-                .backend
-                .create_placed_image(&plan.image, memory, place)?;
-            return Ok((image, None));
+            match self.backend.create_placed_image(&plan.image, memory, place) {
+                Ok(image) => return Ok((image, None)),
+                // A device that cannot carry the rows' own pitch places the
+                // aligned copy below instead.
+                Err(Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         // A sampled plane is an IOSurface's, which every use reports.
         let refresh = if sampled {
@@ -224,6 +227,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Invalid("bytesPerRow exceeds the row pitch range"))?;
         let info = resource::aligned_copy(&plan.image);
         let request = MemoryRequest {
+            device_address: false,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,

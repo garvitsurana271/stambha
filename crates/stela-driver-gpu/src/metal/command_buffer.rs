@@ -97,6 +97,14 @@ pub struct RenderPipelineState {
     /// samplers, which its functions may take as arguments: draws bind a
     /// variant compiled since ([`Resolver::bicubic_render_pipeline`]).
     pub outdated: bool,
+    /// The color attachments its fragment function's metadata names as the
+    /// full-float working image of an IOSurface's two-plane extended-range
+    /// texture, one bit each ([`working_attachments`]): a draw whose pass
+    /// attaches a texture of its own half floats instead binds a variant
+    /// compiled for them ([`Resolver::bicubic_render_pipeline`]).
+    ///
+    /// [`working_attachments`]: super::pipeline::working_attachments
+    pub working: u32,
 }
 
 /// A compute pipeline state object; its Vulkan pipelines are variants.
@@ -151,12 +159,14 @@ pub trait Resolver: ChunkSource {
     /// filter the samplers at `bicubic` bicubically
     /// ([`RenderPipelineState::bicubic`]), built for primitives of `class`
     /// ([`RenderPipelinePlan::topology_variants`]; `Unspecified` for the
-    /// state's own), compiled on first use.
+    /// state's own) and for the attachments at `working`
+    /// ([`RenderPipelineState::working`]), compiled on first use.
     fn bicubic_render_pipeline(
         &mut self,
         state: &RenderPipelineState,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline>;
 
     /// A reset query pool of `query_type` and its query count; pipeline
@@ -411,6 +421,15 @@ struct Bindings {
     tables: [Table; 4],
     constants: PushConstants,
     pushed: Option<PushConstants>,
+    /// Refuse draws whose functions read unbound textures/samplers: needed
+    /// only on backends whose JIT-generated code faults the host engine
+    /// through a null table (Haswell); elsewhere null descriptors are
+    /// handled and an unaccessed optional binding must not refuse the draw.
+    require_bound: bool,
+    /// Whether the device can give a stage table a buffer device address:
+    /// set from the device by [`Device::new_command_buffer`], permissive
+    /// for command buffers built without one.
+    buffer_addresses: bool,
 }
 
 /// Why a draw is refused when a buffer one of its functions accesses is
@@ -438,10 +457,67 @@ impl Bindings {
     /// requires a draw to bind every buffer its functions reference; one
     /// left unbound would be read at address zero, which faults the device
     /// for every process.
-    fn require_buffers(&self, interfaces: &[Interface]) -> Result<()> {
-        interfaces
+    fn require_buffers(&self, interfaces: &[Interface], buffer_addresses: bool) -> Result<()> {
+        interfaces.iter().try_for_each(|interface| {
+            self.require_table_address(interface, buffer_addresses)?;
+            self.require_buffers_of(interface.stage.into(), interface)?;
+            self.require_resources_of(interface.stage.into(), interface)
+        })
+    }
+
+    /// Refuses a draw whose function reads a stage table when the device
+    /// cannot give the table a buffer device address: each descriptor load
+    /// would use address zero or a bare offset. A function that reads no
+    /// table (a solid-color fragment shader) still runs.
+    fn require_table_address(&self, interface: &Interface, buffer_addresses: bool) -> Result<()> {
+        if buffer_addresses {
+            return Ok(());
+        }
+        let reads = interface.buffer_reads != 0
+            || !interface.textures.is_empty()
+            || !interface.samplers.is_empty()
+            || interface.attachment_reads != 0
+            || interface.storage_attachments != 0;
+        if reads {
+            return Err(Error::Unsupported(
+                "a stage table needs a buffer device address",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the kernel table binds anything a dispatch could read: any
+    /// buffer or argument-table entry.
+    fn kernel_table_bound(&self) -> bool {
+        let table = &self.tables[Slot::Stage(Stage::Kernel).index()];
+        table.slots != ArgumentTable::default() || table.buffers.iter().any(Option::is_some)
+    }
+
+    /// Refuses a draw whose function reads a texture or sampler that was
+    /// never bound. Metal would let the shader see a null descriptor, whose
+    /// JIT-generated code can dereference through a null table and fault the
+    /// host engine; skipping the draw keeps the engine alive.
+    fn require_resources_of(&self, slot: Slot, interface: &Interface) -> Result<()> {
+        if !self.require_bound {
+            return Ok(());
+        }
+        let table = &self.tables[slot.index()].slots;
+        let null = super::binding::ResourceId::NULL;
+        if interface
+            .textures
             .iter()
-            .try_for_each(|interface| self.require_buffers_of(interface.stage.into(), interface))
+            .any(|use_| table.textures[use_.index as usize] == null)
+        {
+            return Err(Error::Unsupported("an unbound texture the function reads"));
+        }
+        if interface
+            .samplers
+            .iter()
+            .any(|&index| table.samplers[index as usize] == null)
+        {
+            return Err(Error::Unsupported("an unbound sampler the function reads"));
+        }
+        Ok(())
     }
 
     /// Fails unless each buffer `interface` accesses is bound in `slot`'s
@@ -659,8 +735,13 @@ impl Bindings {
     /// Forgets an encoder's bindings; the log buffer is the command buffer's.
     fn reset(&mut self) {
         let log = self.constants.log;
+        // The device's address capability outlives an encoder's bindings.
+        let buffer_addresses = self.buffer_addresses;
+        let require_bound = self.require_bound;
         *self = Self::default();
         self.constants.log = log;
+        self.buffer_addresses = buffer_addresses;
+        self.require_bound = require_bound;
     }
 }
 
@@ -677,17 +758,23 @@ fn buffer_slot(index: u32) -> Result<usize> {
 /// the GPU idle while the next is submitted. A signal then comes later, past
 /// commands only, never past a wait that could depend on it. The joined
 /// segment's opening full barrier still orders its work after the signaled
-/// work. A semaphore signaled twice keeps its higher value.
-fn merge_unwaited(segments: Vec<Segment>) -> Vec<Segment> {
+/// work. A semaphore signaled twice keeps its higher value. Answers the
+/// merged segments and each old segment's new index.
+fn merge_unwaited(segments: Vec<Segment>) -> (Vec<Segment>, Vec<usize>) {
     let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
+    let mut mapped = Vec::with_capacity(segments.len());
     for segment in segments {
-        let Some(last) = merged
-            .last_mut()
-            .filter(|_| segment.waits.is_empty() && segment.binds.is_empty())
-        else {
+        let joined = merged
+            .last()
+            .is_some_and(|_| segment.waits.is_empty() && segment.binds.is_empty());
+        if !joined {
             merged.push(segment);
+            mapped.push(merged.len() - 1);
             continue;
-        };
+        }
+        let index = merged.len() - 1;
+        mapped.push(index);
+        let last = &mut merged[index];
         last.commands.extend(segment.commands);
         for (semaphore, value) in segment.signals {
             match last
@@ -700,7 +787,7 @@ fn merge_unwaited(segments: Vec<Segment>) -> Vec<Segment> {
             }
         }
     }
-    merged
+    (merged, mapped)
 }
 
 /// The command stream of a command buffer, independent of encoder state.
@@ -805,13 +892,24 @@ pub struct CommandBuffer {
     /// The IOSurface objects kept in device memory it does not use whose
     /// surface's seed changed since the guest last reported them.
     pub(crate) seeds: Vec<super::device::SurfaceNote>,
+    /// A pipeline may leave a color slot unused while the pass binds it:
+    /// set from the device's features by [`Device::new_command_buffer`],
+    /// permissive for command buffers built without a device.
+    pub(crate) unused_attachments: bool,
+    /// Whether the device can give a stage table a buffer device address:
+    /// set from the device's features by [`Device::new_command_buffer`],
+    /// permissive for command buffers built without a device.
+    pub(crate) buffer_addresses: bool,
 }
 
 impl CommandBuffer {
     pub fn new(features: DynamicFeatures) -> Self {
         Self {
             recorder: Recorder::new(),
-            bindings: Bindings::default(),
+            bindings: Bindings {
+                buffer_addresses: true,
+                ..Bindings::default()
+            },
             encoder: Encoder::None,
             features,
             pipelines: Vec::new(),
@@ -821,7 +919,22 @@ impl CommandBuffer {
             written: Vec::new(),
             surfaces: Vec::new(),
             seeds: Vec::new(),
+            unused_attachments: true,
+            buffer_addresses: true,
         }
+    }
+
+    /// Sets whether draws whose functions read unbound textures or samplers
+    /// are refused (see `Bindings::require_bound`).
+    pub(crate) fn set_require_bound(&mut self, require: bool) {
+        self.bindings.require_bound = require;
+    }
+
+    /// Sets whether the device can give a stage table a buffer device
+    /// address, for draws and kernel dispatches alike.
+    pub(crate) fn set_buffer_addresses(&mut self, addresses: bool) {
+        self.buffer_addresses = addresses;
+        self.bindings.buffer_addresses = addresses;
     }
 
     /// Brackets the finished commands: `lead` runs first, after the
@@ -963,7 +1076,10 @@ impl CommandBuffer {
         // An empty trailing segment left by a final signal still carries the
         // completion signal; it orders after everything before it.
         if self.recorder.mappings.is_empty() {
-            self.recorder.segments = merge_unwaited(core::mem::take(&mut self.recorder.segments));
+            let (segments, mapped) = merge_unwaited(core::mem::take(&mut self.recorder.segments));
+            self.recorder.segments = segments;
+            // The encodes ride their segments: keep them naming the merged ones.
+            self.planes.remap_segments(&mapped);
         }
         Ok(())
     }

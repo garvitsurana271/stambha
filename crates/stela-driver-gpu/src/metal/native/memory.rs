@@ -21,6 +21,10 @@ pub(super) enum Allocation {
     Whole {
         memory: vk::DeviceMemory,
         resource: bool,
+        /// Whether it was allocated with `DEVICE_ADDRESS`: binding an
+        /// address-requiring buffer to it requires that, so the address
+        /// probe is skipped when this is false.
+        addressable: bool,
     },
     Placed(Place),
 }
@@ -62,6 +66,17 @@ impl Memories {
         self.entries.remove(&memory.0)
     }
 
+    /// Whether `memory` is a whole allocation made with `DEVICE_ADDRESS`.
+    pub(super) fn addressable(&self, memory: Memory) -> bool {
+        matches!(
+            self.entries.get(&memory.0),
+            Some(Allocation::Whole {
+                addressable: true,
+                ..
+            })
+        )
+    }
+
     pub(super) fn resolve(&self, memory: Memory) -> Option<Resolved> {
         match *self.entries.get(&memory.0)? {
             Allocation::Whole { memory, .. } => Some(Resolved {
@@ -88,6 +103,9 @@ pub(super) struct Allocator<'a> {
     pub mappings: &'a mut BTreeMap<u64, Mapping>,
     pub zeroing: &'a mut Zeroing,
     pub mapped: bool,
+    /// Whether a buffer over this memory may be queried for its device
+    /// address; on Haswell device-address memory takes the low heap.
+    pub device_address: bool,
     pub dedicated: Option<vk::MemoryDedicatedAllocateInfo<'static>>,
 }
 
@@ -118,14 +136,17 @@ pub(super) fn allocate_raw(
     bytes: u64,
     dedicated: Option<vk::MemoryDedicatedAllocateInfo<'static>>,
     mapped: bool,
+    device_address: bool,
 ) -> Result<(vk::DeviceMemory, Option<NonNull<u8>>), vk::Result> {
-    let mut flags =
-        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let mut dedicated = dedicated;
+    let mut flags = vk::MemoryAllocateFlagsInfo::default();
     let mut info = vk::MemoryAllocateInfo::default()
         .allocation_size(bytes)
-        .memory_type_index(memory_type)
-        .push_next(&mut flags);
+        .memory_type_index(memory_type);
+    if device_address {
+        flags = flags.flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        info = info.push_next(&mut flags);
+    }
+    let mut dedicated = dedicated;
     if let Some(dedicated) = dedicated.as_mut() {
         info = info.push_next(dedicated);
     }
@@ -181,8 +202,18 @@ impl Source for Allocator<'_> {
         let dedicated = self.dedicated.filter(|_| purpose == Purpose::Own);
         let filled = filled(self.mapped, dedicated.is_some());
         let allocation = allocation_bytes(size, filled);
-        let (memory, pointer) =
-            allocate_raw(self.device, memory_type, allocation, dedicated, self.mapped)?;
+        let device_address = match purpose {
+            Purpose::Block { device_address } => device_address,
+            Purpose::Own => self.device_address,
+        };
+        let (memory, pointer) = allocate_raw(
+            self.device,
+            memory_type,
+            allocation,
+            dedicated,
+            self.mapped,
+            device_address,
+        )?;
         if let Some(pointer) = pointer {
             self.mappings.insert(
                 memory.as_raw(),

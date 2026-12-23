@@ -141,7 +141,10 @@ fn shared_quiesce_uses_the_serialized_service_stack() {
                 assert_eq!(stack, 0x4000);
                 call();
             },
+            loss: || {},
             report: |_| {},
+            trace: |_| {},
+            trace_enabled: false,
             note: |_| {},
             ticks: || 0,
             served: |_| {},
@@ -344,11 +347,14 @@ fn connections_report_why_the_lost_device_did_not_reopen() {
             relax_within: || panic!("nothing waits"),
             stack: 0x4000,
             run: |_, call| call(),
+            loss: || {},
             report: |reason| {
                 if reason.contains("did not reopen") {
                     REPORTED.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            trace: |_| {},
+            trace_enabled: false,
             note: |_| {},
             ticks: || 0,
             served: |_| {},

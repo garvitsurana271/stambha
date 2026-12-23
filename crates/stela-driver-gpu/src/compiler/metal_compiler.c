@@ -279,6 +279,11 @@ static bool
 add_output(struct reflecting *r, const struct stela_air_stage_io *io)
 {
    struct stela_metal_reflection *out = r->out;
+   /* A false function constant leaves the output out: its NIR stores
+    * nothing, and as a producer varying it would only add a hole to the
+    * linked interface and its VUE. */
+   if (io->absent)
+      return true;
    switch (io->semantic) {
    case STELA_AIR_VARYING: return add_varying(r, io);
    case STELA_AIR_RENDER_TARGET:
@@ -1162,6 +1167,7 @@ stela_metal_compile_reflected(const void *air, size_t size, const char *entry,
       .linked_function_count = specialization->linked_function_count,
       .max_call_stack_depth = specialization->max_call_stack_depth,
       .round_toward_zero = specialization->round_toward_zero != 0,
+      .uniform_image_indexing = target->uniform_image_indexing != 0,
    };
    if (compute) {
       memcpy(resources.workgroup_size, specialization->workgroup_size,
@@ -1311,6 +1317,10 @@ stela_metal_deserialize(const void *data, size_t size, const struct stela_metal_
       return NULL;
    }
    shader->options = target->nir[shader->info.stage];
+   if (!shader->options->support_16bit_alu) {
+      bool rtz = nir_is_rounding_mode_rtz(shader->info.float_controls_execution_mode, 16);
+      stela_air_lower_fp16_alu(shader, rtz);
+   }
    return shader;
 }
 

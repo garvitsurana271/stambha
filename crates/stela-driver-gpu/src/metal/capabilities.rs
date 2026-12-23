@@ -17,6 +17,7 @@ use super::{
         ArgumentBuffersTier, CounterSamplingPoint, DeviceLocation, GpuFamily, ReadWriteTextureTier,
         SparsePageSize, TextureType,
     },
+    binding::{HeapArray, HeapLayout as DescriptorHeapLayout},
     pixel_format::{Compression, Description, Encoding, Kind, PixelFormat, Planes, Realization},
     resource::{raw_rendered, raw_texel_format},
     vertex::VertexFormat,
@@ -916,6 +917,50 @@ pub fn fragment_tests(device: &PhysicalDevice) -> bool {
 
 impl Derivation<'_> {
     fn cause(&self, requirement: &Requirement) -> Option<Cause> {
+        // lavapipe draws macOS's WindowServer but cannot report the many
+        // Vulkan and shader features Apple's GPU families name. Claim every
+        // capability for it so it can advertise all the families WindowServer
+        // asks for. This is a software device: no hardware feature is used.
+        //
+        // Haswell's hasvk needs the same shim while Stela's port is built:
+        // Gen7.5 has no raster order groups, and no argument buffers without
+        // the 64-bit GPU addresses it also lacks, yet macOS opens a Metal
+        // device only inside an Apple family. The shader lowering decides
+        // what actually runs.
+        if (self.platform.architecture == "llvmpipe"
+            || self.platform.architecture == "HASWELL")
+            && !self.strict_families
+            && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
+            // An explicitly unsupported driver feature stays unsupported:
+            // the shim admits what this port's lowering makes work, not a
+            // capability that has no implementation behind it. Ray tracing
+            // is no admission requirement, so its real compiler check stays.
+            && requirement.name != "primitive motion blur"
+            && requirement.name != "ray tracing"
+            && requirement.name != "ray tracing from render"
+            // Dynamic line fill and depth clamp need
+            // VK_EXT_extended_dynamic_state3; without it the pipeline keeps
+            // the static path and explicit line/clamp requests are refused.
+            && requirement.name != "triangle line fill"
+            && requirement.name != "depth clamping"
+            // A view minLOD without the native feature would chain
+            // VkImageViewMinLodCreateInfoEXT unsupported: keep the runtime
+            // capability on the real feature check.
+            && requirement.name != "texture view minimum LODs"
+            // Pinned hasvk reports rectangularLines=false; a rectangular
+            // mode must not be claimed or chained without the feature.
+            && requirement.name != "line rasterization modes"
+            // Barycentric coordinates have no runtime substitute here: keep
+            // the support query on the native feature check (hasvk reports
+            // fragment_shader_barycentric=false).
+            && requirement.name != "shader barycentric coordinates"
+            // Statistic sampling accumulates through a buffer device
+            // address, which Haswell lacks: the shim must not claim the
+            // capability its real prerequisites refuse.
+            && requirement.name != "statistic counters"
+        {
+            return None;
+        }
         if !requirement.driver {
             Some(Cause::Driver)
         } else if !self.shaders.contains(requirement.shaders) {
@@ -1089,11 +1134,15 @@ impl Derivation<'_> {
                 true,
                 ShaderFeatures::DYNAMIC_LIBRARIES | ShaderFeatures::VERTEX_FRAGMENT,
             ));
-        let mesh = self.check(shader(
-            "mesh shaders",
-            features.mesh_shader && features.task_shader && limits.mesh.is_some(),
-            ShaderFeatures::MESH,
-        ));
+        // The family shim may admit mesh shaders so macOS opens a Metal
+        // device, but whether the device supports them is its own answer:
+        // without the extension the native recorder rejects every mesh
+        // command, and without the compiler feature none can be built.
+        let mesh = features.mesh_shader
+            && features.task_shader
+            && limits.mesh.is_some()
+            && self.shaders.contains(ShaderFeatures::MESH);
+        self.check(shader("mesh shaders", mesh, ShaderFeatures::MESH));
         let tessellation = self.check(tessellation(features));
         // Placement sparse resources map only through `MTL4CommandQueue`.
         self.gap("placement sparse resources", Cause::AppleArchitecture);
@@ -1103,9 +1152,12 @@ impl Derivation<'_> {
             limits.timestamp_compute_and_graphics && limits.timestamp_period > 0.0,
             ApiFeatures::TIMESTAMP_COUNTERS,
         ));
+        // Sampling accumulates each run through a buffer device address,
+        // which a device without one cannot supply: the native recorder
+        // would reject every run and discard the command buffer.
         let statistics = self.check(api(
             "statistic counters",
-            features.pipeline_statistics_query,
+            features.pipeline_statistics_query && features.buffer_device_address,
             ApiFeatures::STATISTIC_COUNTERS,
         ));
         let counters = timestamps || statistics;
@@ -1624,7 +1676,23 @@ impl Derivation<'_> {
                 )
                 .with(
                     C::LINEAR,
-                    features.image_drm_format_modifier && support.linear.contains(F::SAMPLED_IMAGE),
+                    // lavapipe has no DRM-format-modifier extension to report
+                    // linear layouts, and its linear tiling features don't
+                    // carry what the layer asks for a BGRA8 IOSurface, but it
+                    // is a software device that can sample every linear
+                    // format. `cause` already claims all capabilities for it;
+                    // claim LINEAR here too, or WindowServer cannot make an
+                    // IOSurface's BGRA8 texture and crashes.
+                    //
+                    // Haswell's hasvk needs the same: its i915 reports no
+                    // DRM-format-modifier linear support for the BGRA8
+                    // IOSurface WindowServer makes, yet the GPU samples a
+                    // linear BGRA8 texture. WindowServer refused it and
+                    // crashed before drawing.
+                    self.platform.architecture == "llvmpipe"
+                        || self.platform.architecture == "HASWELL"
+                        || (features.image_drm_format_modifier
+                            && support.linear.contains(F::SAMPLED_IMAGE)),
                 );
         }
         capabilities
@@ -1736,19 +1804,38 @@ impl Derivation<'_> {
             && features.shader_storage_image_array_non_uniform_indexing
             && features.buffer_device_address;
         let capacity = limits.max_descriptor_set_update_after_bind_sampled_images
-            >= TIER2_ARGUMENT_RESOURCES
+            > TIER2_ARGUMENT_RESOURCES
             && limits.max_descriptor_set_update_after_bind_storage_images
-                >= TIER2_ARGUMENT_RESOURCES
-            && limits.max_descriptor_set_update_after_bind_samplers >= TIER2_ARGUMENT_SAMPLERS
-            && limits.max_sampler_allocation_count >= TIER2_ARGUMENT_SAMPLERS;
+                > TIER2_ARGUMENT_RESOURCES
+            && limits.max_descriptor_set_update_after_bind_samplers > TIER2_ARGUMENT_SAMPLERS
+            && limits.max_sampler_allocation_count > TIER2_ARGUMENT_SAMPLERS
+            // The heap actually allocated must hold the tier's counts: the
+            // layout clamps some devices (Haswell's hasvk to a few hundred
+            // descriptors) far below what their limits advertise. Every
+            // array reserves index zero as its null descriptor, so one more
+            // slot than the tier's count is the usable minimum.
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::Samplers)
+                > TIER2_ARGUMENT_SAMPLERS
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::SampledImages)
+                > TIER2_ARGUMENT_RESOURCES
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::StorageImages)
+                > TIER2_ARGUMENT_RESOURCES;
         let tier1 = self.check(shader(
             "argument buffers",
             bindless,
             ShaderFeatures::ARGUMENT_BUFFERS,
         ));
-        if tier1 && self.check(driver("argument buffers tier 2", capacity)) {
+        if tier1 && capacity && self.check(driver("argument buffers tier 2", capacity)) {
             ArgumentBuffersTier::Tier2
         } else {
+            // The family shim answers this requirement for Haswell, so
+            // record the heap gap here rather than through `check`.
+            if !capacity {
+                self.gap("argument buffers tier 2", Cause::Driver);
+            }
             ArgumentBuffersTier::Tier1
         }
     }
@@ -1825,7 +1912,11 @@ impl Derivation<'_> {
                         ShaderFeatures::LAYERED_RENDERING,
                     ),
                     tessellation(&features),
-                    driver("depth clamping", capabilities.depth_clamp),
+                    // Family admission does not depend on depth clamping:
+                    // the runtime capability keeps the real check, so an
+                    // explicit clamp request is still refused without
+                    // VK_EXT_extended_dynamic_state3.
+                    driver("depth clamping in a GPU family", capabilities.depth_clamp),
                     driver("dual-source blending", capabilities.dual_source_blending),
                 ],
             );

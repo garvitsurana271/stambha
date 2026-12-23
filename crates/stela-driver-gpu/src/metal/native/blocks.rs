@@ -70,7 +70,7 @@ pub(super) struct Candidate {
 /// What a block allocation or an allocation of a resource's own is for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Purpose {
-    Block,
+    Block { device_address: bool },
     Own,
 }
 
@@ -120,6 +120,7 @@ pub(super) enum Resident<M> {
 struct Pool {
     memory_type: u32,
     mapped: bool,
+    device_address: bool,
 }
 
 /// A place a resource asks for.
@@ -226,13 +227,15 @@ impl<M: Copy> Blocks<M> {
         source: &mut S,
         needs: Needs,
         mapped: bool,
+        device_address: bool,
         candidates: &[Candidate],
     ) -> Result<Resident<M>, Option<S::Error>> {
         let mut last = None;
         loop {
             for candidate in candidates {
                 if !needs.own
-                    && let Some(place) = self.place(source, needs, mapped, candidate)
+                    && let Some(place) =
+                        self.place(source, needs, mapped, device_address, candidate)
                 {
                     return Ok(Resident::Placed(place));
                 }
@@ -253,7 +256,13 @@ impl<M: Copy> Blocks<M> {
     /// What [`Self::allocate`] would allocate first for `needs`: nothing
     /// when a block of the first candidate has room, else a block of that
     /// candidate, or memory of the resource's own.
-    pub(super) fn growth(&self, needs: Needs, mapped: bool, candidates: &[Candidate]) -> Growth {
+    pub(super) fn growth(
+        &self,
+        needs: Needs,
+        mapped: bool,
+        device_address: bool,
+        candidates: &[Candidate],
+    ) -> Growth {
         let Some(first) = candidates.first() else {
             return Growth::None;
         };
@@ -264,6 +273,7 @@ impl<M: Copy> Blocks<M> {
         let pool = Pool {
             memory_type: first.memory_type,
             mapped,
+            device_address,
         };
         let room = self
             .blocks
@@ -278,11 +288,19 @@ impl<M: Copy> Blocks<M> {
 
     /// Adds an empty block of `size` bytes of `memory_type`, allocated
     /// elsewhere ([`Purpose::Block`]), which later places use.
-    pub(super) fn adopt_block(&mut self, memory_type: u32, mapped: bool, memory: M, size: u64) {
+    pub(super) fn adopt_block(
+        &mut self,
+        memory_type: u32,
+        mapped: bool,
+        device_address: bool,
+        memory: M,
+        size: u64,
+    ) {
         let block = Block {
             pool: Pool {
                 memory_type,
                 mapped,
+                device_address,
             },
             memory,
             size,
@@ -318,12 +336,14 @@ impl<M: Copy> Blocks<M> {
         source: &mut S,
         needs: Needs,
         mapped: bool,
+        device_address: bool,
         candidate: &Candidate,
     ) -> Option<Place> {
         let request = Self::request(needs, candidate)?;
         let pool = Pool {
             memory_type: candidate.memory_type,
             mapped,
+            device_address,
         };
         let granularity = self.granularity;
         let existing = self
@@ -335,7 +355,11 @@ impl<M: Copy> Blocks<M> {
             Some(found) => found,
             None => {
                 let memory = source
-                    .allocate(candidate.memory_type, candidate.block_bytes, Purpose::Block)
+                    .allocate(
+                        candidate.memory_type,
+                        candidate.block_bytes,
+                        Purpose::Block { device_address },
+                    )
                     .ok()?;
                 let block = Block {
                     pool,

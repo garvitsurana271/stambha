@@ -52,7 +52,10 @@ const fn host(served: fn(Served)) -> ServiceHost {
         },
         stack: 1,
         run: |_, call| call(),
+        loss: || {},
         report: |_| {},
+        trace: |_| {},
+        trace_enabled: false,
         note: |_| {},
         ticks,
         served,
@@ -957,6 +960,73 @@ fn a_render_pipeline_whose_compile_runs_on_is_answered_and_draws_once_made() {
     assert_eq!(
         background,
         "GPU BACKGROUND pipelines=1 made=1 pending=0 skipped_draws=1 jobs=1"
+    );
+    assert!(!shared.jobs_waiting());
+}
+
+/// A job adopted in a turn makes its pending render pipeline before any
+/// draw asks for it: macOS may stop drawing the layer for minutes.
+#[test]
+fn an_adopted_job_makes_a_pending_pipeline_before_its_draw() {
+    use crate::metal::{
+        abi::TextureUsage,
+        service::wire::{RenderPipelineResponse, TextureDescriptorRecord, TextureResponse},
+    };
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let memory = &mut Memory::default();
+    let library = new_library(&mut service, a, memory);
+    let mut function = |name| {
+        new_function(&mut service, a, library, name, &[], memory)
+            .unwrap()
+            .handle
+    };
+    let (vertex, fragment) = (function("vertex"), function("fragment"));
+    let gate = Arc::new(AtomicBool::new(false));
+    service.device().backend().graphics_gate = Some(gate.clone());
+    let shared = Arc::new(SharedService::new(service, host(|_| {})));
+    shared.set_compile_stack(1);
+    shared.set_background_after(1);
+
+    let mut memory = Memory::default();
+    let new_pipeline = gate_call(
+        &mut memory,
+        Operation::NewRenderPipeline,
+        &super::render_pipeline_request(vertex, fragment),
+        size_of::<RenderPipelineResponse>(),
+    );
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, new_pipeline), Status::Pending);
+    let runner = {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.run_job(0, 0).is_some())
+    };
+    while shared.job_queued() {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(1));
+    shared.serve(a, new_pipeline, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, new_pipeline), Status::Ok);
+    gate.store(true, Ordering::Release);
+    assert!(runner.join().unwrap());
+
+    // A call that draws nothing adopts the job and finishes the pipeline.
+    let texture = TextureDescriptorRecord {
+        usage: TextureUsage::RENDER_TARGET.bits(),
+        ..super::texture(StorageMode::Private)
+    };
+    let call = gate_call(
+        &mut memory,
+        Operation::NewTexture,
+        &texture,
+        size_of::<TextureResponse>(),
+    );
+    shared.serve(a, call, &mut memory).unwrap();
+    assert_eq!(status(&mut memory, call), Status::Ok);
+    let background = shared.background_report().expect("a report");
+    assert_eq!(
+        background,
+        "GPU BACKGROUND pipelines=1 made=1 pending=0 skipped_draws=0 jobs=1"
     );
     assert!(!shared.jobs_waiting());
 }

@@ -474,6 +474,7 @@ impl RenderPipelinePlan {
 pub fn render_pipeline(
     capabilities: &Capabilities,
     descriptor: &RenderPipelineDescriptor,
+    working: u32,
 ) -> Result<RenderPipelinePlan> {
     let vertex = &descriptor.vertex_function.interface;
     ensure(
@@ -517,6 +518,7 @@ pub fn render_pipeline(
         &descriptor.targets,
         descriptor.fragment_function,
         &mut stages,
+        working,
     )?;
     plan.info.stages = stages;
     plan.info.vertex_input = vertex_input;
@@ -634,6 +636,7 @@ pub fn varying_mismatch(
 pub fn mesh_render_pipeline(
     capabilities: &Capabilities,
     descriptor: &MeshRenderPipelineDescriptor,
+    working: u32,
 ) -> Result<RenderPipelinePlan> {
     require(capabilities.supports_mesh_shaders, "mesh shaders")?;
     let mesh = descriptor.mesh_function;
@@ -658,6 +661,7 @@ pub fn mesh_render_pipeline(
         &descriptor.targets,
         descriptor.fragment_function,
         &mut stages,
+        working,
     )?;
     plan.info.stages = stages;
     plan.amplification_count = amplification_count;
@@ -714,6 +718,27 @@ pub fn extended_range_attachments(targets: &RenderTargets) -> u32 {
         })
 }
 
+/// The color attachments of `targets` of two-plane extended-range formats,
+/// one bit each: the attachments whose backing a pipeline must know, an
+/// IOSurface's full-float working image or the texture's own half floats. A
+/// pipeline's base compiles for every one as the working image; a draw whose
+/// pass attaches another backing binds a variant
+/// ([`Resolver::bicubic_render_pipeline`]).
+///
+/// [`Resolver::bicubic_render_pipeline`]: super::command_buffer::Resolver::bicubic_render_pipeline
+pub fn working_attachments(targets: &RenderTargets) -> u32 {
+    targets
+        .color_attachments
+        .iter()
+        .enumerate()
+        .filter(|(_, attachment)| {
+            attachment
+                .pixel_format
+                .is_some_and(|format| format.extended_planes().is_some())
+        })
+        .fold(0, |mask, (index, _)| mask | 1 << index)
+}
+
 /// Whether a pipeline of `targets` can test fragments before `fragment`
 /// runs: the function writes no depth, stencil or coverage, discards under
 /// no depth or stencil test, and its pipeline turns no alpha into coverage.
@@ -739,9 +764,20 @@ pub fn storage_attachments(
     capabilities: &Capabilities,
     fragment: &Interface,
     targets: &RenderTargets,
+    working: u32,
 ) -> Result<[Option<StorageAttachment>; MAX_COLOR_ATTACHMENTS]> {
     let mut attachments = [None; MAX_COLOR_ATTACHMENTS];
     if !targets.rasterization_enabled {
+        return Ok(attachments);
+    }
+    // Stela (Haswell): no storage attachments. Their writes never reach
+    // the working image here (boots 237-244: hasvk records real surfaces
+    // for every binding, yet the working image the host reads back stays
+    // zero, gradient outputs included), while the same shaders' direct
+    // framebuffer outputs do reach it (boot 226). Fragment outputs go to
+    // the framebuffer and blend in the blend unit; [[color(n)]] reads
+    // then read as zero, as a missing attachment does in Metal.
+    if capabilities.architecture == "HASWELL" {
         return Ok(attachments);
     }
     // Attachments rendering through their raw texels are written as storage
@@ -789,9 +825,22 @@ pub fn storage_attachments(
             .realization
             .map_err(|_| Error::Unsupported("framebuffer reads of the pixel format"))?;
         let raw = |value: u64| value as u8;
+        // An XR10 attachment's storage view is its IOSurface's extended
+        // working image when the pass attaches one: full-float texels
+        // (`extended_working`), not the half-float realization the format
+        // describes, so the metadata must name the working layout the shader
+        // actually loads and stores. Otherwise it is the texture's own half
+        // floats, which the realization describes. The format stays
+        // floating-point so shader blending still runs on it; the raw
+        // storage view underneath keeps the UINT layout.
+        let (layout, bytes) = if format.extended_planes().is_some() && working & 1 << index != 0 {
+            (Format::R32G32B32A32Sfloat.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         attachments[index] = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             blend: attachment.blending_enabled,
             write_mask: attachment.stored_write_mask().bits() as u8,
             operations: [
@@ -875,6 +924,7 @@ fn targets(
     targets: &RenderTargets,
     fragment: Option<&CompiledShader>,
     stages: &mut Vec<(ShaderStages, ShaderCode)>,
+    working: u32,
 ) -> Result<RenderPipelinePlan> {
     let fragment = fragment.filter(|_| targets.rasterization_enabled);
     if let Some(fragment) = fragment {
@@ -923,6 +973,7 @@ fn targets(
                 attachment,
                 format,
                 multisampled,
+                working & 1 << index != 0,
             )?),
             None => None,
         };
@@ -1064,6 +1115,7 @@ fn color_format(
     attachment: &ColorAttachmentDescriptor,
     format: PixelFormat,
     multisampled: bool,
+    working: bool,
 ) -> Result<Format> {
     let description = format.describe();
     let Kind::Color(numeric) = description.kind else {
@@ -1090,6 +1142,17 @@ fn color_format(
     // A format rendering through its raw texels attaches them.
     if caps.contains(FormatCapabilities::RAW_RENDER) {
         return raw_texel_format(format).ok_or(Error::Unsupported("color attachment pixel format"));
+    }
+    // A two-plane extended-range attachment renders either in an IOSurface's
+    // working image of full floats: Haswell's render target write stores
+    // 32-bit components, so the image's texels are 32 bits a channel rather
+    // than half floats; or in a texture's own half floats, which its format
+    // realizes.
+    if let crate::metal::pixel_format::Encoding::ExtendedRange(codes) = description.encoding()
+        && codes.planes
+        && working
+    {
+        return Ok(crate::metal::vulkan::Format::R32G32B32A32Sfloat);
     }
     Ok(description
         .realization
@@ -1354,9 +1417,19 @@ pub fn tile_target(
             raw_texel_format(format).is_some() && format.planes().is_none(),
             "tile functions of the pixel format",
         )?;
+        // As in `storage_attachments`: an XR10 IOSurface's storage view is
+        // its full-float working image, not the half-float realization.
+        // The tile format stays floating-point, though: imageblock reads
+        // of it as half4/float4 must pass the tile type check, while the
+        // raw storage view underneath keeps the UINT layout.
+        let (layout, bytes) = if format.extended_planes().is_some() {
+            (Format::R32G32B32A32Sfloat.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         *attachment = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             ..StorageAttachment::default()
         });
     }

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 15:00:00 +0900
+Subject: [PATCH] hasvk/stela: keep the bounded global load in bounds without
+ wrapping
+
+The guard computed offset + bytes - 1 < bound in 32 bits, which wraps for
+an offset near UINT32_MAX: a two-byte load at 0xffffffff passed any bound
+and read past it through the truncated address (CodeRabbit's CWE-125
+finding on PR 2). Check that the bound holds the bytes and that the offset
+is within bound - bytes instead.
+
+---
+ src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index b9b481c49922b1391dd9ea95ab8c1c3d8d0756e7..ea496ecc2a7e8a1a3f08aa68cde67fe285a4e4c5 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1285,8 +1285,13 @@ stela_lower_global_to_ssbo(nir_builder *b, nir_instr *instr, void *_state)
+       nir_def *offset = stela_global_offset(b, address);
+       unsigned bit_size = intrin->def.bit_size;
+       unsigned bytes = MAX2(bit_size / 8, 1) * intrin->def.num_components;
+-      nir_def *last = nir_iadd_imm(b, intrin->src[1].ssa, bytes - 1);
+-      nir_def *in_bounds = nir_ult(b, last, intrin->src[2].ssa);
++      /* Not offset + bytes - 1 < bound: that wraps for an offset near
++       * UINT32_MAX, letting a two-byte load at 0xffffffff pass any bound
++       * and read past it through the truncated address. */
++      nir_def *bound = intrin->src[2].ssa;
++      nir_def *fits = nir_uge(b, bound, nir_imm_int(b, bytes));
++      nir_def *in_bounds = nir_iand(b, fits,
++         nir_uge(b, nir_isub(b, bound, nir_imm_int(b, bytes)), intrin->src[1].ssa));
+       nir_def *zero = nir_imm_zero(b, intrin->def.num_components, bit_size);
+       nir_push_if(b, in_bounds);
+       nir_def *load = nir_load_ssbo(

@@ -75,6 +75,7 @@ pub(super) struct Image {
 pub(super) struct Block {
     pub memory_type: u32,
     pub mapped: bool,
+    pub device_address: bool,
     pub memory: vk::DeviceMemory,
     /// The block's size; an unmapped block's allocation is
     /// [`memory::allocation_bytes`] of it, which fill buffers cover.
@@ -172,9 +173,10 @@ pub(super) fn image_key(info: &ImageInfo, request: MemoryRequest) -> [u8; 32] {
     Sha256::digest(format!("image {info:?} {request:?}").as_bytes()).into()
 }
 
-/// The key of a block job of `memory_type`, mapped or not.
-pub(super) fn block_key(memory_type: u32, mapped: bool) -> [u8; 32] {
-    Sha256::digest(format!("block {memory_type} {mapped}").as_bytes()).into()
+/// The key of a block job of `memory_type`, mapped or not, and whether it
+/// may be addressed by raw GPU address.
+pub(super) fn block_key(memory_type: u32, mapped: bool, device_address: bool) -> [u8; 32] {
+    Sha256::digest(format!("block {memory_type} {mapped} {device_address}").as_bytes()).into()
 }
 
 /// A job that creates an image of `info` and binds it to memory of its own
@@ -186,11 +188,12 @@ pub(super) fn image_job(
     info: ImageInfo,
     memory_types: Vec<u32>,
     mapped: bool,
+    device_address: bool,
 ) -> Job {
     let device = device.clone();
     Job::new(key, Owner::Backend, move || {
         let made = (!gone.load(Ordering::Acquire))
-            .then(|| make_image(&device, &info, &memory_types, mapped))
+            .then(|| make_image(&device, &info, &memory_types, mapped, device_address))
             .flatten()
             .map(Kind::Image);
         Box::new(Making { made, gone, device }) as Made
@@ -204,18 +207,21 @@ pub(super) fn block_job(
     memory_type: u32,
     size: u64,
     mapped: bool,
+    device_address: bool,
 ) -> Job {
     let device = device.clone();
-    let key = block_key(memory_type, mapped);
+    let key = block_key(memory_type, mapped, device_address);
     Job::new(key, Owner::Backend, move || {
         let made = (!gone.load(Ordering::Acquire))
             .then(|| {
                 let bytes = memory::allocation_bytes(size, memory::filled(mapped, false));
                 let (memory, pointer) =
-                    memory::allocate_raw(&device, memory_type, bytes, None, mapped).ok()?;
+                    memory::allocate_raw(&device, memory_type, bytes, None, mapped, device_address)
+                        .ok()?;
                 Some(Kind::Block(Block {
                     memory_type,
                     mapped,
+                    device_address,
                     memory,
                     size,
                     pointer,
@@ -235,6 +241,7 @@ fn make_image(
     info: &ImageInfo,
     memory_types: &[u32],
     mapped: bool,
+    device_address: bool,
 ) -> Option<Image> {
     let image = objects::image(info, |create| {
         // SAFETY: the create info and its chain outlive the call.
@@ -248,9 +255,14 @@ fn make_image(
         .copied()
         .filter(|&memory_type| needs.memory_type_bits & (1 << memory_type) != 0);
     for memory_type in allowed {
-        let Ok((memory, pointer)) =
-            memory::allocate_raw(device, memory_type, needs.size, dedicated, mapped)
-        else {
+        let Ok((memory, pointer)) = memory::allocate_raw(
+            device,
+            memory_type,
+            needs.size,
+            dedicated,
+            mapped,
+            device_address,
+        ) else {
             continue;
         };
         // SAFETY: the memory was allocated for this image's requirements.

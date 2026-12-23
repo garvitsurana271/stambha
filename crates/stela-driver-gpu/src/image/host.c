@@ -26,6 +26,7 @@
 
 #define LINUX_WRITE 1
 #define LINUX_MMAP 9
+#define LINUX_MPROTECT 10
 #define LINUX_MUNMAP 11
 #define LINUX_CLOSE 3
 #define LINUX_CLONE 56
@@ -180,6 +181,12 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+/* Diagnostics off, as the boot's default. */
+int stela_libc_stela_trace(void)
+{
+	return 0;
+}
+
 struct thread_start {
 	void (*body)(void *);
 	void *argument;
@@ -281,8 +288,13 @@ int stela_libc_file_resize(int fd, uint64_t size)
 	return (int)linux_call(LINUX_FTRUNCATE, fd - STELA_LIBC_FILE_BASE, (long)size, 0, 0, 0, 0);
 }
 
-#define PROT_READ_WRITE 3
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define PROT_READ_WRITE (PROT_READ | PROT_WRITE)
+#define PROT_READ_WRITE_EXEC (PROT_READ | PROT_WRITE | PROT_EXEC)
 #define MAP_SHARED_ 0x01
+#define MAP_PRIVATE_ 0x02
 #define MAP_FIXED_ 0x10
 #define MAP_ANONYMOUS_ 0x20
 
@@ -296,6 +308,43 @@ void *stela_libc_file_mmap(int fd, uint64_t offset, size_t size, void *address)
 	if (!address)
 		keep_mapping((uintptr_t)mapped, size);
 	return (void *)mapped;
+}
+
+/* A JIT's mapped memory, on the host where the image test runs as a normal
+ * Linux process. The image itself answers these from its GPU page window. */
+void *stela_libc_code_alloc(size_t size)
+{
+	return (void *)linux_call(LINUX_MMAP, 0, (long)size, PROT_READ_WRITE_EXEC,
+				  MAP_PRIVATE_ | MAP_ANONYMOUS_, -1, 0);
+}
+
+int stela_libc_code_release(void *address, size_t size)
+{
+	return (int)linux_call(LINUX_MUNMAP, (long)address, (long)size, 0, 0, 0, 0);
+}
+
+int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
+{
+	if (size == 0)
+		return 0;
+	/* LLVM protects a section of an allocation, not its page-aligned
+	 * whole: mprotect accepts only page-aligned ranges. */
+	const uintptr_t page = 4096;
+	uintptr_t base = (uintptr_t)address;
+	uintptr_t last;
+	uintptr_t start;
+	uintptr_t end;
+	long protection = PROT_READ | (writable ? PROT_WRITE : 0) | (executable ? PROT_EXEC : 0);
+	if (size > UINTPTR_MAX - base)
+		return -EINVAL;
+	last = base + size;
+	if (last > UINTPTR_MAX - (page - 1))
+		return -EINVAL;
+	start = base & ~(page - 1);
+	end = (last + page - 1) & ~(page - 1);
+	if (end < start)
+		return -EINVAL;
+	return (int)linux_call(LINUX_MPROTECT, (long)start, (long)(end - start), protection, 0, 0, 0);
 }
 
 /* Linux's munmap of any run: a mapping's record goes once nothing of it is

@@ -213,11 +213,13 @@ impl Taker {
     /// How long a job that ran a slice waits before this taker resumes it,
     /// in milliseconds: at once, but for the boot processor, whose Linux
     /// work a slice holds up. Busy processors are spaced by
-    /// [`busy_pause_after_slice`].
+    /// [`busy_pause_after_slice`]. The boot processor gives a slice back
+    /// after 5 ms, so a long compile finishes while Linux keeps a share of
+    /// the processor.
     pub const fn resume_after_millis(self) -> u64 {
         match self {
             Self::Waiting | Self::Busy => 0,
-            Self::Boot => 100,
+            Self::Boot => 5,
         }
     }
 }
@@ -342,6 +344,12 @@ pub struct Lanes {
     pub aside: Option<bool>,
     /// Slices of other jobs since the job set aside last ran.
     pub since_aside: u32,
+    /// A slice of the queue's lane runs now: another may still start in the
+    /// set-aside lane, but not a second of the queue's, whose job holds the
+    /// compile lock.
+    pub foreground_busy: bool,
+    /// A slice of the set-aside lane runs now.
+    pub aside_busy: bool,
 }
 
 /// What a processor runs of [`Lanes`].
@@ -360,11 +368,18 @@ pub enum Pick {
 /// due, and whenever nothing else is; otherwise the job in slices runs on,
 /// and with none, the oldest queued job starts.
 pub const fn pick(lanes: Lanes) -> Pick {
-    let aside = matches!(lanes.aside, Some(true));
+    let aside = matches!(lanes.aside, Some(true)) && !lanes.aside_busy;
     if aside && lanes.since_aside >= ASIDE_EVERY {
         return Pick::Aside;
     }
     match lanes.foreground {
+        _ if lanes.foreground_busy => {
+            if aside {
+                Pick::Aside
+            } else {
+                Pick::Nothing
+            }
+        }
         Some(true) => Pick::Foreground,
         None if lanes.queued => Pick::Start,
         _ if aside => Pick::Aside,
@@ -471,6 +486,7 @@ mod tests {
                 queued: queued != 0,
                 aside: (aside != 0).then_some(true),
                 since_aside,
+                ..Lanes::default()
             };
             match pick(lanes) {
                 Pick::Foreground => {
@@ -511,6 +527,7 @@ mod tests {
             queued: true,
             aside: Some(true),
             since_aside: 0,
+            ..Lanes::default()
         };
         assert_eq!(pick(lanes), Pick::Aside);
         let none_due = Lanes {
@@ -546,10 +563,8 @@ mod tests {
     fn a_job_in_slices_takes_half_a_busy_processor_and_the_boot_one_last() {
         assert_eq!(Taker::Waiting.resume_after_millis(), 0);
         assert_eq!(Taker::Busy.resume_after_millis(), 0);
-        assert_eq!(
-            Taker::Boot.resume_after_millis(),
-            Taker::Boot.after_millis()
-        );
+        assert!(Taker::Boot.resume_after_millis() < Taker::Boot.after_millis());
+        assert!(Taker::Boot.resume_after_millis() > 0);
         assert_eq!(busy_pause_after_slice(2_000, 1_000, 0), 2_000);
         assert_eq!(busy_pause_after_slice(10, 1_000, 0), 1_000);
     }

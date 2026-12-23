@@ -126,8 +126,12 @@ struct stela_metal_target {
     * (STELA_METAL_FLOAT_ADD_*): each such add of a function is a
     * compare-and-swap loop instead, as Vulkan's integer atomics allow. */
    uint32_t float_add_by_swap;
+   /* Nonzero when the device lacks non-uniform image array indexing: mark
+    * texture, sampler and image array accesses so the driver lowers them to
+    * loops over uniform indices (Emulations::UNIFORM_IMAGE_INDEXING). */
+   uint32_t uniform_image_indexing;
 };
-#define STELA_METAL_TARGET_BYTES 112u
+#define STELA_METAL_TARGET_BYTES 120u
 #define STELA_METAL_FLOAT_ADD_DEVICE 1u
 #define STELA_METAL_FLOAT_ADD_THREADGROUP 2u
 

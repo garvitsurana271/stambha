@@ -3330,6 +3330,13 @@ shade_per_sample(nir_shader *shader)
 static bool
 shared_memory_access(const nir_instr *instr)
 {
+   if (instr->type == nir_instr_type_tex) {
+      /* A read-write texture read is a texel fetch through its sampled
+       * view now, not an image intrinsic: inside a raster-ordered section
+       * it is still a shared-memory access the interlock must cover. */
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      return tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+   }
    if (instr->type != nir_instr_type_intrinsic)
       return false;
    nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
@@ -3421,11 +3428,17 @@ load_plane(struct translator *t, unsigned n, unsigned plane, enum pipe_format fo
    nir_def *coord, *sample;
    attachment_texel(t, &coord, &sample);
    bool multisample = t->stage_options->samples > 1;
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
-                                         nir_imm_int(b, 0),
-                                         .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
-                                         .image_array = true, .format = PIPE_FORMAT_NONE,
-                                         .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): fetch through the storage image, not the sampled
+    * view. Attachment IDs carry a null sampled descriptor
+    * (attachment_storage binds sampled = NULL_DESCRIPTOR), so the sampled
+    * fetch always returned zero; with the heap format unset the typed
+    * raw surface serves the load. */
+   texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
+                                nir_imm_int(b, 0),
+                                .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
+                                .image_array = true, .format = PIPE_FORMAT_NONE,
+                                .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -5633,10 +5646,12 @@ tile_load(struct translator *t, unsigned n, nir_deref_instr *image, nir_def *coo
 {
    nir_builder *b = &t->b;
    enum pipe_format format = t->options->tile->formats[n];
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
-                                         .image_dim = tile_dim(t), .image_array = true,
-                                         .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
-                                         .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): storage fetch, as in load_plane above. */
+   texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
+                                .image_dim = tile_dim(t), .image_array = true,
+                                .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
+                                .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -9855,6 +9870,124 @@ remove_unused_thread_variables(struct translator *t)
    _mesa_set_destroy(unused.referenced, NULL);
 }
 
+/* Gfx7's ELK has no half-float register type: only the f32<->f16
+ * conversion opcodes exist (F32TO16/F16TO32).  A backend whose NIR options
+ * do not support 16-bit ALU takes half arithmetic as fp32 operation followed
+ * by one f16 rounding: widen the inputs with f2f32, run the op, and round the
+ * result back with f2f16.  The conversions themselves are left in place. */
+static bool
+fp16_alu_op(const nir_alu_instr *alu)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
+       (nir_alu_type_get_type_size(info->output_type) == 16 ||
+        alu->def.bit_size == 16))
+      return true;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float &&
+          (nir_alu_type_get_type_size(info->input_types[i]) == 16 ||
+           nir_src_bit_size(alu->src[i].src) == 16))
+         return true;
+   }
+   return false;
+}
+
+static bool
+fp16_input(const nir_alu_instr *alu, unsigned i)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   return nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float &&
+          (nir_alu_type_get_type_size(info->input_types[i]) == 16 ||
+           nir_src_bit_size(alu->src[i].src) == 16);
+}
+
+bool
+stela_air_lower_fp16_alu(nir_shader *shader, bool round_toward_zero)
+{
+   if (shader->options->support_16bit_alu)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block_safe(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!fp16_alu_op(alu))
+               continue;
+            switch (alu->op) {
+            case nir_op_f2f16:
+            case nir_op_f2f16_rtne:
+            case nir_op_f2f16_rtz:
+            case nir_op_f2f16_ru:
+            case nir_op_f2f16_rd:
+            case nir_op_f2f32:
+               continue;
+            default:
+               break;
+            }
+
+            const nir_op_info *info = &nir_op_infos[alu->op];
+            const bool out_half =
+               nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
+               (nir_alu_type_get_type_size(info->output_type) == 16 ||
+                alu->def.bit_size == 16);
+            bool any_in_half = false;
+            for (unsigned i = 0; i < info->num_inputs; i++)
+               any_in_half |= fp16_input(alu, i);
+
+            nir_builder b = nir_builder_at(nir_before_instr(&alu->instr));
+            b.fp_math_ctrl = alu->fp_math_ctrl;
+
+            nir_op op = alu->op;
+            if (out_half && !any_in_half) {
+               /* An integer/bool -> f16 conversion goes through f32. */
+               switch (alu->op) {
+               case nir_op_b2f16: op = nir_op_b2f32; break;
+               case nir_op_i2f16: op = nir_op_i2f32; break;
+               case nir_op_u2f16: op = nir_op_u2f32; break;
+               default: break;
+               }
+            }
+
+            nir_alu_instr *lowered = nir_alu_instr_create(shader, op);
+            lowered->fp_math_ctrl = alu->fp_math_ctrl;
+            lowered->no_signed_wrap = alu->no_signed_wrap;
+            lowered->no_unsigned_wrap = alu->no_unsigned_wrap;
+            for (unsigned i = 0; i < info->num_inputs; i++) {
+               lowered->src[i] = alu->src[i];
+               if (fp16_input(alu, i)) {
+                  nir_def *f32 = nir_f2f32(&b, alu->src[i].src.ssa);
+                  lowered->src[i].src = nir_src_for_ssa(f32);
+               }
+            }
+            nir_def *result =
+               nir_builder_alu_instr_finish_and_insert(&b, lowered);
+
+            if (out_half) {
+               /* The result of arithmetic, not a narrowing conversion the
+                * conversion-rounding option governs: half arithmetic rounds
+                * to nearest even, as RTE_FP16 declares (air_to_nir.h says
+                * round_toward_zero is the conversions'). */
+               result = nir_f2f16_rtne(&b, result);
+            }
+            /* The builder sizes the result from its sources' whole vectors,
+             * not their swizzles: a scalar op on a swizzled vector source
+             * made a vector where the original def was one component. Keep
+             * the original width; variable-output ops are componentwise, so
+             * the first components are the answer. */
+            if (result->num_components != alu->def.num_components)
+               result = nir_trim_vector(&b, result, alu->def.num_components);
+            nir_def_rewrite_uses(&alu->def, result);
+            nir_instr_remove(&alu->instr);
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 /* A backend with no fused operation of a size takes the weak one, which
  * fuses where its hardware can. */
 static bool
@@ -10134,6 +10267,15 @@ translate(const void *bitcode, size_t size, const char *entry,
       }
    }
 
+   /* A storage image the function only writes takes hasvk's raw storage
+    * surface, which needs no SPIR-V format (and Haswell cannot read a
+    * formatless one).  The pass names that access after the uses; the heap
+    * variables start read-write for every texture. */
+   {
+      const nir_opt_access_options access_options = {.is_vulkan = true};
+      nir_opt_access(t.b.shader, &access_options);
+   }
+   stela_air_lower_fp16_alu(t.b.shader, options->round_toward_zero);
    if (stage || t.shared_resources || t.shared_barriers)
       nir_shader_gather_info(t.b.shader, nir_shader_get_entrypoint(t.b.shader));
    nir_validate_shader(t.b.shader, stage ? "AIR bounded render translation" : "AIR bounded compute translation");

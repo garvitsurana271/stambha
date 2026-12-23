@@ -101,7 +101,12 @@ fn devices_missing_a_required_feature_are_refused() {
         external: false,
         location_number: 0,
     });
-    let device = Device::new(backend, MockCompiler::default(), &platform);
+    let device = Device::new(
+        backend,
+        MockCompiler::default(),
+        &platform,
+        crate::metal::vulkan::backend::Emulations::EMPTY,
+    );
     assert!(matches!(device, Err(Error::Unsupported("nullDescriptor"))));
 }
 
@@ -1239,7 +1244,7 @@ fn pipelines_made_before_admission_compile_again_on_next_use() {
         (state.id, state.pipeline.unwrap())
     };
     let early = device
-        .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified)
+        .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified, 0)
         .unwrap();
     device.admit_bicubic(vertex).unwrap();
     device.admit_bicubic(fragment).unwrap();
@@ -1247,12 +1252,12 @@ fn pipelines_made_before_admission_compile_again_on_next_use() {
     assert!(device.render_pipeline_state(id).unwrap().outdated);
     let compiled = device.compiler.compiled.len();
     let late = device
-        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified, 0)
         .unwrap();
     assert_ne!(late, base);
     assert_ne!(
         device
-            .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified)
+            .render_variant(state_id, [0, 1], PrimitiveTopologyClass::Unspecified, 0)
             .unwrap(),
         early
     );
@@ -1263,7 +1268,7 @@ fn pipelines_made_before_admission_compile_again_on_next_use() {
     );
     assert_eq!(
         device
-            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified, 0)
             .unwrap(),
         late
     );
@@ -1315,10 +1320,10 @@ fn fixed_class_devices_build_a_variant_per_drawn_class() {
             assert_eq!(state.plan.topology_variants, variants);
             let built = device.backend().graphics.len();
             let points = device
-                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point)
+                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point, 0)
                 .unwrap();
             let lines = device
-                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Line)
+                .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Line, 0)
                 .unwrap();
             if variants {
                 assert!(points != base && lines != base && points != lines);
@@ -1332,7 +1337,7 @@ fn fixed_class_devices_build_a_variant_per_drawn_class() {
                 );
                 assert_eq!(
                     device
-                        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point)
+                        .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Point, 0)
                         .unwrap(),
                     points
                 );
@@ -1411,7 +1416,7 @@ fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
     assert!(device.render_pipeline_pending(id));
     let state = device.render_pipeline_state(id).unwrap().id;
     let draw = |device: &mut Device<_, _>| {
-        device.render_variant(state, [0, 1], PrimitiveTopologyClass::Unspecified)
+        device.render_variant(state, [0, 1], PrimitiveTopologyClass::Unspecified, 0)
     };
     assert_eq!(draw(&mut device), Err(COMPILING));
     for job in device.take_background_jobs() {
@@ -1425,6 +1430,33 @@ fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
         Some(variant),
         device.render_pipeline_state(id).unwrap().pipeline
     );
+}
+
+/// A pipeline whose job was adopted in the background is made without a
+/// draw asking for it: macOS may stop drawing its layer for minutes, and
+/// its own draws would otherwise be the only ones to look for it.
+#[test]
+fn adopted_jobs_make_pending_pipelines_without_a_draw() {
+    let (mut device, lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let first = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    let second = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    assert!(device.render_pipeline_pending(first));
+    assert!(device.render_pipeline_pending(second));
+    for job in device.take_background_jobs() {
+        let done = job.run(&lock.lock.hold(lock.relax));
+        device.backend.adopt_job(done);
+        device.note_adopted(1);
+    }
+    device.drain_pending();
+    assert!(!device.render_pipeline_pending(first));
+    assert!(!device.render_pipeline_pending(second));
 }
 
 /// A compile that failed in the background, as when memory ran short, is
@@ -1453,7 +1485,7 @@ fn a_pipeline_that_failed_in_the_background_is_tried_again() {
         count
     };
     let draw = |device: &mut Device<MockBackend, MockCompiler>| {
-        device.render_variant(state, [0; 2], PrimitiveTopologyClass::Unspecified)
+        device.render_variant(state, [0; 2], PrimitiveTopologyClass::Unspecified, 0)
     };
     assert_eq!(run(&mut device), 1);
     assert_eq!(draw(&mut device), Err(COMPILING));
@@ -1525,14 +1557,19 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
     // The pipeline's own mask is the pipeline.
     assert_eq!(
         device
-            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified)
+            .render_variant(state_id, [0; 2], PrimitiveTopologyClass::Unspecified, 0)
             .unwrap(),
         base
     );
 
     let compiled = device.compiler.compiled.len();
     let variant = device
-        .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified)
+        .render_variant(
+            state_id,
+            [0, 1 << 2],
+            PrimitiveTopologyClass::Unspecified,
+            0,
+        )
         .unwrap();
     assert_ne!(variant, base);
     let stages: Vec<_> = device.compiler.compiled[compiled..]
@@ -1543,13 +1580,23 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
     // The variant compiles once; another mask is another variant.
     assert_eq!(
         device
-            .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified)
+            .render_variant(
+                state_id,
+                [0, 1 << 2],
+                PrimitiveTopologyClass::Unspecified,
+                0
+            )
             .unwrap(),
         variant
     );
     assert_eq!(device.compiler.compiled.len(), compiled + 2);
     let other = device
-        .render_variant(state_id, [1, 1 << 2], PrimitiveTopologyClass::Unspecified)
+        .render_variant(
+            state_id,
+            [1, 1 << 2],
+            PrimitiveTopologyClass::Unspecified,
+            0,
+        )
         .unwrap();
     assert!(other != variant && other != base);
     assert_eq!(device.compiler.compiled.len(), compiled + 4);
@@ -1767,6 +1814,7 @@ fn generated_layouts_are_created_once_per_key() {
         },
     };
     let request = MemoryRequest {
+        device_address: false,
         required: MemoryProperties::HOST_VISIBLE,
         preferred: MemoryProperties::EMPTY,
         mapped: true,

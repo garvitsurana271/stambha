@@ -72,7 +72,7 @@ impl Device {
         };
         let resident = self
             .blocks
-            .allocate(&mut self.bytes, needs, false, &[candidate]);
+            .allocate(&mut self.bytes, needs, false, false, &[candidate]);
         let Ok(Resident::Placed(place)) = resident else {
             panic!("not placed: {resident:?}");
         };

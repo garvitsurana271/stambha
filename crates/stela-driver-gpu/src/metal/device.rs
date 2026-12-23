@@ -14,8 +14,10 @@ use super::{
     timing::{CallPhases, Recorder},
     vulkan::{
         BufferCreate, BufferUsage, MemoryProperties,
-        backend::{Backend, Descriptor, Object, requirements},
-        object::{Buffer, BufferInfo, Memory, MemoryRequest, Semaphore},
+        backend::{Backend, Descriptor, Emulations, Object, requirements},
+        object::{
+            Buffer, BufferInfo, BufferView, ImageView, Memory, MemoryRequest, Sampler, Semaphore,
+        },
     },
 };
 use alloc::{collections::VecDeque, vec::Vec};
@@ -31,6 +33,7 @@ struct CompletionMarker {
 /// The marker's memory: host-coherent, preferably cached, as the host polls
 /// it and the GPU writes one word a submission.
 const MARKER_MEMORY: MemoryRequest = MemoryRequest {
+    device_address: false,
     required: MemoryProperties::HOST_VISIBLE.union(MemoryProperties::HOST_COHERENT),
     preferred: MemoryProperties::HOST_CACHED,
     mapped: true,
@@ -162,6 +165,18 @@ pub struct Device<B: Backend, C: Compiler> {
     /// allocation bytes charged until their backend memory is destroyed.
     /// Entries follow release order.
     deferred: VecDeque<(pins::Release, Object, u64)>,
+    /// Freed descriptor runs whose nulling waits for the retirement that
+    /// frees them ([`Self::flush_pending_nulls`]), in release order.
+    pending_nulls: VecDeque<(pins::Release, HeapArray, u32, u32)>,
+    /// Samplers waiting for their descriptor nulls ([`Self::pending_nulls`]):
+    /// destroyed only once every null of their release has landed.
+    deferred_samplers: VecDeque<(pins::Release, Vec<Sampler>)>,
+    /// Each IOSurface's last committed encode writer: the texture that
+    /// last encoded it and the serial that published it, whose copy or
+    /// working image the display selection takes
+    /// ([`Self::apply_plane_changes`]). A texture id, not a device
+    /// address: a device without buffer device addresses has none.
+    encoded_writers: Vec<(u32, u32, u64)>,
     /// Ticks the next retirement may spend destroying what it frees, zero
     /// for no bound ([`Self::bound_destruction`]), and whether one left
     /// freeable objects for the next.
@@ -370,9 +385,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Opens the device, refusing Vulkan devices that lack a feature the
     /// binding ABI or command model relies on.
-    pub fn new(mut backend: B, compiler: C, platform: &Platform) -> Result<Self> {
+    pub fn new(
+        mut backend: B,
+        compiler: C,
+        platform: &Platform,
+        emulations: Emulations,
+    ) -> Result<Self> {
         let physical = backend.physical_device();
-        if let Some(missing) = requirements(&physical.features)
+        if let Some(missing) = requirements(&physical.features, emulations)
             .iter()
             .find(|requirement| !requirement.present)
         {
@@ -403,6 +423,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             lost: false,
             quiesce: None,
             deferred: VecDeque::new(),
+            pending_nulls: VecDeque::new(),
+            deferred_samplers: VecDeque::new(),
+            encoded_writers: Vec::new(),
             destruction_budget: 0,
             destruction_left: false,
             scope: pins::Scope::DEVICE,
@@ -503,7 +526,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Writes `descriptor` into a fresh heap index.
     fn descriptor(&mut self, descriptor: Descriptor) -> Result<u32> {
         let index = self.descriptors.allocate(descriptor.array())?;
-        self.backend.write_descriptor(index, descriptor);
+        if let Err(error) = self.backend.write_descriptor(index, descriptor) {
+            // Never written: the slot goes back to retiring, as a freed one.
+            self.descriptors
+                .release_run(descriptor.array(), index, 1, self.submitted);
+            return Err(error);
+        }
         Ok(index)
     }
 
@@ -579,7 +607,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.book.release(memory, self.submitted);
         }
         let release = self.release_now();
-        if !self.lost && self.frees_object(&release, object) {
+        // A descriptor released in this turn still names this resource
+        // until its null write lands: the resource stays alive with it.
+        let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+        if !self.lost && !null_pending && self.frees_object(&release, object) {
             self.destroy_now(object);
             self.allocated -= allocated;
         } else {
@@ -589,12 +620,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Frees the descriptors of `id` once no command buffer that may read
     /// them is in flight: the run of `low_length` from its low half and its
-    /// high half's run.
+    /// high half's run. Their nulling waits for the same retirement
+    /// ([`Self::flush_pending_nulls`]), so work recorded against them —
+    /// held behind an event, not yet submitted — still reads their
+    /// contents when it runs.
     fn release_id(&mut self, id: ResourceId, arrays: [HeapArray; 2], low_length: u32) {
         let runs = [(id.low(), low_length), (id.high_index(), id.high_count())];
         for ((first, length), array) in runs.into_iter().zip(arrays) {
             if first != super::binding::NULL_DESCRIPTOR {
                 let release = self.release_now();
+                self.defer_nulls(release.clone(), array, first, length);
                 self.descriptors
                     .release_run_for(array, first, length, release);
             }
@@ -602,10 +637,151 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Frees one descriptor once no command buffer that may read it is in
-    /// flight.
+    /// flight, its nulling deferred with it (see [`Self::release_id`]).
     fn release_descriptor(&mut self, array: HeapArray, index: u32) {
         let release = self.release_now();
+        self.defer_nulls(release.clone(), array, index, 1);
         self.descriptors.release_run_for(array, index, 1, release);
+    }
+
+    /// Queues the nulling of a freed run for its retirement point: the
+    /// contents stay valid for recorded work until nothing that may read
+    /// them is pending, and no later recording can reach the slot before
+    /// the null lands (runs return to the free list only at that point).
+    /// Samplers queue too: without `PARTIALLY_BOUND` every remaining slot
+    /// of the statically used sampler binding must stay valid, so a freed
+    /// sampler restores the backend's null sampler at retirement.
+    fn defer_nulls(&mut self, release: pins::Release, array: HeapArray, first: u32, length: u32) {
+        self.pending_nulls
+            .push_back((release, array, first, length));
+    }
+
+    /// Nulls every freed run whose readers have finished, in release
+    /// order, keeping the rest queued. A failed write keeps its run
+    /// queued and fails the retirement.
+    fn flush_pending_nulls(&mut self) -> Result<()> {
+        // A lost device writes no descriptor: the queued nulls and the
+        // views and samplers they hold stay deferred, not destroyed early.
+        if self.lost {
+            return Ok(());
+        }
+        // A backend that would have to wait for unrelated pending work
+        // keeps every null queued for a later poll instead of blocking
+        // completion reporting behind that wait (or failing it). With no
+        // null queued there is nothing to write, so skip the readiness
+        // check (and its driver call); the sampler drain below still runs.
+        if !self.pending_nulls.is_empty() && self.backend.descriptor_write_blocked()? {
+            return Ok(());
+        }
+        let mut kept = VecDeque::new();
+        let mut outcome = Ok(());
+        let mut queued = core::mem::take(&mut self.pending_nulls);
+        while let Some((release, array, first, length)) = queued.pop_front() {
+            // Only this run's own readers keep it queued; one failed run
+            // must not hold back another array's ready runs. The first
+            // error is still reported at the end.
+            if self.queue.reads(&release) {
+                kept.push_back((release, array, first, length));
+                continue;
+            }
+            let mut failed = false;
+            for index in first..first.saturating_add(length) {
+                match self.null_descriptor(array, index) {
+                    Ok(()) => {}
+                    // A lost device writes nothing more: keep this run and
+                    // every run after it queued for lost-device cleanup, and
+                    // report the loss before destroying any sampler those
+                    // runs still hold. An earlier ordinary error no longer
+                    // wins: loss supersedes it.
+                    Err(Error::DeviceLost) => {
+                        kept.push_back((release, array, first, length));
+                        kept.append(&mut queued);
+                        self.pending_nulls = kept;
+                        return Err(Error::DeviceLost);
+                    }
+                    Err(error) => {
+                        if outcome.is_ok() {
+                            outcome = Err(error);
+                        }
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                kept.push_back((release, array, first, length));
+            }
+        }
+        self.pending_nulls = kept;
+        // Samplers whose every descriptor null has landed are destroyed now;
+        // one whose release still has a queued null stays alive.
+        let deferred = core::mem::take(&mut self.deferred_samplers);
+        let mut kept_samplers = VecDeque::new();
+        for (release, samplers) in deferred {
+            if self
+                .pending_nulls
+                .iter()
+                .any(|(pending, ..)| pending == &release)
+            {
+                kept_samplers.push_back((release, samplers));
+            } else {
+                for sampler in samplers {
+                    self.destroy_now(Object::Sampler(sampler));
+                }
+            }
+        }
+        self.deferred_samplers = kept_samplers;
+        outcome
+    }
+
+    /// Writes the null descriptor for a freed heap slot, so a pipeline
+    /// recorded later reads a null surface for it instead of the destroyed
+    /// view the slot held (boots 237-239: hasvk recording dereferenced a
+    /// freed view's image for a reused slot and faulted in the system
+    /// engine). Samplers restore the backend's own null sampler, a real
+    /// handle valid without `nullDescriptor`. Called only at retirement
+    /// ([`Self::flush_pending_nulls`]), when no recorded work can still
+    /// read the slot.
+    fn null_descriptor(&mut self, array: HeapArray, index: u32) -> Result<()> {
+        let descriptor = match array {
+            HeapArray::SampledImages => Descriptor::SampledImage(ImageView(0)),
+            HeapArray::StorageImages => Descriptor::StorageImage(ImageView(0)),
+            HeapArray::UniformTexelBuffers => Descriptor::UniformTexelBuffer(BufferView(0)),
+            HeapArray::StorageTexelBuffers => Descriptor::StorageTexelBuffer(BufferView(0)),
+            HeapArray::Samplers => Descriptor::Sampler(self.backend.null_sampler()),
+        };
+        self.backend.write_descriptor(index, descriptor)
+    }
+
+    /// Cleans up a descriptor run whose writes failed part-way: nulls the
+    /// slots already written (before their views are destroyed by the
+    /// caller) and releases the whole run so no capacity leaks.
+    fn fail_run(&mut self, array: HeapArray, first: u32, written: u32, total: u32) {
+        // A lost device writes no descriptor: its slots and backing stay
+        // under lost-device cleanup, as `flush_pending_nulls` leaves them.
+        if !self.lost {
+            for index in first..first.saturating_add(written) {
+                if let Err(error) = self.null_descriptor(array, index) {
+                    // Restoring a null met a real loss: latch it so the
+                    // caller answers DeviceLost and no later rollback write
+                    // touches the lost device.
+                    if error == Error::DeviceLost {
+                        self.lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for index in first..first.saturating_add(total) {
+            self.release_descriptor(array, index);
+        }
+    }
+
+    /// The error a rollback answers: a device loss it observed supersedes
+    /// the original failure, so the service does not admit work on a lost
+    /// device.
+    fn rollback_error(&self, error: Error) -> Error {
+        if self.lost { Error::DeviceLost } else { error }
     }
 
     fn release_memory(&mut self, memory: Memory, bytes: u64) {

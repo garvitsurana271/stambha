@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 12:00:00 +0900
+Subject: [PATCH] hasvk: read and write the block pool's growth failure atomically
+
+A growing thread sets grow_failed while allocation threads read it
+without the device mutex, which is a data race on a plain bool. Make it
+an unsigned read and written with Mesa's atomic helpers, and end the
+waiters on a terminal failure by changing the word they wait on before
+waking them: one that read the old value could sleep after the wake,
+with nothing left to wake it.
+
+---
+ src/intel/vulkan_hasvk/anv_allocator.c | 38 +++++++++++++++++++++++++++----------
+ src/intel/vulkan_hasvk/anv_private.h   |  9 +++++----
+ 2 files changed, 34 insertions(+), 13 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index 206f2ebd..279cb1e0 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -380,7 +380,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
+    pool->nbos = 0;
+    pool->size = 0;
+    pool->center_bo_offset = 0;
+-   pool->grow_failed = false;
++   p_atomic_set(&pool->grow_failed, 0);
+    /* Stela: a Gen7.5 block pool softpins raw 32-bit addresses; the kernel's
+     * 32-bit PPGTT refuses the sign-extended canonical form. */
+    pool->start_address = device->physical->info.ver < 8
+@@ -509,7 +509,7 @@ anv_block_pool_expand_range(struct anv_block_pool *pool,
+       if (pool->max_address != 0 &&
+           pool->start_address + size > pool->max_address) {
+          /* Terminal: no later growth can fit this pool's window. */
+-         pool->grow_failed = true;
++         p_atomic_set(&pool->grow_failed, 1);
+          return vk_errorf(pool->device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "block pool %s would exceed its address window",
+                           pool->name);
+@@ -756,6 +756,18 @@ done:
+    }
+ }
+ 
++/* Ends every waiter on `word`: its value changes before the wake, so one
++ * that read the old value cannot go to sleep after it. A pool whose growth
++ * failed for good never hands out another block, so the value it is left
++ * with does not matter.
++ */
++static void
++end_waiters(volatile uint32_t *word)
++{
++   __sync_lock_test_and_set(word, UINT32_MAX);
++   futex_wake(word, INT32_MAX);
++}
++
+ static uint32_t
+ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+                          struct anv_block_state *pool_state,
+@@ -769,7 +781,7 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+ 
+    while (1) {
+       state.u64 = __sync_fetch_and_add(&pool_state->u64, block_size);
+-      if (pool->grow_failed)
++      if (p_atomic_read(&pool->grow_failed))
+          return (uint32_t)-1;
+       if (state.next + block_size <= state.end) {
+          return state.next;
+@@ -798,10 +810,10 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+          new.next = state.next + block_size;
+          do {
+             new.end = anv_block_pool_grow(pool, pool_state, block_size);
+-            if (pool->grow_failed) {
++            if (p_atomic_read(&pool->grow_failed)) {
+                /* The pool's address window is exhausted: end the
+                 * allocation and let the waiters observe the failure. */
+-               futex_wake(&pool_state->end, INT32_MAX);
++               end_waiters(&pool_state->end);
+                return (uint32_t)-1;
+             }
+             /* A zero from a recoverable backing-allocation failure is
+@@ -927,23 +939,31 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+    if (state_size >= block_size) {
+       offset = anv_block_pool_alloc(block_pool, state_size, padding);
+       if ((int32_t)offset < 0)
+-         futex_wake(&pool->block.end, INT32_MAX);
++         end_waiters(&pool->block.end);
+       return offset;
+    }
+ 
+  restart:
+-   if (block_pool->grow_failed) {
+-      futex_wake(&pool->block.end, INT32_MAX);
++   if (p_atomic_read(&block_pool->grow_failed)) {
++      end_waiters(&pool->block.end);
+       return (uint32_t)-1;
+    }
+    block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
++   /* A terminal failure between the check above and this reservation set
++    * end to UINT32_MAX, which every next fits under: drop the reservation,
++    * harmless since the pool never hands out another block. Waiters on the
++    * word must wake too: no later refill comes. */
++   if (p_atomic_read(&block_pool->grow_failed)) {
++      end_waiters(&pool->block.end);
++      return (uint32_t)-1;
++   }
+ 
+    if (block.next < block.end) {
+       return block.next;
+    } else if (block.next == block.end) {
+       offset = anv_block_pool_alloc(block_pool, block_size, padding);
+       if ((int32_t)offset < 0) {
+-         futex_wake(&pool->block.end, INT32_MAX);
++         end_waiters(&pool->block.end);
+          return offset;
+       }
+       new.next = offset + state_size;
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 3e21da5d..1ada4a9f 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -608,10 +608,11 @@ struct anv_block_pool {
+     * pool cannot place BOs over its neighbour's window. */
+    uint64_t max_address;
+ 
+-   /* Stela: set (under the device mutex) when pool growth fails
+-    * terminally, e.g. the address window is exhausted. Allocators
+-    * check it and fail instead of retrying growth forever. */
+-   bool grow_failed;
++   /* Stela: set when pool growth fails terminally, e.g. the address
++    * window is exhausted. Allocators check it and fail instead of retrying
++    * growth forever: read and written atomically, as a growing thread sets
++    * it while others read it without the device mutex. */
++   unsigned grow_failed;
+ 
+    /* The offset from the start of the bo to the "center" of the block
+     * pool.  Pointers to allocated blocks are given by

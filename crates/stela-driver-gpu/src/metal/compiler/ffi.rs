@@ -381,6 +381,9 @@ pub struct Target {
     /// (`FLOAT_ADD_DEVICE`, `FLOAT_ADD_THREADGROUP`), compiled as
     /// compare-and-swap loops.
     pub(super) float_add_by_swap: u32,
+    /// Nonzero when the device lacks non-uniform image array indexing, so
+    /// array accesses are marked for lowering to loops over uniform indices.
+    pub(super) uniform_image_indexing: u32,
 }
 
 /// `STELA_METAL_FLOAT_ADD_DEVICE` and `STELA_METAL_FLOAT_ADD_THREADGROUP`.

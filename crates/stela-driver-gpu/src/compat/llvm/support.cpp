@@ -3,6 +3,8 @@
 // the image has no signals, no processes and no difference of text from binary,
 // reads no profiles and parses no assembly. Each entry stands for a unit that
 // would pull in a file format or a code generator the compiler never runs.
+// The software-JIT stubs live in xtask/src/gpu/compat/jit_stubs.cpp, which the
+// image build compiles into the LLVM archive outside this crate.
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/IRSymtab.h"
@@ -24,6 +26,23 @@ void initSignalsOptions();
 }
 
 void llvm::initSignalsOptions() {}
+
+void CrashRecoveryContext::HandleExit(int)
+{
+	stela_libc_fatal("LLVM exited");
+}
+
+/* AIR has no inline assembly; a module that did would need a target's parser. */
+void InstrProfReader::accumulateCounts(CountSumOrPercent &, bool)
+{
+	report_fatal_error("the image reads no profiles");
+}
+
+/* Value tracking asks this of RISC-V's intrinsics alone. */
+unsigned RISCVVType::getSEWLMULRatio(unsigned, VLMUL)
+{
+	report_fatal_error("a RISC-V vector type in AIR");
+}
 
 void sys::RunInterruptHandlers() {}
 
@@ -78,32 +97,31 @@ CrashRecoveryContext *CrashRecoveryContext::GetCurrent()
 	return nullptr;
 }
 
-void CrashRecoveryContext::HandleExit(int)
-{
-	stela_libc_fatal("LLVM exited");
-}
-
-/* AIR has no inline assembly; a module that did would need a target's parser. */
 void ModuleSymbolTable::CollectAsmSymvers(const Module &module,
-					  function_ref<void(StringRef, StringRef)>)
+					  function_ref<void(StringRef, StringRef)> callback)
 {
-	if (!module.getModuleInlineAsm().empty())
-		report_fatal_error("module assembly in AIR");
+	// LLVM's record streamer reports the aliases of ".symver" directives in
+	// the module's inline asm, and nothing for an ordinary symbol: a
+	// callback with an empty alias has IRMover write ".symver f, ".
+	StringRef asm_text = module.getModuleInlineAsm();
+	while (!asm_text.empty()) {
+		auto [line, rest] = asm_text.split('\n');
+		asm_text = rest;
+		line = line.trim();
+		if (!line.consume_front(".symver"))
+			continue;
+		auto [alias, target] = line.trim().split(',');
+		alias = alias.trim();
+		target = target.trim();
+		if (!alias.empty() && !target.empty())
+			callback(alias, target);
+	}
 }
 
-/* The bitcode writer's symbol table serves linkers of bitcode files, and LLVM
- * writes a module without one when this declines. */
 Error irsymtab::build(ArrayRef<Module *>, SmallVector<char, 0> &, StringTableBuilder &,
 		      BumpPtrAllocator &)
 {
 	return createStringError(errc::not_supported, "the image writes no symbol tables");
-}
-
-/* The writer asks this only of a module with assembly. */
-const Target *TargetRegistry::lookupTarget(const Triple &, std::string &error)
-{
-	error = "the program has no targets";
-	return nullptr;
 }
 
 Expected<std::unique_ptr<InstrProfReader>>
@@ -112,15 +130,4 @@ InstrProfReader::create(const Twine &, vfs::FileSystem &, const InstrProfCorrela
 			std::function<void(Error)>)
 {
 	return createStringError(errc::not_supported, "the image reads no profiles");
-}
-
-void InstrProfReader::accumulateCounts(CountSumOrPercent &, bool)
-{
-	report_fatal_error("the image reads no profiles");
-}
-
-/* Value tracking asks this of RISC-V's intrinsics alone. */
-unsigned RISCVVType::getSEWLMULRatio(unsigned, VLMUL)
-{
-	report_fatal_error("a RISC-V vector type in AIR");
 }

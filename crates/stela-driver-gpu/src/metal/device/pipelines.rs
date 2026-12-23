@@ -287,9 +287,11 @@ struct RenderObject {
     /// Variants whose vertex and fragment stages filter the samplers at
     /// these indices bicubically ([`RenderPipelineState::bicubic`]), built
     /// for primitives of a topology class (`Unspecified` for the state's
-    /// own, [`RenderPipelinePlan::topology_variants`]), and whether their
-    /// process had made such samplers when they compiled.
-    bicubic: Vec<([u32; 2], PrimitiveTopologyClass, bool, Pipeline)>,
+    /// own, [`RenderPipelinePlan::topology_variants`]) and for the
+    /// attachments at their working mask
+    /// ([`RenderPipelineState::working`]), and whether their process had
+    /// made such samplers when they compiled.
+    bicubic: Vec<([u32; 2], PrimitiveTopologyClass, u32, bool, Pipeline)>,
     /// A vertex pipeline answered while a job still creates its Vulkan
     /// pipeline ([`COMPILING`]): its state has none and is outdated, so its
     /// draws ask for it ([`Device::render_variant`]), and draw nothing
@@ -306,6 +308,9 @@ struct PendingCreation {
     /// How often its creation failed after it was answered: it is tried
     /// again, each time after twice as many jobs, up to 256.
     failed: u32,
+    /// Draws that bound it and drew nothing, as it was still made: whether
+    /// they keep coming says whether its maker still waits for it.
+    skipped: u32,
 }
 
 /// What the device does of render pipelines whose creation goes on in the
@@ -437,7 +442,12 @@ impl Pipelines {
                     .state
                     .pipeline
                     .into_iter()
-                    .chain(render.bicubic.iter().map(|&(_, _, _, pipeline)| pipeline))
+                    .chain(
+                        render
+                            .bicubic
+                            .iter()
+                            .map(|&(_, _, _, _, pipeline)| pipeline),
+                    )
                     .chain(render.variants.iter().map(|&(_, _, pipeline)| pipeline))
                     .collect()
             }
@@ -1446,7 +1456,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .filter_map(|render| u32::try_from(render.state.id).ok())
             .collect();
         for index in pending {
-            let _ = self.made_in_background(index);
+            let _ = self.made_in_background(index, false);
         }
         if self.deferred() {
             return Err(DEFERRED);
@@ -1511,6 +1521,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             linkings,
             &sources,
             bicubic,
+            pipeline::working_attachments(&request.targets),
             indirect_bindable,
             PrimitiveTopologyClass::Unspecified,
             background,
@@ -1543,6 +1554,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let pending = vulkan.is_none().then_some(PendingCreation {
             looked: self.background.adopted,
             failed: 0,
+            skipped: 0,
         });
         if pending.is_some() {
             self.background.report.pipelines += 1;
@@ -1557,6 +1569,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 indirect,
                 bicubic,
                 outdated: pending.is_some(),
+                working: pipeline::working_attachments(&request.targets),
             },
             linked: alloc::vec![
                 (Stage::Vertex, vertex_linked),
@@ -1600,6 +1613,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         [vertex_linking, fragment_linking]: [&Linking; 2],
         sources: &Sources,
         [vertex_bicubic, fragment_bicubic]: [u32; 2],
+        working: u32,
         indirect_bindable: bool,
         class: PrimitiveTopologyClass,
         background: bool,
@@ -1616,7 +1630,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let varyings = pipeline::link_varyings(function, fragment_function)?;
         let storage_attachments = fragment_function
             .map(|fragment| {
-                pipeline::storage_attachments(&self.capabilities, fragment, &request.targets)
+                pipeline::storage_attachments(
+                    &self.capabilities,
+                    fragment,
+                    &request.targets,
+                    working,
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -1708,19 +1727,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A job that failed fails in the background, rather than compile
         // in the call.
         self.backend.set_background(background);
-        let created = pipeline::render_pipeline(&self.capabilities, &descriptor).map(|mut plan| {
-            let start = self.timing.since(Phase::PipelinePlan, start);
-            plan.info.indirect_bindable = indirect_bindable;
-            plan.topology_variants = fixed_class
-                && plan.tessellation.is_none()
-                && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
-            let pipeline = self.create_from(sources, |backend, source| {
-                plan.info.source = source;
-                backend.create_graphics_pipeline(&plan.info)
+        let created =
+            pipeline::render_pipeline(&self.capabilities, &descriptor, working).map(|mut plan| {
+                let start = self.timing.since(Phase::PipelinePlan, start);
+                plan.info.indirect_bindable = indirect_bindable;
+                plan.topology_variants = fixed_class
+                    && plan.tessellation.is_none()
+                    && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
+                let pipeline = self.create_from(sources, |backend, source| {
+                    plan.info.source = source;
+                    backend.create_graphics_pipeline(&plan.info)
+                });
+                self.timing.since(Phase::PipelineCreate, start);
+                (pipeline, plan)
             });
-            self.timing.since(Phase::PipelineCreate, start);
-            (pipeline, plan)
-        });
         self.backend.set_background(false);
         codes.iter().for_each(|code| self.compiler.release(*code));
         let (vulkan, plan) = created?;
@@ -1780,7 +1800,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         )?;
         let storage_attachments = fragment_function
             .map(|fragment| {
-                pipeline::storage_attachments(&self.capabilities, fragment, &request.targets)
+                pipeline::storage_attachments(
+                    &self.capabilities,
+                    fragment,
+                    &request.targets,
+                    pipeline::working_attachments(&request.targets),
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -1829,7 +1854,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .cloned()
             .chain(fragment.as_ref().map(|shader| shader.interface.clone()))
             .collect();
-        let plan = match pipeline::mesh_render_pipeline(&self.capabilities, &descriptor) {
+        let plan = match pipeline::mesh_render_pipeline(
+            &self.capabilities,
+            &descriptor,
+            pipeline::working_attachments(&request.targets),
+        ) {
             Ok(plan) => plan,
             Err(error) => {
                 if let Some(fragment) = &fragment {
@@ -1850,6 +1879,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 indirect: None,
                 bicubic: [0; 2],
                 outdated: false,
+                working: pipeline::working_attachments(&request.targets),
             },
             linked,
             sources: sources.clone(),
@@ -1879,6 +1909,31 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         Ok(id)
     }
 
+    /// Temporary diagnostic: render pipelines still answered while their
+    /// creation runs, by id and entry points (at most eight).
+    pub fn pending_render_pipelines(&self) -> Vec<String> {
+        let mut pending = Vec::new();
+        for render in self.pipelines.render.iter() {
+            if render.pending.is_none() {
+                continue;
+            }
+            let id = render.state.id;
+            let entries = self
+                .pipelines
+                .entries(BoundPipeline::Render(id))
+                .unwrap_or_default();
+            let skipped = render.pending.map_or(0, |pending| pending.skipped);
+            pending.push(format!(
+                "{id}:{} skips={skipped}",
+                super::gpu_times::names(entries)
+            ));
+            if pending.len() == 8 {
+                break;
+            }
+        }
+        pending
+    }
+
     pub fn render_pipeline_state(&self, id: RenderPipelineId) -> Result<&RenderPipelineState> {
         Ok(&self.pipelines.render.get(id.0)?.state)
     }
@@ -1891,6 +1946,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         id: u64,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline> {
         let index = u32::try_from(id).map_err(|_| Error::Invalid("unknown pipeline"))?;
         let render = self.pipelines.render.get(index)?;
@@ -1903,10 +1959,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A variant waits for the pipeline, then compiles as any does:
             // a pipeline drawn with only as variants has no other draw that
             // looks for what its job made.
-            self.made_in_background(index)?;
+            if let Err(error) = self.made_in_background(index, true) {
+                if let Ok(render) = self.pipelines.render.get_mut(index)
+                    && let Some(pending) = render.pending.as_mut()
+                {
+                    pending.skipped = pending.skipped.saturating_add(1);
+                }
+                return Err(error);
+            }
         }
         let render = self.pipelines.render.get(index)?;
         if bicubic == render.state.bicubic
+            && working == render.state.working
             && class == PrimitiveTopologyClass::Unspecified
             && !render.state.outdated
             && let Some(pipeline) = render.state.pipeline
@@ -1918,12 +1982,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .clone()
             .ok_or(Error::Invalid("not a vertex pipeline"))?;
         let arguments = self.admitted(request.vertex_function)?;
-        if let Some((_, _, _, pipeline)) =
+        if let Some((_, _, _, _, pipeline)) =
             render
                 .bicubic
                 .iter()
-                .find(|(known, known_class, admitted, _)| {
-                    *known == bicubic && *known_class == class && *admitted == arguments
+                .find(|(known, known_class, known_working, admitted, _)| {
+                    *known == bicubic
+                        && *known_class == class
+                        && *known_working == working
+                        && *admitted == arguments
                 })
         {
             return Ok(*pipeline);
@@ -1943,6 +2010,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             [&linkings[0], &linkings[1]],
             &Sources::default(),
             bicubic,
+            working,
             false,
             class,
             background,
@@ -1972,8 +2040,36 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .render
             .get_mut(index)?
             .bicubic
-            .push((bicubic, class, arguments, pipeline));
+            .push((bicubic, class, working, arguments, pipeline));
         Ok(pipeline)
+    }
+
+    /// Looks for the render pipelines answered while a job made them, once
+    /// another job was adopted since a draw last looked: macOS may stop
+    /// drawing a layer for minutes, and a pipeline whose own draws stopped
+    /// before its job did would otherwise wait for an adoption that only
+    /// its own draws used to bring. Each look happens in a turn that may
+    /// defer, so a creation still compiling leaves a job and returns.
+    pub fn drain_pending(&mut self) {
+        if !self.backend.may_defer() || self.deferred() {
+            return;
+        }
+        let adopted = self.background.adopted;
+        let mut due = Vec::new();
+        for (index, render) in self.pipelines.render.iter().enumerate() {
+            let Some(pending) = render.pending else {
+                continue;
+            };
+            if adopted - pending.looked >= 1 << pending.failed.min(8)
+                && let Ok(index) = u32::try_from(index)
+            {
+                due.push(index);
+            }
+        }
+        for index in due {
+            // Maintenance, not a draw: a skipped look here is not counted.
+            let _ = self.made_in_background(index, false);
+        }
     }
 
     /// The Vulkan pipeline of the render pipeline at `index`, answered while
@@ -1982,18 +2078,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// and takes what the job made. Until then, and while the call cannot
     /// look (it deferred, or creates in its turn), [`COMPILING`]: the draw
     /// draws nothing. A creation that failed is tried again later.
-    fn made_in_background(&mut self, index: u32) -> Result<Pipeline> {
+    fn made_in_background(&mut self, index: u32, drawn: bool) -> Result<Pipeline> {
         let adopted = self.background.adopted;
         let render = self.pipelines.render.get(index)?;
         let pending = render.pending.unwrap_or(PendingCreation {
             looked: adopted,
             failed: 0,
+            skipped: 0,
         });
         if adopted - pending.looked < 1 << pending.failed.min(8)
             || !self.backend.may_defer()
             || self.deferred()
         {
-            self.background.report.skipped_draws += 1;
+            if drawn {
+                self.background.report.skipped_draws += 1;
+            }
             return Err(COMPILING);
         }
         let request = render
@@ -2002,6 +2101,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Invalid("not a vertex pipeline"))?;
         let sources = render.sources.clone();
         let bicubic = render.state.bicubic;
+        let working = render.state.working;
         let linking = |stage| {
             render
                 .linked(stage)
@@ -2014,6 +2114,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             [&linkings[0], &linkings[1]],
             &sources,
             bicubic,
+            working,
             false,
             PrimitiveTopologyClass::Unspecified,
             true,
@@ -2038,21 +2139,27 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 Ok(pipeline)
             }
             // Still made, or memory ran short for now: looked for again
-            // once another job is adopted.
+            // once another job is adopted, or a draw finds it still pending.
             Ok(None) | Err(Error::OutOfMemory) => {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
                     failed: pending.failed,
+                    skipped: pending.skipped,
                 });
-                self.background.report.skipped_draws += 1;
+                if drawn {
+                    self.background.report.skipped_draws += 1;
+                }
                 Err(COMPILING)
             }
             Err(_) => {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
                     failed: pending.failed.saturating_add(1),
+                    skipped: pending.skipped,
                 });
-                self.background.report.skipped_draws += 1;
+                if drawn {
+                    self.background.report.skipped_draws += 1;
+                }
                 self.unsupported(
                     "draws of a render pipeline whose compile in the background failed after it \
                      was answered, which draw nothing until it is tried again",
@@ -2179,7 +2286,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let bicubic = render
             .bicubic
             .into_iter()
-            .map(|(_, _, _, pipeline)| pipeline);
+            .map(|(_, _, _, _, pipeline)| pipeline);
         for pipeline in pipeline.into_iter().chain(variants).chain(bicubic) {
             self.defer(Object::Pipeline(pipeline));
         }

@@ -548,6 +548,10 @@ struct stela_air_options {
    /* Narrowing floating-point conversions round toward zero rather than to
     * nearest even (MTLCompileOptions.floatingPointConversionRoundingMode). */
    bool round_toward_zero;
+   /* Mark texture, sampler and image array accesses potentially non-uniform
+    * when the driver lacks non-uniform indexing, so its lowering loops over
+    * uniform indices instead of failing on a non-uniform binding table index. */
+   bool uniform_image_indexing;
 };
 
 /* Additive VS/FS frontend. No runtime/Metal pipeline is constructed. resources
@@ -710,6 +714,10 @@ nir_shader *stela_air_stage_to_nir(const void *, size_t, const char *entry,
 
 /* Metal's stage callbacks write only to the temporary NIR, so translation
  * can retry the ordinary lowering order when early specialization fails. */
+/* Lower half-float ALU to fp32 with one f16 rounding when the backend's NIR
+ * options do not support 16-bit ALU (Gfx7 ELK has no HF register type). */
+bool stela_air_lower_fp16_alu(nir_shader *shader, bool round_toward_zero);
+
 nir_shader *stela_air_metal_stage_to_nir(const void *, size_t, const char *entry,
                                         const nir_shader_compiler_options *,
                                         const struct stela_air_stage_options *,

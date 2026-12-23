@@ -27,6 +27,9 @@ pub enum Error {
     HeapFull,
     /// The GPU was lost or removed; every pending command fails.
     DeviceLost,
+    /// The kernel driver never took the submission, which changed nothing:
+    /// it goes to the queue again rather than failing its command buffer.
+    NotTaken,
     /// No binary archive the creation may read holds the pipeline.
     NotArchived,
     /// A driver result the Metal layer has no answer of its own for: the

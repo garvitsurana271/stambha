@@ -291,6 +291,7 @@ fn allocate<P: Probe>(
     types: u32,
 ) -> Result<(Memory, Buffer)> {
     let request = MemoryRequest {
+        device_address: false,
         required,
         preferred: MemoryProperties::EMPTY,
         mapped: true,

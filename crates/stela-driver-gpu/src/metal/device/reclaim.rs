@@ -115,6 +115,10 @@ pub(super) struct Shortage {
     retiring: bool,
     next_step: u64,
     notes: VecDeque<String>,
+    /// The last allocation that ran out of memory and the numbers that
+    /// refused it, which the service shows in its refusal line even when
+    /// the host call withdrew before [`Self::notes`] was taken.
+    refused_allocation: Option<String>,
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
@@ -183,12 +187,32 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
+        // The refusal detail is scoped to this allocation: a later attempt
+        // starts clean, so a recovered or first-try success (and a caller
+        // that falls back on this failure) never leaves the previous
+        // operation's refusal for the service to misattribute.
+        self.shortage.refused_allocation = None;
+        let over = self.over_cap();
+        // One observation for both the admission flag and the refusal
+        // detail: the share is probed again only for later decisions, so
+        // the final line cannot pair this flag with newer numbers.
+        let share = self.share_refuses(bytes);
+        let first = if over || share {
             Err(Error::OutOfMemory)
         } else {
             make(&mut self.backend)
         };
         if !matches!(first, Err(Error::OutOfMemory)) || self.host_call_withdrawn() {
+            if matches!(first, Err(Error::OutOfMemory)) {
+                // The call was withdrawn and is answered at once, but the
+                // refusal keeps what is known: the backend is asked nothing
+                // more, as driver_heaps() would ask it.
+                let what = what();
+                self.shortage.refused_allocation = Some(format!(
+                    "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
+                    bytes >> 20
+                ));
+            }
             return first;
         }
         let mut reclaimed = self.reclaim()?;
@@ -217,6 +241,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return made;
         }
         let what = what();
+        if matches!(made, Err(Error::OutOfMemory)) {
+            // Kept for the service's refusal line: a withdrawn host call
+            // never takes `shortage.notes`.
+            let mut detail = format!(
+                "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
+                bytes >> 20
+            );
+            detail.push_str(&format!("; {}", self.driver_heaps()));
+            self.shortage.refused_allocation = Some(detail);
+        } else {
+            self.shortage.refused_allocation = None;
+        }
         match saved {
             true => self.note_saved(&what, reclaimed),
             false => {
@@ -230,6 +266,29 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         made
+    }
+
+    /// The allocation that last ran out of memory and why, for the
+    /// service's refusal line. Taken once; `None` when the last allocation
+    /// succeeded.
+    pub fn take_allocation_refusal(&mut self) -> Option<String> {
+        self.shortage.refused_allocation.take()
+    }
+
+    /// Drops the recorded allocation refusal: its operation recovered
+    /// (a fallback took the failure's place), so no later refusal line
+    /// may claim it.
+    pub(super) fn clear_allocation_refusal(&mut self) {
+        self.shortage.refused_allocation = None;
+    }
+
+    /// Names the step a texture's creation failed at, when no allocation
+    /// refusal is recorded, for the service's refusal line: views,
+    /// descriptors and the object table report none of their own.
+    pub fn note_refusal(&mut self, text: String) {
+        if self.shortage.refused_allocation.is_none() {
+            self.shortage.refused_allocation = Some(text);
+        }
     }
 
     /// Whether neither a test build's cap nor the share refuses an
@@ -426,7 +485,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut bytes = 0;
         let mut kept = VecDeque::with_capacity(self.deferred.len());
         for (release, object, allocated) in core::mem::take(&mut self.deferred) {
-            if self.frees_object(&release, object) {
+            // A queued null still names this object: keep it until the write
+            // lands, as retirement does.
+            let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+            if self.frees_object(&release, object) && !null_pending {
                 self.destroy_now(object);
                 self.allocated -= allocated;
                 bytes += allocated;

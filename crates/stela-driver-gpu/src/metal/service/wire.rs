@@ -1125,6 +1125,10 @@ impl From<Error> for Fault {
             Error::OutOfMemory => Self::new(Status::OutOfMemory, "out of memory"),
             Error::HeapFull => Self::HEAP_FULL,
             Error::DeviceLost => Self::new(Status::DeviceLost, "the device was lost"),
+            // The device answers its own submissions' ([`Error::NotTaken`]).
+            Error::NotTaken => {
+                Self::new(Status::DeviceLost, "the kernel driver took no submission")
+            }
             Error::NotArchived => {
                 Self::new(Status::Declined, "no binary archive holds the pipeline")
             }

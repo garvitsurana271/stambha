@@ -792,19 +792,35 @@ fn include_flags(clang: &Path, libc: &Path) -> Result<Vec<String>> {
     ])
 }
 
+/// Whether `program`, as Meson's plan names it, is bindgen: on Windows
+/// `...\bin\bindgen.EXE`.
+fn is_bindgen(program: &str) -> bool {
+    program.rsplit(['/', '\\']).next().is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "bindgen" | "bindgen.exe"
+        )
+    })
+}
+
 /// Bindgen's output against the C library the units compile with: Meson's run
 /// saw the build host's, which lays out its types differently.
 fn bindings(build: &Path, path: &Path, flags: &[String], libclang: &Path) -> Result<()> {
     let plan = fs::read_to_string(build.join("build.ninja"))?;
+    let mut rerun = 0;
     for command in plan
         .lines()
         .filter_map(|line| line.strip_prefix(" COMMAND = "))
     {
-        if !command.contains("/bindgen ") || command.contains("nvidia/hwref") {
+        if !command.contains("bindgen") || command.contains("nvidia/hwref") {
             continue;
         }
         let words = shlex::split(&command.replace("$ ", " ")).context("bindgen command")?;
         let (program, arguments) = words.split_first().context("bindgen command")?;
+        if !is_bindgen(program) {
+            continue;
+        }
+        rerun += 1;
         let (ours, theirs) = arguments.split_at(
             arguments
                 .iter()
@@ -829,6 +845,8 @@ fn bindings(build: &Path, path: &Path, flags: &[String], libclang: &Path) -> Res
                 .env("PATH", path),
         )?;
     }
+    // Without them the drivers' Rust would keep the probes' type layouts.
+    ensure!(rerun > 0, "Meson's plan runs no bindgen");
     fs::copy(
         build.join("src/compiler/rust/bindings.rs"),
         build.join("src/compiler/rust/libcompiler.rlib.p/structured/bindings.rs"),
@@ -1438,6 +1456,17 @@ mod tests {
             ]
         );
         assert!(dependencies("a.o:\n").is_empty());
+    }
+
+    #[test]
+    fn bindgen_is_found_by_the_name_each_host_gives_it() {
+        let windows = r#""E:\src\.tools/gpu\rust/bin\bindgen.EXE" "a.h" "--" "-I../b""#;
+        let words = shlex::split(windows).unwrap();
+        assert_eq!(words[0], r"E:\src\.tools/gpu\rust/bin\bindgen.EXE");
+        assert!(is_bindgen(&words[0]));
+        assert!(is_bindgen("/src/.tools/gpu/rust/bin/bindgen"));
+        assert!(!is_bindgen("/usr/bin/cbindgen"));
+        assert!(!is_bindgen("/usr/bin/python3"));
     }
 
     #[test]

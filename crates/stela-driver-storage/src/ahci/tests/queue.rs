@@ -436,3 +436,40 @@ fn queued_commands_wait_for_pool_pages_the_largest_command_needs() {
     assert_eq!(disk.pool.free.len(), CHUNK_PAGES + 1);
     assert!(disk.room());
 }
+
+#[test]
+fn a_read_takes_its_memory_once_and_no_more_than_it_needs() {
+    let (mut fixture, _clock) = recovering_with(identify_page("S1", 1024), 0);
+    let disk = &mut fixture.disk;
+    for (index, byte) in disk.bounce.bytes_mut().iter_mut().enumerate() {
+        *byte = (index / 7) as u8;
+    }
+    let memory = disk.bounce.bytes().to_vec();
+    // Part of a page, sizes no doubling from one page ends at, the largest
+    // command, and one the disk runs in two parts.
+    for bytes in [
+        512,
+        3 * PAGE,
+        9 * PAGE + 512,
+        BOUNCE_BYTES,
+        BOUNCE_BYTES + 5 * PAGE,
+    ] {
+        let link = Link::new(&[]);
+        let tag = disk.begin(Command::Read { lba: 0, bytes }).unwrap();
+        disk.run(&link);
+        let data = disk.finish(tag).unwrap().unwrap().unwrap();
+        let expected: Vec<u8> = memory
+            .chunks(BOUNCE_BYTES)
+            .cycle()
+            .flatten()
+            .copied()
+            .take(bytes)
+            .collect();
+        assert_eq!(data, expected);
+        assert_eq!(
+            data.capacity(),
+            bytes,
+            "grown past the read's {bytes} bytes"
+        );
+    }
+}

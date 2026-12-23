@@ -22,6 +22,7 @@ impl Disk {
             Ok(Some(link)) => Self::configure_port(
                 port,
                 link,
+                0,
                 capabilities,
                 capabilities_2,
                 clock,
@@ -130,6 +131,7 @@ impl Disk {
     pub(super) fn configure_port(
         port: Mmio,
         link: Link,
+        vendor: u16,
         capabilities: u32,
         capabilities_2: u32,
         clock: Clock,
@@ -148,7 +150,10 @@ impl Disk {
             let port = kept.port;
             let minimum = kept.owner.clone();
             minimum.ready()?;
-            let lpm = Lpm::new(capabilities, capabilities_2, link.command);
+            let lpm = Lpm {
+                vendor,
+                ..Lpm::new(capabilities, capabilities_2, link.command)
+            };
             let speed_limit = link.speed_limit;
             port.write32(PORT_SATA_ERROR, u32::MAX);
             kept.get_mut().commands =
@@ -415,10 +420,12 @@ impl Disk {
                 return Err(failure.error);
             }
         }
-        // WD_BROKEN_LPM covers 1.5 Gbps-only disks; NO_LPM_ON_ATI needs an
-        // ATI host, which an AMD one is not.
+        // WD_BROKEN_LPM covers 1.5 Gbps-only disks. ata_dev_config_lpm checks
+        // NO_LPM_ON_ATI_AND_AMD against the controller's vendor; NO_NCQ_ON_ATI
+        // is ATI's alone, so an AMD host keeps NCQ.
         if self.quirks & quirks::NOLPM != 0
             || self.quirks & quirks::WD_BROKEN_LPM != 0 && found.sata_speeds == 0x2
+            || self.broken_on_host()
         {
             self.lpm.broken = true;
         }
@@ -447,6 +454,20 @@ impl Disk {
                 .await;
         }
         Ok(())
+    }
+
+    /// Whether the disk's quirk turns link power management off behind this
+    /// controller: libata's `ata_dev_check_adapter` for the PCI vendors ATI
+    /// and AMD.
+    pub(super) fn broken_on_host(&self) -> bool {
+        self.quirks & quirks::NO_LPM_ON_ATI_AND_AMD != 0
+            && matches!(self.lpm.vendor, VENDOR_ATI | VENDOR_AMD)
+    }
+
+    /// Whether that quirk alone keeps the link at full power: an external or
+    /// hotplug port has no link power management to turn off.
+    pub(super) fn full_power_for_host(&self) -> bool {
+        self.lpm.allowed && self.broken_on_host()
     }
 
     /// Linux `ata_read_log_page` for one page into the table's log area:

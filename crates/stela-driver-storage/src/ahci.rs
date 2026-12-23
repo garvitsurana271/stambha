@@ -41,6 +41,7 @@ use stepped::Failed;
 pub const CLASS: [u8; 3] = [0x01, 0x06, 0x01];
 /// `ahci_pci_tbl`: AMD uses the RAID class only for AHCI controllers.
 const VENDOR_AMD: u16 = 0x1022;
+const VENDOR_ATI: u16 = 0x1002;
 const CLASS_RAID: [u8; 3] = [0x01, 0x04, 0x00];
 
 /// Whether `ahci_pci_tbl` binds the function: the AHCI class, an AMD
@@ -733,6 +734,8 @@ impl Ncq {
 /// Linux link power management for one port.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Lpm {
+    /// The controller's PCI vendor, on which a disk's quirk may depend.
+    vendor: u16,
     capabilities: u32,
     capabilities_2: u32,
     /// Not `ATA_LFLAG_NO_LPM`: an internal, LPM-capable port whose
@@ -1420,7 +1423,14 @@ pub struct Attached {
     /// NVMe controllers remapped behind the BAR of an Intel controller in
     /// RAID mode ([`REMAPPED_NVME`]), which stay unreachable.
     pub remapped_nvme: u32,
+    /// The locations of the disks whose link stays at full power, as their
+    /// link power management is broken behind this controller
+    /// ([`FULL_POWER`]).
+    pub full_power: Vec<alloc::string::String>,
 }
+
+/// What to report once for each disk in [`Attached::full_power`].
+pub const FULL_POWER: &str = "SATA link kept at full power: link power management is broken for this disk behind AMD and ATI controllers";
 
 /// What to report once for an [`Attached::remapped_nvme`] other than 0.
 pub const REMAPPED_NVME: &str = "NVMe drives are remapped behind the SATA controller in RAID mode; set the firmware's SATA mode to AHCI to use them";
@@ -1525,6 +1535,7 @@ pub fn attach(
                     Disk::configure_port(
                         port,
                         link,
+                        function.vendor,
                         capabilities,
                         capabilities_2,
                         clock,
@@ -1575,11 +1586,17 @@ pub fn attach(
         failures,
         remapped_nvme,
     } = *kept.into_inner();
+    let full_power = disks
+        .iter()
+        .filter(|disk| disk.full_power_for_host())
+        .map(|disk| disk.identity.location.clone())
+        .collect();
     Ok(Attached {
         host,
         disks: disks.into_iter().map(AhciDisk::new).collect(),
         failures,
         remapped_nvme,
+        full_power,
     })
 }
 

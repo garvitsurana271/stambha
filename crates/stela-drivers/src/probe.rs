@@ -3084,6 +3084,12 @@ pub unsafe fn probe_observed(
                             .warnings
                             .push((address, Warning::Message(ahci::REMAPPED_NVME)));
                     }
+                    devices
+                        .warnings
+                        .extend(attached.full_power.iter().map(|location| {
+                            let text = alloc::format!("{location}: {}", ahci::FULL_POWER);
+                            (address, Warning::Text(text))
+                        }));
                     devices.ahci_hosts.push(attached.host);
                     devices.device_failures.extend(
                         attached

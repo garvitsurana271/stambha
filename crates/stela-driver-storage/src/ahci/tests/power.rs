@@ -56,6 +56,63 @@ fn link_power_policy_follows_port_and_device_features() {
 }
 
 #[test]
+fn a_samsung_870_keeps_its_link_at_full_power_behind_amd_and_ati_controllers_alone() {
+    // Reference: libata ata_dev_config_lpm, ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD.
+    const VENDOR_ASMEDIA: u16 = 0x1b21;
+    let configure = |model: &str, vendor: u16| {
+        let mut page = identify_page("S1", 1024);
+        let mut text = model.as_bytes().to_vec();
+        text.resize(2 * IDENTIFY_MODEL.len(), b' ');
+        for pair in text.chunks_mut(2) {
+            pair.swap(0, 1);
+        }
+        page[2 * IDENTIFY_MODEL.start..2 * IDENTIFY_MODEL.end].copy_from_slice(&text);
+        // An NCQ disk, which starts link power saving itself too.
+        for (word, value) in [(76, 1u16 << 8 | 0x6), (78, SATA_FEATURE_DIPM)] {
+            page[2 * word..2 * word + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        let found = identify(&page).unwrap();
+        assert!(found.dipm);
+        let (mut fixture, _clock) = recovering(page);
+        fixture.disk.ncq.host = true;
+        fixture.disk.lpm = Lpm {
+            vendor,
+            hipm: true,
+            dipm: true,
+            ..Lpm::new(CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL, 0, 0)
+        };
+        let link = Link::new(&[]);
+        // As firmware may leave it.
+        link.registers.borrow_mut()[PORT_COMMAND / 4] |= COMMAND_AGGRESSIVE_LPM;
+        block_on(fixture.disk.configure(&link, &found)).unwrap();
+        assert!(fixture.disk.ncq.enabled(), "NCQ stays on");
+        block_on(fixture.disk.configure_lpm(&link, DEVICE_TRIES)).unwrap();
+        let saving = link.read32(PORT_COMMAND) & COMMAND_AGGRESSIVE_LPM != 0;
+        let control = link.writes_to(PORT_SATA_CONTROL).pop().unwrap();
+        let named = fixture.disk.full_power_for_host();
+        assert_eq!(named, fixture.disk.lpm.policy == LPM_MAX_POWER);
+        // A port without link power management is no news.
+        fixture.disk.lpm.allowed = false;
+        assert!(!fixture.disk.full_power_for_host());
+        (fixture.disk.lpm.policy, saving, control)
+    };
+    let full = (LPM_MAX_POWER, false, SATA_CONTROL_POWER);
+    let saving = (LPM_MED_POWER_WITH_DIPM, true, SATA_CONTROL_NO_DEVICE_SLEEP);
+    for model in [
+        "Samsung SSD 860 EVO 1TB",
+        "Samsung SSD 870 QVO 1TB",
+        "SAMSUNG MZ7LH960HAJR",
+    ] {
+        assert_eq!(configure(model, VENDOR_AMD), full, "{model}");
+        assert_eq!(configure(model, VENDOR_ATI), full, "{model}");
+        assert_eq!(configure(model, INTEL), saving, "{model}");
+        assert_eq!(configure(model, VENDOR_ASMEDIA), saving, "{model}");
+    }
+    // Another disk saves power behind an AMD controller.
+    assert_eq!(configure("Samsung SSD 850 EVO", VENDOR_AMD), saving);
+}
+
+#[test]
 fn devslp_uses_reported_timing_and_port_capabilities() {
     // Reference: ata_dev_config_devslp and ahci_set_aggressive_devslp.
     let mut page = identify_page("S1", 1024);

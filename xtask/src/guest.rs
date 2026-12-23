@@ -262,7 +262,9 @@ fn bundle_header(bundle: &Path) -> Result<String> {
             let name = path
                 .strip_prefix(bundle)?
                 .to_str()
-                .context("a file name is not UTF-8")?;
+                .context("a file name is not UTF-8")?
+                // The kext writes these inside macOS, whatever host builds it.
+                .replace(std::path::MAIN_SEPARATOR, "/");
             ensure!(
                 name.bytes()
                     .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'),
@@ -274,7 +276,7 @@ fn bundle_header(bundle: &Path) -> Result<String> {
             );
             let bytes = fs::read(&path)?;
             ensure!(!bytes.is_empty(), "{name} is empty");
-            Ok((name.to_owned(), bytes))
+            Ok((name, bytes))
         })
         .collect::<Result<_>>()?;
     files.sort();

@@ -1183,6 +1183,50 @@ fn a_block_ack_agreement_orders_what_it_holds() {
         released.extend(delivered(&mut wifi));
     }
     assert_eq!(released, [0x23]);
+    // One the sender says it gives up does at once.
+    model.0.borrow_mut().hear(frame(105, 4, 0x25), true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), []);
+    let mut request = vec![0x84, 0, 0, 0];
+    request.extend(LOCAL);
+    request.extend(AP);
+    request.extend(4u16.to_le_bytes());
+    request.extend((105u16 << 4).to_le_bytes());
+    model.0.borrow_mut().hear(request, false);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), [0x25]);
+}
+
+/// The AP repeats what it saw no acknowledgement of: a second answer to the
+/// same request would decline the agreement just made.
+#[test]
+fn a_request_heard_twice_is_answered_once() {
+    let (mut wifi, model) = connected();
+    let mut body = vec![3, 0, 7];
+    body.extend((2u16 | 64 << 6).to_le_bytes());
+    body.extend([0, 0]);
+    body.extend((100u16 << 4).to_le_bytes());
+    let request = |sequence: u16, retried: bool, tid: u8| {
+        let mut frame = management(0xd0, &body);
+        frame[1] |= u8::from(retried) << 3;
+        frame[22..24].copy_from_slice(&(sequence << 4).to_le_bytes());
+        frame[27] |= tid << 2;
+        frame
+    };
+    let mut heard = |frame, answers| {
+        model.0.borrow_mut().hear(frame, false);
+        for _ in 0..10 {
+            wifi.carrier();
+            crate::test_clock::advance(CLOCK, 5_000);
+        }
+        let air = model.0.borrow();
+        let statuses: Vec<u8> = actions(&air, 1).iter().map(|body| body[1]).collect();
+        assert_eq!(statuses, vec![0; answers]);
+    };
+    heard(request(7, false, 0), 1);
+    heard(request(7, true, 0), 1);
+    // Heard for the first time, though the AP sent it before.
+    heard(request(8, true, 6), 2);
 }
 
 /// How many nullfuncs the station sent.

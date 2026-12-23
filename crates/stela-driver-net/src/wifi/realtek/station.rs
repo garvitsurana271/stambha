@@ -664,6 +664,7 @@ pub struct Rtl8822c<D: Device> {
     /// `BSS_CHANGED_ASSOC` and all, before the next frame. The AP's first key
     /// message often comes in the same look.
     deferred: VecDeque<Incoming>,
+    repeats: Repeats,
     context: Option<Arc<AssociationContext>>,
     keys: Vec<Key>,
     next_slot: u16,
@@ -739,6 +740,7 @@ impl<D: Device> Rtl8822c<D> {
             tail_joins: false,
             admitted: None,
             deferred: VecDeque::new(),
+            repeats: Repeats::default(),
             context: None,
             keys: Vec::new(),
             next_slot: 0,
@@ -796,6 +798,7 @@ impl<D: Device> Rtl8822c<D> {
             tail_joins,
             admitted,
             deferred,
+            repeats,
             context,
             keys,
             next_slot,
@@ -840,6 +843,7 @@ impl<D: Device> Rtl8822c<D> {
         *tail_joins = false;
         *admitted = None;
         deferred.clear();
+        *repeats = Repeats::default();
         *context = None;
         keys.clear();
         *next_slot = 0;
@@ -1063,6 +1067,7 @@ impl<D: Device> Rtl8822c<D> {
 
     /// `ieee80211_prep_channel` for the exchange ahead of an association.
     fn approach(&mut self, bss: &Bss) -> Result<(), Error> {
+        self.repeats = Repeats::of(bss.bssid);
         Self::hardware(self.device.filter_beacons(true))?;
         if D::HEEDS_AP_COUNTRY {
             self.ap_country = self.country_of(&bss.elements);
@@ -1774,6 +1779,18 @@ impl<D: Device> Rtl8822c<D> {
             let mut policy = Admitted(&self.channels);
             if let Ok(bss) = self.scanner.observe(ticket, &frame, &mut policy) {
                 self.hear(bss, now);
+            }
+            return Ok(());
+        }
+        if self.repeats.has(&frame) {
+            return Ok(());
+        }
+        // A Block Ack request: the AP gives up what is before its sequence.
+        if header.control & 0xfc == 0x84 {
+            if let Some(epoch) = self.station.association_epoch()
+                && let Ok(action) = self.station.receive_block_ack(epoch, &frame, now)
+            {
+                self.block_ack(action)?;
             }
             return Ok(());
         }
@@ -2842,5 +2859,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
 }
 
 mod follow;
+mod repeats;
+use repeats::Repeats;
 #[cfg(test)]
 pub(in crate::wifi) mod tests;

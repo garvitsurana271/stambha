@@ -411,6 +411,12 @@ fn start(handoff: u64) -> Started {
         stela_drivers::net::wifi::intel::identity::WIDE
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // A Realtek adapter reads its link once per run of received frames, not
+    // per frame, only when asked; no device has started yet.
+    if options.realtek_link_per_run {
+        stela_drivers::net::realtek::LINK_PER_RUN
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 30] {
+fn forks() -> [Fork; 31] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -352,6 +352,12 @@ fn forks() -> [Fork; 30] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--realtek-link-per-run"],
+            set: |o, _| o.realtek_link_per_run = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -416,6 +422,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
         assert!(!options.store_esp);
         assert!(!options.io_cstates);
+        assert!(!options.realtek_link_per_run);
     }
 }
 

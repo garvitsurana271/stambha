@@ -531,9 +531,15 @@ impl Adapter {
     /// while its link is up and traffic flows, once a minute and at each
     /// link loss, not only while it is silent: an Intel PCH MAC (I219),
     /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
-    /// so its line never printed.
+    /// so its line never printed; and a Realtek one on trial with
+    /// `--realtek-link-per-run`, whose misplaced and dropped frames and
+    /// resyncs say whether its ring keeps up.
     pub fn states_while_up(&self) -> bool {
-        matches!(self, Self::Pch(_))
+        match self {
+            Self::Pch(_) => true,
+            Self::Realtek(device) => device.link_per_run(),
+            _ => false,
+        }
     }
 
     /// Whether the choice of macOS's adapter leaves this one out of its wait

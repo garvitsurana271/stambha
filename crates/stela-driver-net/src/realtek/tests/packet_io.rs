@@ -49,6 +49,7 @@ fn modelled_as(
         events: Events::default(),
         fetch_left: false,
         jam: Jam::default(),
+        link_per_run: false,
     }
 }
 
@@ -353,4 +354,218 @@ fn an_unwritten_slot_goes_back_to_the_chip_at_the_first_look() {
         ),
         "{line}"
     );
+}
+
+/// An RTL8168H over `registers` and `memory` with its link up, on Linux's
+/// receive layout, whose clock stands still: every frame a test delivers
+/// arrives within one `RUN_LINK_US`.
+fn rtl8168h(registers: &mut [u32], memory: &mut [u64], link_per_run: bool) -> Realtek {
+    registers[RX_CONFIG / 4] = receive_config(46) | RX_ACCEPT;
+    let up = LINK_STATUS | 0x10; // 1000BASE-T
+    registers[PHY_STATUS / 4] = u32::from_le_bytes([up, 0, 0, 0]);
+    let mut net = modelled_as(0x5410_0000, true, registers, memory, false);
+    net.clock = crate::timing::model(Clock {
+        ticks_per_microsecond: u64::MAX,
+    });
+    // The speed is already configured: only the looks themselves are here.
+    net.link.status = Some(up);
+    net.receive.initialize(true);
+    net.transmit.initialize(false);
+    net.link_per_run = link_per_run;
+    net
+}
+
+/// The registers [`rtl8168h`] is over, and the rings' memory.
+fn rtl8168h_memory() -> (Vec<u32>, Vec<u64>) {
+    (
+        vec![0; 64],
+        vec![0; (DESCRIPTORS * (RECEIVE_BUFFER + BUFFER) + (1 << 16)) / 8],
+    )
+}
+
+/// The registers `body` reads, in order.
+fn reads_of(body: impl FnOnce()) -> Vec<usize> {
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let log = reads.clone();
+    watch_reads(move |offset| log.borrow_mut().push(offset), body);
+    reads.take()
+}
+
+/// What a run of received frames costs in register reads over PCIe: a
+/// PHYstatus read per frame, or with `--realtek-link-per-run` one per run,
+/// whatever its length, across the ring's wrap. The empty look that ends a
+/// run costs the same two reads either way, the link and the events, and
+/// the frames are the same.
+#[test]
+fn a_run_of_frames_reads_the_link_once_with_the_option_and_per_frame_without() {
+    for frames in [1, 3, 8, 64, 200] {
+        for (link_per_run, per_run) in [(false, frames), (true, 1)] {
+            let (mut registers, mut memory) = rtl8168h_memory();
+            let mut net = rtl8168h(&mut registers, &mut memory, link_per_run);
+            for run in 0..3 {
+                let first = net.receive.next();
+                for n in 0..frames {
+                    net.receive
+                        .deliver_at((first + n) % DESCRIPTORS, &[(run * 7 + n) as u8; 60]);
+                }
+                let reads = reads_of(|| {
+                    for n in 0..frames {
+                        assert_eq!(net.receive(), Ok(Some(vec![(run * 7 + n) as u8; 60])));
+                    }
+                });
+                assert_eq!(reads, vec![PHY_STATUS; per_run], "{frames} {link_per_run}");
+                let empty = reads_of(|| assert_eq!(net.receive(), Ok(None)));
+                assert_eq!(empty, [PHY_STATUS, INTERRUPT_STATUS], "{link_per_run}");
+            }
+            assert_eq!((net.receive.dropped, net.receive.misplaced), (0, 0));
+        }
+    }
+}
+
+/// With `--realtek-link-per-run` the link's read of a run comes after its
+/// first descriptor was seen complete and before the frame is copied. Here
+/// the frame's data is still on its way when the descriptor completes, and
+/// lands ahead of the answer to the chip's next register read, as PCIe
+/// orders the two: the frame is taken whole. A carrier look or a send
+/// just before does not stand in for that read.
+#[test]
+fn the_first_frame_of_a_run_is_copied_after_a_read_that_followed_its_completion() {
+    let (mut registers, mut memory) = rtl8168h_memory();
+    let mut net = rtl8168h(&mut registers, &mut memory, true);
+    for n in 1..=4u8 {
+        assert!(net.carrier());
+        assert_eq!(net.transmit(&[n; 60]), Ok(()));
+        let index = net.receive.next();
+        let buffer = net.receive.descriptors.read::<u64>(index * DESCRIPTOR + 8) as *mut u8;
+        net.receive
+            .descriptors
+            .write(index * DESCRIPTOR, FIRST | LAST | 64);
+        let received = watch_reads(
+            // SAFETY: the slot's 16 KiB buffer in this test's memory, which
+            // nothing borrows while the driver reads a register.
+            move |_| unsafe { buffer.write_bytes(n, 64) },
+            || net.receive(),
+        );
+        assert_eq!(received, Ok(Some(vec![n; 60])));
+        assert_eq!(net.receive(), Ok(None));
+    }
+    assert_eq!((net.receive.dropped, net.receive.misplaced), (0, 0));
+}
+
+/// A frame that completes while a run goes on was not covered by the run's
+/// read, so it gets one of its own, though no `RUN_LINK_US` has passed: here
+/// its data too lands only ahead of the answer to a read. The frames of the
+/// first read cost none.
+#[test]
+fn a_frame_that_completes_during_a_run_waits_for_a_read_of_its_own() {
+    let (mut registers, mut memory) = rtl8168h_memory();
+    let mut net = rtl8168h(&mut registers, &mut memory, true);
+    for n in 0..3 {
+        net.receive.deliver_at(n, &[n as u8; 60]);
+    }
+    let reads = reads_of(|| assert_eq!(net.receive(), Ok(Some(vec![0; 60]))));
+    assert_eq!(reads, [PHY_STATUS]);
+    let buffer = net.receive.descriptors.read::<u64>(3 * DESCRIPTOR + 8) as *mut u8;
+    net.receive
+        .descriptors
+        .write(3 * DESCRIPTOR, FIRST | LAST | 64);
+    let reads = reads_of(|| {
+        assert_eq!(net.receive(), Ok(Some(vec![1; 60])));
+        assert_eq!(net.receive(), Ok(Some(vec![2; 60])));
+    });
+    assert_eq!(reads, []);
+    let received = watch_reads(
+        // SAFETY: the slot's 16 KiB buffer in this test's memory, which
+        // nothing borrows while the driver reads a register.
+        move |_| unsafe { buffer.write_bytes(9, 64) },
+        || net.receive(),
+    );
+    assert_eq!(received, Ok(Some(vec![9; 60])));
+    assert_eq!((net.receive.dropped, net.receive.misplaced), (0, 0));
+}
+
+/// A chip that has completed a descriptor without writing its buffer is
+/// read per frame again, option or not.
+#[test]
+fn a_misplaced_frame_ends_the_link_read_per_run() {
+    let (mut registers, mut memory) = rtl8168h_memory();
+    let mut net = rtl8168h(&mut registers, &mut memory, true);
+    net.receive.descriptors.write(0, FIRST | LAST | 64);
+    // The empty look after it is a full one: the link again, and the events.
+    let reads = reads_of(|| assert_eq!(net.receive(), Ok(None)));
+    assert_eq!(reads, [PHY_STATUS, PHY_STATUS, INTERRUPT_STATUS]);
+    assert_eq!(net.receive.misplaced, 1);
+    for n in 0..5 {
+        net.receive.deliver_at(1 + n, &[n as u8; 60]);
+    }
+    let reads = reads_of(|| {
+        for n in 0..5 {
+            assert_eq!(net.receive(), Ok(Some(vec![n as u8; 60])));
+        }
+    });
+    assert_eq!(reads, [PHY_STATUS; 5]);
+}
+
+/// Sends read the link each, with the option too, and a link that dropped
+/// refuses the next one at once.
+#[test]
+fn a_send_still_looks_at_the_link_each_time_with_the_link_read_per_run() {
+    let (mut registers, mut memory) = rtl8168h_memory();
+    let link = registers.as_mut_ptr();
+    let mut net = rtl8168h(&mut registers, &mut memory, true);
+    net.receive.deliver(&[1; 60]);
+    assert_eq!(net.receive(), Ok(Some(vec![1; 60])));
+    let reads = reads_of(|| {
+        for n in 0..4 {
+            assert_eq!(net.transmit(&[n; 60]), Ok(()));
+        }
+    });
+    assert_eq!(reads, [PHY_STATUS; 4]);
+    // SAFETY: the model's own register memory.
+    unsafe { link.add(PHY_STATUS / 4).write_volatile(0) };
+    assert_eq!(net.transmit(&[9; 60]), Err(LinkError::NoCarrier));
+}
+
+/// A function that left the bus reads all ones: a run's first look and any
+/// empty look say so, and every receive after it fails too.
+#[test]
+fn a_lost_chip_is_seen_at_a_runs_first_frame_with_the_link_read_per_run() {
+    for frame in [true, false] {
+        let (mut registers, mut memory) = rtl8168h_memory();
+        let link = registers.as_mut_ptr();
+        let mut net = rtl8168h(&mut registers, &mut memory, true);
+        // SAFETY: the model's own register memory.
+        unsafe { link.add(PHY_STATUS / 4).write_volatile(u32::MAX) };
+        if frame {
+            net.receive.deliver(&[1; 60]);
+        }
+        assert!(net.receive().is_err());
+        net.receive.deliver(&[2; 60]);
+        assert!(net.receive().is_err());
+        assert_eq!(net.receive.taken, 0);
+    }
+}
+
+/// The state line says the option is on and how often the link was read,
+/// beside the frames taken; without it the line is as it was.
+#[test]
+fn the_state_line_counts_link_reads_only_with_the_link_read_per_run() {
+    for link_per_run in [false, true] {
+        let (mut registers, mut memory) = rtl8168h_memory();
+        let mut net = rtl8168h(&mut registers, &mut memory, link_per_run);
+        assert_eq!(net.link_per_run(), link_per_run);
+        for n in 0..10 {
+            net.receive.deliver_at(n, &[n as u8; 60]);
+        }
+        while net.receive().unwrap().is_some() {}
+        // The PHY's words time out on the still clock's plain memory.
+        let line = net.diagnostic().unwrap();
+        assert!(line.contains(" taken=10 dropped=0 misplaced=0 "), "{line}");
+        assert_eq!(
+            line.ends_with(" link_per_run=true link_reads=2"),
+            link_per_run,
+            "{line}"
+        );
+        assert_eq!(line.contains("link_per_run"), link_per_run, "{line}");
+    }
 }

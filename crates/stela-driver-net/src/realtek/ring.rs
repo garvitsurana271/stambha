@@ -157,6 +157,16 @@ impl Ring {
             .filter(|index| self.descriptors.read::<u32>(index * DESCRIPTOR) & OWN != 0)
             .count()
     }
+    /// How many slots from the next one on have come back completed, up to
+    /// the first the device owns.
+    pub fn completed(&self) -> usize {
+        (0..DESCRIPTORS)
+            .take_while(|ahead| {
+                let index = (self.next + ahead) % DESCRIPTORS;
+                self.descriptors.read::<u32>(index * DESCRIPTOR) & OWN == 0
+            })
+            .count()
+    }
     pub fn available(&self) -> bool {
         self.descriptors.read::<u32>(self.next * DESCRIPTOR) & OWN == 0
     }

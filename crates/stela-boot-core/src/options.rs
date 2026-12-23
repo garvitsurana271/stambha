@@ -603,6 +603,13 @@ pub const STORE_ESP: &str = "--store-esp";
 /// stays 13.
 pub const IO_CSTATES: &str = "--io-cstates";
 
+/// Reads a Realtek wired adapter's link register once per run of received
+/// frames instead of once per frame (`--realtek-link-per-run`, off by
+/// default; `stela_driver_net`'s `realtek::LINK_PER_RUN`), and logs that
+/// adapter's state line once a minute. A hand-written opt-in setup never
+/// writes, so the options revision stays 13.
+pub const REALTEK_LINK_PER_RUN: &str = "--realtek-link-per-run";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -1025,6 +1032,9 @@ pub struct System {
     /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
     /// default until tested across more firmware.
     pub io_cstates: bool,
+    /// Read a Realtek wired adapter's link once per run of received frames
+    /// ([`REALTEK_LINK_PER_RUN`]); off by default until tested on more chips.
+    pub realtek_link_per_run: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1232,6 +1242,7 @@ impl Default for System {
             host_cursor: None,
             store_esp: false,
             io_cstates: false,
+            realtek_link_per_run: false,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -1976,6 +1987,7 @@ impl fmt::Display for System {
         )?;
         line.flag(STORE_ESP, self.store_esp)?;
         line.flag(IO_CSTATES, self.io_cstates)?;
+        line.flag(REALTEK_LINK_PER_RUN, self.realtek_link_per_run)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

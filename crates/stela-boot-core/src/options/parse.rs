@@ -134,6 +134,7 @@ impl ParseState<'_> {
             }
             STORE_ESP => options.store_esp = true,
             IO_CSTATES => options.io_cstates = true,
+            REALTEK_LINK_PER_RUN => options.realtek_link_per_run = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

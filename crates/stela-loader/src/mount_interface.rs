@@ -92,6 +92,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--no-cpu-balanced`, a hand-written option that keeps
 /// a low-power Intel laptop's cores at full speed: no line setup writes holds it.
+/// So does the fork's `--realtek-link-per-run`, a hand-written opt-in that
+/// reads a Realtek wired adapter's link once per run of received frames: no
+/// line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.

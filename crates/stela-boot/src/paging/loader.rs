@@ -4,7 +4,7 @@ use super::{AllocatedTablePage, RootError, allocate_table};
 use crate::Result;
 use alloc::vec::Vec;
 use core::arch::asm;
-use stela_boot_core::guarded_stacks::mappings;
+use stela_boot_core::{guarded_stacks::mappings, table_slots::TableSlots};
 use stela_contracts::refuse;
 
 pub(crate) struct Builder {
@@ -133,6 +133,11 @@ impl CatalogBacking {
     }
 }
 
+/// Where [`LoaderTables::read_shared`] last found each table. The catalog
+/// never changes, and each check of the root looks up a table per level.
+/// In the image, not the Handoff, whose observers only read it.
+static SLOTS: TableSlots = TableSlots::new();
+
 /// Inline Handoff owner of ORIGINAL table pages and catalog allocation. None
 /// are freed to firmware, guest RAM or DMA for the complete shared-root boot.
 /// Native consumers still need their real CPU/root/controller exclusion grants.
@@ -175,12 +180,10 @@ impl LoaderTables {
         if index >= super::ENTRIES {
             return None;
         }
-        if !(0..self.catalog.count)
+        SLOTS.find(table, self.catalog.count, |slot| {
             // SAFETY: enclosing checked HostOwner scope keeps these exact aliases.
-            .any(|slot| unsafe { self.catalog.physical_alias(slot, true) } == Some(table))
-        {
-            return None;
-        }
+            unsafe { self.catalog.physical_alias(slot, true) }
+        })?;
         // SAFETY: original allocated table owner was found, not a pointer walk
         // over caller-supplied physical addresses. Read has native width.
         Some(unsafe {

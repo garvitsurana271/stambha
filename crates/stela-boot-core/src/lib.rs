@@ -165,6 +165,7 @@ pub mod step_watchdog;
 pub mod stop_keys;
 pub mod stop_record;
 pub mod storage;
+pub mod table_slots;
 pub mod topology;
 pub mod tsc;
 pub mod uart;

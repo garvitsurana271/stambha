@@ -291,6 +291,9 @@ fn initialize(submodule: &Submodule) -> Result<()> {
     exec(git(&directory).args(["init", "-q"]))?;
     // Pinned sources hash and build the same on every host.
     exec(git(&directory).args(["config", "core.autocrlf", "false"]))?;
+    // Mesa's attributes (`* text=auto`) take the host's line ending otherwise,
+    // and the build reads its sources by line.
+    exec(git(&directory).args(["config", "core.eol", "lf"]))?;
     exec(git(&directory).args(["remote", "add", "origin", &submodule.url]))?;
     first_checkout(submodule)
 }

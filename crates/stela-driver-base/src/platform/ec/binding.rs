@@ -482,6 +482,18 @@ impl Context {
             Ok(())
         })
     }
+    fn recover(&self) -> Result<bool, Failure> {
+        self.with_state(|state| {
+            if !state.ec.needs_reset() {
+                return Ok(false);
+            }
+            state.begin_io();
+            state.ec.recover().map_err(|error| {
+                state.last_error = Some(error);
+                Failure::Controller(error)
+            })
+        })
+    }
     fn poll_query(&self) -> Result<(), Failure> {
         self.with_state(|state| {
             if self.pending_query.load(Ordering::Acquire) != 0 {
@@ -690,6 +702,11 @@ impl<'a> Binding<'a> {
     }
     /// Consume one SCI-checked QR_EC response. The semaphore and FACS
     /// lock are released before returning; evaluate AML only after this call.
+    /// [`Ec::recover`] for an EC whose last transaction failed: Ok(true) when
+    /// it is in use again, Ok(false) when it needed nothing.
+    pub fn recover(&self) -> Result<bool, Failure> {
+        self.context().recover()
+    }
     pub fn poll_query(&self) -> Result<Option<Event<'a>>, Failure> {
         self.context().poll_query()?;
         Ok(self.take_pending_event())

@@ -1287,6 +1287,13 @@ static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A timed reading of the batteries' state and the AC adapter is due.
 static POWER_POLL: AtomicBool = AtomicBool::new(false);
 static POWER_BUTTON: AtomicBool = AtomicBool::new(false);
+/// When the EC was last brought back or tried ([`HostAcpi::recover_ec`]), in
+/// the provider's milliseconds; 0 before any.
+static EC_RECOVERY_AT: AtomicU64 = AtomicU64::new(0);
+static EC_RECOVERIES: AtomicU32 = AtomicU32::new(0);
+static EC_RECOVERY_FAILED: AtomicBool = AtomicBool::new(false);
+/// How often a failed EC is tried again.
+const EC_RECOVERY_MS: u64 = 5_000;
 /// A control-method power button's (PNP0C0C) notifications since the power
 /// control took them: a FADT with PWR_BUTTON set reports presses so.
 static BUTTON_NOTIFIED: AtomicU32 = AtomicU32::new(0);
@@ -2124,6 +2131,12 @@ impl HostAcpi {
         if self.hardware_active() {
             provider.dispatch_sci(true);
         }
+        {
+            let bindings = self.ec.borrow();
+            if let Some(binding) = bindings.as_ref() {
+                self.recover_ec(binding, provider.now_ms());
+            }
+        }
         if EC_EVENT.swap(false, Ordering::AcqRel) || self.ec_pending.get() {
             let bindings = self.ec.borrow();
             if let Some(binding) = bindings.as_ref() {
@@ -2183,6 +2196,62 @@ impl HostAcpi {
         self.service_brightness();
         self.service_asus_wmi();
         self.service_dell_wmi();
+    }
+
+    /// An EC whose transaction failed (a timeout during a battery read on a
+    /// ThinkPad's H8 EC, after ten minutes of good reads) refuses everything
+    /// after it, so the battery, the charger, the lid and the EC's events
+    /// stop for the rest of the boot. Linux goes on after such a timeout;
+    /// here the EC is brought back ([`stela_drivers::platform::ec::binding::Binding::recover`]) at most every
+    /// `EC_RECOVERY_MS`, and its events resume with a fresh budget.
+    fn recover_ec(
+        &self,
+        binding: &stela_drivers::platform::ec::binding::Binding<'static>,
+        now: u64,
+    ) {
+        let last = EC_RECOVERY_AT.load(Ordering::Acquire);
+        if last != 0 && now.saturating_sub(last) < EC_RECOVERY_MS {
+            return;
+        }
+        match binding.recover() {
+            Ok(false) => {}
+            Ok(true) => {
+                EC_RECOVERY_AT.store(now.max(1), Ordering::Release);
+                let count = EC_RECOVERIES.fetch_add(1, Ordering::AcqRel) + 1;
+                let events = self
+                    .ec_governor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(EcGovernor::stopped);
+                *self.ec_governor.borrow_mut() = None;
+                if let Some(number) = binding.device().gpe {
+                    let gpe = stela_drivers::platform::acpi::Gpe {
+                        block: None,
+                        number,
+                    };
+                    if let Err(error) = self.session.enable_gpe(gpe) {
+                        output::arguments(format_args!(
+                            "HOST ACPI EC GPE resume failed: {error:?}\n"
+                        ));
+                    }
+                }
+                self.ec_pending.set(true);
+                POWER_CHANGED.store(true, Ordering::Release);
+                output::arguments(format_args!(
+                    "HOST ACPI EC recovered after a failed transaction ({count} this boot){}\n",
+                    if events { "; its events resume" } else { "" }
+                ));
+            }
+            Err(error) => {
+                EC_RECOVERY_AT.store(now.max(1), Ordering::Release);
+                if !EC_RECOVERY_FAILED.swap(true, Ordering::AcqRel) {
+                    output::arguments(format_args!(
+                        "HOST ACPI EC recovery failed: {error:?}; tried again every {} s\n",
+                        EC_RECOVERY_MS / 1000
+                    ));
+                }
+            }
+        }
     }
 
     /// Linux's `acpi_ec_event_handler`: the EC's queries (`QR_EC`), each

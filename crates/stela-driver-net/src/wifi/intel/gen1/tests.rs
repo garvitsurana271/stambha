@@ -2463,9 +2463,44 @@ fn a_link_settles_on_the_rate_its_ap_hears_best() {
     }
 }
 
+/// The link up for as long as less power waits for, its AP heard all along.
+fn steady(wifi: &mut Station, board: &Rc<RefCell<Board>>) {
+    for _ in 0..60 {
+        let mut held = board.borrow_mut();
+        let beacon = held.beacon();
+        held.hear(&beacon, false);
+        drop(held);
+        assert!(wifi.carrier());
+        crate::test_clock::advance(CLOCK, 100_000);
+    }
+}
+
+#[test]
+fn a_link_is_joined_at_full_power_beside_an_awake_bluetooth() {
+    let board = board(6);
+    let mut wifi = station(&board);
+    let mut notice = [0; 40];
+    notice[32] = 1;
+    board.borrow_mut().signal = 40;
+    board.borrow_mut().notify(0xce, &notice);
+    join(&mut wifi, &board);
+    for _ in 0..40 {
+        let mut held = board.borrow_mut();
+        let beacon = held.beacon();
+        held.hear(&beacon, false);
+        drop(held);
+        assert!(wifi.carrier());
+        crate::test_clock::advance(CLOCK, 100_000);
+    }
+    assert!(board.borrow().sent(0x5c).is_empty());
+    steady(&mut wifi, &board);
+    assert_eq!(board.borrow().sent(0x5c).len(), 1);
+}
+
 #[test]
 fn frames_go_at_less_power_beside_an_awake_bluetooth() {
     let (mut wifi, board) = connected(6);
+    steady(&mut wifi, &board);
     let mut tell = |activity: u8, table: u8, signal: u8, beacons: u32| {
         let mut notice = [0; 40];
         notice[24] = table;
@@ -2498,6 +2533,7 @@ fn frames_go_at_less_power_beside_an_awake_bluetooth() {
     assert_eq!(tell(3, 0, 70, 60), [0x80, 0, 0x80, 0]);
     assert_eq!(tell(3, 0, 64, 60), [0x80, 0, 0x80, 0]);
     let (mut wifi, board) = connected(44);
+    steady(&mut wifi, &board);
     let mut notice = [0; 40];
     notice[32] = 3;
     board.borrow_mut().notify(0xce, &notice);
@@ -2520,11 +2556,13 @@ fn a_firmware_that_fails_on_less_power_is_told_of_it_once() {
         drop(held);
         noticed(wifi);
     };
+    steady(&mut wifi, &board);
     board.borrow_mut().crash = Some(0x5c);
     wake(&mut wifi);
     assert!(!wifi.carrier());
     board.borrow_mut().taken.clear();
     join(&mut wifi, &board);
+    steady(&mut wifi, &board);
     let before = board.borrow().commands.len();
     for _ in 0..5 {
         wake(&mut wifi);

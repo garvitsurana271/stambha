@@ -689,6 +689,8 @@ pub struct Rtl8822c<D: Device> {
     reported: Vec<&'static str>,
     /// Frames and reports refused and dropped, as mac80211 counts `rx_dropped`.
     dropped: u64,
+    /// The refused frames by type, the first byte of each, for the log.
+    refusals: Vec<(u8, u32)>,
     /// Data frames the link's checks turned away once in order, and those
     /// that waited in vain for one before them, for the log.
     turned_away: u64,
@@ -758,6 +760,7 @@ impl<D: Device> Rtl8822c<D> {
             left: false,
             reported: Vec::new(),
             dropped: 0,
+            refusals: Vec::new(),
             turned_away: 0,
             overdue: 0,
             pending_join: None,
@@ -816,6 +819,7 @@ impl<D: Device> Rtl8822c<D> {
             left,
             reported: _,
             dropped: _,
+            refusals: _,
             turned_away: _,
             overdue: _,
             pending_join,
@@ -1642,6 +1646,14 @@ impl<D: Device> Rtl8822c<D> {
         self.dropped
     }
 
+    fn refuse(&mut self, kind: u8) {
+        if let Some((_, times)) = self.refusals.iter_mut().find(|(known, _)| *known == kind) {
+            *times = times.saturating_add(1);
+        } else {
+            self.refusals.push((kind, 1));
+        }
+    }
+
     /// Everything the device received in one look. As mac80211 does, a frame
     /// or report the station refuses is dropped and counted, and the rest of
     /// the look goes on; only the device failing ends it, after the frames
@@ -1665,13 +1677,22 @@ impl<D: Device> Rtl8822c<D> {
                 }
                 continue;
             }
+            let kind = match &item {
+                Incoming::Frame(frame) => frame.bytes.first().map(|byte| byte & 0xfc),
+                _ => None,
+            };
             match self.take(item, now) {
                 Ok(()) => {}
                 Err(error @ (Error::Hardware(_) | Error::Pending)) => {
                     failure.get_or_insert(error);
                 }
                 // Counted only: a note would reach the keeper as a failure.
-                Err(_) => self.dropped = self.dropped.saturating_add(1),
+                Err(_) => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    if let Some(kind) = kind {
+                        self.refuse(kind);
+                    }
+                }
             }
         }
         failure.map_or(Ok(()), Err)
@@ -2354,9 +2375,10 @@ impl<D: Device> Link for Rtl8822c<D> {
     fn diagnostic(&mut self) -> Option<String> {
         let state = self.device.diagnostic()?;
         Some(format!(
-            "phase={:?} refused={} turned_away={} overdue={} {state}",
+            "phase={:?} refused={}{:x?} turned_away={} overdue={} {state}",
             self.station.phase(),
             self.dropped,
+            self.refusals,
             self.turned_away,
             self.overdue
         ))

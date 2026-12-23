@@ -74,6 +74,10 @@ const FAREWELL_US: u32 = 20_000;
 /// How often the card is asked whether it failed, which an interrupt tells
 /// Linux. What it received, memory says at every look.
 const ASK_US: u64 = 20_000;
+/// How long a link holds its first key before frames go at less power. Linux
+/// takes the AP's signal from the firmware's statistics, which come once the
+/// link is up: joining it and its handshake go at full power.
+const STEADY_US: u64 = 5_000_000;
 /// A beacon this old still times the DTIM: a clock drifts little in it.
 const BEACON_US: u64 = 2_000_000;
 /// `CAM_AES`.
@@ -141,6 +145,8 @@ pub struct Radio<Q: BootIo> {
     sequence: [u16; 8],
     keys: Vec<HeldKey>,
     pairwise: Option<Zeroizing<[u8; 16]>>,
+    /// When the link had its first pairwise key.
+    keyed: Option<u64>,
     adaptation: Option<Adaptation>,
     visit: Visit,
     aid: u16,
@@ -324,6 +330,7 @@ impl<Q: BootIo> Radio<Q> {
             sequence: [0; 8],
             keys: Vec::new(),
             pairwise: None,
+            keyed: None,
             adaptation: None,
             visit: Visit::None,
             aid: 0,
@@ -540,6 +547,7 @@ impl<Q: BootIo> Radio<Q> {
             sequence,
             keys,
             pairwise,
+            keyed,
             adaptation,
             visit,
             aid,
@@ -569,6 +577,7 @@ impl<Q: BootIo> Radio<Q> {
         *sequence = [0; 8];
         keys.clear();
         *pairwise = None;
+        *keyed = None;
         *adaptation = None;
         *visit = Visit::None;
         *aid = 0;
@@ -695,6 +704,7 @@ impl<Q: BootIo> Radio<Q> {
         self.adaptation = None;
         self.keys.clear();
         self.pairwise = None;
+        self.keyed = None;
         Ok(())
     }
 
@@ -825,8 +835,13 @@ impl<Q: BootIo> Radio<Q> {
         if self.peer.is_none() {
             return Ok(());
         }
+        let now = self.clock.now_us();
+        let steady = self
+            .keyed
+            .is_some_and(|at| now.saturating_sub(at) >= STEADY_US);
         // BT_OFF and BT_COEX_LOOSE_LUT.
-        let shares = self.interface.link.is_some()
+        let shares = steady
+            && self.interface.link.is_some()
             && self.bound
             && self.band() == Band::Ghz2
             && self.bluetooth.activity != 0
@@ -1425,6 +1440,7 @@ impl<Q: BootIo> Device for Radio<Q> {
         });
         if !key.group {
             self.pairwise = Some(Zeroizing::new(*key.material));
+            self.keyed.get_or_insert(self.clock.now_us());
         }
         Ok(())
     }

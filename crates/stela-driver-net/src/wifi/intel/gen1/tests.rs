@@ -703,7 +703,8 @@ impl Board {
 
     /// A frame reaches the station's antenna.
     fn hear(&mut self, frame: &[u8], decrypted: bool) {
-        self.device_time += 102_400;
+        // It wraps every 71 minutes.
+        self.device_time = self.device_time.wrapping_add(102_400);
         let phy = arrival(self.channel, self.device_time);
         self.notify(0xc0, &phy);
         let mut packet = (frame.len() as u16).to_le_bytes().to_vec();
@@ -1689,6 +1690,114 @@ fn a_link_is_kept_where_something_comes_back() {
     }
     assert!(wifi.carrier());
     assert_eq!(requests(&board.borrow()).len(), 1);
+}
+
+/// The elements of the association request that message 2 must repeat, as an
+/// authenticator that holds the station to them reads them.
+fn repeated(request: &[u8]) -> Vec<u8> {
+    // The header, the capabilities and the listen interval.
+    let mut rest = &request[28..];
+    let mut held = Vec::new();
+    while let [id, length, ..] = *rest {
+        let (element, next) = rest.split_at(2 + usize::from(length));
+        if matches!(id, 48 | 244) {
+            held.extend_from_slice(element);
+        }
+        rest = next;
+    }
+    held
+}
+
+/// An evening with a phone: it forgets the station, with and without a word,
+/// goes out of reach and changes band, and the link always comes back.
+#[test]
+fn an_iphones_hotspot_is_joined_again_whatever_ended_the_link() {
+    let board = board(36);
+    {
+        let mut held = board.borrow_mut();
+        held.sae = true;
+        held.h2e = true;
+        held.rude = true;
+    }
+    let mut wifi = station_with(&board, Secret::parse(PASSPHRASE).unwrap());
+    assert!(wifi.join_network(SSID, Secret::parse(PASSPHRASE).unwrap()));
+    let left = |wifi: &Station| wifi.radio().station().phase() != Phase::Associated;
+    let mut slowest = [0; 4];
+    let mut ended = (0, CLOCK.now_us());
+    for round in 0..80 {
+        let mut look = || {
+            run(&mut wifi, &board, |wifi, board| {
+                wifi.radio().station().phase() == Phase::Associated && requests(board).len() == 1
+            })
+        };
+        let joined = look() || look() || look();
+        assert!(joined, "round {round}: {:?}", notices(&mut wifi));
+        let own = repeated(requests(&board.borrow())[0]);
+        assert!(own.ends_with(&sae::H2E_RSNXE), "round {round}");
+        let pmk = board.borrow().exchange.as_ref().unwrap().0.pmk().unwrap();
+        let security = Security::select(&RSN_BOTH, true).unwrap();
+        let ap = Authenticator::between(security.suites(), pmk, Mac(AP), Mac(LOCAL), own);
+        shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+        let took = &mut slowest[ended.0];
+        *took = (*took).max(CLOCK.now_us() - ended.1);
+        for _ in 0..5 {
+            wifi.transmit(&ip(0)).unwrap();
+        }
+        run(&mut wifi, &board, |_, _| false);
+        assert!(wifi.carrier(), "round {round}: {:?}", notices(&mut wifi));
+        let state = Link::diagnostic(&mut wifi).unwrap();
+        assert!(
+            state.contains("lost=false") && state.contains("waiting=[]"),
+            "{state}"
+        );
+        notices(&mut wifi);
+
+        board.borrow_mut().taken.clear();
+        ended = (round % 4, CLOCK.now_us());
+        match round % 4 {
+            0 => {
+                let mut held = board.borrow_mut();
+                held.forgot = true;
+                held.air.push_back((management(0xc0, &[7, 0]), false));
+            }
+            1 => {
+                board.borrow_mut().quiet = true;
+                let gone = run(&mut wifi, &board, |wifi, _| left(wifi));
+                assert!(gone, "round {round}");
+                board.borrow_mut().quiet = false;
+            }
+            2 => {
+                let mut held = board.borrow_mut();
+                held.channel = if held.channel == 36 { 6 } else { 36 };
+            }
+            _ => {
+                {
+                    let mut held = board.borrow_mut();
+                    held.forgot = true;
+                    held.rude = false;
+                }
+                let mut looks = 0;
+                while wifi.carrier() {
+                    looks += 1;
+                    assert!(looks < 40, "round {round}");
+                    wifi.transmit(&ip(0)).unwrap();
+                    let mut steps = 0;
+                    run(&mut wifi, &board, |wifi, _| {
+                        steps += 1;
+                        steps > 60 || left(wifi)
+                    });
+                }
+                board.borrow_mut().rude = true;
+            }
+        }
+    }
+    // Told, silent, moved, forgotten without a word.
+    for (took, most) in slowest.iter().zip([4, 8, 16, 10]) {
+        assert!(*took < most * 1_000_000, "{slowest:?}");
+    }
+    let held = board.borrow();
+    let added = held.sent(0x18).iter().filter(|add| add[0] == 0).count();
+    assert!(added - held.sent(0x19).len() <= 2, "{added}");
 }
 
 /// WPA3 on 5 GHz, on a computer slow enough for the password's element to

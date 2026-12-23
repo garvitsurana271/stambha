@@ -1108,6 +1108,18 @@ fn command_record(output: &Path) -> PathBuf {
     output.with_extension("command")
 }
 
+/// The files a dependency file lists after its target. Clang escapes a space
+/// in a path, as in Windows' `C:\Program\ Files`.
+fn dependencies(depends: &str) -> Vec<String> {
+    depends
+        .replace("\\ ", "\0")
+        .split_whitespace()
+        .skip(1)
+        .filter(|word| *word != "\\")
+        .map(|word| word.replace('\0', " "))
+        .collect()
+}
+
 /// Whether the unit's command or anything its last compile read has changed,
 /// by the command's record and the dependency file. A new result of Meson's
 /// probes changes a command and no file the unit read.
@@ -1121,15 +1133,11 @@ fn stale(unit: &Unit, build: &Path) -> bool {
         return true;
     };
     command != unit.arguments.join("\n")
-        || depends
-            .split_whitespace()
-            .skip(1)
-            .filter(|word| *word != "\\")
-            .any(|input| {
-                fs::metadata(build.join(input))
-                    .and_then(|file| file.modified())
-                    .map_or(true, |modified: SystemTime| modified > built)
-            })
+        || dependencies(&depends).iter().any(|input| {
+            fs::metadata(build.join(input))
+                .and_then(|file| file.modified())
+                .map_or(true, |modified: SystemTime| modified > built)
+        })
 }
 
 pub(super) fn compile(clang: &Path, build: &Path, units: &[Unit], jobs: u16) -> Result<()> {
@@ -1417,6 +1425,20 @@ fn test_libc(toolchain: &Toolchain, sysroot: &Sysroot, directory: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependencies_keep_a_path_with_spaces_whole() {
+        let depends = "E:\\out\\a.o: \\\r\n  E:\\src\\a.cpp \\\r\n  C:\\Program\\ Files\\ (x86)\\Windows\\ Kits\\assert.h \\\r\n  ../b.h\r\n";
+        assert_eq!(
+            dependencies(depends),
+            [
+                "E:\\src\\a.cpp",
+                "C:\\Program Files (x86)\\Windows Kits\\assert.h",
+                "../b.h"
+            ]
+        );
+        assert!(dependencies("a.o:\n").is_empty());
+    }
 
     #[test]
     fn constructors_move_between_the_bounds() {

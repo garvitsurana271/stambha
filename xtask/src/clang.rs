@@ -570,7 +570,13 @@ impl Host for System {
     }
 
     fn canonical(&self, path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Windows answers `\\?\C:\...`, whose `?` bindgen's search for libclang
+        // takes as a wildcard. A share's `\\?\UNC\` has no such short form.
+        match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+            Some(plain) if !plain.starts_with("UNC") => plain.into(),
+            _ => real,
+        }
     }
 
     fn list(&self, directory: &Path) -> Vec<String> {

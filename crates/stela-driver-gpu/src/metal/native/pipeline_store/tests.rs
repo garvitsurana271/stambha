@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use crate::metal::nvidia::{CHIPS, fixture};
 use alloc::{boxed::Box, vec};
@@ -622,6 +624,36 @@ fn nir_compiled_this_boot_is_offered_once_and_read_back_after_the_cache() {
         .map(|(key, _)| key)
         .collect();
     assert_eq!(keys, [[1; 32], [2; 32], [3; 32]]);
+}
+
+std::thread_local! {
+    /// The stored bytes this test's thread had checksummed.
+    pub(super) static CHECKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Every new shader adds its NIR, under the store's lock: 36 MB stored held
+/// each for 0.16 s on a Core i5-8400, and the screen with it.
+#[test]
+fn the_stored_bytes_are_verified_at_the_first_claim_alone() {
+    let gpu = gpu();
+    let key = Key::new(COMPILER, &gpu);
+    let mut nir = Vec::new();
+    push_entry(&mut nir, &[1; 32], &[1; 64]);
+    let cache = [7; 256];
+    let bytes = sealed(&key, &cache, &nir);
+    let mut store = Store::new(bytes, COMPILER, MAX_BYTES, 1 << 20);
+    let claim = store.claim(&gpu).unwrap();
+    assert_eq!(CHECKED.get(), cache.len() + nir.len());
+    CHECKED.set(0);
+    store.add_nir([1; 32], &[1; 64]);
+    store.add_nir([2; 32], &[2; 64]);
+    store.compiled(&claim, &compile_data(&[(1, 1, 20)]), ms(5));
+    let update = store.update().unwrap();
+    assert_eq!(NirEntries(&update.nir).count(), 1);
+    assert_eq!(NirEntries(&store.all_nir(&key)).count(), 2);
+    let reopened = store.claim(&gpu).unwrap();
+    assert!(reopened.refused.is_none());
+    assert_eq!(CHECKED.get(), 0);
 }
 
 #[test]

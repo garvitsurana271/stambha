@@ -242,9 +242,15 @@ pub fn header_with_nir(key: &Key, payload: &[u8], nir: &[u8]) -> [u8; HEADER_BYT
 /// within `bound`: empty for none, or for NIR that is damaged, which then
 /// compiles again.
 pub fn nir_section<'a>(stored: &'a [u8], key: &Key, bound: u64) -> &'a [u8] {
-    let Ok(payload) = payload(stored, key, bound) else {
-        return &[];
-    };
+    match payload(stored, key, bound) {
+        Ok(payload) => nir_after(stored, payload),
+        Err(_) => &[],
+    }
+}
+
+/// [`nir_section`] of a `stored` whose `payload` was accepted: hashes the
+/// NIR alone.
+fn nir_after<'a>(stored: &'a [u8], payload: &[u8]) -> &'a [u8] {
     let start = HEADER_BYTES + payload.len();
     let length = nir_length(stored);
     let Some(nir) = usize::try_from(length)
@@ -253,10 +259,17 @@ pub fn nir_section<'a>(stored: &'a [u8], key: &Key, bound: u64) -> &'a [u8] {
     else {
         return &[];
     };
-    if Sha256::digest(nir)[..] != stored[NIR_CHECKSUM_AT..NIR_CHECKSUM_AT + 32] {
+    if checksum(nir)[..] != stored[NIR_CHECKSUM_AT..NIR_CHECKSUM_AT + 32] {
         return &[];
     }
     nir
+}
+
+/// The checksum of a section of the stored bytes, which may be tens of MB.
+fn checksum(section: &[u8]) -> [u8; 32] {
+    #[cfg(test)]
+    tests::CHECKED.with(|checked| checked.set(checked.get() + section.len()));
+    Sha256::digest(section).into()
 }
 
 /// A store's NIR: entries of a 32-byte key, a 32-bit little-endian length
@@ -295,7 +308,7 @@ pub fn payload<'a>(stored: &'a [u8], key: &Key, bound: u64) -> Result<&'a [u8], 
     // The cache's bytes, which the NIR follows.
     let cache = bytes - nir_length(stored) - HEADER_BYTES as u64;
     let payload = &stored[HEADER_BYTES..HEADER_BYTES + cache as usize];
-    if Sha256::digest(payload)[..] != stored[CHECKSUM_AT..CHECKSUM_AT + 32] {
+    if checksum(payload)[..] != stored[CHECKSUM_AT..CHECKSUM_AT + 32] {
         return Err(Rejection::Damaged);
     }
     Ok(payload)
@@ -400,6 +413,16 @@ impl Rank {
     }
 }
 
+/// The stored bytes as a claim verified them. Their checksums cover tens of
+/// MB, at 4 ms for each MB on a processor without SHA instructions: they are
+/// computed at the first claim, never while a pipeline compiles.
+#[derive(Clone, Copy, Debug)]
+struct Matched {
+    key: Key,
+    payload: &'static [u8],
+    nir: &'static [u8],
+}
+
 /// The boot's store: what it read, what was compiled since, and what of both
 /// the boot wrote back ([`Store::update`]).
 #[derive(Debug)]
@@ -415,8 +438,8 @@ pub struct Store {
     claims: u64,
     /// Keys of the NIR added this boot that is written.
     written_nir: alloc::collections::BTreeSet<[u8; 32]>,
-    /// The key the stored bytes matched at a claim, and their NIR.
-    matched: Option<Key>,
+    /// The key the stored bytes matched at a claim, and what they hold.
+    matched: Option<Matched>,
     /// The keys of the matched NIR, verified once at the claim, so that
     /// adding NIR does not hash the stored file again.
     stored_keys: alloc::collections::BTreeSet<[u8; 32]>,
@@ -463,10 +486,7 @@ impl Store {
 
     /// The stored NIR, for the device whose claim matched the store.
     pub fn stored_nir(&self) -> NirEntries<'static> {
-        NirEntries(match self.matched {
-            Some(key) => nir_section(self.stored, &key, self.bound),
-            None => &[],
-        })
+        NirEntries(self.matched.map_or(&[], |matched| matched.nir))
     }
 
     /// Keeps `blob`, NIR of `key` compiled this boot, for the next, while
@@ -510,14 +530,19 @@ impl Store {
         }
         self.claims += 1;
         self.owner = Some((self.claims, key));
-        let stored = payload(self.stored, &key, self.bound);
-        if stored.is_ok() && self.matched != Some(key) {
-            self.matched = Some(key);
-            self.stored_keys = self.stored_nir().map(|(stored, _)| stored).collect();
-            if let Ok(payload) = stored {
+        let stored = match self.matched {
+            // Verified at an earlier claim, as a reopened device's is.
+            Some(matched) if matched.key == key => Ok(matched.payload),
+            _ => payload(self.stored, &key, self.bound).inspect(|&payload| {
+                self.matched = Some(Matched {
+                    key,
+                    payload,
+                    nir: nir_after(self.stored, payload),
+                });
+                self.stored_keys = self.stored_nir().map(|(stored, _)| stored).collect();
                 self.hold_stored(payload);
-            }
-        }
+            }),
+        };
         let (seed, refused) = match stored {
             _ if self.added && self.header.is_some() => {
                 (Seed::Kept(Arc::new(self.cache_data())), None)
@@ -725,7 +750,10 @@ impl Store {
     ///   object is never dropped for one of a lower rank;
     /// - NIR compiled this boot is appended.
     pub fn update(&mut self) -> Option<Update> {
-        let key = self.owner.map(|(_, key)| key).or(self.matched)?;
+        let key = self
+            .owner
+            .map(|(_, key)| key)
+            .or(self.matched.map(|matched| matched.key))?;
         let ranks = self.ranks();
         let kept = self.kept_units();
         let position: alloc::collections::BTreeMap<Unit, usize> = ranks
@@ -970,7 +998,7 @@ impl Store {
     /// section: what a store rewritten whole keeps.
     pub fn all_nir(&self, key: &Key) -> Vec<u8> {
         let stored = match self.matched {
-            Some(matched) if matched == *key => nir_section(self.stored, key, self.bound),
+            Some(matched) if matched.key == *key => matched.nir,
             _ => &[],
         };
         let mut nir = stored.to_vec();

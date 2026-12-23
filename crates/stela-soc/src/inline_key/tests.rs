@@ -156,3 +156,38 @@ fn compact_sealing_keeps_an_eight_byte_tag_with_the_same_binding() {
         );
     }
 }
+
+/// Host micro-benchmark: what [`InlineKey::transform`] costs for the sizes
+/// macOS sends, key expansion included as in every command. Each figure is
+/// the median of 21 samples of 8 MiB. `cargo test --release -p stela-soc
+/// --lib xts_throughput -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual: opt-in"]
+fn xts_throughput() {
+    const SAMPLE: usize = 8 << 20;
+    let key = key();
+    for size in [4 << 10, 128 << 10, 1 << 20] {
+        let mut data: Vec<u8> = (0..size).map(|i| (i * 71) as u8).collect();
+        for encrypt in [true, false] {
+            let mut samples: Vec<u128> = (0..21)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    for unit in 0..SAMPLE / size {
+                        key.transform(unit as u64, core::hint::black_box(&mut data), encrypt)
+                            .unwrap();
+                    }
+                    started.elapsed().as_nanos()
+                })
+                .collect();
+            samples.sort_unstable();
+            let nanos = samples[samples.len() / 2] as f64;
+            std::println!(
+                "xts {} {:>4} KiB: {:>9.0} ns each, {:.2} GB/s",
+                if encrypt { "encrypt" } else { "decrypt" },
+                size >> 10,
+                nanos * size as f64 / SAMPLE as f64,
+                SAMPLE as f64 / nanos,
+            );
+        }
+    }
+}

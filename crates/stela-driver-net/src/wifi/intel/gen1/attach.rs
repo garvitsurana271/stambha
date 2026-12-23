@@ -112,8 +112,9 @@ pub unsafe fn attach<Q: BootIo>(
     firmware
         .require_api(FIRMWARE_API)
         .map_err(AttachError::Firmware)?;
-    let (radio, found) = Radio::bring_up(io, inputs.pages, &domain, inputs.clock, &firmware)
+    let (mut radio, found) = Radio::bring_up(io, inputs.pages, &domain, inputs.clock, &firmware)
         .map_err(AttachError::BringUp)?;
+    radio.keep(resource.bytes());
     let address = found.factory.address;
     let station =
         Rtl8822c::new(radio, address, country, inputs.clock).map_err(AttachError::Station)?;

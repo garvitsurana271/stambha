@@ -276,7 +276,7 @@ impl Board {
             0x28 => 0x210,
             0x24 => {
                 let ready = u32::from(value & 4 != 0);
-                value | ready | if self.radio_off { 0 } else { 0x0800_0000 }
+                value & !1 | ready | if self.radio_off { 0 } else { 0x0800_0000 }
             }
             0x450 => {
                 assert!(self.awake(), "a peripheral read of a sleeping card");
@@ -1053,6 +1053,10 @@ fn station_under(
     secret: Secret,
     rules: &[(u32, u32, u8, u16)],
 ) -> Station {
+    station_of(raise(board).unwrap(), secret, rules)
+}
+
+fn station_of(radio: Radio<Io>, secret: Secret, rules: &[(u32, u32, u8, u16)]) -> Station {
     let country = regdb(&[(*b"FR", rules)]).select(*b"FR").unwrap();
     let network = Network {
         alternates: Default::default(),
@@ -1060,7 +1064,6 @@ fn station_under(
         secret,
         country: Some(*b"FR"),
     };
-    let radio = raise(board).unwrap();
     Rtl8822c::new(radio, Mac(LOCAL), country, CLOCK)
         .unwrap()
         .keep(network, Arc::new(FixedEntropy::default()))
@@ -1086,7 +1089,13 @@ fn run(
 fn connected(channel: u16) -> (Station, Rc<RefCell<Board>>) {
     let board = board(channel);
     let mut wifi = station(&board);
-    assert!(run(&mut wifi, &board, |wifi, _| {
+    join(&mut wifi, &board);
+    (wifi, board)
+}
+
+/// The join of [`connected`].
+fn join(wifi: &mut Station, board: &Rc<RefCell<Board>>) {
+    assert!(run(wifi, board, |wifi, _| {
         wifi.radio().station().phase() == Phase::Associated
     }));
     let security = Security::select(&RSN, true).unwrap();
@@ -1097,8 +1106,7 @@ fn connected(channel: u16) -> (Station, Rc<RefCell<Board>>) {
         Mac(LOCAL),
         security.element(),
     );
-    shake(&mut wifi, &board, ap, &RSN, &[]);
-    (wifi, board)
+    shake(wifi, board, ap, &RSN, &[]);
 }
 
 /// The AP's 4-way handshake, to an open port.
@@ -2108,6 +2116,121 @@ fn a_lost_firmware_fails_the_radio_and_nothing_of_it_runs_on() {
     assert!(!wifi.carrier());
     drop(wifi);
     assert!(board.borrow().bus.0.lock().unwrap().live.is_empty());
+}
+
+/// What the card's firmware leaves when it fails.
+fn fail(board: &Rc<RefCell<Board>>) {
+    let mut held = board.borrow_mut();
+    held.sram.insert(ERROR_TABLE, 1);
+    held.sram.insert(ERROR_TABLE + 4, 0x1006);
+    *held.registers.entry(0x08).or_default() |= 1 << 25;
+}
+
+/// A station on a card that starts again after a failure.
+fn lasting() -> (Station, Rc<RefCell<Board>>) {
+    let board = board(1);
+    let mut radio = raise(&board).unwrap();
+    radio.keep(image().leak());
+    let wifi = station_of(radio, Secret::Psk(Zeroizing::new([0; 32])), &RULES);
+    (wifi, board)
+}
+
+#[test]
+fn a_lost_firmware_starts_again_and_the_link_comes_back() {
+    let (mut wifi, board) = lasting();
+    join(&mut wifi, &board);
+    for round in 1..4 {
+        board.borrow_mut().taken.clear();
+        fail(&board);
+        wifi.carrier();
+        assert!(!wifi.carrier());
+        // What the guest sends meanwhile goes nowhere, and harms nothing.
+        let _ = wifi.transmit(&ip(0));
+        // The second time the runtime image fails too at first.
+        if round == 2 {
+            board.borrow_mut().crash = Some(0x18);
+            assert!((0..20).any(|_| {
+                wifi.carrier();
+                board.borrow().running == Running::Nothing
+            }));
+            board.borrow_mut().crash = None;
+        }
+        join(&mut wifi, &board);
+        assert_eq!(requests(&board.borrow()).len(), 1);
+        assert_eq!(board.borrow().running, Running::Runtime);
+        // Data both ways, on packet numbers from one again.
+        while wifi.receive().unwrap().is_some() {}
+        for number in 1..4 {
+            let value = [0x45, 0, 0, 20, round, number];
+            let down = data(
+                LOCAL,
+                10 + u16::from(number),
+                [8, 0],
+                &value,
+                Some((0, number)),
+            );
+            board.borrow_mut().air.push_back((down, true));
+            wifi.transmit(&ip(number)).unwrap();
+            board.borrow_mut().pass();
+            wifi.carrier();
+            let came = wifi.receive().unwrap().map(|frame| frame[14..].to_vec());
+            assert_eq!(came, Some(value.to_vec()), "{round} {number}");
+        }
+        let up = |board: &Board| -> Vec<u8> {
+            let sent = board.taken.iter().filter(|taken| taken.frame[0] == 0x88);
+            let sent = sent.filter(|taken| taken.frame[1] & 0x40 != 0);
+            sent.map(|taken| taken.frame[26]).collect()
+        };
+        assert!(run(&mut wifi, &board, |_, board| up(board).len() >= 3));
+        assert_eq!(up(&board.borrow())[..3], [1, 2, 3]);
+    }
+    drop(wifi);
+    assert_eq!(board.borrow().running, Running::Nothing);
+    assert!(board.borrow().bus.0.lock().unwrap().live.is_empty());
+}
+
+/// In a scan, a join, a handshake, or a start after another failure.
+#[test]
+fn a_firmware_lost_at_any_moment_starts_again() {
+    let mut phases = Vec::new();
+    for looks in (0..60).step_by(4) {
+        let (mut wifi, board) = lasting();
+        for _ in 0..2 {
+            for _ in 0..looks {
+                wifi.carrier();
+                board.borrow_mut().pass();
+                crate::test_clock::advance(CLOCK, 5_000);
+            }
+            let phase = wifi.radio().station().phase();
+            if !phases.contains(&phase) {
+                phases.push(phase);
+            }
+            fail(&board);
+        }
+        wifi.carrier();
+        board.borrow_mut().taken.clear();
+        join(&mut wifi, &board);
+        drop(wifi);
+        assert!(board.borrow().bus.0.lock().unwrap().live.is_empty());
+    }
+    assert!(phases.len() > 2, "{phases:?}");
+}
+
+#[test]
+fn a_card_that_never_confirms_its_stop_is_not_started_again() {
+    let (mut wifi, board) = lasting();
+    join(&mut wifi, &board);
+    board.borrow_mut().stubborn = true;
+    let before = board.borrow().commands.len();
+    fail(&board);
+    for _ in 0..300 {
+        wifi.carrier();
+        crate::test_clock::advance(CLOCK, 100_000);
+    }
+    assert!(!wifi.carrier());
+    let held = board.borrow();
+    let since = &held.commands[before..];
+    assert!(since.iter().all(|(image, ..)| *image != Running::Init));
 }
 
 #[test]

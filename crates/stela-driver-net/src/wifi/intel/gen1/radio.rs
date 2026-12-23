@@ -26,6 +26,7 @@ use crate::{
     bus::dma::{mapping::DmaDomain, memory::PageSource},
     wifi::{
         Band, Channel,
+        connection::keeper::Recovery,
         realtek::{
             commands::{RateInfo, Report},
             descriptor::Packet,
@@ -144,7 +145,13 @@ pub struct Radio<Q: BootIo> {
     /// How the last frame that failed did, and the rate it began at.
     failed: Option<(u8, u32)>,
     lost: bool,
+    /// A lost card that did not confirm its stop, which nothing restarts.
+    stuck: bool,
     told: bool,
+    /// The firmware file, which [`Device::recover`] starts from, and the
+    /// calibration of the card restarted halfway.
+    file: Option<&'static [u8]>,
+    calibrated: Option<PhyDb>,
 }
 
 /// What the bring-up found, for the log.
@@ -309,7 +316,10 @@ impl<Q: BootIo> Radio<Q> {
             latest: None,
             failed: None,
             lost: false,
+            stuck: false,
             told: false,
+            file: None,
+            calibrated: None,
         };
         step("interface", radio.add_interface())?;
         Ok((radio, found))
@@ -440,11 +450,110 @@ impl<Q: BootIo> Radio<Q> {
             }
             self.lost = true;
             let error = self.transport.explain(error);
-            match self.transport.stop() {
-                Ok(()) => error,
-                Err(stop) => format!("{error}; {stop}"),
-            }
+            self.halt(error)
         })
+    }
+
+    /// Stop the lost card for `error`, which it returns.
+    fn halt(&mut self, error: String) -> String {
+        self.calibrated = None;
+        match self.transport.stop() {
+            Ok(()) => error,
+            Err(stop) => {
+                self.stuck = true;
+                format!("{error}; {stop}")
+            }
+        }
+    }
+
+    /// Let [`Device::recover`] start the card again from `file`, the one it
+    /// was brought up from.
+    pub(super) fn keep(&mut self, file: &'static [u8]) {
+        self.file = Some(file);
+    }
+
+    /// One half of `iwl_mvm_up` on the stopped card, as the bring-up has it:
+    /// the calibration image, or the runtime image and the interface.
+    fn restart(&mut self) -> Result<Recovery> {
+        let file = self.file.ok_or("no firmware to start again")?;
+        let firmware = Firmware::parse(file).map_err(|error| format!("{FIRMWARE}: {error:?}"))?;
+        let phy_sku = firmware
+            .phy_sku()
+            .ok_or_else(|| format!("{FIRMWARE} names no PHY"))?;
+        step("stop before an image", self.transport.stop())?;
+        let Some(calibrations) = self.calibrated.take() else {
+            let triggers = calibration(&firmware, 1)?;
+            let (_, calibrations) =
+                Self::calibrate(&mut self.transport, &firmware, phy_sku, triggers)?;
+            self.calibrated = Some(calibrations);
+            return Ok(Recovery::Pending);
+        };
+        let triggers = calibration(&firmware, 0)?;
+        Self::run(
+            &mut self.transport,
+            &firmware,
+            phy_sku,
+            triggers,
+            &calibrations,
+        )?;
+        self.forget();
+        self.add_interface()?;
+        Ok(Recovery::Done)
+    }
+
+    /// What the card held for the last firmware is gone with it.
+    fn forget(&mut self) {
+        let Self {
+            transport: _,
+            clock: _,
+            factory: _,
+            interface,
+            channel,
+            bound,
+            peer,
+            queues,
+            sequence,
+            keys,
+            pairwise,
+            adaptation,
+            visit,
+            aid,
+            awaited,
+            beacon,
+            arrival,
+            scanning,
+            shared,
+            bluetooth,
+            counts: _,
+            unfit: _,
+            latest,
+            failed: _,
+            lost,
+            stuck: _,
+            told: _,
+            file: _,
+            calibrated,
+        } = self;
+        *interface = Interface::new(interface.address);
+        *channel = None;
+        *bound = false;
+        *peer = None;
+        *queues = 0;
+        *sequence = [0; 8];
+        keys.clear();
+        *pairwise = None;
+        *adaptation = None;
+        *visit = Visit::None;
+        *aid = 0;
+        *awaited = None;
+        *beacon = None;
+        *arrival = Arrival::default();
+        *scanning = false;
+        *shared = wire::bluetooth_channel(None);
+        *bluetooth = (0, 0);
+        *latest = None;
+        *lost = false;
+        *calibrated = None;
     }
 
     fn command(&mut self, id: u8, data: &[u8]) -> Result<Vec<u8>> {
@@ -1283,5 +1392,22 @@ impl<Q: BootIo> Device for Radio<Q> {
 
     fn lost(&self) -> bool {
         self.lost
+    }
+
+    fn recoverable(&self) -> bool {
+        self.file.is_some() && !self.stuck
+    }
+
+    /// `iwl_mvm_nic_restart`: the firmware failed or answers no more, and
+    /// mac80211 starts it over.
+    fn recover(&mut self) -> Result<Recovery> {
+        self.restart().map_err(|error| {
+            if self.lost {
+                let error = self.transport.explain(error);
+                return self.halt(error);
+            }
+            // The interface's command failed, which stopped the card.
+            error
+        })
     }
 }

@@ -661,6 +661,15 @@ pub const IO_CSTATES: &str = "--io-cstates";
 /// writes, so the options revision stays 13.
 pub const REALTEK_LINK_PER_RUN: &str = "--realtek-link-per-run";
 
+/// Lets a Realtek Ethernet adapter that signals by MSI-X move its receive
+/// signal to the last PE's processor once the guest's link is up
+/// (`--network-retarget`, off by default), as a virtio one does: that PE
+/// mostly waits and serves the frames at once, where the boot PE takes the
+/// signal only between its slices. Off until the rewrite of a running
+/// chip's MSI-X entry is proven on hardware. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
+pub const NETWORK_RETARGET: &str = "--network-retarget";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -1094,6 +1103,9 @@ pub struct System {
     /// Read a Realtek wired adapter's link once per run of received frames
     /// ([`REALTEK_LINK_PER_RUN`]); off by default until tested on more chips.
     pub realtek_link_per_run: bool,
+    /// Let a Realtek adapter's receive signal move to the last PE's
+    /// processor ([`NETWORK_RETARGET`]); off by default.
+    pub network_retarget: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1312,6 +1324,7 @@ impl Default for System {
             store_esp: false,
             io_cstates: false,
             realtek_link_per_run: false,
+            network_retarget: false,
             laptop: None,
             hybrid_scanout: None,
             early_flip: None,
@@ -2089,6 +2102,7 @@ impl fmt::Display for System {
         line.flag(STORE_ESP, self.store_esp)?;
         line.flag(IO_CSTATES, self.io_cstates)?;
         line.flag(REALTEK_LINK_PER_RUN, self.realtek_link_per_run)?;
+        line.flag(NETWORK_RETARGET, self.network_retarget)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

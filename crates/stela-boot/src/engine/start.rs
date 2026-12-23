@@ -3785,6 +3785,11 @@ fn start_devices(
             // Frames reaching a host network adapter make the host's service
             // due on a vector of their own (`host::network_signal`).
             storage_handoff.network = host::network_signal(bsp_apic);
+            // `--network-retarget`: a Realtek adapter's may then move off
+            // the BSP once the guest's link is up (`network::set_receive_core`).
+            if options.network_retarget {
+                stela_drivers::net::realtek::allow_retarget();
+            }
             // A disk step given up to another core's hold wakes it too.
             storage::ring_owed_steps_at(bsp_apic);
             #[cfg(feature = "diagnostics")]

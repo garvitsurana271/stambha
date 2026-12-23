@@ -65,8 +65,10 @@ use crate::{
     block::BlockError,
     bus::{
         dma::DmaAllocator,
+        irq::MsiMessage,
         mmio::Mmio,
         pci::{self, ConfigSpace, Function},
+        virtio::retarget_msix,
     },
     firmware as resources, registers as map_registers,
 };
@@ -92,6 +94,51 @@ const NBASE_LINK_POLL_US: u64 = 10_000;
 /// The events that send the completion signal: rtl8169's RTL_EVENT_NAPI_RX
 /// and its link change.
 const SIGNALLED_EVENTS: u16 = RX_OK | RX_ERROR | LINK_CHANGE;
+
+/// The size of an MSI-X table entry (PCI 3.0 section 6.8.2).
+const MSIX_ENTRY_BYTES: u64 = 16;
+
+/// Whether an adapter started from now on keeps its MSI-X table entry for
+/// [`Link::retarget`] ([`allow_retarget`]).
+static RETARGET: AtomicBool = AtomicBool::new(false);
+
+/// Let the adapters started after this move their receive signal to another
+/// processor. Off unless the boot asks for it (`--network-retarget`): Linux
+/// rewrites the entry of a running chip the same way when an interrupt's
+/// affinity changes, but this driver's rewrite has not run on a real one.
+pub fn allow_retarget() {
+    RETARGET.store(true, Ordering::Relaxed);
+}
+
+/// The MSI-X table entry [`Function::enable_message`] programmed, which it
+/// chooses over MSI wherever `interrupts` has it; none for a function that
+/// signals by MSI, whose message lives in configuration space.
+fn msix_entry(
+    handoff: &Handoff,
+    bars: &[Option<pci::Bar>],
+    interrupts: pci::Interrupts,
+) -> Option<Mmio> {
+    let msix = interrupts.msix?;
+    let bar = bars.get(usize::from(msix.table_bar)).copied().flatten();
+    map_registers(handoff, bar, u64::from(msix.table_offset), MSIX_ENTRY_BYTES).ok()
+}
+
+/// The entry a start keeps for [`Link::retarget`]: [`msix_entry`]'s where the
+/// function `signalled` and the boot `allowed` the move. Otherwise none, and
+/// `interrupts` is not asked, so a start without the option reads nothing
+/// more of the chip than it did.
+fn movable_entry(
+    signalled: bool,
+    allowed: bool,
+    handoff: &Handoff,
+    bars: &[Option<pci::Bar>],
+    interrupts: impl FnOnce() -> Option<pci::Interrupts>,
+) -> Option<Mmio> {
+    if !(signalled && allowed) {
+        return None;
+    }
+    msix_entry(handoff, bars, interrupts()?)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -289,6 +336,9 @@ pub struct Realtek {
     pub location: String,
     /// Whether the function's vector sends the handoff's completion signal.
     signalled: bool,
+    /// The MSI-X entry that sends it, for [`Link::retarget`]; none by MSI,
+    /// or where the boot did not [`allow_retarget`].
+    msix: Option<Mmio>,
     /// The receive events acknowledged so far, for [`Link::diagnostic`].
     events: Events,
     /// Whether Linux's fetch mode was left for a frame that missed its
@@ -540,6 +590,12 @@ impl Realtek {
             }
             _ => false,
         };
+        // Without its entry the signal stays where it is: no reason to fail
+        // a start that has already programmed it.
+        let allowed = RETARGET.load(Ordering::Relaxed);
+        let msix = movable_entry(signalled, allowed, handoff, &bars, || {
+            function.interrupts().ok()
+        });
         let subsystem = function.config().read32(0x2c)?;
         let mut hardware = Hardware::new(&device, &clock, revision, function.address.function);
         if revision.nbase() && hardware.mac_ocp_read(0xd006)? & 0xff == 7 {
@@ -587,6 +643,7 @@ impl Realtek {
                 function.address, revision.name, revision.xid
             ),
             signalled,
+            msix,
             events: Events::default(),
             fetch_left: false,
             jam: Jam::default(),
@@ -1237,6 +1294,19 @@ impl Link for Realtek {
     }
     fn signals(&self) -> bool {
         self.signalled
+    }
+    /// An event the chip has while its entry is masked goes to the new
+    /// processor once unmasked. Were one lost, the next host service turn
+    /// still reads the ring and acknowledges the event, which arms the
+    /// vector again ([`Realtek::receive_frame`]).
+    fn retarget(&mut self, message: MsiMessage) -> bool {
+        match self.msix.as_ref() {
+            Some(entry) => {
+                retarget_msix(entry, message);
+                true
+            }
+            None => false,
+        }
     }
     fn adopts_station(&self) -> bool {
         true

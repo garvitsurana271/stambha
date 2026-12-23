@@ -764,6 +764,7 @@ impl Link for Adapter {
     fn retarget(&mut self, message: crate::bus::irq::MsiMessage) -> bool {
         match self {
             Self::Virtio(device) => device.retarget(message),
+            Self::Realtek(device) => device.retarget(message),
             _ => false,
         }
     }

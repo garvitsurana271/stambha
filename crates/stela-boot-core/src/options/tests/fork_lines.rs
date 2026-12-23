@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 32] {
+fn forks() -> [Fork; 33] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -369,6 +369,12 @@ fn forks() -> [Fork; 32] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--network-retarget"],
+            set: |o, _| o.network_retarget = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -434,6 +440,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.store_esp);
         assert!(!options.io_cstates);
         assert!(!options.realtek_link_per_run);
+        assert!(!options.network_retarget);
     }
 }
 

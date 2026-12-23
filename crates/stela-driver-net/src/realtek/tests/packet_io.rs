@@ -46,6 +46,7 @@ fn modelled_as(
         function: 0,
         location: "model".into(),
         signalled,
+        msix: None,
         events: Events::default(),
         fetch_left: false,
         jam: Jam::default(),
@@ -568,4 +569,98 @@ fn the_state_line_counts_link_reads_only_with_the_link_read_per_run() {
         );
         assert_eq!(line.contains("link_per_run"), link_per_run, "{line}");
     }
+}
+
+/// Moving the receive signal rewrites the entry the start kept and touches
+/// no chip register; without a kept entry the signal stays and the driver
+/// says so.
+#[test]
+fn a_retarget_rewrites_the_kept_msix_entry_and_no_chip_register() {
+    let message = MsiMessage {
+        address: 0xfee0_a000,
+        data: 0x63,
+    };
+    let mut registers: Vec<u32> = (0..64).map(|n| 0x5a00_0000 | n).collect();
+    let before = registers.clone();
+    let mut memory = vec![0u64; 262_144];
+    let mut table = [0xfee0_0000u32, 0, 0x63, 0];
+    let mut net = modelled(&mut registers, &mut memory, true);
+    assert!(!net.retarget(message));
+    // SAFETY: `table` outlives the driver, which alone uses the entry.
+    net.msix = Some(unsafe { Mmio::new(table.as_mut_ptr() as u64, MSIX_ENTRY_BYTES as usize) });
+    assert!(net.retarget(message));
+    let entry = net.msix.as_ref().unwrap();
+    assert_eq!(
+        [0, 4, 8, 12].map(|at| entry.read32(at)),
+        [0xfee0_a000, 0, 0x63, 0]
+    );
+    assert_eq!(
+        (0..64)
+            .map(|n| net.device.read32(n * 4))
+            .collect::<Vec<_>>(),
+        before
+    );
+}
+
+/// The entry kept is the table's first, in the BAR and at the offset the
+/// capability names; a function with MSI alone, or whose table is not
+/// mapped, keeps none. Without the boot option, or for a function that does
+/// not signal, none is kept either and its capabilities are not read.
+#[test]
+fn the_kept_entry_is_the_one_the_msix_capability_names() {
+    let mut table = vec![0u32; 1024];
+    table[512 + 2] = 0x63;
+    let start = table.as_mut_ptr() as u64;
+    let bar = pci::Bar::Memory {
+        address: start,
+        size: 4096,
+        prefetchable: false,
+        wide: true,
+    };
+    let mut bars = [None; 6];
+    bars[4] = Some(bar);
+    let msi = pci::Msi {
+        offset: 0x50,
+        vectors: 1,
+        wide: true,
+    };
+    let msix = pci::MsiX {
+        offset: 0xb0,
+        vectors: 4,
+        table_bar: 4,
+        table_offset: 2048,
+        pending_bar: 4,
+        pending_offset: 3072,
+    };
+    let interrupts = pci::Interrupts {
+        msi: Some(msi),
+        msix: Some(msix),
+    };
+    let mut handoff = Handoff {
+        firmware: None,
+        completion: None,
+        network: None,
+        ecam: Vec::new(),
+        mapped: core::iter::once(start..start + 4096).collect(),
+        dma: 0..0,
+        clock: Clock {
+            ticks_per_microsecond: 1,
+        },
+    };
+    let entry = msix_entry(&handoff, &bars, interrupts).unwrap();
+    assert_eq!((entry.read32(8), entry.len()), (0x63, 16));
+    let kept = movable_entry(true, true, &handoff, &bars, || Some(interrupts)).unwrap();
+    assert_eq!(kept.read32(8), 0x63);
+    assert!(movable_entry(true, true, &handoff, &bars, || None).is_none());
+    for (signalled, allowed) in [(true, false), (false, true), (false, false)] {
+        let unread = || panic!("the capabilities were read");
+        assert!(movable_entry(signalled, allowed, &handoff, &bars, unread).is_none());
+    }
+    let by_msi = pci::Interrupts {
+        msix: None,
+        ..interrupts
+    };
+    assert!(msix_entry(&handoff, &bars, by_msi).is_none());
+    handoff.mapped.clear();
+    assert!(msix_entry(&handoff, &bars, interrupts).is_none());
 }

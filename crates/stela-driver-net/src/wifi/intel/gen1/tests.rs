@@ -225,6 +225,8 @@ struct Board {
     names: Option<[u8; 2]>,
     /// The channel the AP's beacons say it moves to, and in how many of them.
     moves: Option<[u8; 2]>,
+    /// What the AP sends on the heels of its association response.
+    prompt: Vec<Vec<u8>>,
     /// The channel of the network's other AP, which is heard and never
     /// answers.
     deaf: Option<u16>,
@@ -773,7 +775,11 @@ impl Board {
                 body.extend(rates(self.channel));
                 body.extend(high_throughput(self.channel));
                 body.extend(WMM);
-                management(0x10, &body)
+                self.air.push_back((management(0x10, &body), false));
+                let prompt = core::mem::take(&mut self.prompt);
+                self.air
+                    .extend(prompt.into_iter().map(|frame| (frame, false)));
+                return;
             }
             _ => return,
         };
@@ -996,6 +1002,7 @@ fn board(channel: u16) -> Rc<RefCell<Board>> {
         thinks: 0,
         names: None,
         moves: None,
+        prompt: Vec::new(),
         answer: None,
         deaf: None,
         exchange: None,
@@ -1646,6 +1653,35 @@ fn a_hotspot_that_changes_channel_keeps_its_link() {
         let list = scan.len() - 512 - 16 - 480;
         assert_eq!((scan[4], half(scan, list + 4)), (1, Some(to)));
     }
+}
+
+/// An AP's first key message comes with its answer, in one look of the host.
+#[test]
+fn a_first_key_on_the_heels_of_the_answer_is_answered_at_once() {
+    let board = board(36);
+    let mut wifi = station(&board);
+    let security = Security::select(&RSN, true).unwrap();
+    let mut ap = Authenticator::between(
+        security.suites(),
+        Zeroizing::new([0; 32]),
+        Mac(AP),
+        Mac(LOCAL),
+        security.element(),
+    );
+    // Another station's broadcast comes between them.
+    let other = data([0xff; 6], 1, [8, 6], &[0; 28], Some((1, 9)));
+    let first = data(LOCAL, 0, [0x88, 0x8e], &ap.message_1(), None);
+    board.borrow_mut().prompt = vec![other, first];
+    assert!(run(&mut wifi, &board, |_, board| requests(board).len() == 1));
+    let asked = CLOCK.now_us();
+    assert!(run(&mut wifi, &board, |_, board| !answers(board).is_empty()));
+    assert!(CLOCK.now_us() - asked < 500_000);
+    ap.message_2(&answers(&board.borrow())[0]);
+    let third = data(LOCAL, 1, [0x88, 0x8e], &ap.message_3(&RSN), None);
+    board.borrow_mut().air.push_back((third, false));
+    assert!(run(&mut wifi, &board, |_, board| board.sent(0x17).len() == 2));
+    assert!(wifi.carrier());
+    assert_eq!(requests(&board.borrow()).len(), 1);
 }
 
 /// The AP renews its group key, then the link's own, with data on the way.

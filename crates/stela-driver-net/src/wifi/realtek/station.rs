@@ -87,6 +87,8 @@ const TRANSMIT_WINDOW: u16 = 64;
 const REORDER_TICKS_PER_SECOND: u32 = 1_000_000;
 /// The frames a TID waits with while its queue is full.
 const MAX_HELD: usize = 256;
+/// The frames that wait behind an accepted association response.
+const MAX_DEFERRED: usize = 64;
 /// A CCMP header, the IV a frame carries behind its MAC header.
 const IV_BYTES: usize = 8;
 /// `IEEE80211_TKIP_ICV_LEN`, and where a TKIP key keeps the Michael key for
@@ -657,6 +659,11 @@ pub struct Rtl8822c<D: Device> {
     /// The frame last held is plain data, which others may join.
     tail_joins: bool,
     admitted: Option<(Ticket, Arc<AssociationContext>)>,
+    /// What was heard behind an accepted association response, until the
+    /// keeper has configured the association: mac80211 takes the response,
+    /// `BSS_CHANGED_ASSOC` and all, before the next frame. The AP's first key
+    /// message often comes in the same look.
+    deferred: VecDeque<Incoming>,
     context: Option<Arc<AssociationContext>>,
     keys: Vec<Key>,
     next_slot: u16,
@@ -731,6 +738,7 @@ impl<D: Device> Rtl8822c<D> {
             rate_amsdu: 0,
             tail_joins: false,
             admitted: None,
+            deferred: VecDeque::new(),
             context: None,
             keys: Vec::new(),
             next_slot: 0,
@@ -787,6 +795,7 @@ impl<D: Device> Rtl8822c<D> {
             rate_amsdu,
             tail_joins,
             admitted,
+            deferred,
             context,
             keys,
             next_slot,
@@ -830,6 +839,7 @@ impl<D: Device> Rtl8822c<D> {
         *rate_amsdu = 0;
         *tail_joins = false;
         *admitted = None;
+        deferred.clear();
         *context = None;
         keys.clear();
         *next_slot = 0;
@@ -940,6 +950,7 @@ impl<D: Device> Rtl8822c<D> {
         self.left = true;
         self.port_open = false;
         self.admitted = None;
+        self.deferred.clear();
         self.outbox.clear();
         self.staying = false;
         self.held.clear();
@@ -1637,7 +1648,18 @@ impl<D: Device> Rtl8822c<D> {
             self.unsupported(limitation);
         }
         let mut failure = None;
-        for item in incoming {
+        let mut items = VecDeque::new();
+        if self.admitted.is_none() {
+            items = core::mem::take(&mut self.deferred);
+        }
+        items.extend(incoming);
+        for item in items {
+            if self.admitted.is_some() && matches!(item, Incoming::Frame(_)) {
+                if self.deferred.len() < MAX_DEFERRED {
+                    self.deferred.push_back(item);
+                }
+                continue;
+            }
             match self.take(item, now) {
                 Ok(()) => {}
                 Err(error @ (Error::Hardware(_) | Error::Pending)) => {

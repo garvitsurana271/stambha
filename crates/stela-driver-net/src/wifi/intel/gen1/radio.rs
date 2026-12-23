@@ -68,6 +68,8 @@ const VISIT_LEFT_US: u64 = 200_000;
 const VISIT_WAIT_US: u64 = 600_000;
 /// The longest a flushed queue takes to empty.
 const DRAIN_US: u32 = 200_000;
+/// And for the frame that says so to the AP.
+const FAREWELL_US: u32 = 20_000;
 /// A beacon this old still times the DTIM: a clock drifts little in it.
 const BEACON_US: u64 = 2_000_000;
 /// `CAM_AES`.
@@ -135,6 +137,8 @@ pub struct Radio<Q: BootIo> {
     /// Scans asked for and ended, frames heard and frames the AP
     /// acknowledged or not, for [`Device::diagnostic`].
     counts: [u32; 5],
+    /// How the last frame that failed did, and the rate it began at.
+    failed: Option<(u8, u32)>,
     lost: bool,
     told: bool,
 }
@@ -297,6 +301,7 @@ impl<Q: BootIo> Radio<Q> {
             shared: wire::bluetooth_channel(None),
             bluetooth: (0, 0),
             counts: [0; 5],
+            failed: None,
             lost: false,
             told: false,
         };
@@ -500,6 +505,17 @@ impl<Q: BootIo> Radio<Q> {
         if self.peer.is_none() {
             return Ok(());
         }
+        // `ieee80211_flush_queues` of the farewell mac80211 just sent.
+        let mut waited = 0;
+        while waited < FAREWELL_US && self.transport.busy(MANAGEMENT_QUEUE) {
+            let result = self
+                .transport
+                .card
+                .wait(100)
+                .and_then(|()| self.transport.look(None));
+            self.vital(result)?;
+            waited += 100;
+        }
         self.station(StationChange::Drain(true))?;
         self.command(id::TXPATH_FLUSH, &wire::flush(self.queues))?;
         let open: Vec<u8> = (0..31)
@@ -673,6 +689,9 @@ impl<Q: BootIo> Radio<Q> {
     fn sent(&mut self, sent: Sent, sink: &mut dyn FnMut(Incoming)) -> Result<()> {
         let end = if sent.outcome.acknowledged { 3 } else { 4 };
         self.counts[end] = self.counts[end].wrapping_add(1);
+        if !sent.outcome.acknowledged {
+            self.failed = Some((sent.outcome.status, sent.outcome.rate));
+        }
         if let Some(number) = sent.report {
             sink(Incoming::Report(Report::Transmitted {
                 number,
@@ -1220,9 +1239,15 @@ impl<Q: BootIo> Device for Radio<Q> {
 
     fn diagnostic(&self) -> Option<String> {
         let [asked, ended, heard, acknowledged, unanswered] = self.counts;
+        let waiting = self.transport.waiting();
+        let rate = self.adaptation.as_ref().map_or(0, |a| a.table()[0]);
+        let failed = self.failed.unwrap_or_default();
         Some(format!(
             "iwlmvm scans={ended}/{asked} heard={heard} acknowledged={acknowledged} \
-             unanswered={unanswered} bluetooth={}/{} channel={} lost={}",
+             unanswered={unanswered} last_failure={:#x}@{:#x} rate={rate:#x} waiting={waiting:?} \
+             bluetooth={}/{} channel={} lost={}",
+            failed.0,
+            failed.1,
             self.bluetooth.0,
             self.bluetooth.1,
             self.channel.map_or(0, |at| at.control.number),

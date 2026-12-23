@@ -540,9 +540,15 @@ impl Adapter {
     /// while its link is up and traffic flows, once a minute and at each
     /// link loss, not only while it is silent: an Intel PCH MAC (I219),
     /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
-    /// so its line never printed.
+    /// so its line never printed. The Intel 3165's radio, new here, too: its
+    /// line tells a send queue that stopped from an AP that fell silent.
     pub fn states_while_up(&self) -> bool {
-        matches!(self, Self::Pch(_))
+        match self {
+            Self::Pch(_) => true,
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(_) => true,
+            _ => false,
+        }
     }
 
     /// Whether the choice of macOS's adapter leaves this one out of its wait

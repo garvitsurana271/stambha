@@ -97,8 +97,9 @@ const RECEIVE_MICHAEL_KEY: usize = 24;
 const WMM_ELEMENT: [u8; 9] = [221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0];
 /// `SCAN_TIMEOUT`, iwlwifi's own watch over a scan its firmware runs.
 const DEVICE_SCAN_US: u64 = 20_000_000;
-/// `WLAN_CATEGORY_BACK`.
+/// `WLAN_CATEGORY_BACK` and `WLAN_CATEGORY_SA_QUERY`.
 const BLOCK_ACK_CATEGORY: u8 = 3;
+const SA_QUERY_CATEGORY: u8 = 8;
 
 /// One received frame, as `rtw_rx_query_rx_desc` reads it.
 #[derive(Clone, Debug)]
@@ -689,6 +690,8 @@ pub struct Rtl8822c<D: Device> {
     silences: u32,
     /// A stay was asked for the exchange's frame at the outbox's head.
     staying: bool,
+    /// When a link was last given up because nothing came back over it.
+    given_up: Option<u64>,
 }
 
 impl<D: Device> Rtl8822c<D> {
@@ -745,6 +748,7 @@ impl<D: Device> Rtl8822c<D> {
             ended: 0,
             silences: 0,
             staying: false,
+            given_up: None,
         })
     }
 
@@ -798,6 +802,7 @@ impl<D: Device> Rtl8822c<D> {
             ended: _,
             silences: _,
             staying,
+            given_up: _,
         } = self;
         *staying = false;
         *station = Station::new(*address).map_err(Error::Station)?;
@@ -1448,6 +1453,11 @@ impl<D: Device> Rtl8822c<D> {
             .association_epoch()
             .ok_or(Error::Refused("no association"))?;
         let context = self.context.clone().ok_or(Error::Refused("no context"))?;
+        if let Some(following) = &mut self.following
+            && class == TxClass::Data
+        {
+            following.asked(ethernet, self.clock.now_us());
+        }
         let tid = data::data_tid(&context, None, None, ethernet);
         if let Some(tid) = tid
             && self.station.tx_block_ack_blocks_data(tid)
@@ -1848,7 +1858,12 @@ impl<D: Device> Rtl8822c<D> {
         };
         for ingress in ingress {
             match ingress {
-                Ingress::Data(ethernet) => self.received.push_back(ethernet),
+                Ingress::Data(ethernet) => {
+                    if let Some(following) = &mut self.following {
+                        following.answered(&ethernet);
+                    }
+                    self.received.push_back(ethernet);
+                }
                 Ingress::ControlPort { ethernet, .. } => {
                     self.events.push_back(keeper::Event::Eapol(ethernet));
                 }
@@ -1943,11 +1958,15 @@ impl<D: Device> Rtl8822c<D> {
             }
             return Ok(());
         }
-        // A PMF association takes a departure only under its keys.
+        // A PMF association takes a departure only under its keys. An AP that
+        // lost them can send no other: `cfg80211_rx_unprot_mlme_mgmt`.
         if self.station.requires_protected_management()
             && matches!(header.control & 0xfc, 0xa0 | 0xc0)
             && !self.keys.is_empty()
         {
+            if self.context.as_ref().map(|context| context.bssid()) == header.transmitter {
+                self.doubt(now);
+            }
             return Ok(());
         }
         let action = self
@@ -2018,8 +2037,11 @@ impl<D: Device> Rtl8822c<D> {
                 }
             }
             0xd0 if matches!(body.first(), Some(0 | 9)) => self.switch_action(body, now),
-            0xd0 if body.len() >= 4 && body[..2] == [8, 0] => {
-                let response = [8, 1, body[2], body[3]];
+            0xd0 if body.len() >= 4 && body[..2] == [SA_QUERY_CATEGORY, 1] => {
+                self.vouched(u16::from_le_bytes([body[2], body[3]]));
+            }
+            0xd0 if body.len() >= 4 && body[..2] == [SA_QUERY_CATEGORY, 0] => {
+                let response = [SA_QUERY_CATEGORY, 1, body[2], body[3]];
                 let Some(ap) = header.transmitter else {
                     return Ok(());
                 };

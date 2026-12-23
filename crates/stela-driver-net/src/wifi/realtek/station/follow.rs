@@ -10,6 +10,12 @@
 //! a switch once begun runs to its end. After the move silence holds until a
 //! beacon is heard, and unlike mac80211, which waits on a beacon for good, the
 //! connection monitor runs again to give up on one that never comes.
+//!
+//! Beacons and acknowledgements come from an AP that forgot the station too.
+//! wpa_supplicant's SA Query (`sme_start_sa_query`) finds that out once such an
+//! AP answers with an unprotected departure, and here also once data goes long
+//! unanswered. Where the query cannot tell, a link that returns at once is
+//! left after a longer such silence.
 use super::*;
 use crate::wifi::station::{
     csa::{
@@ -24,6 +30,31 @@ use crate::wifi::station::{
 const TU_US: u64 = 1024;
 /// A silence worth telling: Linux would have ended the link in it.
 const QUIET_US: u64 = 1_200_000;
+/// `sa_query_max_timeout` and `sa_query_retry_timeout`.
+const QUERY_US: u64 = 1000 * TU_US;
+const QUERY_AGAIN_US: u64 = 201 * TU_US;
+/// The least time from one SA Query to the next, as
+/// `sme_event_unprot_disconnect` keeps it.
+const QUERY_REST_US: u64 = 10_000_000;
+/// `WLAN_REASON_PREV_AUTH_NOT_VALID`.
+const FORGOTTEN: u16 = 2;
+/// Frames that expect an answer gone without one, and for how long, before the AP is
+/// asked whether it still knows this one, and before the link is left.
+const DOUBTFUL: (u32, u64) = (8, 5_000_000);
+const DEAD: (u32, u64) = (20, 12_000_000);
+/// The least time between two links left for that: joining anew does not help
+/// against a network that has nowhere to send the frames.
+const DEAD_REST_US: u64 = 300_000_000;
+
+/// An SA Query under way.
+#[derive(Clone, Copy, Debug)]
+struct Query {
+    /// The first request's transaction identifier; each next one's follows.
+    first: u16,
+    sent: u16,
+    next: u64,
+    until: u64,
+}
 
 /// `ieee80211_handle_bss_capability`'s slot.
 pub(super) fn short_slot(band: Band, capabilities: u16) -> bool {
@@ -42,6 +73,14 @@ pub(super) struct Following {
     probing: Option<u8>,
     /// `have_beacon`.
     heard_beacon: bool,
+    query: Option<Query>,
+    /// When the last query began, `last_unprot_disconnect`.
+    queried: Option<u64>,
+    /// The frames sent to one station since one last came, and since when.
+    unanswered: (u32, u64),
+    /// A frame came for this station alone. Until one does, all it sends
+    /// counts: a client without an address asks everyone for one.
+    reached: bool,
 }
 
 impl Following {
@@ -61,7 +100,35 @@ impl Following {
             definition: context.definition(),
             probing: None,
             heard_beacon: false,
+            query: None,
+            queried: None,
+            unanswered: (0, now),
+            reached: false,
         }
+    }
+
+    /// The host sends `ethernet`, which one to a single station expects
+    /// something back for.
+    pub(super) fn asked(&mut self, ethernet: &[u8], now: u64) {
+        if !self.reached || ethernet.first().is_some_and(|first| first & 1 == 0) {
+            if self.unanswered.0 == 0 {
+                self.unanswered.1 = now;
+            }
+            self.unanswered.0 = self.unanswered.0.saturating_add(1);
+        }
+    }
+
+    /// `ethernet` came for the host.
+    pub(super) fn answered(&mut self, ethernet: &[u8]) {
+        if ethernet.first().is_some_and(|first| first & 1 == 0) {
+            self.unanswered.0 = 0;
+            self.reached = true;
+        }
+    }
+
+    /// Whether more than `frames` went unanswered for longer than `time`.
+    fn unheeded(&self, (frames, time): (u32, u64), now: u64) -> bool {
+        self.unanswered.0 >= frames && now.saturating_sub(self.unanswered.1) >= time
     }
 
     /// The width the link runs at.
@@ -246,8 +313,21 @@ impl<D: Device> Rtl8822c<D> {
         // `ieee80211_offchannel_return` starts the monitors over.
         if self.hop.is_some() {
             following.monitor.restart(now);
+            if let Some(query) = &mut following.query {
+                *query = Query {
+                    next: now,
+                    until: now + QUERY_US,
+                    ..*query
+                };
+            }
             return Ok(());
         }
+        if self.question(now)? {
+            return Ok(());
+        }
+        let Some(following) = &mut self.following else {
+            return Ok(());
+        };
         match following.monitor.poll(now) {
             Step::Wait => Ok(()),
             Step::Lost => self.lose(),
@@ -258,6 +338,88 @@ impl<D: Device> Rtl8822c<D> {
                 Ok(())
             }
         }
+    }
+
+    /// `sme_event_unprot_disconnect`: ask the AP whether it still holds the
+    /// association. wpa_supplicant heeds reasons 6 and 7 alone; the answer
+    /// settles it whatever the reason.
+    pub(super) fn doubt(&mut self, now: u64) {
+        let Some(following) = &mut self.following else {
+            return;
+        };
+        if !self.station.protected_port_authorized()
+            || following.query.is_some()
+            || following
+                .queried
+                .is_some_and(|last| now < last + QUERY_REST_US)
+        {
+            return;
+        }
+        following.queried = Some(now);
+        following.query = Some(Query {
+            first: (now / TU_US) as u16,
+            sent: 0,
+            next: now,
+            until: now + QUERY_US,
+        });
+    }
+
+    /// `sme_sa_query_rx` of a response to `transaction`.
+    pub(super) fn vouched(&mut self, transaction: u16) {
+        if let Some(following) = &mut self.following
+            && let Some(query) = following.query
+            && transaction.wrapping_sub(query.first) < query.sent
+        {
+            following.query = None;
+        }
+    }
+
+    /// `sme_sa_query_timer`, and the watch over frames gone unanswered.
+    /// Whether the link was left.
+    fn question(&mut self, now: u64) -> Result<bool, Error> {
+        let doubtful = self
+            .following
+            .as_ref()
+            .is_some_and(|following| following.unheeded(DOUBTFUL, now));
+        if D::RETURNS_AT_ONCE && doubtful {
+            self.doubt(now);
+        }
+        let Some(following) = &mut self.following else {
+            return Ok(false);
+        };
+        if let Some(query) = &mut following.query {
+            if now >= query.until {
+                return self.abandon("the AP no longer knows this station");
+            }
+            if now >= query.next {
+                let [low, high] = query.first.wrapping_add(query.sent).to_le_bytes();
+                query.sent += 1;
+                query.next = now + QUERY_AGAIN_US;
+                let (local, ap) = self.station.addresses().map_err(Error::Station)?;
+                let request = [SA_QUERY_CATEGORY, 0, low, high];
+                self.outbox
+                    .push_back((None, management(local, ap, 0xd0, true, &request)));
+            }
+            return Ok(false);
+        }
+        let frames = following.unanswered.0;
+        if D::RETURNS_AT_ONCE
+            && following.unheeded(DEAD, now)
+            && self.given_up.is_none_or(|last| now >= last + DEAD_REST_US)
+        {
+            self.given_up = Some(now);
+            let state = self.device.diagnostic().unwrap_or_default();
+            return self.abandon(&format!("{frames} frames went unanswered ({state})"));
+        }
+        Ok(false)
+    }
+
+    /// `wpa_supplicant_deauthenticate` of a link that carries nothing.
+    fn abandon(&mut self, why: &str) -> Result<bool, Error> {
+        self.tell_end(why);
+        self.events.push_back(keeper::Event::ConnectionLost);
+        keeper::Radio::deauthenticate(self, FORGOTTEN)?;
+        Ok(true)
     }
 
     /// `ieee80211_sta_connection_lost`, which sends nothing to a lost AP.

@@ -211,6 +211,12 @@ struct Board {
     delay: u64,
     /// The AP takes SAE beside its PSK, and its side of an exchange.
     sae: bool,
+    /// It takes them by hash-to-element, as an iPhone does, whose RSNXE says so.
+    h2e: bool,
+    /// The AP forgot the station: it acknowledges what comes, answers nothing
+    /// and, `rude`, tells it to go without a key.
+    forgot: bool,
+    rude: bool,
     /// What the AP answers an SAE frame with, and when: a phone takes its
     /// time.
     thinks: u64,
@@ -648,10 +654,16 @@ impl Board {
                 next += 1;
                 [next; 32]
             };
+            let template = sae::Template::derive(SSID, PASSPHRASE, None);
+            let (derivation, template) = if self.h2e {
+                (Derivation::HashToElement, Some(&template))
+            } else {
+                (Derivation::HuntingAndPecking, None)
+            };
             let mut ap = Exchange::new(
-                Derivation::HuntingAndPecking,
+                derivation,
                 PASSPHRASE,
-                None,
+                template,
                 None,
                 Mac(AP),
                 Mac(LOCAL),
@@ -737,16 +749,23 @@ impl Board {
         let mut answer = vec![0; 44];
         answer[0] = 1;
         answer[3] = self.retries;
-        answer[36] = if self.quiet { 0x83 } else { 1 };
+        answer[36] = if self.away() { 0x83 } else { 1 };
         answer[40..44].copy_from_slice(&u32::from(at.wrapping_add(1)).to_le_bytes());
         self.deliver(0x1c, 0, u16::from_le_bytes([at, queue]), &answer);
-        if self.quiet {
+        if self.away() {
+            return;
+        }
+        if self.forgot && frame[0] & 0x0c == 8 {
+            if self.rude {
+                self.air.push_back((management(0xc0, &[7, 0]), false));
+            }
             return;
         }
         let reply = match frame[0] {
             0xb0 if half(&frame, 24) == Some(3) => return self.exchange(&frame),
             0xb0 => management(0xb0, &[0, 0, 2, 0, 0, 0]),
             0x00 => {
+                self.forgot = false;
                 let mut body = vec![0x11, 0, 0, 0, 1, 0xc0];
                 body.extend(rates(self.channel));
                 body.extend(high_throughput(self.channel));
@@ -770,14 +789,22 @@ impl Board {
         while let Some((frame, decrypted)) = self.air.pop_front() {
             self.hear(&frame, decrypted);
         }
-        if self.phy == self.channel && (self.associated || self.visit) && !self.quiet {
+        if (self.associated || self.visit) && !self.away() {
             let beacon = self.beacon();
             self.hear(&beacon, false);
         }
     }
 
+    /// Whether the AP hears nothing of the card, nor the card of it.
+    fn away(&self) -> bool {
+        self.quiet || self.phy != self.channel
+    }
+
     fn beacon(&self) -> Vec<u8> {
         let mut frame = beacon(self.channel as u8, if self.sae { &RSN_BOTH } else { &RSN });
+        if self.h2e {
+            frame.extend(sae::H2E_RSNXE);
+        }
         if let Some([first, second]) = self.names {
             frame.extend([7, 6, first, second, 4, 36, 4, 30]);
         }
@@ -955,6 +982,9 @@ fn board(channel: u16) -> Rc<RefCell<Board>> {
         stay_until: 0,
         delay: 0,
         sae: false,
+        h2e: false,
+        forgot: false,
+        rude: false,
         thinks: 0,
         names: None,
         answer: None,
@@ -1447,6 +1477,218 @@ fn a_join_tries_5_ghz_first_and_falls_back_to_the_other_band() {
     let held = board.borrow();
     let channels: Vec<u8> = held.sent(0x08).iter().map(|phy| phy[17]).collect();
     assert!(channels.starts_with(&[36, 1]), "{channels:?}");
+}
+
+/// Join the model's AP by WPA3, to association, and its side of the handshake.
+fn proved(board: &Rc<RefCell<Board>>) -> (Station, Authenticator) {
+    board.borrow_mut().sae = true;
+    let mut wifi = station_with(board, Secret::parse(PASSPHRASE).unwrap());
+    // As the guest's menu asks.
+    assert!(wifi.join_network(SSID, Secret::parse(PASSPHRASE).unwrap()));
+    let joined = run(&mut wifi, board, |wifi, _| {
+        wifi.radio().station().phase() == Phase::Associated
+    });
+    assert!(joined, "{:?}", notices(&mut wifi));
+    let pmk = board.borrow().exchange.as_ref().unwrap().0.pmk().unwrap();
+    let security = Security::select(&RSN_BOTH, true).unwrap();
+    let mut own = security.element();
+    if board.borrow().h2e {
+        own.extend(sae::H2E_RSNXE);
+    }
+    let ap = Authenticator::between(security.suites(), pmk, Mac(AP), Mac(LOCAL), own);
+    (wifi, ap)
+}
+
+/// The association requests the AP had.
+fn requests(board: &Board) -> Vec<&[u8]> {
+    let association = |taken: &&Taken| taken.frame[0] == 0;
+    let frames = board.taken.iter().filter(association);
+    frames.map(|taken| &taken.frame[..]).collect()
+}
+
+/// An iPhone's hotspot: its authenticator drops a second message that does
+/// not repeat the RSNXE of the association request.
+#[test]
+fn an_iphones_wpa3_hotspot_is_joined_at_the_first_try() {
+    for channel in [36, 6] {
+        let board = board(channel);
+        board.borrow_mut().h2e = true;
+        let (mut wifi, ap) = proved(&board);
+        let has = |frame: &[u8]| frame.windows(3).any(|part| part == sae::H2E_RSNXE);
+        assert!(has(requests(&board.borrow())[0]));
+        // `message_2` compares the elements whole.
+        shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+        assert_eq!(requests(&board.borrow()).len(), 1);
+        let told = notices(&mut wifi);
+        assert!(!told.iter().any(|line| line.contains("timed out")));
+    }
+}
+
+/// "Maximize Compatibility" moves an iPhone's hotspot to 2.4 GHz and back
+/// without a word.
+#[test]
+fn a_hotspot_that_changes_band_is_followed_by_itself() {
+    for (from, to) in [(36, 6), (6, 36)] {
+        let (mut wifi, board) = connected(from);
+        board.borrow_mut().channel = to;
+        let began = CLOCK.now_us();
+        let mut look = || run(&mut wifi, &board, |_, board| requests(board).len() == 2);
+        let followed = look() || look();
+        let took = CLOCK.now_us() - began;
+        assert!(followed && took < 15_000_000, "{from} {to} {took}");
+        let held = board.borrow();
+        let last = held.sent(0x08).last().map(|phy| phy[17]);
+        assert_eq!(last, Some(to as u8));
+    }
+}
+
+/// An AP whose handshake after SAE goes nowhere is joined by WPA2 soon.
+#[test]
+fn a_handshake_that_stalls_after_sae_is_tried_by_psk_next() {
+    let board = board(36);
+    let (mut wifi, mut ap) = proved(&board);
+    let began = CLOCK.now_us();
+    let first = data(LOCAL, 0, [0x88, 0x8e], &ap.message_1(), None);
+    board.borrow_mut().air.push_back((first, false));
+    assert!(run(&mut wifi, &board, |_, board| requests(board).len() == 2));
+    let waited = CLOCK.now_us() - began;
+    assert!(waited < 6_500_000, "{waited}");
+    let held = board.borrow();
+    // The AKM the request names: SAE, then PSK.
+    let akm = |frame: &[u8]| {
+        let at = frame.windows(2).position(|part| part == [48, 20]).unwrap();
+        frame[at + 19]
+    };
+    let asked: Vec<_> = requests(&held).iter().map(|frame| akm(frame)).collect();
+    assert_eq!(asked, [8, 2]);
+}
+
+/// The SA Query requests the station sent, opened.
+fn queries(board: &Board) -> usize {
+    let query = |taken: &&Taken| taken.frame[0] == 0xd0 && taken.frame[1] & 0x40 != 0;
+    board.taken.iter().filter(query).count()
+}
+
+/// An AP that forgot a station under PMF answers its data with a departure
+/// it has no key for.
+#[test]
+fn an_ap_that_forgot_the_station_is_asked_and_left() {
+    let board = board(36);
+    let (mut wifi, ap) = proved(&board);
+    shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+    {
+        let mut held = board.borrow_mut();
+        held.forgot = true;
+        held.rude = true;
+    }
+    wifi.transmit(&ip(0)).unwrap();
+    let began = CLOCK.now_us();
+    assert!(run(&mut wifi, &board, |_, board| requests(board).len() == 2));
+    let waited = CLOCK.now_us() - began;
+    assert!((1_000_000..3_000_000).contains(&waited), "{waited}");
+    // `sa_query_retry_timeout` over `sa_query_max_timeout`.
+    assert_eq!(queries(&board.borrow()), 5);
+    let told = notices(&mut wifi);
+    assert!(
+        told.iter()
+            .any(|line| line == "iwlmvm: link 1 ended: the AP no longer knows this station"),
+        "{told:?}"
+    );
+}
+
+/// The same, by an AP that says nothing at all.
+#[test]
+fn a_link_that_carries_nothing_back_is_left() {
+    for protected in [true, false] {
+        let (mut wifi, board) = if protected {
+            let board = board(36);
+            let (mut wifi, ap) = proved(&board);
+            shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+            (wifi, board)
+        } else {
+            connected(1)
+        };
+        board.borrow_mut().forgot = true;
+        let began = CLOCK.now_us();
+        for _ in 0..40 {
+            if wifi.carrier() {
+                wifi.transmit(&ip(0)).unwrap();
+            }
+            let mut looks = 0;
+            run(&mut wifi, &board, |_, board| {
+                looks += 1;
+                looks > 100 || requests(board).len() == 2
+            });
+            if requests(&board.borrow()).len() == 2 {
+                break;
+            }
+        }
+        let waited = CLOCK.now_us() - began;
+        let bounds = if protected {
+            5_000_000..8_000_000
+        } else {
+            12_000_000..14_000_000
+        };
+        assert!(bounds.contains(&waited), "{protected} {waited}");
+    }
+}
+
+/// A client without an address asks everyone, and hears nothing.
+#[test]
+fn a_link_that_never_answered_is_left_too() {
+    let (mut wifi, board) = connected(1);
+    board.borrow_mut().forgot = true;
+    let mut everyone = ip(0);
+    everyone[..6].fill(0xff);
+    let mut leaves = Vec::new();
+    for look in 0..6_000u32 {
+        if look.is_multiple_of(100) && wifi.carrier() {
+            wifi.transmit(&everyone).unwrap();
+        }
+        wifi.carrier();
+        board.borrow_mut().pass();
+        let count = notices(&mut wifi)
+            .iter()
+            .filter(|line| line.contains("frames went unanswered"))
+            .count();
+        leaves.extend(core::iter::repeat_n(u64::from(look) * 5_000, count));
+        crate::test_clock::advance(CLOCK, 5_000);
+        if leaves.len() == 1 && requests(&board.borrow()).len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(leaves.len(), 1, "{leaves:?}");
+    assert!((12_000_000..13_500_000).contains(&leaves[0]), "{leaves:?}");
+}
+
+/// A network that answers now and then keeps its link.
+#[test]
+fn a_link_is_kept_where_something_comes_back() {
+    let (mut wifi, board) = connected(1);
+    let mut number = 0;
+    for look in 0..12_000u32 {
+        if look.is_multiple_of(50) {
+            wifi.transmit(&ip(0)).unwrap();
+        }
+        if look.is_multiple_of(1800) {
+            number += 1;
+            let body = [0x45, 0, 0, 20, 9, 9];
+            let down = data(
+                LOCAL,
+                1 + u16::from(number),
+                [8, 0],
+                &body,
+                Some((0, number)),
+            );
+            board.borrow_mut().air.push_back((down, true));
+        }
+        wifi.carrier();
+        while wifi.receive().unwrap().is_some() {}
+        board.borrow_mut().pass();
+        crate::test_clock::advance(CLOCK, 5_000);
+    }
+    assert!(wifi.carrier());
+    assert_eq!(requests(&board.borrow()).len(), 1);
 }
 
 /// WPA3 on 5 GHz, on a computer slow enough for the password's element to

@@ -664,6 +664,16 @@ impl<Q: BootIo> Transport<Q> {
         self.queue(queue).is_ok_and(|queue| queue.waiting() != 0)
     }
 
+    /// The queues that hold frames, and how many each.
+    pub(super) fn waiting(&self) -> Vec<(u8, u8)> {
+        self.memory
+            .iter()
+            .flat_map(|memory| &memory.queues)
+            .map(|(number, queue)| (*number, queue.waiting()))
+            .filter(|&(_, waiting)| waiting != 0)
+            .collect()
+    }
+
     /// Whether another frame fits `queue`.
     pub(super) fn room(&mut self, queue: u8) -> bool {
         !self.free.is_empty()

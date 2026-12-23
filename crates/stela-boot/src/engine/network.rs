@@ -1503,6 +1503,8 @@ pub struct GuestNetwork {
     /// The guest's frames by kind, its lease and what it asked for
     /// ([`Self::report`]).
     kinds: stela_runtime::net::facts::kinds::Kinds,
+    /// How fast they went and what they waited for ([`Self::report`]).
+    pace: stela_runtime::net::facts::pace::Pace,
     /// Reports since the facts line was last looked at.
     facts_reports: u32,
     /// The guest's own DHCP exchange while unanswered, with what the host
@@ -1908,6 +1910,7 @@ impl GuestNetwork {
             longest_step: None,
             facts: Default::default(),
             kinds: Default::default(),
+            pace: Default::default(),
             facts_reports: 0,
             dhcp: Default::default(),
             opened: output::now(),
@@ -2407,6 +2410,10 @@ impl GuestNetwork {
             if let Some(line) = self.kinds.line() {
                 output::arguments(format_args!("GUEST NETWORK kinds {line}\n"));
             }
+            // How fast they went, and whose time they took.
+            if let Some(line) = self.pace.line() {
+                output::arguments(format_args!("GUEST NETWORK pace {line}\n"));
+            }
         }
         self.facts_reports = self.facts_reports.wrapping_add(1);
         // A guest DHCP client that went unanswered: what it sent and what
@@ -2511,6 +2518,8 @@ impl GuestNetwork {
                 Ok(Some(frame)) => {
                     self.facts.inbound(&frame);
                     self.kinds.inbound(&frame, self.guest_mac.0);
+                    self.pace
+                        .inbound(&frame, output::millis_since(self.opened));
                     self.dhcp.inbound(&frame);
                     self.received.push_back(frame);
                 }
@@ -2565,6 +2574,7 @@ impl GuestNetwork {
         for frame in &frames {
             self.facts.outbound(frame);
             self.kinds.outbound(frame);
+            self.pace.outbound(frame, now);
             self.dhcp.outbound(frame, now);
         }
         self.unsent.extend(frames);

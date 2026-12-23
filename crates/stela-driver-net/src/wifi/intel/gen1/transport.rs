@@ -446,7 +446,7 @@ impl<Q: BootIo> Transport<Q> {
         let mut answer = None;
         let mut waited = 0;
         while answer.is_none() {
-            self.look(Some((index, &mut answer)))?;
+            self.take(true, Some((index, &mut answer)))?;
             if answer.is_some() {
                 break;
             }
@@ -501,7 +501,7 @@ impl<Q: BootIo> Transport<Q> {
             }
             self.card.wait(LOOK_US)?;
             waited += LOOK_US;
-            self.look(None)?;
+            self.look()?;
         }
     }
 
@@ -509,17 +509,32 @@ impl<Q: BootIo> Transport<Q> {
         self.events.pop_front()
     }
 
-    /// `iwl_pcie_rx_handle`: take in what the card wrote since the last look.
+    /// Whatever the card wrote since the last look, and what it interrupted
+    /// for, which says that it failed.
+    pub(super) fn look(&mut self) -> Result<()> {
+        self.take(true, None)
+    }
+
+    /// [`Self::look`] in memory alone. A link in L1 wakes for the read of a
+    /// register, and the processor waits meanwhile.
+    pub(super) fn glance(&mut self) -> Result<()> {
+        self.take(false, None)
+    }
+
+    /// `iwl_pcie_rx_handle`, after the interrupt's causes if `ask`.
     /// `awaited` is the command an answer is due to.
     #[expect(clippy::type_complexity)]
-    pub(super) fn look(
+    fn take(
         &mut self,
+        ask: bool,
         mut awaited: Option<(u8, &mut Option<(u8, u8, Vec<u8>)>)>,
     ) -> Result<()> {
         if !self.running {
             return Err(String::from("the card is stopped"));
         }
-        self.card.causes()?;
+        if ask {
+            self.card.causes()?;
+        }
         // SAFETY: the card writes this halfword whole, on a coherent bus.
         let closed = unsafe { self.memory()?.shared.read16_coherent(STATUS_AT) }.map_err(dma)?;
         let closed = u32::from(closed & 0xfff) % BUFFERS as u32;

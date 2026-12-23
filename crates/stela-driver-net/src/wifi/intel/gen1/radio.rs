@@ -71,6 +71,9 @@ const VISIT_WAIT_US: u64 = 600_000;
 const DRAIN_US: u32 = 200_000;
 /// And for the frame that says so to the AP.
 const FAREWELL_US: u32 = 20_000;
+/// How often the card is asked whether it failed, which an interrupt tells
+/// Linux. What it received, memory says at every look.
+const ASK_US: u64 = 20_000;
 /// A beacon this old still times the DTIM: a clock drifts little in it.
 const BEACON_US: u64 = 2_000_000;
 /// `CAM_AES`.
@@ -124,6 +127,8 @@ struct HeldKey {
 pub struct Radio<Q: BootIo> {
     transport: Transport<Q>,
     clock: Clock,
+    /// When the card was last asked whether it failed.
+    asked: u64,
     factory: Factory,
     interface: Interface,
     /// The channel the PHY context holds, and whether the interface is on it.
@@ -307,6 +312,7 @@ impl<Q: BootIo> Radio<Q> {
         let mut radio = Self {
             transport,
             clock,
+            asked: 0,
             interface: Interface::new(factory.address),
             factory,
             channel: None,
@@ -521,6 +527,7 @@ impl<Q: BootIo> Radio<Q> {
         let Self {
             transport: _,
             clock: _,
+            asked: _,
             factory: _,
             interface,
             channel,
@@ -645,7 +652,7 @@ impl<Q: BootIo> Radio<Q> {
                 .transport
                 .card
                 .wait(100)
-                .and_then(|()| self.transport.look(None));
+                .and_then(|()| self.transport.look());
             self.vital(result)?;
             waited += 100;
         }
@@ -660,7 +667,7 @@ impl<Q: BootIo> Radio<Q> {
                 .transport
                 .card
                 .wait(100)
-                .and_then(|()| self.transport.look(None));
+                .and_then(|()| self.transport.look());
             self.vital(result)?;
             waited += 100;
         }
@@ -1325,7 +1332,13 @@ impl<Q: BootIo> Device for Radio<Q> {
         if self.lost {
             return Err(String::from("the card is stopped"));
         }
-        let result = self.transport.look(None);
+        let now = self.clock.now_us();
+        let result = if now.saturating_sub(self.asked) >= ASK_US {
+            self.asked = now;
+            self.transport.look()
+        } else {
+            self.transport.glance()
+        };
         self.vital(result)?;
         while let Some(event) = self.transport.next_event() {
             match event {

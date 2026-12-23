@@ -233,6 +233,8 @@ struct Board {
     exchange: Option<(Exchange, sae::Frame)>,
     /// The status a stay on the channel is answered with.
     stay: u8,
+    /// Registers read since the start, each of which a sleeping link delays.
+    reads: usize,
     /// Every frame fails this many times first.
     retries: u8,
     /// How far under a milliwatt the AP is heard, in dB.
@@ -272,6 +274,7 @@ impl Board {
     }
 
     fn read32(&mut self, register: u32) -> u32 {
+        self.reads += 1;
         let value = self.register(register);
         match register {
             // A 7265's own revision, step D.
@@ -1012,6 +1015,7 @@ fn board(channel: u16) -> Rc<RefCell<Board>> {
         deaf: None,
         exchange: None,
         stay: 0,
+        reads: 0,
         retries: 0,
         signal: 47,
         quiet: false,
@@ -2105,6 +2109,30 @@ fn a_5ghz_join_runs_at_80mhz_on_one_stream() {
 }
 
 #[test]
+fn a_connected_card_is_read_in_memory() {
+    let (mut wifi, board) = connected(1);
+    let before = board.borrow().reads;
+    let mut frames = 0;
+    // A second of turns, with a frame of the AP's in every tenth.
+    for turn in 0..1000u16 {
+        if turn % 10 == 0 {
+            let number = turn / 10;
+            let value = [0x45, 0, 0, 20, 9, number as u8];
+            let down = data(LOCAL, number, [8, 0], &value, Some((0, number as u8 + 1)));
+            board.borrow_mut().air.push_back((down, true));
+        }
+        board.borrow_mut().pass();
+        while wifi.receive().unwrap().is_some() {
+            frames += 1;
+        }
+        crate::test_clock::advance(CLOCK, 1_000);
+    }
+    assert_eq!(frames, 100);
+    let reads = board.borrow().reads - before;
+    assert!((40..=60).contains(&reads), "{reads} register reads");
+}
+
+#[test]
 fn a_lost_firmware_fails_the_radio_and_nothing_of_it_runs_on() {
     let (mut wifi, board) = connected(1);
     {
@@ -2113,6 +2141,8 @@ fn a_lost_firmware_fails_the_radio_and_nothing_of_it_runs_on() {
         held.sram.insert(ERROR_TABLE + 4, 0x1006);
         *held.registers.entry(0x08).or_default() |= 1 << 25;
     }
+    // The card is asked now and then.
+    crate::test_clock::advance(CLOCK, 20_000);
     wifi.carrier();
     assert_eq!(board.borrow().running, Running::Nothing);
     for _ in 0..5 {
@@ -2132,6 +2162,16 @@ fn fail(board: &Rc<RefCell<Board>>) {
     *held.registers.entry(0x08).or_default() |= 1 << 25;
 }
 
+/// Turns the driver takes before it asks the card, and the one in which it
+/// does.
+fn noticed(wifi: &mut Station) {
+    for _ in 0..5 {
+        wifi.carrier();
+        let _ = wifi.transmit(&ip(0));
+        crate::test_clock::advance(CLOCK, 5_000);
+    }
+}
+
 /// A station on a card that starts again after a failure.
 fn lasting() -> (Station, Rc<RefCell<Board>>) {
     let board = board(1);
@@ -2146,9 +2186,9 @@ fn a_lost_firmware_starts_again_and_the_link_comes_back() {
     let (mut wifi, board) = lasting();
     join(&mut wifi, &board);
     for round in 1..4 {
-        board.borrow_mut().taken.clear();
         fail(&board);
-        wifi.carrier();
+        noticed(&mut wifi);
+        board.borrow_mut().taken.clear();
         assert!(!wifi.carrier());
         // What the guest sends meanwhile goes nowhere, and harms nothing.
         let _ = wifi.transmit(&ip(0));
@@ -2213,7 +2253,7 @@ fn a_firmware_lost_at_any_moment_starts_again() {
             }
             fail(&board);
         }
-        wifi.carrier();
+        noticed(&mut wifi);
         board.borrow_mut().taken.clear();
         join(&mut wifi, &board);
         drop(wifi);
@@ -2331,7 +2371,10 @@ impl Trial {
     }
 
     fn loses(&mut self, percent: u32) -> bool {
-        self.dice = self.dice.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        self.dice = self
+            .dice
+            .wrapping_mul(0x0019_660d)
+            .wrapping_add(0x3c6e_f35f);
         (self.dice >> 16) % 100 < percent
     }
 
@@ -2404,7 +2447,11 @@ fn a_link_settles_on_the_rate_its_ap_hears_best() {
     for best in 0..8 {
         let mut link = Trial::new(phone());
         let loss = |rate: u32| {
-            if rate & 0x100 != 0 && rate & 7 > best { 90 } else { 5 }
+            if rate & 0x100 != 0 && rate & 7 > best {
+                90
+            } else {
+                5
+            }
         };
         link.go(3000, loss);
         let mut on = 0;

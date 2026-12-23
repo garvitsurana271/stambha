@@ -265,15 +265,31 @@ fn double_tweak(tweak: u128) -> u128 {
 /// One data unit: the tweak starts as the 16-byte little-endian unit number
 /// encrypted under the tweak key and doubles per block. Units are block
 /// multiples, so no ciphertext stealing is needed.
+///
+/// The host's AES instructions take the unit in one kernel call. Hosts
+/// without them go through [`xts_portable`], to the same bytes.
 fn xts(data_cipher: &Aes128, tweak_cipher: &Aes128, unit: u64, data: &mut [u8], encrypt: bool) {
     let mut first = [0u8; BLOCK];
     first[..8].copy_from_slice(&unit.to_le_bytes());
     tweak_cipher.encrypt_block(GenericArray::from_mut_slice(&mut first));
-    let mut tweak = u128::from_le_bytes(first);
+    let (chunks, _) = data.as_chunks_mut::<BLOCK>();
+    if !data_cipher.xts_in_place(&first, chunks, encrypt) {
+        xts_portable(data_cipher, &first, chunks, encrypt);
+    }
     first.zeroize();
+}
+
+/// XTS over the cipher's block API, eight blocks at a time, from the first
+/// block's tweak.
+fn xts_portable(
+    data_cipher: &Aes128,
+    first: &[u8; BLOCK],
+    chunks: &mut [[u8; BLOCK]],
+    encrypt: bool,
+) {
+    let mut tweak = u128::from_le_bytes(*first);
     let mut blocks: [stela_crypto::cipher::Block<Aes128>; 8] = Default::default();
     let mut masks = [0u128; 8];
-    let (chunks, _) = data.as_chunks_mut::<BLOCK>();
     for group in chunks.chunks_mut(8) {
         for (index, chunk) in group.iter().enumerate() {
             masks[index] = tweak;

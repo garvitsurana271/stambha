@@ -152,6 +152,8 @@ pub struct Radio<Q: BootIo> {
     /// The last `BT_COEX_CI`, and how the air is shared with Bluetooth.
     shared: Vec<u8>,
     bluetooth: Bluetooth,
+    /// Whether the firmware failed on being told of less power.
+    loud: bool,
     /// The mean signal of the BSS's beacons, in sixteenths of a dBm.
     strength: Option<i32>,
     /// Scans asked for and ended, frames heard and frames the AP
@@ -331,6 +333,7 @@ impl<Q: BootIo> Radio<Q> {
             scanning: false,
             shared: wire::bluetooth_channel(None),
             bluetooth: Bluetooth::default(),
+            loud: false,
             strength: None,
             counts: [0; 5],
             unfit: [0; 2],
@@ -546,6 +549,7 @@ impl<Q: BootIo> Radio<Q> {
             scanning,
             shared,
             bluetooth,
+            loud: _,
             strength,
             counts: _,
             unfit: _,
@@ -833,8 +837,12 @@ impl<Q: BootIo> Radio<Q> {
             Some(strength) if shares && strength >= -65 * 16 => self.bluetooth.quiet,
             _ => false,
         };
-        if quiet != self.bluetooth.quiet {
+        if quiet != self.bluetooth.quiet && !self.loud {
+            // Set until the answer came: a firmware that fails on it would
+            // fail again after each start.
+            self.loud = true;
             self.command(id::BT_REDUCED_POWER, &wire::quiet(quiet))?;
+            self.loud = false;
             self.bluetooth.quiet = quiet;
         }
         Ok(())

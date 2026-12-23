@@ -2506,6 +2506,36 @@ fn frames_go_at_less_power_beside_an_awake_bluetooth() {
 }
 
 #[test]
+fn a_firmware_that_fails_on_less_power_is_told_of_it_once() {
+    let (mut wifi, board) = lasting();
+    join(&mut wifi, &board);
+    let wake = |wifi: &mut Station| {
+        let mut notice = [0; 40];
+        notice[32] = 1;
+        let mut held = board.borrow_mut();
+        held.notify(0xce, &notice);
+        held.signal = 40;
+        let beacon = held.beacon();
+        held.hear(&beacon, false);
+        drop(held);
+        noticed(wifi);
+    };
+    board.borrow_mut().crash = Some(0x5c);
+    wake(&mut wifi);
+    assert!(!wifi.carrier());
+    board.borrow_mut().taken.clear();
+    join(&mut wifi, &board);
+    let before = board.borrow().commands.len();
+    for _ in 0..5 {
+        wake(&mut wifi);
+        assert!(wifi.carrier());
+    }
+    let held = board.borrow();
+    let since = &held.commands[before..];
+    assert!(since.iter().all(|(_, _, command, _)| *command != 0x5c));
+}
+
+#[test]
 fn a_frame_nothing_could_bring_leaves_the_rates_alone() {
     let mut link = Trial::new(phone());
     link.go(200, |_| 0);

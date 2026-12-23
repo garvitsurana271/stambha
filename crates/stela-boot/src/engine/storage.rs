@@ -2282,6 +2282,9 @@ pub unsafe fn open(
     for (address, warning) in &devices.warnings {
         output::arguments(format_args!("HOST WARNING pci={address}: {warning}\n"));
     }
+    for (location, setup) in devices.bluetooth_rom_setups() {
+        output::arguments(format_args!("BLUETOOTH ROM {location}: {setup}\n"));
+    }
     for (location, error) in devices.bluetooth_failures() {
         output::arguments(format_args!("BLUETOOTH FAILED {location}: {error}\n"));
     }

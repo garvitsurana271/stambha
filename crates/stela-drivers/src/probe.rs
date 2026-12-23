@@ -1848,6 +1848,22 @@ impl Devices {
         usb.chain(pcie)
     }
 
+    /// What the setup of each Intel legacy ROM controller did
+    /// (`--intel-bluetooth-rom`), for the log.
+    pub fn bluetooth_rom_setups(&self) -> impl Iterator<Item = (&str, String)> {
+        self.bluetooth.iter().filter_map(|device| {
+            let Ok(usb::bluetooth::InitializationReport::Intel(report)) =
+                device.initialization()?
+            else {
+                return None;
+            };
+            Some((
+                device.binding().device().location.as_str(),
+                report.rom_line()?,
+            ))
+        })
+    }
+
     /// One plain line for each network adapter the drivers found and did
     /// not start, with its PCI address, IDs and why, or the one line that
     /// says none answered at all. Started adapters have none.

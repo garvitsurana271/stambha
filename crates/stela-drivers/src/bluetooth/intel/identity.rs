@@ -27,7 +27,7 @@ impl Identity {
         let d = &device.descriptor;
         let vendor = u16::from_le_bytes([d[8], d[9]]);
         let product = u16::from_le_bytes([d[10], d[11]]);
-        if !Self::listed(vendor, product) {
+        if !Self::listed(vendor, product) && !Self::rom_listed(vendor, product) {
             return Err(Error::Unsupported("Intel combined USB identity"));
         }
         Ok((vendor, product, u16::from_le_bytes([d[12], d[13]])))
@@ -52,6 +52,12 @@ impl Identity {
                     | 0x0039
                     | 0x0040
             )
+    }
+    /// The legacy ROM controllers `super::rom` knows: Stone Peak's one ID,
+    /// which the Wireless 3165 and 7265 share. The other IDs Linux patches
+    /// this way (8087:07dc, 8087:0aa7) are not here: no owner has tried one.
+    pub(crate) fn rom_listed(vendor: u16, product: u16) -> bool {
+        (vendor, product) == (0x8087, 0x0a2a)
     }
     #[cfg(test)]
     #[expect(
@@ -87,6 +93,95 @@ impl Identity {
             firmware_patch: p[9],
             build: [p[6], p[7], p[8]],
         })
+    }
+    /// Read Version's answer from a legacy ROM: Linux
+    /// `btintel_setup_combined` takes platform 0x37 and variant 0x08 to ROM
+    /// patching, whatever the ROM's own version.
+    #[expect(
+        clippy::result_large_err,
+        reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
+    )]
+    pub(super) fn parse_rom(
+        (usb_vendor, usb_product, usb_revision): (u16, u16, u16),
+        p: &[u8],
+    ) -> Result<Self> {
+        let &[
+            0,
+            platform,
+            hardware_variant,
+            hardware_revision,
+            firmware_variant,
+            firmware_revision,
+            number,
+            week,
+            year,
+            firmware_patch,
+        ] = p
+        else {
+            return Err(Error::Protocol("legacy ROM version length"));
+        };
+        let identity = Self {
+            usb_vendor,
+            usb_product,
+            usb_revision,
+            hardware_variant,
+            hardware_revision,
+            firmware_variant,
+            firmware_revision,
+            firmware_patch,
+            build: [number, week, year],
+        };
+        if platform != 0x37 || !identity.is_rom() {
+            return Err(Error::UnsupportedRom(RomVersion {
+                platform,
+                ..identity.rom_version()
+            }));
+        }
+        Ok(identity)
+    }
+    /// Whether this is a legacy ROM (Stone Peak), with no boot loader.
+    pub(super) fn is_rom(&self) -> bool {
+        self.hardware_variant == 0x08
+    }
+    pub(super) fn rom_version(&self) -> RomVersion {
+        RomVersion {
+            platform: 0x37,
+            hardware: [self.hardware_variant, self.hardware_revision],
+            firmware: [self.firmware_variant, self.firmware_revision],
+            build: self.build,
+            patch: self.firmware_patch,
+        }
+    }
+    /// The patch file of this exact ROM, as `btintel_legacy_rom_get_fw`
+    /// names it.
+    pub(super) fn rom_filename(&self) -> String {
+        format!(
+            "intel/ibt-hw-37.{:x}.{:x}-fw-{:x}.{:x}.{:x}.{:x}.{:x}.bseq",
+            self.hardware_variant,
+            self.hardware_revision,
+            self.firmware_variant,
+            self.firmware_revision,
+            self.build[0],
+            self.build[1],
+            self.build[2]
+        )
+    }
+    /// The variant's default file, tried when the ROM's own is missing.
+    pub(super) fn rom_default_filename(&self) -> String {
+        format!("intel/ibt-hw-37.{:x}.bseq", self.hardware_variant)
+    }
+    /// Every version byte, as the firmware request names the ROM.
+    pub(super) fn rom_revision_label(&self) -> String {
+        format!(
+            "37:{:02x}:{:02x}:fw-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
+            self.hardware_variant,
+            self.hardware_revision,
+            self.firmware_variant,
+            self.firmware_revision,
+            self.build[0],
+            self.build[1],
+            self.build[2]
+        )
     }
     pub fn hardware_label(&self) -> String {
         format!(
@@ -153,6 +248,38 @@ impl Identity {
             other.usb_revision,
             other.hardware_variant,
             other.hardware_revision,
+        )
+    }
+}
+
+/// A legacy ROM's version bytes, printed in hexadecimal as Linux names its
+/// files: they say which chip and ROM this is and nothing of its owner, so
+/// the log keeps them whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RomVersion {
+    pub platform: u8,
+    /// Variant and revision.
+    pub hardware: [u8; 2],
+    /// Variant and revision.
+    pub firmware: [u8; 2],
+    /// Build number, calendar week and year since 2000.
+    pub build: [u8; 3],
+    pub patch: u8,
+}
+impl core::fmt::Debug for RomVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "hw {:x}.{:x}.{:x} fw {:x}.{:x}.{:x}.{:x}.{:x} patch {:02x}",
+            self.platform,
+            self.hardware[0],
+            self.hardware[1],
+            self.firmware[0],
+            self.firmware[1],
+            self.build[0],
+            self.build[1],
+            self.build[2],
+            self.patch
         )
     }
 }

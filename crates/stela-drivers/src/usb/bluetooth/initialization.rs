@@ -50,7 +50,14 @@ impl fmt::Display for InitializationError {
                 if let Some(name) = vendor_name(vendor) {
                     write!(f, " ({name})")?;
                 }
-                f.write_str(": no vendor setup here takes it, so it stays off")
+                f.write_str(
+                    if crate::bluetooth::intel::Identity::rom_listed(vendor, product) {
+                        ": its setup is new and off unless --intel-bluetooth-rom is given, so it \
+                         stays off"
+                    } else {
+                        ": no vendor setup here takes it, so it stays off"
+                    },
+                )
             }
             _ => write!(
                 f,
@@ -226,7 +233,9 @@ impl<B: Io> Hci<B> {
                 .map(InitializationReport::MediaTek)
                 .map_err(InitializationError::MediaTek);
         }
-        if !intel::is_candidate(self.binding.device()) {
+        let device = self.binding.device();
+        if !intel::is_candidate(device) && !(platform.legacy_rom && intel::is_rom_candidate(device))
+        {
             let descriptor = &self.binding.device().descriptor;
             return Err(InitializationError::UnsupportedDevice {
                 vendor: u16::from_le_bytes([descriptor[8], descriptor[9]]),
@@ -260,7 +269,8 @@ mod tests {
             // MediaTek ID on a vendor-class one.
             (0x0a5c, 0x21e8, false, None),
             (0x0e8d, 0x7922, true, None),
-            // Intel's legacy-ROM controllers and generic ones.
+            // Intel's legacy-ROM controllers, which only a boot's option
+            // sets up, and generic ones.
             (0x8087, 0x0a2a, false, None),
             (0x0a12, 0x0001, false, None),
         ] {

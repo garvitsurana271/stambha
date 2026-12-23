@@ -1378,6 +1378,21 @@ fn intel_wifi_wide_is_a_flag() {
     );
 }
 
+/// The legacy ROM's setup is new: no line gets it unless it asks, and one
+/// that asks keeps it through the round trip.
+#[test]
+fn intel_bluetooth_rom_is_off_unless_given() {
+    assert!(!System::default().intel_bluetooth_rom);
+    for line in ["--system", "--system --input", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_bluetooth_rom, "{line}");
+        assert!(!options.to_string().contains(INTEL_BLUETOOTH_ROM), "{line}");
+    }
+    let options = System::parse("--system --input --intel-bluetooth-rom").unwrap();
+    assert!(options.intel_bluetooth_rom);
+    assert!(options.to_string().contains(INTEL_BLUETOOTH_ROM));
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;

@@ -41,6 +41,9 @@ impl DsbrInput {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlatformInputs {
     pub dsbr: DsbrInput,
+    /// Set up a legacy ROM controller (`super::rom`), which stays off
+    /// otherwise.
+    pub legacy_rom: bool,
 }
 /// `applied` is Some only after a real successful 0xfc0a Command Complete.
 /// Absent/Unavailable then record the documented donor default explicitly.

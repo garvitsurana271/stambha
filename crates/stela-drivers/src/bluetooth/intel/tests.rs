@@ -705,8 +705,15 @@ fn already_running_legacy_tlv_and_legacy_fallback_have_unknown_provenance() {
             revision: 7,
             raw: 0xb1,
         };
-        let report =
-            initialize_with_platform(&mut hci, &empty, PlatformInputs { dsbr: input }).unwrap();
+        let report = initialize_with_platform(
+            &mut hci,
+            &empty,
+            PlatformInputs {
+                dsbr: input,
+                legacy_rom: false,
+            },
+        )
+        .unwrap();
         assert_eq!(
             report.dsbr,
             DsbrReport {
@@ -891,9 +898,15 @@ fn dsbr_uploaded_variants_preserve_override_and_distinguish_documented_defaults(
                 .unwrap();
             step.command = command_bytes(0xfc0a, &input.parameters());
             let mut hci = transport(device, script);
-            let report =
-                initialize_with_platform(&mut hci, &catalog, PlatformInputs { dsbr: input })
-                    .unwrap();
+            let report = initialize_with_platform(
+                &mut hci,
+                &catalog,
+                PlatformInputs {
+                    dsbr: input,
+                    legacy_rom: false,
+                },
+            )
+            .unwrap();
             assert_eq!(
                 report.dsbr,
                 DsbrReport {
@@ -911,8 +924,15 @@ fn dsbr_uploaded_variants_preserve_override_and_distinguish_documented_defaults(
     };
     let (device, catalog, script) = tlv_fixture(1);
     let mut hci = transport(device, script);
-    let report =
-        initialize_with_platform(&mut hci, &catalog, PlatformInputs { dsbr: input }).unwrap();
+    let report = initialize_with_platform(
+        &mut hci,
+        &catalog,
+        PlatformInputs {
+            dsbr: input,
+            legacy_rom: false,
+        },
+    )
+    .unwrap();
     assert_eq!(
         report.dsbr,
         DsbrReport {
@@ -942,7 +962,8 @@ fn dsbr_requires_real_matching_successful_command_completion() {
                 &mut hci,
                 &catalog,
                 PlatformInputs {
-                    dsbr: DsbrInput::Absent
+                    dsbr: DsbrInput::Absent,
+                    legacy_rom: false,
                 }
             )
             .is_err()
@@ -1036,7 +1057,8 @@ mod native_tests {
                         dsbr: DsbrInput::Present {
                             revision: 9,
                             raw: 0xb1
-                        }
+                        },
+                        legacy_rom: false,
                     }
                 )
                 .is_ok()
@@ -1102,6 +1124,54 @@ mod native_tests {
             assert!(report.after.is_operational());
             assert_eq!(hci.firmware_status(), FirmwareStatus::Unverified);
             assert!(hci.test_io().script.steps.is_empty());
+        }
+    }
+    /// The 3165's controller through the real USB transport: a boot that did
+    /// not ask leaves it as it was, with no command, and says which option
+    /// sets it up; one that asked runs the ROM setup.
+    #[test]
+    fn native_legacy_rom_runs_only_when_the_boot_asks() {
+        for legacy_rom in [false, true] {
+            let (mut device, _, _) = fixture();
+            device.descriptor[10] = 0x2a;
+            device.descriptor[11] = 0x0a;
+            // A ROM Windows left patched: the shortest whole setup.
+            let version = [0, 0x37, 8, 0x10, 0x22, 0x50, 0x19, 0x14, 0x0f, 0x32];
+            let mut steps = VecDeque::new();
+            super::iml_tests::add_command(&mut steps, 0x0c03, &[], &[0]);
+            super::iml_tests::add_command(&mut steps, READ_VERSION, &[0xff], &version);
+            super::iml_tests::add_command(&mut steps, READ_VERSION, &[], &version);
+            super::iml_tests::add_command(&mut steps, READ_BD_ADDR, &[], &[0, 1, 2, 3, 4, 5, 6]);
+            let mut hci = transport(device, Script { steps });
+            let empty = Catalog::from_handoff(vec![]).unwrap();
+            let result = hci.initialize_with_provider(
+                &empty,
+                PlatformInputs {
+                    legacy_rom,
+                    ..PlatformInputs::default()
+                },
+            );
+            if legacy_rom {
+                let InitializationReport::Intel(report) = result.unwrap() else {
+                    panic!("expected Intel report")
+                };
+                assert!(report.rom_line().is_some());
+                assert!(hci.test_io().script.steps.is_empty());
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    error,
+                    InitializationError::UnsupportedDevice {
+                        vendor: 0x8087,
+                        product: 0x0a2a,
+                        ..
+                    }
+                ));
+                assert!(
+                    alloc::string::ToString::to_string(error).contains("--intel-bluetooth-rom")
+                );
+                assert_eq!(hci.test_io().submitted, 0);
+            }
         }
     }
     #[test]

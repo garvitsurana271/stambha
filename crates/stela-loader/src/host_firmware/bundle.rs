@@ -104,6 +104,7 @@ const ALL: &[(&str, &[Recipe], Port)] = &[
     ),
     ("Intel Bluetooth", recipes::INTEL_RSA, Port::Always),
     ("Intel TLV Bluetooth", recipes::INTEL_TLV, Port::Always),
+    ("Intel ROM Bluetooth", recipes::INTEL_ROM, Port::Always),
     (
         "Realtek Bluetooth",
         recipes::REALTEK_BLUETOOTH,
@@ -656,6 +657,7 @@ fn usb() -> Selection {
     selection.members(recipes::MEDIATEK_BLUETOOTH, &[], "usb bluetooth");
     selection.members(recipes::INTEL_RSA, &[], "usb bluetooth");
     selection.members(recipes::INTEL_TLV, &[], "usb bluetooth");
+    selection.members(recipes::INTEL_ROM, &[], "usb bluetooth");
     selection.members(recipes::REALTEK_BLUETOOTH, &[], "usb bluetooth");
     selection
 }

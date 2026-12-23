@@ -253,6 +253,7 @@ enum Consumer {
     },
     IntelRsa,
     IntelTlv,
+    IntelRom,
     Wifi,
     Nouveau,
     #[cfg(any(feature = "xe-port", feature = "i915-port"))]
@@ -742,6 +743,45 @@ const INTEL_TLV_LICENSE: Artifact = Artifact {
     length: 2040,
     sha256: "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4",
 };
+const fn intel_rom(member: &'static str, length: usize, sha256: &'static str) -> Recipe {
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member,
+            length,
+            sha256,
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelRom,
+    }
+}
+
+/// The patches of Stone Peak's ROM, the Bluetooth of the Wireless 3165 and
+/// 7265 (8087:0a2a): one for each ROM version linux-firmware names, and the
+/// default Linux takes for any other.
+pub const INTEL_ROM: &[Recipe] = &[
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-1.10.2.27.d.bseq",
+        31056,
+        "c5a52ca5ef578669cf3696096541f2608ba12af792dccf32a9accaa806964f94",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-1.10.3.11.e.bseq",
+        39295,
+        "25c925605ebb06751719a17543f4421f7dc26c5f4074abce0ec6fbe67feeb8e1",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.10-fw-22.50.19.14.f.bseq",
+        46893,
+        "4a95c20b26d159452c56ef888a18c6e08f9b71611d2cd66d02c6e2725767de61",
+    ),
+    intel_rom(
+        "intel/ibt-hw-37.8.bseq",
+        96,
+        "d2b42d7456fdb70cead060b4e169135f4872339a3335db5734a6f0f1626aaf43",
+    ),
+];
 pub const INTEL_TLV: &[Recipe] = &[
     Recipe {
         image: Artifact {
@@ -2251,6 +2291,37 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
     })
 }
 
+/// A legacy ROM's patch: the file its version names, as
+/// `btintel_legacy_rom_get_fw` names it, or its variant's default.
+fn select_intel_rom(request: &Request) -> Option<&'static Recipe> {
+    let release = request.target.hardware.strip_prefix("usb:8087:0a2a:")?;
+    if !hex_field(release, 4) {
+        return None;
+    }
+    let version = request.target.revision.strip_prefix("37:08:")?;
+    let (hardware, firmware) = version.split_once(":fw-")?;
+    let fields: Vec<_> = core::iter::once(hardware)
+        .chain(firmware.split('-'))
+        .map(|field| {
+            hex_field(field, 2)
+                .then(|| u8::from_str_radix(field, 16).ok())
+                .flatten()
+        })
+        .collect::<Option<_>>()?;
+    let [hardware, variant, revision, number, week, year] = fields[..] else {
+        return None;
+    };
+    let exact = format!(
+        "intel/ibt-hw-37.8.{hardware:x}-fw-{variant:x}.{revision:x}.{number:x}.{week:x}.{year:x}.bseq"
+    );
+    if request.name != exact && request.name != "intel/ibt-hw-37.8.bseq" {
+        return None;
+    }
+    INTEL_ROM.iter().find(|recipe| {
+        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelRom)
+    })
+}
+
 fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
     let usb: Vec<_> = request.target.hardware.split(':').collect();
     if usb.len() != 4
@@ -2299,6 +2370,7 @@ pub fn recipe(request: &Request) -> Option<&'static Recipe> {
         "usb-rtl815x" => select_realtek_usb(request),
         "intel-bluetooth-usb-rsa" => select_intel_rsa(request),
         "intel-bluetooth-usb-tlv" => select_intel_tlv(request),
+        "intel-bluetooth-usb-rom" => select_intel_rom(request),
         "wifi-regulatory" => select_regulatory(request),
         "wifi-intel" => select_intel_wifi(request),
         "wifi-mt792x" => select_mediatek_wifi(request),
@@ -3218,6 +3290,59 @@ mod tests {
             *changed_value.pointer_mut(pointer).unwrap() = serde_json::json!(changed);
             let changed = Inventory::parse(&serde_json::to_vec(&changed_value).unwrap()).unwrap();
             assert!(Plan::select(&changed).is_err());
+        }
+    }
+
+    /// A legacy ROM is answered by the file its own version names, or by the
+    /// default; never by another version's, and only for Stone Peak's ID.
+    #[test]
+    fn intel_rom_requests_get_their_versions_patch_or_the_default() {
+        let member = |name: &str, hardware: &str, revision: &str| {
+            let value = serde_json::json!({"schema":1,"complete":true,"requirements":[{
+                "name":name,"target":{"driver":"intel-bluetooth-usb-rom","hardware":hardware,
+                "revision":revision,"board":null},"minimum_bytes":7}]});
+            let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+            recipe(&observed.requests()[0]).map(|recipe| recipe.image.member)
+        };
+        let usb = "usb:8087:0a2a:0001";
+        for (revision, name) in [
+            (
+                "37:08:10:fw-01-10-02-27-0d",
+                "intel/ibt-hw-37.8.10-fw-1.10.2.27.d.bseq",
+            ),
+            (
+                "37:08:10:fw-01-10-03-11-0e",
+                "intel/ibt-hw-37.8.10-fw-1.10.3.11.e.bseq",
+            ),
+            (
+                "37:08:10:fw-22-50-19-14-0f",
+                "intel/ibt-hw-37.8.10-fw-22.50.19.14.f.bseq",
+            ),
+        ] {
+            assert_eq!(member(name, usb, revision), Some(name));
+            let default = "intel/ibt-hw-37.8.bseq";
+            assert_eq!(member(default, usb, revision), Some(default));
+            for other in INTEL_ROM.iter().map(|recipe| recipe.image.member) {
+                if other != name && other != default {
+                    assert_eq!(member(other, usb, revision), None, "{other}");
+                }
+            }
+            for hardware in [
+                "usb:8087:0a2b:0001",
+                "usb:8087:07dc:0001",
+                "usb:8087:0a2a:1",
+            ] {
+                assert_eq!(member(name, hardware, revision), None, "{hardware}");
+            }
+        }
+        for revision in [
+            "37:07:10:fw-01-10-02-27-0d",
+            "37:08:10:fw-01-10-02-27",
+            "37:08:10:fw-01-10-02-27-0d-00",
+            "37:08:10:fw-01-10-02-27-xd",
+            "37:08:10",
+        ] {
+            assert_eq!(member("intel/ibt-hw-37.8.bseq", usb, revision), None);
         }
     }
 

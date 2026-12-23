@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 30] {
+fn forks() -> [Fork; 31] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -161,6 +161,12 @@ fn forks() -> [Fork; 30] {
         Fork {
             valid: &["--no-intel-wifi-wide"],
             set: |o, _| o.no_intel_wifi_wide = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--intel-bluetooth-rom"],
+            set: |o, _| o.intel_bluetooth_rom = true,
             bad: &[],
             duplicate: None,
         },

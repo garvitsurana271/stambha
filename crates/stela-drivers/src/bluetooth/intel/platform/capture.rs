@@ -75,7 +75,10 @@ impl DsbrCapture {
         }
     }
     pub fn platform_inputs(self) -> PlatformInputs {
-        PlatformInputs { dsbr: self.input() }
+        PlatformInputs {
+            dsbr: self.input(),
+            legacy_rom: crate::bluetooth::intel::rom::enabled(),
+        }
     }
 }
 

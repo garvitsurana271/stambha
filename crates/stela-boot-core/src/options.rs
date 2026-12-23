@@ -179,6 +179,9 @@ pub const NO_BLUETOOTH_LEND: &str = "--no-bluetooth-lend";
 /// Keeps every Intel Wi-Fi card but the AX211 at 8086:51f1 on the path it
 /// had, where every boot takes PR #48's bring-up on each CNVi function.
 pub const NO_INTEL_WIFI_WIDE: &str = "--no-intel-wifi-wide";
+/// Sets up the Bluetooth of an Intel Wireless 3165 or 7265 (USB 8087:0a2a),
+/// a legacy ROM chip whose setup is new, so it stays off without this.
+pub const INTEL_BLUETOOTH_ROM: &str = "--intel-bluetooth-rom";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -1071,6 +1074,10 @@ pub struct System {
     /// Keep the wide bring-up off ([`NO_INTEL_WIFI_WIDE`]), where every
     /// boot takes it by default ([`System::apply_feature_defaults`]).
     pub no_intel_wifi_wide: bool,
+    /// Patch and start an Intel legacy ROM Bluetooth controller
+    /// ([`INTEL_BLUETOOTH_ROM`], `stela_drivers`' `bluetooth::intel::rom`).
+    /// Off unless given.
+    pub intel_bluetooth_rom: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1244,6 +1251,7 @@ impl Default for System {
             panel_backlight: false,
             intel_wifi_wide: false,
             no_intel_wifi_wide: false,
+            intel_bluetooth_rom: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1994,6 +2002,7 @@ impl fmt::Display for System {
         line.flag("--panel-backlight", self.panel_backlight)?;
         line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
         line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
+        line.flag(INTEL_BLUETOOTH_ROM, self.intel_bluetooth_rom)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

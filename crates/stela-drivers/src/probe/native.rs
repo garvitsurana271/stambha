@@ -2000,6 +2000,104 @@ pub(super) unsafe fn intel_wifi<B: wifi::intel::radio::bios::service::BiosIo>(
     }
 }
 
+/// A Wireless-AC 3165 station over its owned BAR0.
+#[cfg(feature = "native-acpi")]
+pub type IntelWifi7000 =
+    realtek_wifi::station::Wifi<wifi::intel::gen1::radio::Radio<wifi::intel::boot::NativeBootIo>>;
+
+/// Attach a Wireless-AC 3165, which is polled: `iwl_pci_probe` finds its
+/// registers in BAR0.
+///
+/// # Safety
+/// As for [`tg3`].
+#[allow(
+    clippy::result_large_err,
+    reason = "a failed attach hands back the owners that must outlive the device"
+)]
+#[cfg(feature = "native-acpi")]
+pub(super) unsafe fn intel_wifi_7000(
+    services: &dyn NativeServices,
+    address: Address,
+    inputs: wifi::intel::gen1::attach::Inputs,
+) -> Result<
+    (
+        Located<IntelWifi7000>,
+        wifi::intel::gen1::radio::Found,
+        wifi_claim::Quiesced,
+    ),
+    Failure,
+> {
+    use wifi::intel::gen1::attach::{AttachError, attach};
+    let minimum = services
+        .minimum_delay()
+        .map_err(|error| (Error::Native(error), None))?;
+    let Claimed {
+        mut function,
+        domain,
+        attachment,
+        bars,
+        quiesced,
+    } = claim_quiesced(services, address, |_| Ok(wifi_claim::Chip::Intel))?;
+    let registers = match map(services, address, &bars, 0) {
+        Ok(registers) => registers,
+        Err(error) => {
+            return Err(keep_error(
+                Error::Native(error),
+                (function, domain, attachment),
+            ));
+        }
+    };
+    let window = match registers.address(0, wifi::intel::boot::GEN1_WINDOW as usize) {
+        Ok(window) => window,
+        Err(error) => {
+            return Err(keep_error(
+                Error::Native(ServiceError::Mapping(error)),
+                (function, domain, attachment, registers),
+            ));
+        }
+    };
+    if let Err(error) = function.enable_polled() {
+        let error = unmastered(&mut function, error.into());
+        return Err(keep_error(error, (function, domain, attachment, registers)));
+    }
+    let custody = Rc::new(IntelOwner {
+        function: RefCell::new(function),
+        _registers: registers,
+        _attachment: attachment,
+        vector: None,
+        minimum: minimum.clone(),
+    });
+    let owner: Rc<dyn wifi::intel::boot::FunctionOwner> = custody.clone();
+    let failed = |error: AttachError| {
+        let error = Error::IntelWifi7000(error);
+        (
+            unmastered(&mut custody.function.borrow_mut(), error),
+            Some(Box::new(owner.clone()) as Box<dyn Any>),
+        )
+    };
+    // SAFETY: the mount's cold preparation handed the function over, the
+    // claim reset it and bound its own domain (`claim_quiesced`); BAR0 is
+    // mapped uncached; `owner` keeps the function, the mapping and the
+    // binding, and its interrupts are off.
+    let io = unsafe {
+        wifi::intel::boot::NativeBootIo::from_gen1_window(window.cast(), owner.clone(), minimum)
+    }
+    .map_err(|error| failed(AttachError::Boot(error)))?;
+    // SAFETY: `io` reaches that function's BAR0, and `domain` is this
+    // requester's own, bound after its reset.
+    match unsafe { attach(io, domain, inputs) } {
+        Ok((link, found)) => Ok((
+            Located {
+                location: alloc::format!("{address}"),
+                link,
+            },
+            found,
+            quiesced,
+        )),
+        Err(error) => Err(failed(error)),
+    }
+}
+
 /// The MSI-X vector an Intel radio's completions arrive on.
 #[cfg(feature = "native-acpi")]
 struct IntelVector {
@@ -4145,6 +4243,20 @@ mod tests {
                 cfg!(feature = "native-acpi"),
                 "8086:{device:04x}"
             );
+        }
+        // The Wireless-AC 3165's driver is offered only where the boot asks
+        // for it (`--intel-wifi-7000`), and named as off elsewhere.
+        for device in crate::net::wifi::intel::gen1::DEVICES {
+            let function = identity(0x8086, device, [2, 0x80, 0]);
+            assert_eq!(Kind::of_identity(&function), Some(Kind::IntelWifi));
+            assert!(!super::super::wifi_starts(&function));
+            assert!(super::super::plan(&function, &[]).contains("--intel-wifi-7000"));
+            crate::net::wifi::intel::gen1::enable(true);
+            let started = super::super::wifi_starts(&function);
+            let plan = super::super::plan(&function, &[]);
+            crate::net::wifi::intel::gen1::enable(false);
+            assert_eq!(started, cfg!(feature = "native-acpi"));
+            assert_eq!(plan, "iwlwifi Wi-Fi (with --wifi)");
         }
         // An Intel 9000-series radio routes to a driver that refuses it; a
         // Wi-Fi ID of another class is no Wi-Fi.

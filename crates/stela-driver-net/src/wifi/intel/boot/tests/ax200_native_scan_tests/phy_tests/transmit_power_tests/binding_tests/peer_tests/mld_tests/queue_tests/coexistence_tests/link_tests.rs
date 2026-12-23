@@ -2316,7 +2316,7 @@ fn moved_mld(native: &Native) -> (Station<Model, ClockBios>, Device<'_>, Mac, us
         device.sae.as_ref().unwrap().pmk().unwrap(),
         Mac(AP_MLD),
         Mac(LOCAL),
-        security.element(),
+        [&security.element()[..], &H2E_RSNXE].concat(),
     )
     .naming_station_mld()
     .naming_links(core::slice::from_ref(&other));
@@ -3122,7 +3122,7 @@ fn an_ap_mld_takes_the_station_on_a_link_of_its_own_and_gives_it_back() {
         device.sae.as_ref().unwrap().pmk().unwrap(),
         Mac(AP_MLD),
         Mac(LOCAL),
-        security.element(),
+        [&security.element()[..], &H2E_RSNXE].concat(),
     )
     .naming_station_mld();
     let local = data(LINK, false, [0x88, 0x8e], &ap.message_1(), None);

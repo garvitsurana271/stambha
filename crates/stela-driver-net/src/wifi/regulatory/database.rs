@@ -257,6 +257,10 @@ impl Country {
     pub fn alpha2(&self) -> [u8; 2] {
         self.alpha2
     }
+    /// The same database's rules of `alpha2`, if it holds any.
+    pub fn neighbour(&self, alpha2: [u8; 2]) -> Option<Country> {
+        self.database.clone().select(alpha2).ok()
+    }
     pub fn dfs_region(&self) -> u8 {
         self.dfs_region
     }

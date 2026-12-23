@@ -252,6 +252,8 @@ fn a_wifi_network_requires_an_rtl8822cs_image_under_the_chips_binding() {
 #[test]
 fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
     for (device, names) in [
+        (0x3165, &["iwlwifi-7265D-29.ucode"][..]),
+        (0x3166, &["iwlwifi-7265D-29.ucode"][..]),
         (0x2723, &["iwlwifi-cc-a0-77.ucode"][..]),
         (
             0x2725,
@@ -327,7 +329,7 @@ fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
             Plan::select(&inventory).unwrap();
         }
     }
-    assert_eq!(listed, 26);
+    assert_eq!(listed, 28);
 }
 
 const RTL8852C_IMAGE: &str = "rtw89/rtw8852c_fw-2.bin";

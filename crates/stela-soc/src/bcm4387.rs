@@ -121,7 +121,8 @@ const D2H_DOORBELLS: u32 = 0x3 | 0x3_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Scan, answering with [`Bcm4387::scan_result`] and [`Bcm4387::scan_done`].
-    Scan { sync_id: u16 },
+    /// `params` is the `escan` as the guest gave it, for the log alone.
+    Scan { sync_id: u16, params: Vec<u8> },
     /// End the scans not yet answered ([`Bcm4387::scan_aborted`]).
     AbortScans,
     /// Join `ssid` (and `bssid` when nonzero) with the key the guest gave.
@@ -407,10 +408,11 @@ impl Bcm4387 {
         }
     }
 
-    /// The joined BSS's signal, in dBm.
-    pub fn set_signal(&mut self, rssi: i16) {
+    /// The joined BSS as the host's radio last heard it
+    /// ([`msgbuf::Dongle::heard`]).
+    pub fn heard(&mut self, bss: &Bss) {
         if let Some(dongle) = &mut self.dongle {
-            dongle.set_signal(rssi);
+            dongle.heard(bss);
         }
     }
 

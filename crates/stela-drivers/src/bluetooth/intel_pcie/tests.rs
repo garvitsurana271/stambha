@@ -1357,6 +1357,7 @@ fn shared_firmware_engine_uses_real_pcie_dma_for_rsa_ecdsa_iml_op_and_d0() {
                     revision: 7,
                     raw: 0xb1,
                 },
+                legacy_rom: false,
             },
         )
         .unwrap();

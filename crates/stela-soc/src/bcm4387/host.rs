@@ -383,6 +383,8 @@ pub struct Guest {
     lost_ms: Option<u64>,
     /// Whether the last scan answered listed a network, for the log.
     listed: Option<bool>,
+    /// The networks and the question of the last scan the log described.
+    described: (Vec<String>, String),
 }
 
 impl Guest {
@@ -404,6 +406,30 @@ impl Guest {
         }
     }
 
+    /// Log what a scan asks for and the networks there are to answer it,
+    /// when either changed: no name or address, only what decides whether
+    /// macOS finds a network and offers to join it.
+    fn describe(&mut self, chip: &mut Bcm4387, params: &[u8], scan: &[Scanned]) {
+        let asked = question(params, scan);
+        if self.described.1 != asked {
+            chip.note(format!("WLAN scan asks for {asked}\n"));
+            self.described.1 = asked;
+        }
+        let networks: Vec<String> = scan.iter().map(describe_network).collect();
+        // The signal moves at every scan, so it alone is no change.
+        let steady = |line: &String| line.split(" at ").next().map(String::from);
+        if !networks
+            .iter()
+            .map(steady)
+            .eq(self.described.0.iter().map(steady))
+        {
+            for (index, network) in networks.iter().take(DESCRIBED).enumerate() {
+                chip.note(format!("WLAN network {}: {network}\n", index + 1));
+            }
+            self.described.0 = networks;
+        }
+    }
+
     /// Whether the station runs a join for the guest.
     pub(super) fn joining(&self) -> bool {
         self.join.is_some()
@@ -415,7 +441,8 @@ impl Guest {
         let now = view.now_ms;
         while let Some(request) = chip.take_request() {
             match request {
-                Request::Scan { sync_id } => {
+                Request::Scan { sync_id, params } => {
+                    self.describe(chip, &params, view.scan);
                     if view.scan.is_empty() {
                         self.scans.push(PendingScan {
                             sync_id,
@@ -535,8 +562,8 @@ impl Guest {
     /// While the guest is joined: the station's link loss, or its move to
     /// another network, is the guest's once it has lasted
     /// [`RECONNECT_GRACE_MS`]; the station's move to another BSS of the
-    /// network, after a loss or not, is a roam; and the BSS's signal follows
-    /// the station's scans.
+    /// network, after a loss or not, is a roam; and the BSS's signal and
+    /// channel follow what the station hears.
     fn follow_link(&mut self, chip: &mut Bcm4387, view: &HostView<'_>) {
         let Some((ssid, bssid)) = chip
             .dongle
@@ -569,7 +596,7 @@ impl Guest {
                 if bss.bssid.0 != bssid {
                     chip.roamed(&Bss::from(bss));
                 } else {
-                    chip.set_signal(i16::from(bss.signal_dbm));
+                    chip.heard(&Bss::from(bss));
                 }
             }
         }
@@ -595,6 +622,81 @@ fn offered(scan: &[Scanned], ssid: &[u8]) -> String {
         true => String::from("nothing the last scan heard"),
         false => offers.join(", "),
     }
+}
+
+/// The most networks of one list the log describes.
+const DESCRIBED: usize = 12;
+
+/// The listed networks an `escan` names, by their place in the list. A name
+/// is a 32-bit length and its bytes in every version of the parameters, so
+/// this needs no version's layout.
+fn question(params: &[u8], scan: &[Scanned]) -> String {
+    let named: Vec<String> = scan
+        .iter()
+        .enumerate()
+        .filter(|(_, bss)| !bss.ssid.is_empty())
+        .filter(|(_, bss)| {
+            let name = [&(bss.ssid.len() as u32).to_le_bytes()[..], &bss.ssid].concat();
+            params.windows(name.len()).any(|bytes| bytes == name)
+        })
+        .map(|(index, _)| format!("{}", index + 1))
+        .collect();
+    let word = |at: usize| {
+        params
+            .get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    // `wl_scan_params` starts with the first name, or from version 2 on with
+    // a version and a length before it; its counts are then 4 bytes further.
+    // Only numbers are said: the words after a length are the name itself.
+    let (length, counts) = match word(8) {
+        length @ 0..=32 => (length, word(68)),
+        _ => (word(12).min(33), word(76)),
+    };
+    format!(
+        "{}: a first name of {length} bytes, {} more names, {} channels, version {}",
+        match named.is_empty() {
+            true => String::from("no listed network by name"),
+            false => format!("listed network {} by name", named.join(", ")),
+        },
+        counts >> 16,
+        counts & 0xffff,
+        word(0)
+    )
+}
+
+/// One listed network for the log, without its name and address.
+fn describe_network(bss: &Scanned) -> String {
+    let security = match element(&bss.elements, 48) {
+        Some(rsn) => rsn_offer(rsn).unwrap_or(String::from("a malformed RSN element")),
+        None if bss.capabilities & 0x10 == 0 => String::from("open"),
+        None => String::from("no RSN element"),
+    };
+    // Apple's OUI, which an iPhone's Personal Hotspot names itself with.
+    let apple = vendor_element(&bss.elements, [0x00, 0x17, 0xf2]);
+    format!(
+        "{:?} channel {}, {security}, {} bytes of elements{} at {} dBm",
+        bss.band,
+        bss.channel,
+        bss.elements.len(),
+        if apple { ", an Apple element" } else { "" },
+        bss.signal_dbm
+    )
+}
+
+/// Whether a vendor element of `oui` is among `elements`.
+fn vendor_element(mut elements: &[u8], oui: [u8; 3]) -> bool {
+    while let [kind, length, rest @ ..] = elements {
+        let Some(value) = rest.get(..usize::from(*length)) else {
+            return false;
+        };
+        if *kind == 221 && value.starts_with(&oui) {
+            return true;
+        }
+        elements = &rest[value.len()..];
+    }
+    false
 }
 
 /// The contents of the first element `id`.

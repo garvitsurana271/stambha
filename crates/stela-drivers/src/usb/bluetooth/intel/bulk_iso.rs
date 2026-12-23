@@ -127,7 +127,8 @@ impl<B: Io> Session<B> {
     /// Source btintel_shutdown_combined's mandatory real Reset phase followed
     /// by acknowledged native retirement. Caller owns command allowance
     /// and retires stack connections. The source LED-workaround USB aliases
-    /// 8087:07dc/0a2a/0aa7 are excluded by current Intel initialization admission.
+    /// 8087:07dc/0a2a/0aa7 are excluded: initialization refuses the first and
+    /// last, and this profile takes no legacy ROM.
     #[expect(
         clippy::result_large_err,
         reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."

@@ -20,26 +20,26 @@ extern crate std;
 const CLOCK: Clock = Clock {
     ticks_per_microsecond: 1_000,
 };
-const LOCAL: [u8; 6] = [2, 0x12, 0x34, 0x56, 0x78, 0x9a];
-const AP: [u8; 6] = [2, 3, 4, 5, 6, 7];
-const RSN: [u8; 22] = [
+pub(in crate::wifi) const LOCAL: [u8; 6] = [2, 0x12, 0x34, 0x56, 0x78, 0x9a];
+pub(in crate::wifi) const AP: [u8; 6] = [2, 3, 4, 5, 6, 7];
+pub(in crate::wifi) const RSN: [u8; 22] = [
     48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
 ];
 /// An AP's HT capabilities and operation on channel 1, one stream at 20 MHz.
-const HT: [u8; 52] = [
+pub(in crate::wifi) const HT: [u8; 52] = [
     45, 26, 0x2c, 1, 0x17, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     61, 22, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 /// A WMM parameter element: best effort at the defaults of each class.
-const WMM: [u8; 26] = [
+pub(in crate::wifi) const WMM: [u8; 26] = [
     221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0,
     0x62, 0x32, 0x2f, 0,
 ];
-const SSID: &[u8] = b"test";
+pub(in crate::wifi) const SSID: &[u8] = b"test";
 
 /// Each read one byte over the last, from 0x5a.
 #[derive(Default)]
-struct FixedEntropy(AtomicU8);
+pub(in crate::wifi) struct FixedEntropy(AtomicU8);
 
 impl Entropy for FixedEntropy {
     fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -138,6 +138,7 @@ impl Air {
             decrypted,
             icv_error: false,
             signal_dbm: Some(-40),
+            channel: None,
         }));
     }
 
@@ -371,7 +372,7 @@ fn rates(channel: u16) -> [u8; 4] {
 }
 
 /// An AP's management frame to the station.
-fn management(subtype: u8, body: &[u8]) -> Vec<u8> {
+pub(in crate::wifi) fn management(subtype: u8, body: &[u8]) -> Vec<u8> {
     let mut frame = vec![0; 24];
     frame[0] = subtype;
     frame[4..10].copy_from_slice(&LOCAL);
@@ -422,7 +423,7 @@ fn advertised(air: &Air, channel: u8) -> Vec<u8> {
 
 /// A data frame from the AP to `receiver`, with `key` its index and packet
 /// number.
-fn data(
+pub(in crate::wifi) fn data(
     receiver: [u8; 6],
     sequence: u16,
     kind: [u8; 2],
@@ -449,7 +450,7 @@ fn data(
 }
 
 /// What the station sent past `frame`'s header, IV and LLC when it is EAPOL.
-fn eapol(frame: &[u8]) -> Option<&[u8]> {
+pub(in crate::wifi) fn eapol(frame: &[u8]) -> Option<&[u8]> {
     if frame[0] & 0x0c != 8 {
         return None;
     }
@@ -549,7 +550,7 @@ fn connected_under(
 }
 
 /// An IPv4 frame to the AP under `tos`.
-fn ip(tos: u8) -> Vec<u8> {
+pub(in crate::wifi) fn ip(tos: u8) -> Vec<u8> {
     let mut ethernet = vec![0; 14];
     ethernet[..6].copy_from_slice(&AP);
     ethernet[6..12].copy_from_slice(&LOCAL);
@@ -670,6 +671,75 @@ fn tkip_mic(body: &[u8]) -> [u8; 8] {
     // The key's second half, which the AP signs with.
     let key = [0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67];
     michael::michael(&key, &[0xff; 6], &AP, 0, &msdu)
+}
+
+/// The AP's group keys take indices one and two in turn, and the port stays
+/// open on the newest with nothing of the link's own data lost.
+#[test]
+fn data_goes_on_under_each_new_group_key() {
+    let (mut wifi, model) = connected();
+    let mut number = 0;
+    for (round, index) in [2u8, 1, 2, 1].into_iter().enumerate() {
+        let key = [0x70 + round as u8; 16];
+        // The second time as a repeated message gives it: its count goes on.
+        for again in [false, true] {
+            wifi.radio_mut()
+                .install_key(false, index, &key, ReplaySeed::ZERO)
+                .unwrap();
+            number += 1;
+            let own = data(
+                LOCAL,
+                number.into(),
+                [8, 0],
+                &[number; 46],
+                Some((0, number)),
+            );
+            let group = data(
+                [0xff; 6],
+                (50 + number).into(),
+                [8, 0],
+                &[50 + number; 46],
+                Some((index, 1)),
+            );
+            model.0.borrow_mut().hear(own, true);
+            model.0.borrow_mut().hear(group, true);
+            wifi.carrier();
+            let both = [number, 50 + number];
+            assert_eq!(delivered(&mut wifi), both[..2 - usize::from(again)]);
+            wifi.transmit(&ip(number)).unwrap();
+            let up = [0x45, number];
+            assert!(run(&mut wifi, &model, |_, air| {
+                let mut sent = air.sent.iter();
+                sent.any(|(_, _, bytes)| bytes.windows(2).any(|at| at == up))
+            }));
+        }
+    }
+    assert!(wifi.carrier());
+}
+
+/// A frame held under the old key does not leave under the new one, whose
+/// packet numbers start over.
+#[test]
+fn a_new_pairwise_key_drops_what_waits_under_the_old_one() {
+    let (mut wifi, model) = connected();
+    // The packet number past the header, and `ip`'s own.
+    let data = |air: &Air, from: usize| -> Vec<(u8, u8)> {
+        let sent = air.sent[from..].iter();
+        sent.filter(|(_, packet, _)| packet.security != 0)
+            .map(|(_, _, bytes)| (bytes[26], bytes[bytes.len() - 45]))
+            .collect()
+    };
+    let before = model.0.borrow().sent.len();
+    model.0.borrow_mut().full = true;
+    wifi.transmit(&ip(2)).unwrap();
+    assert!(!wifi.radio_mut().held.is_empty());
+    wifi.radio_mut()
+        .install_key(true, 0, &[0x99; 16], ReplaySeed::ZERO)
+        .unwrap();
+    model.0.borrow_mut().full = false;
+    wifi.transmit(&ip(3)).unwrap();
+    assert!(run(&mut wifi, &model, |_, air| !data(air, before).is_empty()));
+    assert_eq!(data(&model.0.borrow(), before), [(1, 3)]);
 }
 
 #[test]
@@ -874,6 +944,7 @@ fn received_data_passes_its_replay_and_integrity_checks() {
             decrypted: true,
             icv_error: true,
             signal_dbm: None,
+            channel: None,
         }));
     wifi.carrier();
     assert_eq!(delivered(&mut wifi), []);
@@ -1112,6 +1183,50 @@ fn a_block_ack_agreement_orders_what_it_holds() {
         released.extend(delivered(&mut wifi));
     }
     assert_eq!(released, [0x23]);
+    // One the sender says it gives up does at once.
+    model.0.borrow_mut().hear(frame(105, 4, 0x25), true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), []);
+    let mut request = vec![0x84, 0, 0, 0];
+    request.extend(LOCAL);
+    request.extend(AP);
+    request.extend(4u16.to_le_bytes());
+    request.extend((105u16 << 4).to_le_bytes());
+    model.0.borrow_mut().hear(request, false);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), [0x25]);
+}
+
+/// The AP repeats what it saw no acknowledgement of: a second answer to the
+/// same request would decline the agreement just made.
+#[test]
+fn a_request_heard_twice_is_answered_once() {
+    let (mut wifi, model) = connected();
+    let mut body = vec![3, 0, 7];
+    body.extend((2u16 | 64 << 6).to_le_bytes());
+    body.extend([0, 0]);
+    body.extend((100u16 << 4).to_le_bytes());
+    let request = |sequence: u16, retried: bool, tid: u8| {
+        let mut frame = management(0xd0, &body);
+        frame[1] |= u8::from(retried) << 3;
+        frame[22..24].copy_from_slice(&(sequence << 4).to_le_bytes());
+        frame[27] |= tid << 2;
+        frame
+    };
+    let mut heard = |frame, answers| {
+        model.0.borrow_mut().hear(frame, false);
+        for _ in 0..10 {
+            wifi.carrier();
+            crate::test_clock::advance(CLOCK, 5_000);
+        }
+        let air = model.0.borrow();
+        let statuses: Vec<u8> = actions(&air, 1).iter().map(|body| body[1]).collect();
+        assert_eq!(statuses, vec![0; answers]);
+    };
+    heard(request(7, false, 0), 1);
+    heard(request(7, true, 0), 1);
+    // Heard for the first time, though the AP sent it before.
+    heard(request(8, true, 6), 2);
 }
 
 /// How many nullfuncs the station sent.
@@ -1265,6 +1380,66 @@ fn a_beacon_moves_the_link_in_silence_until_a_beacon_is_heard_there() {
     wifi.carrier();
     assert_eq!(voice(&model.0.borrow()), quiet + 1);
     assert!(wifi.radio().station().phase() == Peering::Associated);
+}
+
+/// mac80211 lets no data go for the channel it came on, whether it came after
+/// the move, waited for its turn through it, or was still queued at it.
+#[test]
+fn data_goes_on_where_a_link_that_moved_is() {
+    let (mut wifi, model) = connected();
+    let frame = |sequence: u16, number: u8, value| {
+        data(LOCAL, sequence, [8, 0], &[value; 46], Some((0, number)))
+    };
+    // ADDBA request: dialog 7, TID 0, immediate, 64 frames, starting at 100.
+    let mut body = vec![3, 0, 7];
+    body.extend((2u16 | 64 << 6).to_le_bytes());
+    body.extend([0, 0]);
+    body.extend((100u16 << 4).to_le_bytes());
+    model.0.borrow_mut().hear(management(0xd0, &body), false);
+    wifi.carrier();
+    model.0.borrow_mut().hear(announcing(6, 2), false);
+    wifi.carrier();
+    // The sender's gap is still open when the link moves.
+    crate::test_clock::advance(CLOCK, 100 * 1024 - 5_000);
+    model.0.borrow_mut().hear(frame(101, 1, 0x21), true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), []);
+    crate::test_clock::advance(CLOCK, 5_000);
+    // A last beacon of the channel left, taken off the ring after the move.
+    let late = crate::wifi::realtek::station::Received {
+        bytes: beacon(1),
+        tsf: 0,
+        decrypted: false,
+        icv_error: false,
+        signal_dbm: Some(-50),
+        channel: Some((Band::Ghz2, 1)),
+    };
+    wifi.carrier();
+    assert_eq!(model.0.borrow().tuned.last(), Some(&(6, false)));
+    model
+        .0
+        .borrow_mut()
+        .incoming
+        .push_back(Incoming::Frame(late));
+    model.0.borrow_mut().channel = 6;
+    let mut held = Vec::new();
+    for _ in 0..30 {
+        crate::test_clock::advance(CLOCK, 5_000);
+        wifi.carrier();
+        held.extend(delivered(&mut wifi));
+    }
+    assert_eq!(held, [0x21]);
+    model.0.borrow_mut().hear(frame(102, 2, 0x22), true);
+    let group = data([0xff; 6], 12, [8, 0], &[0x23; 46], Some((1, 200)));
+    model.0.borrow_mut().hear(group, true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), [0x22, 0x23]);
+    assert!(wifi.radio().station().phase() == Peering::Associated);
+    // Its record moved too, for who asks about the link.
+    crate::test_clock::advance(CLOCK, 1_000_000);
+    wifi.carrier();
+    let told = crate::Link::association(&wifi).unwrap();
+    assert_eq!((told.channel, told.ssid), (6, SSID.to_vec()));
 }
 
 #[test]

@@ -411,6 +411,14 @@ fn start(handoff: u64) -> Started {
         stela_drivers::net::wifi::intel::identity::WIDE
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // An Intel legacy ROM's Bluetooth is set up only when asked; no device has
+    // started yet.
+    if options.intel_bluetooth_rom {
+        stela_drivers::bluetooth::intel::rom::ENABLED
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // Nor does the Wi-Fi of a Wireless-AC 3165 start unasked.
+    stela_drivers::net::wifi::intel::gen1::enable(options.intel_wifi_7000);
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

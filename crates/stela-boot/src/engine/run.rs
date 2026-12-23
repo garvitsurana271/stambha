@@ -1326,6 +1326,10 @@ fn report_stalls<H: Host>(machine: &Machine<H, parallel::Board>) {
         let millis = u128::from(*ticks) * 1000 / u128::from(host::COUNTER_HZ);
         stalls.push_str(&format!(" {pe}:{millis}/{phase}"));
     }
+    // Every processor stops together in the firmware's management mode.
+    if let Some(smis) = host::pmu::smi_count() {
+        stalls.push_str(&format!(" smis={smis}"));
+    }
     output::arguments(format_args!("{stalls}\n"));
     if let Some(steps) = HOST_STEPS.line(NAMED_STEP_MILLIS, host::COUNTER_HZ) {
         output::arguments(format_args!("{steps}\n"));

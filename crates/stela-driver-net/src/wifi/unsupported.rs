@@ -14,7 +14,12 @@ pub fn reason(vendor: u16, device: u16) -> Option<&'static str> {
         (0x8086, 0x24f3 | 0x24f4 | 0x24f5 | 0x24f6 | 0x24fb | 0x24fd) => {
             "Intel Wireless 8000 series or 3168 (Linux iwlwifi): this generation has no driver here"
         }
-        (0x8086, 0x08b1..=0x08b4 | 0x095a | 0x095b | 0x3165 | 0x3166) => {
+        // Its driver, `intel::gen1`, runs a station once asked for.
+        (0x8086, 0x3165 | 0x3166) if super::intel::gen1::enabled() => return None,
+        (0x8086, 0x3165 | 0x3166) => {
+            "Intel Wireless-AC 3165 (Linux iwlwifi): its driver is experimental and off unless --intel-wifi-7000 is given"
+        }
+        (0x8086, 0x08b1..=0x08b4 | 0x095a | 0x095b) => {
             "Intel Wireless 7000 series (Linux iwlwifi): this generation has no driver here"
         }
         // iwlwifi, DVM op mode.

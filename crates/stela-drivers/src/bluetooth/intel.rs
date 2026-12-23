@@ -13,7 +13,8 @@
 //! uploads keep explicit captured/default platform input and real command
 //! acceptance. Variants 0x1e–0x22 boot IML then select the operational
 //! image from its FW_ID. Variants 0x20–0x22 additionally accept the source
-//! hybrid header and secure engines LMS or ECDSA+LMS. ROM patching and running-image
+//! hybrid header and secure engines LMS or ECDSA+LMS. The legacy ROM variant 0x08
+//! (8087:0a2a) is patched only when the boot asks for it (`rom`). Running-image
 //! upgrades remain unsupported. Each operational SFI/DDC pair must be present
 //! before its upload; initial IML has only its exact SFI requirement.
 //! For Uploaded evidence, enabled controller secure ROM authenticates signatures;
@@ -33,11 +34,13 @@ mod firmware;
 mod identity;
 mod platform;
 mod report;
+pub mod rom;
 mod stages;
 mod tlv;
-pub use identity::{BootParameters, Identity};
+pub use identity::{BootParameters, Identity, RomVersion};
 pub use platform::{DsbrCapture, DsbrCaptureObservation, DsbrInput, DsbrReport, PlatformInputs};
 pub use report::{OwnedFirmwareEvidence, OwnedReport};
+pub use rom::{PatchFailure, RomOutcome, RomPatch};
 pub use tlv::{InheritedField, TlvIdentity};
 
 use super::hci::{self as command, Response};
@@ -152,6 +155,8 @@ pub enum Error {
     PcieTransport(super::intel_pcie::Error),
     Resource(crate::firmware::Error),
     Unsupported(&'static str),
+    /// A legacy ROM controller of a version no setup here knows.
+    UnsupportedRom(RomVersion),
     FirmwareFormat(&'static str),
     Protocol(&'static str),
     Controller {
@@ -216,7 +221,8 @@ pub enum ControllerIdentity {
 impl ControllerIdentity {
     pub fn is_operational(&self) -> bool {
         match self {
-            Self::Legacy(i) => i.firmware_variant == 0x23,
+            // A legacy ROM always runs its firmware: it has no boot loader.
+            Self::Legacy(i) => i.firmware_variant == 0x23 || i.is_rom(),
             Self::Tlv(i) => i.image_type == 3,
         }
     }
@@ -254,6 +260,11 @@ pub enum FirmwareEvidence<'a> {
         configuration: Image<'a>,
     },
     RunningUnknown,
+    /// A legacy ROM, the patch file chosen for it and what became of it.
+    Rom {
+        firmware: Option<Image<'a>>,
+        patch: RomPatch,
+    },
 }
 // Keep the established Intel receipt path compatible.
 pub use crate::usb::bluetooth::FirmwareReceipt;
@@ -285,7 +296,12 @@ pub struct Report<'a> {
 /// Share the exact USB candidate table with the native consumer. Matching USB
 /// descriptors still requires independent live silicon/firmware validation.
 pub(crate) fn is_candidate(device: &crate::usb::xhci::Device) -> bool {
-    Identity::usb(device).is_ok()
+    Identity::usb(device).is_ok_and(|(vendor, product, _)| Identity::listed(vendor, product))
+}
+/// A legacy ROM controller, set up only when the boot asks for it
+/// ([`PlatformInputs::legacy_rom`]).
+pub(crate) fn is_rom_candidate(device: &crate::usb::xhci::Device) -> bool {
+    Identity::usb(device).is_ok_and(|(vendor, product, _)| Identity::rom_listed(vendor, product))
 }
 #[expect(
     clippy::result_large_err,
@@ -317,8 +333,20 @@ pub fn initialize_with_platform<'a, B: CommandIo>(
     provider: &'a dyn Provider,
     platform: PlatformInputs,
 ) -> Result<Report<'a>> {
-    hci.identity()?;
-    match Engine::new(hci, platform.dsbr).run(provider) {
+    let rom = hci
+        .identity()?
+        .usb_ids()
+        .is_some_and(|(vendor, product)| Identity::rom_listed(vendor, product));
+    if rom && !platform.legacy_rom {
+        return Err(Error::Unsupported("legacy ROM setup is off"));
+    }
+    let mut engine = Engine::new(hci, platform.dsbr);
+    let result = if rom {
+        engine.run_rom(provider)
+    } else {
+        engine.run(provider)
+    };
+    match result {
         Ok(report) => Ok(report),
         Err(cause) => Err(hci.fail(cause)),
     }

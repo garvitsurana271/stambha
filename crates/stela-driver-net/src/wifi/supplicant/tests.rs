@@ -214,7 +214,11 @@ impl Authenticator {
     }
 
     pub(crate) fn group_message_1(&mut self) -> Vec<u8> {
-        self.signed(ACK | MIC | SECURE | ENCRYPTED, &gtk_kde(2, &[0x66; 16]))
+        self.group_message_with(2, &[0x66; 16])
+    }
+
+    pub(crate) fn group_message_with(&mut self, index: u8, key: &[u8; 16]) -> Vec<u8> {
+        self.signed(ACK | MIC | SECURE | ENCRYPTED, &gtk_kde(index, key))
     }
 
     pub(crate) fn signed_reply(&self, frame: &[u8], info: u16) {

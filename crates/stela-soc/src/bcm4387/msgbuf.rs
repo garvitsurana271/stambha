@@ -1423,7 +1423,10 @@ impl Dongle {
                     self.requests.push_back(Request::AbortScans);
                     self.log.push(String::from("WLAN scan abort requested\n"));
                 } else {
-                    self.requests.push_back(Request::Scan { sync_id });
+                    self.requests.push_back(Request::Scan {
+                        sync_id,
+                        params: value.to_vec(),
+                    });
                     self.log
                         .push(format!("WLAN scan requested, sync {sync_id}\n"));
                 }
@@ -1651,10 +1654,23 @@ impl Dongle {
             .push(String::from("WLAN roamed to another BSS of the network\n"));
     }
 
-    /// The joined BSS's signal, as the station last heard it.
-    pub fn set_signal(&mut self, rssi: i16) {
-        if let Some(bss) = &mut self.joined_bss {
-            bss.rssi = rssi;
+    /// The joined BSS as the station last heard it: its signal, and the
+    /// channel it is on, which an AP may leave with its stations. macOS reads
+    /// both (`WLC_GET_BSS_INFO`) and is told of neither.
+    pub fn heard(&mut self, bss: &Bss) {
+        let Some(joined) = &mut self.joined_bss else {
+            return;
+        };
+        let moved = (joined.band, joined.channel) != (bss.band, bss.channel);
+        *joined = Bss {
+            bssid: joined.bssid,
+            ..bss.clone()
+        };
+        if moved {
+            self.log.push(format!(
+                "WLAN the network joined is on channel {} now\n",
+                bss.channel
+            ));
         }
     }
 

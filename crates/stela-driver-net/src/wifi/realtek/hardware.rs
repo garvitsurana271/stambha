@@ -941,6 +941,7 @@ fn incoming(
         decrypted: facts.hardware_decrypted,
         icv_error: facts.icv_error,
         signal_dbm: signal.map(|signal| signal.power_dbm),
+        channel: None,
     };
     Some((Incoming::Frame(frame), signal))
 }
@@ -1084,6 +1085,8 @@ impl Device for Hardware {
                     ) => bluetooth.push(*report),
                     Incoming::Report(report) => dynamic.reported(report),
                     Incoming::Frame(frame) => dynamic.frame(&frame.bytes, signal, address, bssid),
+                    // This device never scans on its own.
+                    Incoming::Scanned(_) => {}
                 }
                 sink(item);
             })
@@ -1549,6 +1552,7 @@ mod tests {
             kind: 4,
             group: true,
             peer: Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            protects_management: false,
             material: &material,
         };
         let words = cam_words(&key);

@@ -64,6 +64,36 @@ fn on_boot_cpu() -> bool {
     host::processor() == super::BOOT_CPU.load(Ordering::Relaxed)
 }
 
+/// Next TSC timestamp at which a queued page flip that answered `EBUSY`
+/// should be retried: pace toward the next vblank boundary (at least 1 ms,
+/// or a 2 ms fallback when no fresh vblank timestamp is known) instead of
+/// polling `PAGE_FLIP` on every service turn.
+fn flip_retry_deadline(
+    now: u64,
+    tsc_hz: u64,
+    vblank_tsc: Option<u64>,
+    refresh_millihertz: u32,
+) -> u64 {
+    if tsc_hz == 0 {
+        return now;
+    }
+    let min_backoff = (tsc_hz / 1000).max(1);
+    let fallback = (tsc_hz / 500).max(1);
+    if let Some(vblank) = vblank_tsc
+        && refresh_millihertz > 0
+        && now.saturating_sub(vblank) < tsc_hz.saturating_mul(2)
+    {
+        let period =
+            u64::try_from(u128::from(tsc_hz) * 1000 / u128::from(refresh_millihertz)).unwrap_or(0);
+        if period > 0 {
+            let elapsed = now.saturating_sub(vblank) % period;
+            let remaining = period.saturating_sub(elapsed);
+            return now.saturating_add(remaining.clamp(min_backoff, period));
+        }
+    }
+    now.saturating_add(fallback)
+}
+
 /// How often the scanout reads its GPUs' connectors as the driver last
 /// detected them ([`kms::detected`]).
 const LOOK_SECONDS: u64 = 1;
@@ -113,6 +143,8 @@ struct KmsScanout {
     /// Last brightness level applied to the Linux `BACKLIGHT_RAW` device,
     /// so rapid keypresses step smoothly even during a DPCD AUX ramp.
     last_backlight: Option<u32>,
+    /// Earliest TSC at which a queued `-EBUSY` flip may be retried.
+    flip_retry_at: u64,
 }
 
 impl Scanout for KmsScanout {
@@ -144,7 +176,21 @@ impl Scanout for KmsScanout {
         console::release();
         let presented = display.present(rows);
         self.blank &= presented.is_err();
-        finish_present(display, presented)
+        let queued = display.queued();
+        finish_present(display, presented)?;
+        if on_boot_cpu() {
+            self.flip_retry_at = if queued {
+                flip_retry_deadline(
+                    host::rdtsc(),
+                    self.tsc_hz,
+                    self.vblank_tsc,
+                    self.refresh_millihertz,
+                )
+            } else {
+                0
+            };
+        }
+        Ok(())
     }
 
     /// Without a display a frame is taken whole and shown nowhere, its rows
@@ -164,7 +210,20 @@ impl Scanout for KmsScanout {
         console::release();
         let presented = prepared.present();
         self.blank &= presented.is_err();
+        let queued = display.queued();
         finish_present(display, presented)?;
+        if on_boot_cpu() {
+            self.flip_retry_at = if queued {
+                flip_retry_deadline(
+                    host::rdtsc(),
+                    self.tsc_hz,
+                    self.vblank_tsc,
+                    self.refresh_millihertz,
+                )
+            } else {
+                0
+            };
+        }
         Ok(true)
     }
 
@@ -218,6 +277,7 @@ impl Scanout for KmsScanout {
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
         self.vblank_tsc = None;
+        self.flip_retry_at = 0;
         Ok(())
     }
 
@@ -235,18 +295,29 @@ impl Scanout for KmsScanout {
         let brightness = BRIGHTNESS_EVENT.load(Ordering::Acquire) != 0;
         lid || brightness
             || (looking && host::rdtsc() >= self.next_look)
-            || self
-                .display
-                .as_ref()
-                .is_some_and(|(_, display)| display.queued())
+            || (host::rdtsc() >= self.flip_retry_at
+                && self
+                    .display
+                    .as_ref()
+                    .is_some_and(|(_, display)| display.queued()))
             || self.composition.pending()
     }
 
     fn flush(&mut self) -> Result<()> {
+        let now = host::rdtsc();
         if let Some((name, display)) = &mut self.display {
-            self.composition.flush(name, display, self.tsc_hz);
-            let flushed = display.flush();
-            finish_present(display, flushed)?;
+            let just_presented = self.composition.flush(name, display, self.tsc_hz);
+            if !just_presented && display.queued() && now >= self.flip_retry_at {
+                let flushed = display.flush();
+                finish_present(display, flushed)?;
+            }
+            if on_boot_cpu() {
+                self.flip_retry_at = if display.queued() {
+                    flip_retry_deadline(now, self.tsc_hz, self.vblank_tsc, self.refresh_millihertz)
+                } else {
+                    0
+                };
+            }
         }
         self.follow_lid();
         self.follow_brightness();
@@ -394,6 +465,7 @@ impl KmsScanout {
             composition: composition::Composition::default(),
             panel: stela_boot_core::lid_panel::PanelPower::new(),
             last_backlight: None,
+            flip_retry_at: 0,
         }
     }
 

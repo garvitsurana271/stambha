@@ -13,7 +13,7 @@ use super::{
     },
     nvm::CHANNELS,
     radio::Radio,
-    rates::{Adaptation, Reach, legacy},
+    rates::{Adaptation, Passage, Reach, legacy},
     wire::{self, half, word},
 };
 use crate::{
@@ -235,6 +235,8 @@ struct Board {
     stay: u8,
     /// Every frame fails this many times first.
     retries: u8,
+    /// How far under a milliwatt the AP is heard, in dB.
+    signal: u8,
     /// The AP is out of reach: nothing of it is heard or answered.
     quiet: bool,
     radio_off: bool,
@@ -516,7 +518,7 @@ impl Board {
             (0, 0x08) => 36,
             (0, 0x17) => 64,
             (0, 0x18) => 44,
-            (0, 0x19 | 0x77 | 0x98) | (5, 0) => 4,
+            (0, 0x19 | 0x5c | 0x77 | 0x98) | (5, 0) => 4,
             (0, 0x1d | 0x6a) => 12,
             (0, 0x5d) => 24,
             (0, 0x1e | 0x88 | 0x9b) => 8,
@@ -709,7 +711,8 @@ impl Board {
     fn hear(&mut self, frame: &[u8], decrypted: bool) {
         // It wraps every 71 minutes.
         self.device_time = self.device_time.wrapping_add(102_400);
-        let phy = arrival(self.channel, self.device_time);
+        let mut phy = arrival(self.channel, self.device_time);
+        phy[28..30].copy_from_slice(&[self.signal, self.signal + 13]);
         self.notify(0xc0, &phy);
         let mut packet = (frame.len() as u16).to_le_bytes().to_vec();
         packet.extend([0, 0]);
@@ -753,7 +756,9 @@ impl Board {
         });
         let mut answer = vec![0; 44];
         answer[0] = 1;
-        answer[3] = self.retries;
+        answer[3] = if self.away() { 15 } else { self.retries };
+        // The rate table's color, as the last `LQ_CMD` had it.
+        answer[32] = self.sent(0x4e).last().map_or(0, |table| table[4] >> 1 << 4);
         answer[36] = if self.away() { 0x83 } else { 1 };
         answer[40..44].copy_from_slice(&u32::from(at.wrapping_add(1)).to_le_bytes());
         self.deliver(0x1c, 0, u16::from_le_bytes([at, queue]), &answer);
@@ -1008,6 +1013,7 @@ fn board(channel: u16) -> Rc<RefCell<Board>> {
         exchange: None,
         stay: 0,
         retries: 0,
+        signal: 47,
         quiet: false,
         radio_off: false,
         crash: None,
@@ -2286,20 +2292,216 @@ fn a_ladder_descends_from_the_fastest_and_ends_at_the_slowest() {
         width: 2,
         short_gi: true,
     };
-    let mut rates = Adaptation::new(reach);
+    let rates = Adaptation::new(reach, None, 0);
     let table = rates.table();
     assert_eq!(table[0] & 0xf, 7);
     assert_eq!(table[0], table[1]);
     assert_eq!(table[15], legacy(Band::Ghz5, 0, 1));
     // Clean frames climb to the top, short guard interval included.
-    for _ in 0..32 * 10 {
-        rates.record(0, true);
+    let mut link = Trial::new(rates);
+    link.go(200, |_| 0);
+    assert_eq!(link.rates.table()[0] & 0x200f, 0x2009);
+    // An AP that hears nothing but the slowest rates.
+    link.go(400, |rate| if rate & 0x0400_0100 != 0 { 100 } else { 0 });
+    assert_eq!(link.rates.table()[0] & 0xf, 0);
+    link.go(4000, |_| 0);
+    assert_eq!(link.rates.table()[0] & 0x200f, 0x2009);
+}
+
+/// A link of 1 ms frames, and the share of tries each rate loses.
+struct Trial {
+    rates: Adaptation,
+    now: u64,
+    dice: u32,
+    /// The time the frames' rates took, in microseconds of 1500 bytes.
+    spent: u64,
+    /// How often the table changed.
+    changes: u32,
+}
+
+impl Trial {
+    fn new(rates: Adaptation) -> Self {
+        Self {
+            rates,
+            now: 0,
+            dice: 1,
+            spent: 0,
+            changes: 0,
+        }
     }
-    assert_eq!(rates.table()[0] & 0x200f, 0x2009);
-    for _ in 0..32 * 40 {
-        rates.record(15, false);
+
+    fn loses(&mut self, percent: u32) -> bool {
+        self.dice = self.dice.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+        (self.dice >> 16) % 100 < percent
     }
-    assert_eq!(rates.table()[0] & 0xf, 0);
+
+    fn go(&mut self, frames: u32, loss: impl Fn(u32) -> u32) {
+        for _ in 0..frames {
+            self.now += 1000;
+            let table = self.rates.table();
+            let kept = table.iter().position(|&rate| !self.loses(loss(rate)));
+            let passage = Passage {
+                retries: kept.unwrap_or(15) as u8,
+                acknowledged: kept.is_some(),
+                blocked: false,
+                color: self.rates.color(),
+            };
+            self.changes += u32::from(self.rates.record(passage, self.now));
+            // 20 MHz: 6.5, 13, 19.5, 26, 39, 52, 58.5 and 65 Mb/s.
+            const TENTHS: [u64; 8] = [65, 130, 195, 260, 390, 520, 585, 650];
+            for rate in &table[..=usize::from(passage.retries)] {
+                let speed = if rate & 0x100 != 0 {
+                    TENTHS[(rate & 7) as usize]
+                } else {
+                    60
+                };
+                self.spent += 100 + 120_000 / speed;
+            }
+        }
+    }
+
+    fn mcs(&self) -> u32 {
+        self.rates.table()[0] & 0xf
+    }
+}
+
+/// A phone's 2.4 GHz: one stream on 20 MHz.
+fn phone() -> Adaptation {
+    let reach = Reach {
+        band: Band::Ghz2,
+        legacy: 0xfff,
+        ht: Some(0xff),
+        vht: None,
+        width: 0,
+        short_gi: true,
+    };
+    Adaptation::new(reach, None, 0)
+}
+
+#[test]
+fn losses_that_no_rate_escapes_leave_a_link_fast() {
+    for (percent, seldom, usual) in [(10, 0, 6.5), (25, 0, 6.0), (40, 8, 5.0), (55, 40, 4.5)] {
+        let mut link = Trial::new(phone());
+        link.go(500, |_| percent);
+        let mut slow = 0;
+        let mut sum = 0;
+        for _ in 0..400 {
+            link.go(25, |_| percent);
+            slow += u32::from(link.mcs() < 4);
+            sum += link.mcs();
+        }
+        assert!(
+            slow <= seldom,
+            "{percent} %: {slow} times of 400 under MCS 4"
+        );
+        let mean = f64::from(sum) / 400.0;
+        assert!(mean >= usual, "{percent} %: MCS {mean} on average");
+    }
+}
+
+#[test]
+fn a_link_settles_on_the_rate_its_ap_hears_best() {
+    for best in 0..8 {
+        let mut link = Trial::new(phone());
+        let loss = |rate: u32| {
+            if rate & 0x100 != 0 && rate & 7 > best { 90 } else { 5 }
+        };
+        link.go(3000, loss);
+        let mut on = 0;
+        for _ in 0..400 {
+            link.go(25, loss);
+            on += u32::from(link.mcs() == best);
+        }
+        assert!(on >= 340, "MCS {best}: {on} times of 400");
+    }
+}
+
+#[test]
+fn frames_go_at_less_power_beside_an_awake_bluetooth() {
+    let (mut wifi, board) = connected(6);
+    let mut tell = |activity: u8, table: u8, signal: u8, beacons: u32| {
+        let mut notice = [0; 40];
+        notice[24] = table;
+        notice[32] = activity;
+        board.borrow_mut().notify(0xce, &notice);
+        for _ in 0..beacons {
+            let mut held = board.borrow_mut();
+            held.signal = signal;
+            let beacon = held.beacon();
+            held.hear(&beacon, false);
+            drop(held);
+            wifi.carrier();
+        }
+        wifi.carrier();
+        let held = board.borrow();
+        held.sent(0x5c)
+            .iter()
+            .map(|told| word(told, 0).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // BT_ON_NO_CONNECTION beside a phone on the desk, by the tight table.
+    assert_eq!(tell(0, 0, 40, 1), []);
+    assert_eq!(tell(1, 0, 40, 1), [0x80]);
+    assert_eq!(tell(3, 0, 40, 5), [0x80]);
+    // The loose table lets Bluetooth receive anyway.
+    assert_eq!(tell(3, 1, 40, 1), [0x80, 0]);
+    assert_eq!(tell(3, 0, 40, 1), [0x80, 0, 0x80]);
+    // Further away, the AP needs all of it; in between, what was stays.
+    assert_eq!(tell(3, 0, 64, 60), [0x80, 0, 0x80]);
+    assert_eq!(tell(3, 0, 70, 60), [0x80, 0, 0x80, 0]);
+    assert_eq!(tell(3, 0, 64, 60), [0x80, 0, 0x80, 0]);
+    let (mut wifi, board) = connected(44);
+    let mut notice = [0; 40];
+    notice[32] = 3;
+    board.borrow_mut().notify(0xce, &notice);
+    wifi.carrier();
+    assert!(board.borrow().sent(0x5c).is_empty());
+}
+
+#[test]
+fn a_frame_nothing_could_bring_leaves_the_rates_alone() {
+    let mut link = Trial::new(phone());
+    link.go(200, |_| 0);
+    let table = link.rates.table();
+    let mut lose = |retries, blocked, color: u8| {
+        let color = (link.rates.color() + color) & 7;
+        let acknowledged = color != link.rates.color();
+        let passage = Passage {
+            retries,
+            acknowledged,
+            blocked,
+            color,
+        };
+        for _ in 0..200 {
+            assert!(!link.rates.record(passage, link.now));
+        }
+        assert_eq!(link.rates.table(), table);
+    };
+    // The AP was away, Bluetooth had the air, and another table's frame.
+    lose(15, false, 0);
+    lose(0, true, 0);
+    lose(6, false, 1);
+    // A firmware that never tells the color is heeded after all.
+    let passage = Passage {
+        retries: 6,
+        acknowledged: true,
+        blocked: false,
+        color: link.rates.color() ^ 4,
+    };
+    let heeded = (0..300).any(|_| link.rates.record(passage, link.now));
+    assert!(heeded);
+}
+
+#[test]
+fn a_link_that_rested_starts_over() {
+    let mut link = Trial::new(phone());
+    link.go(400, |rate| if rate & 0x100 != 0 { 100 } else { 0 });
+    assert_eq!(link.mcs(), 0);
+    link.now += 6_000_000;
+    link.go(1, |_| 0);
+    assert_eq!(link.mcs(), 5);
+    link.go(100, |_| 0);
+    assert_eq!(link.mcs(), 7);
 }
 
 #[test]

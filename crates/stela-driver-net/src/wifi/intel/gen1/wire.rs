@@ -36,6 +36,7 @@ pub(super) mod id {
     pub const TIME_QUOTA: u8 = 0x2c;
     pub const LINK_QUALITY: u8 = 0x4e;
     pub const SCAN: u8 = 0x51;
+    pub const BT_REDUCED_POWER: u8 = 0x5c;
     pub const BT_COEX_CI: u8 = 0x5d;
     pub const PHY_CONFIGURATION: u8 = 0x6a;
     pub const PHY_DB_NOTICE: u8 = 0x6b;
@@ -149,6 +150,13 @@ pub(super) fn single(value: u32) -> Vec<u8> {
 /// decides, with SCO synchronised and 5 GHz spared.
 pub(super) fn bluetooth() -> Vec<u8> {
     Fields::default().w(1).w((1 << 2) | 1 | (1 << 4)).done()
+}
+
+/// `iwl_bt_coex_reduced_txp_update_cmd`: whether frames to the AP go at less
+/// power, which leaves Bluetooth the air beside them.
+pub(super) fn quiet(quiet: bool) -> Vec<u8> {
+    // BT_REDUCED_TX_POWER_BIT.
+    single(u32::from(AP) | (u32::from(quiet) << 7))
 }
 
 /// `iwl_ci_mask` from channel 1: the Bluetooth channels under a Wi-Fi channel
@@ -869,13 +877,21 @@ impl Transmission<'_> {
 pub(super) struct Transmitted {
     pub acknowledged: bool,
     pub status: u8,
+    /// Tries the AP did not answer, those Bluetooth held aside.
     pub retries: u8,
+    /// The color of the rate table it went by.
+    pub color: u8,
     pub rate: u32,
     /// The queue's first descriptor the card still owes.
     pub next: u8,
 }
 
 impl Transmitted {
+    /// `TX_STATUS_FAIL_BT_RETRY`.
+    pub(super) fn blocked(&self) -> bool {
+        self.status == 0x8a
+    }
+
     pub(super) fn parse(data: &[u8]) -> Option<Self> {
         let frames = usize::from(*data.first()?);
         let status = half(data, 36)?;
@@ -885,6 +901,8 @@ impl Transmitted {
             acknowledged: matches!(status & 0xff, 1 | 2),
             status: status as u8,
             retries: data[3],
+            // TX_RES_RATE_TABLE_COL_GET.
+            color: (data[32] >> 4) & 7,
             rate: word(data, 4)?,
             next: next as u8,
         })

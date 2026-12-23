@@ -12,7 +12,7 @@ use super::{
     },
     FIRMWARE,
     nvm::{self, Factory, PhyDb},
-    rates::{self, Adaptation, Reach},
+    rates::{self, Adaptation, Passage, Reach},
     transport::{
         Answer, Event, FIRST_DATA_QUEUE, MANAGEMENT_QUEUE, Notice, SCAN_QUEUE, Sent, Transport,
     },
@@ -102,6 +102,19 @@ struct Awaited {
     dtim_period: u8,
 }
 
+/// `iwl_bt_coex_prof_old_notif`, as far as one link of one stream heeds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bluetooth {
+    /// `BT_OFF` to `BT_VERY_HIGH_TRAFFIC`.
+    activity: u32,
+    /// `iwl_bt_coex_lut_type` of the link's channel.
+    table: u32,
+    notices: u32,
+    /// Whether frames to the AP go at less power, and those Bluetooth cut.
+    quiet: bool,
+    cut: u32,
+}
+
 struct HeldKey {
     entry: u8,
     index: u8,
@@ -131,10 +144,11 @@ pub struct Radio<Q: BootIo> {
     beacon: Option<(BeaconTime, u64)>,
     arrival: Arrival,
     scanning: bool,
-    /// The last `BT_COEX_CI`, and Bluetooth's activity as the firmware grades
-    /// it with how often it told.
+    /// The last `BT_COEX_CI`, and how the air is shared with Bluetooth.
     shared: Vec<u8>,
-    bluetooth: (u32, u32),
+    bluetooth: Bluetooth,
+    /// The mean signal of the BSS's beacons, in sixteenths of a dBm.
+    strength: Option<i32>,
     /// Scans asked for and ended, frames heard and frames the AP
     /// acknowledged or not, for [`Device::diagnostic`].
     counts: [u32; 5],
@@ -310,7 +324,8 @@ impl<Q: BootIo> Radio<Q> {
             arrival: Arrival::default(),
             scanning: false,
             shared: wire::bluetooth_channel(None),
-            bluetooth: (0, 0),
+            bluetooth: Bluetooth::default(),
+            strength: None,
             counts: [0; 5],
             unfit: [0; 2],
             latest: None,
@@ -524,6 +539,7 @@ impl<Q: BootIo> Radio<Q> {
             scanning,
             shared,
             bluetooth,
+            strength,
             counts: _,
             unfit: _,
             latest,
@@ -550,7 +566,8 @@ impl<Q: BootIo> Radio<Q> {
         *arrival = Arrival::default();
         *scanning = false;
         *shared = wire::bluetooth_channel(None);
-        *bluetooth = (0, 0);
+        *bluetooth = Bluetooth::default();
+        *strength = None;
         *latest = None;
         *lost = false;
         *calibrated = None;
@@ -611,7 +628,8 @@ impl<Q: BootIo> Radio<Q> {
             width: 0,
             short_gi: false,
         };
-        self.adaptation = Some(Adaptation::new(reach));
+        let now = self.clock.now_us();
+        self.adaptation = Some(Adaptation::new(reach, None, now));
         self.send_rates()
     }
 
@@ -661,6 +679,8 @@ impl<Q: BootIo> Radio<Q> {
         self.command(id::REMOVE_STA, &wire::remove_station(wire::AP))?;
         self.peer = None;
         self.queues = 0;
+        // The firmware's next station starts at full power.
+        self.bluetooth.quiet = false;
         self.adaptation = None;
         self.keys.clear();
         self.pairwise = None;
@@ -672,7 +692,11 @@ impl<Q: BootIo> Radio<Q> {
         let Some(adaptation) = &self.adaptation else {
             return Ok(());
         };
-        let bytes = wire::link_quality(&adaptation.table(), adaptation.delimiter(), 0);
+        let bytes = wire::link_quality(
+            &adaptation.table(),
+            adaptation.delimiter(),
+            adaptation.color(),
+        );
         self.command(id::LINK_QUALITY, &bytes).map(drop)
     }
 
@@ -783,6 +807,32 @@ impl<Q: BootIo> Radio<Q> {
         Ok(())
     }
 
+    /// `iwl_mvm_bt_notif_per_link` and `iwl_mvm_bt_rssi_event`: close to the
+    /// AP, frames go at less power while Bluetooth is awake, so that it need
+    /// not cut them to receive.
+    fn soften(&mut self) -> Result<()> {
+        if self.peer.is_none() {
+            return Ok(());
+        }
+        // BT_OFF and BT_COEX_LOOSE_LUT.
+        let shares = self.interface.link.is_some()
+            && self.bound
+            && self.band() == Band::Ghz2
+            && self.bluetooth.activity != 0
+            && self.bluetooth.table != 1;
+        // IWL_MVM_BT_COEX_EN_RED_TXP_THRESH and ..._DIS_RED_TXP_THRESH.
+        let quiet = match self.strength {
+            Some(strength) if shares && strength > -62 * 16 => true,
+            Some(strength) if shares && strength >= -65 * 16 => self.bluetooth.quiet,
+            _ => false,
+        };
+        if quiet != self.bluetooth.quiet {
+            self.command(id::BT_REDUCED_POWER, &wire::quiet(quiet))?;
+            self.bluetooth.quiet = quiet;
+        }
+        Ok(())
+    }
+
     /// `BSS_CHANGED_ASSOC` of a link that ended.
     fn dissociate(&mut self) -> Result<()> {
         self.leave()?;
@@ -791,6 +841,7 @@ impl<Q: BootIo> Radio<Q> {
         self.interface = Interface::new(self.interface.address);
         self.awaited = None;
         self.beacon = None;
+        self.strength = None;
         self.aid = 0;
         self.context()?;
         if linked {
@@ -806,6 +857,8 @@ impl<Q: BootIo> Radio<Q> {
         self.counts[end] = self.counts[end].wrapping_add(1);
         if !sent.outcome.acknowledged {
             self.failed = Some((sent.outcome.status, sent.outcome.rate));
+            let cut = u32::from(sent.outcome.blocked());
+            self.bluetooth.cut = self.bluetooth.cut.wrapping_add(cut);
         }
         if let Some(number) = sent.report {
             sink(Incoming::Report(Report::Transmitted {
@@ -815,7 +868,15 @@ impl<Q: BootIo> Radio<Q> {
         }
         if sent.queue >= FIRST_DATA_QUEUE
             && let Some(adaptation) = &mut self.adaptation
-            && adaptation.record(sent.outcome.retries, sent.outcome.acknowledged)
+            && adaptation.record(
+                Passage {
+                    retries: sent.outcome.retries,
+                    acknowledged: sent.outcome.acknowledged,
+                    blocked: sent.outcome.blocked(),
+                    color: sent.outcome.color,
+                },
+                self.clock.now_us(),
+            )
         {
             self.send_rates()?;
         }
@@ -846,6 +907,11 @@ impl<Q: BootIo> Radio<Q> {
                 dtim_count,
             };
             self.beacon = Some((time, self.clock.now_us()));
+            if let Some(signal) = arrival.signal_dbm {
+                let signal = i32::from(signal) * 16;
+                let mean = self.strength.unwrap_or(signal);
+                self.strength = Some(mean + (signal - mean) / 8);
+            }
         }
         let band = if arrival.band_2ghz {
             Band::Ghz2
@@ -875,8 +941,9 @@ impl<Q: BootIo> Radio<Q> {
             id::RX_MPDU => self.heard(&notice.data, sink),
             id::TIME_EVENT_NOTICE => self.visited(notice),
             id::BT_PROFILE => {
-                self.bluetooth.0 = word(&notice.data, 32).unwrap_or(0);
-                self.bluetooth.1 = self.bluetooth.1.wrapping_add(1);
+                self.bluetooth.table = word(&notice.data, 24).unwrap_or(0);
+                self.bluetooth.activity = word(&notice.data, 32).unwrap_or(0);
+                self.bluetooth.notices = self.bluetooth.notices.wrapping_add(1);
             }
             id::SCAN_COMPLETE if self.scanning => {
                 self.scanning = false;
@@ -1078,7 +1145,9 @@ impl<Q: BootIo> Device for Radio<Q> {
         if self.adaptation.as_ref().map(Adaptation::reach) == Some(&reach) {
             return Ok(());
         }
-        self.adaptation = Some(Adaptation::new(reach));
+        let now = self.clock.now_us();
+        let next = Adaptation::new(reach, self.adaptation.as_ref(), now);
+        self.adaptation = Some(next);
         self.send_rates()
     }
 
@@ -1271,7 +1340,7 @@ impl<Q: BootIo> Device for Radio<Q> {
                 self.stay(VISIT_TU, VISIT_LEFT_US)?;
             }
         }
-        Ok(())
+        self.soften()
     }
 
     /// Nothing of `rtw_h2c`: each operation here sends its own commands.
@@ -1292,6 +1361,7 @@ impl<Q: BootIo> Device for Radio<Q> {
         }
         self.interface.bssid = Some(bssid);
         self.beacon = None;
+        self.strength = None;
         self.context()?;
         self.add_peer(bssid)
     }
@@ -1376,15 +1446,18 @@ impl<Q: BootIo> Device for Radio<Q> {
         Some(format!(
             "iwlmvm scans={ended}/{asked} heard={heard} damaged={} altered={} \
              latest={}dBm@{:#x} acknowledged={acknowledged} unanswered={unanswered} last_failure={:#x}@{:#x} rate={rate:#x} waiting={waiting:?} \
-             bluetooth={}/{} channel={} lost={}",
+             bluetooth={}/{}/{} cut={} quiet={} channel={} lost={}",
             self.unfit[0],
             self.unfit[1],
             latest.0,
             latest.1,
             failed.0,
             failed.1,
-            self.bluetooth.0,
-            self.bluetooth.1,
+            self.bluetooth.activity,
+            self.bluetooth.table,
+            self.bluetooth.notices,
+            self.bluetooth.cut,
+            self.bluetooth.quiet,
             self.channel.map_or(0, |at| at.control.number),
             self.lost,
         ))

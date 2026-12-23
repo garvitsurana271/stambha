@@ -2200,7 +2200,7 @@ impl GuestNetwork {
                 self.link.device.location(),
                 if carrier { "up" } else { "down" }
             ));
-            // An I219's rings and counters as its link went
+            // An I219's or a Realtek's rings and counters as its link went
             // (`Adapter::states_while_up`).
             if before == Some(true)
                 && self.link.device.states_while_up()
@@ -2470,11 +2470,14 @@ impl GuestNetwork {
     }
 
     /// While the guest's traffic flows, the state line of an adapter that
-    /// gives it then (`Adapter::states_while_up`, an I219) once a minute:
-    /// its rings' heads and tails, the sent frames written back with a
+    /// gives it then (`Adapter::states_while_up`) once a minute. An I219's
+    /// has its rings' heads and tails, the sent frames written back with a
     /// collision or underrun flag, and the MAC's counts since the last line,
     /// so a slow, lossy link tells frames that failed on send from frames
-    /// the network lost.
+    /// the network lost. A Realtek's counts, since its start, the looks at
+    /// the chip that found its receive ring exhausted or its FIFO
+    /// overflowed: two lines around a download show whether the host read
+    /// its frames in time.
     fn report_state_while_up(&mut self) {
         if !self.link.device.states_while_up() {
             return;

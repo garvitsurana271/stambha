@@ -54,6 +54,24 @@ fn modelled_as(
     }
 }
 
+/// The state line reads BMSR, whose latched link drop is what an RTL8125's
+/// or RTL8126's link poll looks for, while an RTL8168H's link comes from the
+/// MAC.
+#[test]
+fn only_a_chip_whose_link_poll_reads_no_bmsr_states_itself_while_its_link_is_up() {
+    for (xid, states) in [
+        (0x541u32, true),
+        (0x609, false),
+        (0x641, false),
+        (0x649, false),
+    ] {
+        let mut registers = vec![0u32; 64];
+        let mut memory = vec![0u64; 262_144];
+        let net = modelled_as(xid << 20, false, &mut registers, &mut memory, true);
+        assert_eq!(net.states_while_up(), states, "XID {xid:x}");
+    }
+}
+
 /// The empty receive's acknowledgement counts the ring's exhaustion and the
 /// FIFO's overflow, and the failure report's line carries them with the
 /// interrupt registers and both rings' positions.

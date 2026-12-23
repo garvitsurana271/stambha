@@ -529,6 +529,15 @@ impl Realtek {
         self.revision
     }
 
+    /// Whether the diagnostic line may be read while the link is up. It
+    /// reads BMSR, whose link bit holds a drop until it is read, and a 2.5G
+    /// or faster chip's link is polled from that bit ([`RuntimeLink`]): the
+    /// line would take a short drop from the poll. The others' link comes
+    /// from the MAC's `PHY_STATUS`, which the line's reads do not change.
+    pub fn states_while_up(&self) -> bool {
+        !self.revision.nbase()
+    }
+
     /// Initialize one exclusively owned physical function after ExitBootServices.
     /// The provider's exact binding is `driver=realtek`, lowercase PCI identity
     /// (e.g. `10ec:8168`), `revision=xid-2c8`, `board=None`. XID contains every

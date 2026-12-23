@@ -163,6 +163,13 @@ pub(super) fn emit(code: &mut Code, operand: &Operand) {
     store(code, operand.destination);
 }
 
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    any(target_os = "macos", target_os = "linux")
+))]
+mod differential_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

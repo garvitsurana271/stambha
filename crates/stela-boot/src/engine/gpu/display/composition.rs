@@ -162,7 +162,7 @@ impl Composition {
         {
             Ok((serial, copied)) => {
                 if let Some((_, committed)) = self.pending.replace((serial, host::rdtsc())) {
-                    self.note(committed, tsc_hz, replaced);
+                    self.note(committed, tsc_hz, display.refresh_millihertz(), replaced);
                 }
                 self.stats.copied = self
                     .stats
@@ -230,7 +230,7 @@ impl Composition {
             core::hint::spin_loop();
         }
         self.pending = None;
-        self.note(committed, tsc_hz, true);
+        self.note(committed, tsc_hz, display.refresh_millihertz(), true);
     }
 
     /// Once the last composition the CPU drew over has ended, or its
@@ -270,23 +270,16 @@ impl Composition {
         let Some((_, committed)) = self.pending.take() else {
             return;
         };
-        self.note(committed, tsc_hz, false);
+        self.note(committed, tsc_hz, display.refresh_millihertz(), false);
         // A refused flip is the display's to report at its next flush.
         let _ = display.present_drawn();
     }
 
-    fn note(&mut self, committed: u64, tsc_hz: u64, replaced: bool) {
+    fn note(&mut self, committed: u64, tsc_hz: u64, millihertz: u32, replaced: bool) {
         let ticks = host::rdtsc().saturating_sub(committed);
         let ns = u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(tsc_hz.max(1)))
             .unwrap_or(u64::MAX);
-        let stats = &mut self.stats;
-        if replaced {
-            stats.replaced += 1;
-        } else {
-            stats.flipped += 1;
-        }
-        stats.total_ns = stats.total_ns.saturating_add(ns);
-        stats.longest_ns = stats.longest_ns.max(ns);
+        self.stats.ended(ns, replaced, millihertz);
     }
 
     /// Shares `display`'s buffers with the service of its GPU `name`, on

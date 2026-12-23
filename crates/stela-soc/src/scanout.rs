@@ -423,6 +423,31 @@ pub struct GpuStats {
     /// are older than the CPU's, so the sink draws each buffer whole again
     /// once they end.
     pub overdrawn: u32,
+    /// Those of `flipped` seen complete more than half a refresh period
+    /// after their commit. A commit follows the model's vblank, half a
+    /// period before the monitor's blank, so each of these missed that
+    /// blank and showed a whole period later, however short its
+    /// composition was. One seen complete in time but on another processor
+    /// than the boot CPU, which alone asks for flips, may have missed it
+    /// too and is not counted.
+    pub late: u32,
+}
+
+impl GpuStats {
+    /// Count a composition `ns` after its commit, on a display of
+    /// `millihertz`: seen complete, its frame going to the screen, or
+    /// `replaced` by a newer one first.
+    pub fn ended(&mut self, ns: u64, replaced: bool, millihertz: u32) {
+        if replaced {
+            self.replaced += 1;
+        } else {
+            self.flipped += 1;
+            let half_period = 500_000_000_000 / u64::from(millihertz.max(1));
+            self.late += u32::from(ns > half_period);
+        }
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.longest_ns = self.longest_ns.max(ns);
+    }
 }
 
 /// One surface plane the model reads pixels from: its format, size and the
@@ -2941,5 +2966,23 @@ mod tests {
         );
         let unresolved = |iova: u64| (iova != 0x1_2000).then_some(0x50_0000);
         assert_eq!(layer.planes(&unresolved), None);
+    }
+
+    #[test]
+    fn a_composition_seen_complete_past_half_a_refresh_counts_as_late() {
+        let mut stats = GpuStats::default();
+        // 60 Hz: the monitor's blank is 8.333 ms after the commit.
+        stats.ended(8_333_333, false, 60_000);
+        assert_eq!((stats.flipped, stats.late), (1, 0));
+        stats.ended(8_333_334, false, 60_000);
+        assert_eq!((stats.flipped, stats.late), (2, 1));
+        // A replaced frame never shows, so it misses no blank.
+        stats.ended(16_000_000, true, 60_000);
+        assert_eq!((stats.flipped, stats.replaced, stats.late), (2, 1, 1));
+        // 240 Hz: 2.083 ms.
+        stats.ended(2_100_000, false, 240_000);
+        assert_eq!(stats.late, 2);
+        assert_eq!(stats.longest_ns, 16_000_000);
+        assert_eq!(stats.total_ns, 34_766_667);
     }
 }

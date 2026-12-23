@@ -595,7 +595,7 @@ impl core::fmt::Display for Pacing {
         write!(
             f,
             " composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
-             gpu_copied_layers={} gpu_overdrawn={}",
+             gpu_copied_layers={} gpu_overdrawn={} gpu_late={}",
             self.gpu_composed,
             self.cpu_composed,
             gpu.flipped,
@@ -604,6 +604,7 @@ impl core::fmt::Display for Pacing {
             gpu.longest_ns as f64 / 1e6,
             gpu.copied,
             gpu.overdrawn,
+            gpu.late,
         )?;
         let Some(first) = self.swaps.first() else {
             return Ok(());

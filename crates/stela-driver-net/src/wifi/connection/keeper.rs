@@ -361,6 +361,9 @@ const SEEK_US: u64 = 250_000;
 /// An AP that sent no key this long after association, where hostapd sends
 /// its first at once and again each second, is asked anew.
 const FIRST_KEY_US: u64 = 3_000_000;
+/// And one silent this long amid the handshake dropped the station's answer:
+/// hostapd repeats a message it still waits on each second.
+const NEXT_KEY_US: u64 = 4_000_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
 const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
 /// How long a MediaTek join may wait for the AP's association answer.
@@ -508,9 +511,15 @@ fn keyed_link(link_id: u8, local: Mac, bss: &Bss) -> supplicant::Link {
     }
 }
 
-/// The handshake of an association with `bss` under `security` and `pmk`.
-fn candidate(bss: &Bss, security: Security, pmk: Zeroizing<[u8; 32]>) -> Candidate {
-    cached_candidate(bss, security, pmk, None)
+/// The handshake of an association with `bss` under `security` and `pmk`,
+/// whose request carried `rsnxe`.
+fn candidate(
+    bss: &Bss,
+    security: Security,
+    pmk: Zeroizing<[u8; 32]>,
+    rsnxe: Option<&[u8]>,
+) -> Candidate {
+    cached_candidate(bss, security, pmk, rsnxe, None)
 }
 
 /// The candidate of an open network's BSS: no keys and no handshake.
@@ -526,18 +535,22 @@ fn open_candidate(bss: &Bss) -> Candidate {
 }
 
 /// The candidate of an association that names `pmkid`, whose 4-way
-/// handshake repeats the request's RSN element.
+/// handshake repeats the request's RSN element and RSNXE: an authenticator
+/// drops a message 2 without the RSNXE its request had (`wpa_receive`).
 fn cached_candidate(
     bss: &Bss,
     security: Security,
     pmk: Zeroizing<[u8; 32]>,
+    rsnxe: Option<&[u8]>,
     pmkid: Option<[u8; 16]>,
 ) -> Candidate {
+    let mut own_rsn = security.element_with(pmkid);
+    own_rsn.extend_from_slice(rsnxe.unwrap_or_default());
     Candidate {
         bssid: bss.bssid,
         security: Some(security),
         pmk,
-        own_rsn: security.element_with(pmkid),
+        own_rsn,
         peer_rsn: element(48, security::rsn_element(&bss.elements).unwrap_or_default()),
         links: None,
     }
@@ -565,7 +578,7 @@ struct Candidate {
     /// The PMK the 4-way handshake proves: the passphrase's or the PSK, or
     /// the SAE exchange's.
     pmk: Zeroizing<[u8; 32]>,
-    /// The station's whole RSN element.
+    /// The station's whole RSN element, then its request's RSNXE.
     own_rsn: Vec<u8>,
     /// The AP's whole RSN element.
     peer_rsn: Vec<u8>,
@@ -770,6 +783,8 @@ struct EapolSeen {
     heard: u32,
     answered: u32,
     refused: Option<supplicant::Error>,
+    /// When the last one came.
+    last: u64,
 }
 
 /// A network the keeper may join and its PMK.
@@ -1277,6 +1292,7 @@ impl<R: Radio> Keeper<R> {
                 State::Joining(candidate) => candidate
                     .security
                     .is_some_and(|security| security.akm == Akm::Sae),
+                State::Handshake { supplicant, .. } => supplicant.follows_sae(),
                 _ => false,
             };
         self.sae_failed = sae.then(|| self.network.ssid.clone());
@@ -1514,9 +1530,16 @@ impl<R: Radio> Keeper<R> {
             State::Handshake {
                 deadline,
                 mic_failed,
+                supplicant,
                 ..
-            } if now >= *deadline => {
+            } if now >= *deadline
+                || (R::RETURNS_AT_ONCE
+                    && self.eapol_seen.heard != 0
+                    && now >= self.eapol_seen.last + NEXT_KEY_US) =>
+            {
                 self.returns = 0;
+                // SAE has proved the passphrase already.
+                let proved = supplicant.follows_sae();
                 let message = if *mic_failed {
                     "the 4-way handshake failed: the passphrase may be wrong"
                 } else {
@@ -1524,9 +1547,11 @@ impl<R: Radio> Keeper<R> {
                 };
                 // wpa_supplicant's WRONG_KEY: the AP gave up on, or never
                 // finished, the handshake of the key it was given.
-                self.note_join(crate::Join::WrongPassword {
-                    ssid: self.network.ssid.clone(),
-                });
+                if !proved {
+                    self.note_join(crate::Join::WrongPassword {
+                        ssid: self.network.ssid.clone(),
+                    });
+                }
                 let seen = core::mem::take(&mut self.eapol_seen);
                 let message = format!(
                     "{}: {message} (EAPOL heard={} answered={} early={} refused={:?})",
@@ -1905,6 +1930,7 @@ impl<R: Radio> Keeper<R> {
                         &bss,
                         security,
                         pmk,
+                        rsnxe,
                         Some(pmkid),
                     ))))
                 })
@@ -1921,6 +1947,7 @@ impl<R: Radio> Keeper<R> {
                         &bss,
                         security,
                         self.pmk.clone(),
+                        None,
                     ))))
                 })
         };
@@ -2210,7 +2237,7 @@ impl<R: Radio> Keeper<R> {
         let started =
             self.association(&bss, security, rsnxe)
                 .and_then(|(mut join, _)| {
-                    let mut candidate = candidate(&bss, security, pmk);
+                    let mut candidate = candidate(&bss, security, pmk, rsnxe);
                     if let Some(links) = &links {
                         let (setup, keyed) = self.multi_link(links, &bss, security, rsnxe)?;
                         join.request = join.request.with_multi_link(setup).map_err(|error| {
@@ -2470,6 +2497,7 @@ impl<R: Radio> Keeper<R> {
             }
         };
         self.eapol_seen.heard = self.eapol_seen.heard.saturating_add(1);
+        self.eapol_seen.last = now;
         let step = match supplicant.receive(&ethernet[14..], &mut || nonce) {
             Ok(step) => step,
             // wpa_supplicant drops a frame that does not verify.

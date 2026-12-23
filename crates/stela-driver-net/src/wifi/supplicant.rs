@@ -693,7 +693,8 @@ pub struct Supplicant {
     pmk: Zeroizing<[u8; 32]>,
     own: Mac,
     authenticator: Mac,
-    /// The RSN element the station sent in its association request.
+    /// The RSN element the station sent in its association request, and the
+    /// RSNXE where the request had one, which message 2 repeats.
     own_rsn: Vec<u8>,
     /// The RSN element the AP advertised.
     peer_rsn: Vec<u8>,
@@ -720,7 +721,9 @@ pub struct Supplicant {
 
 impl Supplicant {
     /// A handshake for the association of `own` with `authenticator` under
-    /// `pmk`. `own_rsn` and `peer_rsn` are whole RSN elements.
+    /// `pmk`. `own_rsn` and `peer_rsn` are whole RSN elements, the station's
+    /// with the RSNXE of its association request behind it
+    /// (`wpa_supplicant_send_2_of_4`).
     pub fn new(
         suites: Suites,
         pmk: Zeroizing<[u8; 32]>,
@@ -755,6 +758,11 @@ impl Supplicant {
             multi_link: None,
             request_counter: 0,
         })
+    }
+
+    /// Whether an SAE exchange gave the PMK, and so proved the passphrase.
+    pub fn follows_sae(&self) -> bool {
+        self.suites.akm == Akm::Sae
     }
 
     /// Key a multi-link association between the MLDs `new` named: its

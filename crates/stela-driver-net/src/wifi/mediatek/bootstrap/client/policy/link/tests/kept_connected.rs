@@ -946,7 +946,7 @@ fn a_reported_six_ghz_ap_is_scanned_and_joined_by_sae_hash_to_element() {
     incoming_six(&model, &response(0x10, &association));
     assert!(!station.carrier());
     // The 4-way handshake proves the SAE PMK.
-    let mut ap = Authenticator::between(security.suites(), sae.pmk().unwrap(), AP, LOCAL, own_rsn);
+    let mut ap = Authenticator::between(security.suites(), sae.pmk().unwrap(), AP, LOCAL, selected);
     eapol_on(&model, &ap.message_1(), true);
     assert!(!station.carrier());
     ap.message_2(&sent_eapol_on(&model, 1));

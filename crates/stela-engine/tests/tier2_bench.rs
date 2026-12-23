@@ -248,6 +248,37 @@ fn programs() -> Vec<Program> {
             },
             el1: false,
         },
+        // A parser's and a hash's field reads: UBFX, UXTB, LSR, LSL, SBFX and
+        // SXTW, results in pinned registers and in the frame's.
+        Program {
+            name: "fields of a hashed word",
+            words: vec![
+                0xd343_2c29, // 1: ubfx x9,x1,#3,#9
+                0x530c_482a, //    ubfx w10,w1,#12,#7
+                0xd361_fc2b, //    lsr x11,x1,#33
+                0xca0b_0021, //    eor x1,x1,x11
+                0xd354_7c28, //    ubfx x8,x1,#20,#12
+                0x5300_1c2c, //    uxtb w12,w1
+                0x8b09_0000, //    add x0,x0,x9
+                0x8b0a_0000, //    add x0,x0,x10
+                0xca08_0000, //    eor x0,x0,x8
+                0x8b0c_0000, //    add x0,x0,x12
+                0xd379_e030, //    lsl x16,x1,#7
+                0x8b10_0021, //    add x1,x1,x16
+                0x9345_6009, //    sbfx x9,x0,#5,#20
+                0x9340_7c0a, //    sxtw x10,w0
+                0x8b09_0021, //    add x1,x1,x9
+                0xca0a_0021, //    eor x1,x1,x10
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_fde1, //    b.ne 1b
+            ],
+            setup: |_, state| {
+                state.x[0] = 0x9e37_79b9_7f4a_7c15;
+                state.x[1] = 0x2545_f491_4f6c_dd1d;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
         Program {
             name: "popcount of a page (LDR Q, CNT, UADDLV, FMOV)",
             words: vec![
@@ -267,6 +298,31 @@ fn programs() -> Vec<Program> {
                 state.x[0] = base;
                 state.x[4] = 256;
                 state.x[9] = 400;
+            },
+            el1: false,
+        },
+        // A descriptor's packing: BFI and BFXIL into live words, W and X.
+        Program {
+            name: "fields packed into words",
+            words: vec![
+                0xb37c_2e60, // 1: bfi x0,x19,#4,#12
+                0xb348_4408, //    bfxil x8,x0,#8,#10
+                0x3310_1d10, //    bfi w16,w8,#16,#8
+                0xd343_3609, //    ubfx x9,x16,#3,#11
+                0xb36c_2a69, //    bfi x9,x19,#20,#11
+                0xb358_1d2a, //    bfi x10,x9,#40,#8
+                0xb345_6121, //    bfxil x1,x9,#5,#20
+                0x8b01_0000, //    add x0,x0,x1
+                0xca0a_0108, //    eor x8,x8,x10
+                0x8b00_0210, //    add x16,x16,x0
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_fea1, //    b.ne 1b
+            ],
+            setup: |_, state| {
+                state.x[0] = 0x9e37_79b9_7f4a_7c15;
+                state.x[1] = 0x2545_f491_4f6c_dd1d;
+                state.x[8] = 0x0123_4567_89ab_cdef;
+                state.x[19] = 100_000;
             },
             el1: false,
         },

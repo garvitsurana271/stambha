@@ -18,7 +18,7 @@ use super::{
     },
     wire::{
         self, Arrival, Association, BeaconTime, Change, Interface, MANAGEMENT_TID, Peer,
-        StationChange, Transmission, id, word,
+        StationChange, Transmission, Unfit, id, word,
     },
 };
 use crate::{
@@ -137,6 +137,10 @@ pub struct Radio<Q: BootIo> {
     /// Scans asked for and ended, frames heard and frames the AP
     /// acknowledged or not, for [`Device::diagnostic`].
     counts: [u32; 5],
+    /// Frames that came damaged and those whose MIC did not match, and the
+    /// signal and rate of the latest one deciphered, for the log.
+    unfit: [u32; 2],
+    latest: Option<(i8, u32)>,
     /// How the last frame that failed did, and the rate it began at.
     failed: Option<(u8, u32)>,
     lost: bool,
@@ -301,6 +305,8 @@ impl<Q: BootIo> Radio<Q> {
             shared: wire::bluetooth_channel(None),
             bluetooth: (0, 0),
             counts: [0; 5],
+            unfit: [0; 2],
+            latest: None,
             failed: None,
             lost: false,
             told: false,
@@ -708,11 +714,20 @@ impl<Q: BootIo> Radio<Q> {
     }
 
     fn heard(&mut self, data: &[u8], sink: &mut dyn FnMut(Incoming)) {
-        let Some((frame, decrypted)) = wire::received(data) else {
-            return;
+        let (frame, decrypted) = match wire::received(data) {
+            Ok(taken) => taken,
+            Err(unfit) => {
+                let count = &mut self.unfit[usize::from(unfit == Unfit::Altered)];
+                *count = count.wrapping_add(1);
+                return;
+            }
         };
         self.counts[2] = self.counts[2].wrapping_add(1);
         let arrival = self.arrival;
+        // The link's own data, not its beacons.
+        if decrypted {
+            self.latest = Some((arrival.signal_dbm.unwrap_or(0), arrival.rate));
+        }
         if let Some((bssid, tsf, dtim_count, _)) = wire::beacon(frame)
             && self.interface.bssid == Some(bssid)
         {
@@ -1025,6 +1040,10 @@ impl<Q: BootIo> Device for Radio<Q> {
         }
         let eighths = (eirp_mbm.max(0) * 8 / 100).min(0x7fff) as u16;
         self.command(id::TX_POWER, &wire::transmit_power(eighths))?;
+        // A link that moves: Bluetooth keeps clear of the channel it is on.
+        if self.interface.link.is_some() {
+            self.share()?;
+        }
         Ok(())
     }
 
@@ -1242,10 +1261,15 @@ impl<Q: BootIo> Device for Radio<Q> {
         let waiting = self.transport.waiting();
         let rate = self.adaptation.as_ref().map_or(0, |a| a.table()[0]);
         let failed = self.failed.unwrap_or_default();
+        let latest = self.latest.unwrap_or_default();
         Some(format!(
-            "iwlmvm scans={ended}/{asked} heard={heard} acknowledged={acknowledged} \
-             unanswered={unanswered} last_failure={:#x}@{:#x} rate={rate:#x} waiting={waiting:?} \
+            "iwlmvm scans={ended}/{asked} heard={heard} damaged={} altered={} \
+             latest={}dBm@{:#x} acknowledged={acknowledged} unanswered={unanswered} last_failure={:#x}@{:#x} rate={rate:#x} waiting={waiting:?} \
              bluetooth={}/{} channel={} lost={}",
+            self.unfit[0],
+            self.unfit[1],
+            latest.0,
+            latest.1,
             failed.0,
             failed.1,
             self.bluetooth.0,

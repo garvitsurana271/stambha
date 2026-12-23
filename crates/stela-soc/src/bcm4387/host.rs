@@ -562,8 +562,8 @@ impl Guest {
     /// While the guest is joined: the station's link loss, or its move to
     /// another network, is the guest's once it has lasted
     /// [`RECONNECT_GRACE_MS`]; the station's move to another BSS of the
-    /// network, after a loss or not, is a roam; and the BSS's signal follows
-    /// the station's scans.
+    /// network, after a loss or not, is a roam; and the BSS's signal and
+    /// channel follow what the station hears.
     fn follow_link(&mut self, chip: &mut Bcm4387, view: &HostView<'_>) {
         let Some((ssid, bssid)) = chip
             .dongle
@@ -596,7 +596,7 @@ impl Guest {
                 if bss.bssid.0 != bssid {
                     chip.roamed(&Bss::from(bss));
                 } else {
-                    chip.set_signal(i16::from(bss.signal_dbm));
+                    chip.heard(&Bss::from(bss));
                 }
             }
         }

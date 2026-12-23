@@ -422,6 +422,22 @@ fn a_join_runs_on_the_station_with_the_guests_passphrase() {
     let (status, rssi) = host.ioctl(127, &[0; 10], 10);
     assert_eq!(status, 0);
     assert_eq!(i32::from_le_bytes(rssi[..4].try_into().unwrap()), -80);
+    // So does the channel, which the AP takes its stations to: the same BSS,
+    // and no event of a new link.
+    let mut moved = cafe.clone();
+    moved.band = Band::Ghz5;
+    moved.channel = 149;
+    let mut after = view(50, &networks, 2);
+    after.carrier = true;
+    after.association = Some(&moved);
+    let _ = host.events();
+    let _ = host.serve(&after);
+    let (status, info) = host.ioctl(136, &[0; 4], 2048);
+    assert_eq!(status, 0);
+    assert_eq!(info[4 + 8..4 + 14], cafe.bssid.0);
+    assert_eq!(u16::from_le_bytes([info[4 + 72], info[4 + 73]]) & 0xff, 149);
+    assert!(host.events().is_empty());
+    assert!(host.chip.linked());
 }
 
 /// A wrong password fails as a firmware supplicant's handshake timeout, a

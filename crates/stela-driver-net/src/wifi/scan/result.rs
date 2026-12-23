@@ -145,7 +145,7 @@ fn advertised_channel(parsed: &[(u8, &[u8])], band: Band) -> Option<u16> {
         })
 }
 
-pub(super) fn parse(
+pub(in crate::wifi) fn parse(
     ticket: Ticket,
     frame: &Mpdu,
     local: Mac,

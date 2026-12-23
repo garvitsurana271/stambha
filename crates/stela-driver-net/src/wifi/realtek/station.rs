@@ -681,6 +681,10 @@ pub struct Rtl8822c<D: Device> {
     reported: Vec<&'static str>,
     /// Frames and reports refused and dropped, as mac80211 counts `rx_dropped`.
     dropped: u64,
+    /// Data frames the link's checks turned away once in order, and those
+    /// that waited in vain for one before them, for the log.
+    turned_away: u64,
+    overdue: u64,
     /// A join whose authentication waits for the calibration
     /// `rtw_ops_mgd_prepare_tx` began, as mac80211 waits for that call.
     pending_join: Option<(usize, Join)>,
@@ -744,6 +748,8 @@ impl<D: Device> Rtl8822c<D> {
             left: false,
             reported: Vec::new(),
             dropped: 0,
+            turned_away: 0,
+            overdue: 0,
             pending_join: None,
             ended: 0,
             silences: 0,
@@ -798,6 +804,8 @@ impl<D: Device> Rtl8822c<D> {
             left,
             reported: _,
             dropped: _,
+            turned_away: _,
+            overdue: _,
             pending_join,
             ended: _,
             silences: _,
@@ -1821,7 +1829,14 @@ impl<D: Device> Rtl8822c<D> {
 
     /// `frame`, its turn come, to the station. mac80211 drops what its replay
     /// and port checks refuse.
-    fn deliver(&mut self, frame: Mpdu) {
+    fn deliver(&mut self, mut frame: Mpdu) {
+        // mac80211 asks no data frame what channel it came on: one that waited
+        // for its turn while the link moved is the link's all the same.
+        if let Some(channel) = self.station.current_channel() {
+            frame.radio.band = channel.band;
+            frame.radio.channel = channel.number;
+            frame.radio.frequency_mhz = channel.frequency_mhz;
+        }
         let ingress = if frame.header().amsdu {
             let Some(context) = self.context.clone() else {
                 return;
@@ -1838,12 +1853,16 @@ impl<D: Device> Rtl8822c<D> {
                 .map(|key| &mut key.slot)
                 .find(|slot| key.is_some() && slot.installed() == key);
             let Ok(received) = self.station.receive_ordered_group(&group, slot) else {
+                self.turned_away = self.turned_away.saturating_add(1);
                 return;
             };
             let keys: Vec<&KeySlot> = self.keys.iter().map(|key| &key.slot).collect();
             match self.station.receive_group_refs(&received, &keys) {
                 Ok(ingress) => ingress,
-                Err(_) => return,
+                Err(_) => {
+                    self.turned_away = self.turned_away.saturating_add(1);
+                    return;
+                }
             }
         } else {
             let Some(epoch) = self.station.association_epoch() else {
@@ -1853,7 +1872,10 @@ impl<D: Device> Rtl8822c<D> {
                 self.keys.iter_mut().map(|key| &mut key.slot).collect();
             match self.station.receive_msdu_refs(epoch, &frame, &mut keys) {
                 Ok(ingress) => alloc::vec![ingress],
-                Err(_) => return,
+                Err(_) => {
+                    self.turned_away = self.turned_away.saturating_add(1);
+                    return;
+                }
             }
         };
         for ingress in ingress {
@@ -2136,6 +2158,7 @@ impl<D: Device> Rtl8822c<D> {
         for agreement in self.agreements.iter_mut().flatten() {
             let _ = agreement.poll(now as u32, |frame| ready.push(frame));
         }
+        self.overdue = self.overdue.saturating_add(ready.len() as u64);
         for frame in ready {
             self.deliver(frame);
         }
@@ -2277,7 +2300,13 @@ impl<D: Device> Link for Rtl8822c<D> {
     }
     fn diagnostic(&mut self) -> Option<String> {
         let state = self.device.diagnostic()?;
-        Some(format!("phase={:?} {state}", self.station.phase()))
+        Some(format!(
+            "phase={:?} refused={} turned_away={} overdue={} {state}",
+            self.station.phase(),
+            self.dropped,
+            self.turned_away,
+            self.overdue
+        ))
     }
 }
 

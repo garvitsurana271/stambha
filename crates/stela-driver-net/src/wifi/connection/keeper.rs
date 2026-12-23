@@ -351,6 +351,8 @@ const BEACON_LISTENS: u8 = 4;
 const SCAN_INTERVAL_US: u64 = 5_000_000;
 /// The delay before reconnecting once the AP drops the association.
 const RECONNECT_US: u64 = 100_000;
+/// How often the joined BSS is looked at anew ([`Keeper::refresh`]).
+const REFRESH_US: u64 = 1_000_000;
 /// The attempts [`Radio::RETURNS_AT_ONCE`] speaks of, and the wait after each.
 const RETURNS: u8 = 3;
 const RETURN_US: u64 = 500_000;
@@ -759,8 +761,9 @@ pub struct Keeper<R: Radio> {
     /// before it, so a failure's delay still holds.
     hold_until: Option<u64>,
     /// The BSS chosen for the association, as the scan heard it
-    /// ([`Link::association`]).
+    /// ([`Link::association`]), and when it was last looked at since.
     chosen: Option<crate::Scanned>,
+    refreshed: u64,
     /// A network a guest asked to join ([`Link::join_network`]) until its
     /// first outcome: one that fails gives the preferred place back.
     trial: Option<Trial>,
@@ -899,6 +902,7 @@ impl<R: Radio> Keeper<R> {
             scan_requested: None,
             hold_until: None,
             chosen: None,
+            refreshed: 0,
             trial: None,
             sae_failed: None,
             listens: 0,
@@ -1118,6 +1122,42 @@ impl<R: Radio> Keeper<R> {
         }
         self.scanned = heard;
         self.scans += 1;
+    }
+
+    /// The joined BSS as it is now: on the channel a switch moved it to, with
+    /// the signal and elements a radio that follows its beacons has of it.
+    fn refresh(&mut self, now: u64) {
+        if now < self.refreshed.saturating_add(REFRESH_US)
+            || !matches!(self.state, State::Connected { .. } | State::Open)
+        {
+            return;
+        }
+        self.refreshed = now;
+        let Some(channel) = self.link.station().current_channel() else {
+            return;
+        };
+        let Some(chosen) = &mut self.chosen else {
+            return;
+        };
+        let record = self
+            .link
+            .bss()
+            .into_iter()
+            .find(|(_, bss)| bss.bssid == chosen.bssid && bss.channel == channel)
+            .and_then(|(_, bss)| crate::Scanned::of(bss));
+        if let Some(record) = record {
+            chosen.signal_dbm = record.signal_dbm;
+            chosen.elements = record.elements;
+        }
+        if (chosen.band, chosen.channel) != (channel.band, channel.number) {
+            chosen.band = channel.band;
+            chosen.channel = channel.number;
+            for known in &mut self.scanned {
+                if known.bssid == chosen.bssid {
+                    known.clone_from(chosen);
+                }
+            }
+        }
     }
 
     /// A diagnostic, queued for [`Link::take_diagnostic`] once per message, as
@@ -1453,6 +1493,7 @@ impl<R: Radio> Keeper<R> {
         }
         let step = self.advance_step();
         self.timed(step, |keeper| keeper.advance(now));
+        self.refresh(now);
     }
 
     fn advance(&mut self, now: u64) {

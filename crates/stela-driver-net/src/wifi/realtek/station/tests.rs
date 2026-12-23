@@ -1269,6 +1269,66 @@ fn a_beacon_moves_the_link_in_silence_until_a_beacon_is_heard_there() {
     assert!(wifi.radio().station().phase() == Peering::Associated);
 }
 
+/// mac80211 lets no data go for the channel it came on, whether it came after
+/// the move, waited for its turn through it, or was still queued at it.
+#[test]
+fn data_goes_on_where_a_link_that_moved_is() {
+    let (mut wifi, model) = connected();
+    let frame = |sequence: u16, number: u8, value| {
+        data(LOCAL, sequence, [8, 0], &[value; 46], Some((0, number)))
+    };
+    // ADDBA request: dialog 7, TID 0, immediate, 64 frames, starting at 100.
+    let mut body = vec![3, 0, 7];
+    body.extend((2u16 | 64 << 6).to_le_bytes());
+    body.extend([0, 0]);
+    body.extend((100u16 << 4).to_le_bytes());
+    model.0.borrow_mut().hear(management(0xd0, &body), false);
+    wifi.carrier();
+    model.0.borrow_mut().hear(announcing(6, 2), false);
+    wifi.carrier();
+    // The sender's gap is still open when the link moves.
+    crate::test_clock::advance(CLOCK, 100 * 1024 - 5_000);
+    model.0.borrow_mut().hear(frame(101, 1, 0x21), true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), []);
+    crate::test_clock::advance(CLOCK, 5_000);
+    // A last beacon of the channel left, taken off the ring after the move.
+    let late = crate::wifi::realtek::station::Received {
+        bytes: beacon(1),
+        tsf: 0,
+        decrypted: false,
+        icv_error: false,
+        signal_dbm: Some(-50),
+        channel: Some((Band::Ghz2, 1)),
+    };
+    wifi.carrier();
+    assert_eq!(model.0.borrow().tuned.last(), Some(&(6, false)));
+    model
+        .0
+        .borrow_mut()
+        .incoming
+        .push_back(Incoming::Frame(late));
+    model.0.borrow_mut().channel = 6;
+    let mut held = Vec::new();
+    for _ in 0..30 {
+        crate::test_clock::advance(CLOCK, 5_000);
+        wifi.carrier();
+        held.extend(delivered(&mut wifi));
+    }
+    assert_eq!(held, [0x21]);
+    model.0.borrow_mut().hear(frame(102, 2, 0x22), true);
+    let group = data([0xff; 6], 12, [8, 0], &[0x23; 46], Some((1, 200)));
+    model.0.borrow_mut().hear(group, true);
+    wifi.carrier();
+    assert_eq!(delivered(&mut wifi), [0x22, 0x23]);
+    assert!(wifi.radio().station().phase() == Peering::Associated);
+    // Its record moved too, for who asks about the link.
+    crate::test_clock::advance(CLOCK, 1_000_000);
+    wifi.carrier();
+    let told = crate::Link::association(&wifi).unwrap();
+    assert_eq!((told.channel, told.ssid), (6, SSID.to_vec()));
+}
+
 #[test]
 fn a_switch_to_a_barred_channel_ends_the_association_unannounced() {
     let (mut wifi, model) = connected();

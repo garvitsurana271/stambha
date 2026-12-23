@@ -408,10 +408,11 @@ impl Bcm4387 {
         }
     }
 
-    /// The joined BSS's signal, in dBm.
-    pub fn set_signal(&mut self, rssi: i16) {
+    /// The joined BSS as the host's radio last heard it
+    /// ([`msgbuf::Dongle::heard`]).
+    pub fn heard(&mut self, bss: &Bss) {
         if let Some(dongle) = &mut self.dongle {
-            dongle.set_signal(rssi);
+            dongle.heard(bss);
         }
     }
 

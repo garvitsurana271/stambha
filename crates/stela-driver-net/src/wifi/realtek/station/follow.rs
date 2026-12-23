@@ -7,7 +7,8 @@
 //! lets a beacon's slot, EDCA and width replace what association said, and
 //! `ieee80211_sta_process_chanswitch` moves the link in software, the host
 //! timing the move: rtw88 has no `channel_switch` or `abort_channel_switch`, so
-//! a switch once begun runs to its end. After the move silence holds until a
+//! a switch once begun runs to its end. The station's frames and record of the
+//! AP go with it (`ieee80211_chswitch_done`). After the move silence holds until a
 //! beacon is heard, and unlike mac80211, which waits on a beacon for good, the
 //! connection monitor runs again to give up on one that never comes.
 //!
@@ -69,6 +70,8 @@ pub(super) struct Following {
     /// The WMM parameter set count and parameters.
     edca: Option<(u8, [AccessCategory; 4])>,
     definition: ChannelDefinition,
+    /// `ave_beacon_signal`, in sixteenths of a dBm.
+    signal: Option<i32>,
     /// The TX report number the nullfunc awaits.
     probing: Option<u8>,
     /// `have_beacon`.
@@ -98,6 +101,7 @@ impl Following {
                 .as_ref()
                 .map(|wmm| (wmm.parameter_set_count, wmm.access_categories)),
             definition: context.definition(),
+            signal: None,
             probing: None,
             heard_beacon: false,
             query: None,
@@ -141,6 +145,14 @@ impl Following {
         self.watch.silent()
     }
 
+    /// `ewma_beacon_signal_add`: each beacon counts for a quarter.
+    fn weigh(&mut self, signal_dbm: i8) -> i8 {
+        let heard = i32::from(signal_dbm) * 16;
+        let mean = self.signal.map_or(heard, |mean| mean + (heard - mean) / 4);
+        self.signal = Some(mean);
+        (mean / 16) as i8
+    }
+
     /// `ieee80211_powersave_allowed`, of what this follows.
     pub(super) fn may_sleep(&self) -> bool {
         self.heard_beacon && !self.monitor.probing() && !self.watch.moving()
@@ -169,6 +181,11 @@ impl<D: Device> Rtl8822c<D> {
         if frame.header().transmitter != Some(context.bssid())
             || self.station.phase() != Peering::Associated
         {
+            return Ok(());
+        }
+        // One still queued when the link moved is of the channel it left.
+        let control = following.definition.control;
+        if (frame.radio.band, frame.radio.channel) != (control.band, control.number) {
             return Ok(());
         }
         let silence = following.monitor.silence(now);
@@ -219,13 +236,32 @@ impl<D: Device> Rtl8822c<D> {
             }
             _ => false,
         };
+        let settled = !following.watch.moving();
         if parameters && let Some((_, edca)) = following.edca {
             Self::hardware(self.device.set_edca(&edca, slot))?;
         }
         if moved {
             self.retune(&context)?;
         }
+        if settled {
+            self.renew(&context, frame, now);
+        }
         Ok(())
+    }
+
+    /// `ieee80211_rx_bss_info`: the AP's record follows its beacons, so a link
+    /// that ends is sought where the AP is now, and its channel and signal are
+    /// told as they are.
+    fn renew(&mut self, context: &AssociationContext, frame: &Mpdu, now: u64) {
+        let ticket = context.beacon().ticket;
+        let mut policy = Admitted(&self.channels);
+        let Ok(mut bss) = scan::result::parse(ticket, frame, self.address, &mut policy) else {
+            return;
+        };
+        if let Some(following) = &mut self.following {
+            bss.signal_dbm = bss.signal_dbm.map(|signal| following.weigh(signal));
+        }
+        self.hear(bss, now);
     }
 
     /// What `ieee80211_sta_process_chanswitch` makes of an announcement on
@@ -438,6 +474,11 @@ impl<D: Device> Rtl8822c<D> {
             return Ok(());
         };
         let definition = following.definition;
+        // `ieee80211_chswitch_done`: every frame from here on is of this channel,
+        // and the station refuses one of any other.
+        if self.station.switch_channel(context, definition).is_err() {
+            return self.lose();
+        }
         let eirp_mbm = self.eirp_mbm(definition.control.frequency_mhz);
         Self::hardware(self.device.tune(&definition, false, eirp_mbm))?;
         self.tuned = Some(definition.control);

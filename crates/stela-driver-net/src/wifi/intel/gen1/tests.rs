@@ -24,7 +24,7 @@ use crate::{
         pages::DmaPages,
     },
     wifi::{
-        Band,
+        Band, Channel,
         connection::{keeper::Radio as _, security::Security},
         network::{Network, Secret},
         realtek::station::{
@@ -32,7 +32,7 @@ use crate::{
             tests::{AP, FixedEntropy, HT, LOCAL, RSN, SSID, WMM, data, eapol, ip, management},
         },
         sae::{self, Derivation, Exchange},
-        station::Phase,
+        station::{Phase, operations::ChannelDefinition, phy::Width},
         supplicant::tests::Authenticator,
     },
 };
@@ -223,6 +223,8 @@ struct Board {
     answer: Option<(u64, Vec<u8>)>,
     /// The country the AP names.
     names: Option<[u8; 2]>,
+    /// The channel the AP's beacons say it moves to, and in how many of them.
+    moves: Option<[u8; 2]>,
     /// The channel of the network's other AP, which is heard and never
     /// answers.
     deaf: Option<u16>,
@@ -809,6 +811,11 @@ impl Board {
         if let Some([first, second]) = self.names {
             frame.extend([7, 6, first, second, 4, 36, 4, 30]);
         }
+        if let Some([channel, count]) = self.moves {
+            frame.extend([37, 3, 0, channel, count]);
+            let center = if channel < 149 { 42 } else { 155 };
+            frame.extend([196, 5, 194, 3, 1, center, 0]);
+        }
         frame
     }
 
@@ -988,6 +995,7 @@ fn board(channel: u16) -> Rc<RefCell<Board>> {
         rude: false,
         thinks: 0,
         names: None,
+        moves: None,
         answer: None,
         deaf: None,
         exchange: None,
@@ -1029,7 +1037,16 @@ fn station(board: &Rc<RefCell<Board>>) -> Station {
 }
 
 fn station_with(board: &Rc<RefCell<Board>>, secret: Secret) -> Station {
-    let country = regdb(&[(*b"FR", &RULES)]).select(*b"FR").unwrap();
+    station_under(board, secret, &RULES)
+}
+
+/// [`station_with`], in a country of `rules`.
+fn station_under(
+    board: &Rc<RefCell<Board>>,
+    secret: Secret,
+    rules: &[(u32, u32, u8, u16)],
+) -> Station {
+    let country = regdb(&[(*b"FR", rules)]).select(*b"FR").unwrap();
     let network = Network {
         alternates: Default::default(),
         ssid: SSID.to_vec(),
@@ -1482,8 +1499,16 @@ fn a_join_tries_5_ghz_first_and_falls_back_to_the_other_band() {
 
 /// Join the model's AP by WPA3, to association, and its side of the handshake.
 fn proved(board: &Rc<RefCell<Board>>) -> (Station, Authenticator) {
+    proved_under(board, &RULES)
+}
+
+/// [`proved`], in a country of `rules`.
+fn proved_under(
+    board: &Rc<RefCell<Board>>,
+    rules: &[(u32, u32, u8, u16)],
+) -> (Station, Authenticator) {
     board.borrow_mut().sae = true;
-    let mut wifi = station_with(board, Secret::parse(PASSPHRASE).unwrap());
+    let mut wifi = station_under(board, Secret::parse(PASSPHRASE).unwrap(), rules);
     // As the guest's menu asks.
     assert!(wifi.join_network(SSID, Secret::parse(PASSPHRASE).unwrap()));
     let joined = run(&mut wifi, board, |wifi, _| {
@@ -1540,6 +1565,85 @@ fn a_hotspot_that_changes_band_is_followed_by_itself() {
         let held = board.borrow();
         let last = held.sent(0x08).last().map(|phy| phy[17]);
         assert_eq!(last, Some(to as u8));
+    }
+}
+
+/// A phone moves its hotspot to a clearer channel with the station on it.
+#[test]
+fn a_hotspot_that_changes_channel_keeps_its_link() {
+    // The card only listens on the top of the band until an AP is heard there.
+    let rules = [
+        (2_402_000, 2_482_000, 0, 2000),
+        (5_170_000, 5_250_000, 0, 2000),
+        (5_735_000, 5_835_000, 0, 1400),
+    ];
+    for (from, to) in [(44u16, 149u16), (149, 44), (1, 11)] {
+        let board = board(from);
+        let (mut wifi, ap) = proved_under(&board, &rules);
+        shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+        board.borrow_mut().moves = Some([to as u8, 3]);
+        assert!(run(&mut wifi, &board, |_, board| board.phy == to));
+        {
+            let mut held = board.borrow_mut();
+            held.moves = None;
+            held.channel = to;
+            let moved = held.sent(0x08).last().map(|phy| phy[16..20].to_vec());
+            // All of the 80 MHz the new channel is in, 10 MHz over its middle
+            // or 30 under it (`iwl_mvm_get_ctrl_pos`), or 2.4 GHz's 20.
+            let expected = match to {
+                44 => vec![0, 44, 2, 4],
+                149 => vec![0, 149, 2, 1],
+                _ => vec![1, 11, 0, 0],
+            };
+            assert_eq!(moved, Some(expected));
+            // Bluetooth is told of the 2.4 GHz channel to keep clear of.
+            let clear = (to == 11).then(|| {
+                let control = Channel {
+                    band: Band::Ghz2,
+                    number: 11,
+                    frequency_mhz: 2462,
+                };
+                wire::bluetooth_channel(Some(&ChannelDefinition {
+                    control,
+                    width: Width::Mhz20,
+                    center1_mhz: 2462,
+                    center2_mhz: None,
+                    punctured: 0,
+                }))
+            });
+            let told = held.sent(0x5d).last().map(|told| told.to_vec());
+            assert_eq!(told, clear);
+        }
+        for number in 1..=50u8 {
+            wifi.transmit(&ip(number)).unwrap();
+            let value = [0x45, 0, 0, 20, 9, number];
+            let down = data(LOCAL, number.into(), [8, 0], &value, Some((0, number)));
+            board.borrow_mut().air.push_back((down, true));
+            board.borrow_mut().pass();
+            wifi.carrier();
+            let came = wifi.receive().unwrap().map(|frame| frame[14..].to_vec());
+            assert_eq!(came, Some(value.to_vec()), "{from} {to} {number}");
+            crate::test_clock::advance(CLOCK, 5_000);
+        }
+        // Long enough for a dead link to be told and left.
+        let mut looks = 0;
+        assert!(run(&mut wifi, &board, |_, _| {
+            looks += 1;
+            looks > 1000
+        }));
+        assert!(wifi.carrier());
+        assert_eq!(requests(&board.borrow()).len(), 1);
+        assert_eq!(wifi.association().map(|bss| bss.channel), Some(to));
+        // A link lost later is sought first where it was, not where it began.
+        let scans = board.borrow().sent(0x51).len();
+        board.borrow_mut().quiet = true;
+        assert!(run(&mut wifi, &board, |_, board| {
+            board.sent(0x51).len() > scans
+        }));
+        let held = board.borrow();
+        let scan = held.sent(0x51)[scans];
+        let list = scan.len() - 512 - 16 - 480;
+        assert_eq!((scan[4], half(scan, list + 4)), (1, Some(to)));
     }
 }
 

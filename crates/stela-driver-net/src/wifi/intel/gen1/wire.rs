@@ -899,6 +899,8 @@ pub(super) struct Arrival {
     pub band_2ghz: bool,
     pub channel: u16,
     pub signal_dbm: Option<i8>,
+    /// `rate_n_flags`.
+    pub rate: u32,
 }
 
 impl Arrival {
@@ -915,28 +917,36 @@ impl Arrival {
             band_2ghz: half(data, 20)? & 1 != 0,
             channel: half(data, 22)?,
             signal_dbm: strongest.map(|energy| -(energy.min(127) as i8)),
+            rate: word(data, 24 + 32).unwrap_or(0),
         })
     }
 }
 
+/// Why a frame is not taken: it came damaged, or its MIC does not match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unfit {
+    Damaged,
+    Altered,
+}
+
 /// A frame out of `REPLY_RX_MPDU_CMD`: its bytes, and whether the card
-/// decrypted them. `None` for one it could not vouch for.
-pub(super) fn received(data: &[u8]) -> Option<(&[u8], bool)> {
-    let count = usize::from(half(data, 0)?);
-    let frame = data.get(4..4 + count)?;
-    let status = word(data, 4 + count)?;
+/// decrypted them.
+pub(super) fn received(data: &[u8]) -> core::result::Result<(&[u8], bool), Unfit> {
+    let count = usize::from(half(data, 0).ok_or(Unfit::Damaged)?);
+    let frame = data.get(4..4 + count).ok_or(Unfit::Damaged)?;
+    let status = word(data, 4 + count).ok_or(Unfit::Damaged)?;
     // CRC_OK and OVERRUN_OK.
     if status & 3 != 3 || frame.len() < 10 {
-        return None;
+        return Err(Unfit::Damaged);
     }
     let protected = frame[1] & 0x40 != 0;
     match (status >> 8) & 7 {
         // Not encrypted for the card, or by a way it does not know.
-        0 | 7 => Some((frame, false)),
+        0 | 7 => Ok((frame, false)),
         // CCM, whose MIC it checks.
-        2 if protected && status & (1 << 6) == 0 => None,
-        2 => Some((frame, protected)),
-        _ => Some((frame, false)),
+        2 if protected && status & (1 << 6) == 0 => Err(Unfit::Altered),
+        2 => Ok((frame, protected)),
+        _ => Ok((frame, false)),
     }
 }
 

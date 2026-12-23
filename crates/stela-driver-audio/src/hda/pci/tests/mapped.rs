@@ -424,3 +424,29 @@ fn active_dma_blocks_preparation() {
         assert!(function.config().writes.is_empty());
     }
 }
+
+/// The Cannon Lake PCH 8086:a348 names a capability list at 0x500 whose first
+/// header reads all-ones before its reset. Linux's walk ends there and
+/// snd_hda_intel runs the controller.
+#[test]
+fn an_unreadable_capability_header_ends_the_list_and_the_controller_starts() {
+    for (first, second) in [(u32::MAX, 0), (0x1003_0700, u32::MAX)] {
+        let (mut function, timer, bar) = modern_pci_model();
+        let registers = MappedModel::new();
+        registers.set(0x14, 0x500);
+        registers.set(0x500, first);
+        registers.set(0x700, second);
+        // SAFETY: The PCI function and mapped byte vector are owned by this test; Rc
+        // aliases are used sequentially. No firmware or background DMA can race them.
+        let result = unsafe {
+            prepare_with_registers(
+                &mut function,
+                bar,
+                &timer,
+                Ownership::ExclusiveLegacy,
+                registers.clone(),
+            )
+        };
+        assert!(result.is_ok(), "first header {first:#x}");
+    }
+}

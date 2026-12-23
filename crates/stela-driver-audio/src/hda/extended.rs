@@ -100,7 +100,14 @@ pub(super) fn inspect<R: Registers>(
             return Err(Error::InvalidExtendedCapability { offset });
         }
         extent(registers, offset, 4)?;
-        let header = control(registers, offset)?;
+        // A header that reads all-ones ends the walk, as in Linux's
+        // snd_hdac_bus_parse_capabilities, which then runs the controller on
+        // what it found before (8086:a348, a Cannon Lake PCH: all-ones at
+        // 0x500 before the controller's reset). Reset walks the list again.
+        let header = registers.read32(offset);
+        if header == u32::MAX {
+            break;
+        }
         let id = ((header >> 16) & 0xfff) as u16;
         let version = (header >> 28) as u8;
         // Raptor Lake PCH (8086:7a50) reports its multi-link header as

@@ -123,9 +123,13 @@ pub fn wifi_starts(function: &crate::bus::pci::Identity) -> bool {
     // The BCM4350 (experimental), a FullMAC chip.
     let brcmfmac =
         crate::net::wifi::broadcom::Chip::of_pci(function.vendor, function.device).is_some();
+    // The Wireless-AC 3165 (experimental), once the boot asks for it.
+    let gen1 = cfg!(feature = "native-acpi")
+        && crate::net::wifi::intel::gen1::is(function.vendor, function.device)
+        && crate::net::wifi::intel::gen1::enabled();
     rtl8852ce(function)
         || rtl8852be(function)
-        || (wireless && (intel || mt792x || rtw88 || brcmfmac))
+        || (wireless && (intel || gen1 || mt792x || rtw88 || brcmfmac))
 }
 
 /// A controller refusal keeps its original typed details for boot diagnostics.
@@ -153,6 +157,7 @@ pub enum Error {
     IntelWifi(net::wifi::intel::attach::AttachError),
     MediatekWifi(net::wifi::mediatek::attach::AttachError),
     RealtekWifi(net::wifi::realtek::attach::AttachError),
+    IntelWifi7000(net::wifi::intel::gen1::attach::AttachError),
     /// An RTL8852CE whose bring-up to running firmware failed, at a step.
     Rtw89Wifi(net::wifi::realtek::ax::BringUpError),
     /// An RTL8852CE that became no station for another reason: no
@@ -208,6 +213,7 @@ impl fmt::Display for Error {
             Self::IntelWifi(error) => write!(f, "iwlwifi: {error}"),
             Self::MediatekWifi(error) => write!(f, "mt76: {error}"),
             Self::RealtekWifi(error) => write!(f, "rtw88: {error}"),
+            Self::IntelWifi7000(error) => write!(f, "iwlwifi 3165: {error}"),
             Self::Rtw89Wifi(error) => write!(f, "rtw89: {error}"),
             Self::Rtw89Station(error) => write!(f, "rtw89: {error}"),
             Self::Rtw89BusMaster(error) => write!(f, "rtw89: {RTW89_BUS_MASTER}: {error}"),
@@ -469,6 +475,9 @@ pub enum Adapter {
     IntelWifi(Box<native::Located<native::IntelWifi>>),
     MediatekWifi(Box<native::Located<native::MediatekWifi>>),
     RealtekWifi(Box<native::Located<native::RealtekWifi>>),
+    /// An Intel Wireless-AC 3165 (experimental, `net::wifi::intel::gen1`).
+    #[cfg(feature = "native-acpi")]
+    IntelWifi7000(Box<native::Located<native::IntelWifi7000>>),
     /// An RTL8852CE station (rtw89).
     Rtw89Wifi(Box<native::Located<native::Rtw89Wifi>>),
     /// A Broadcom BCM4350 FullMAC station (brcmfmac), experimental.
@@ -518,7 +527,7 @@ impl Adapter {
             Self::Tg3(_) => "tg3",
             Self::Aqtion(_) => "atlantic",
             #[cfg(feature = "native-acpi")]
-            Self::IntelWifi(_) => "iwlwifi",
+            Self::IntelWifi(_) | Self::IntelWifi7000(_) => "iwlwifi",
             Self::MediatekWifi(_) => "mt792x",
             Self::RealtekWifi(_) => "rtw88_8822ce",
             Self::Rtw89Wifi(_) => "rtw89",
@@ -565,7 +574,7 @@ impl Adapter {
     pub fn wireless(&self) -> bool {
         match self {
             #[cfg(feature = "native-acpi")]
-            Self::IntelWifi(_) => true,
+            Self::IntelWifi(_) | Self::IntelWifi7000(_) => true,
             Self::MediatekWifi(_)
             | Self::RealtekWifi(_)
             | Self::Rtw89Wifi(_)
@@ -594,6 +603,8 @@ impl Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => &device.location,
             Self::MediatekWifi(device) => &device.location,
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => &device.location,
             Self::RealtekWifi(device) => &device.location,
             Self::Rtw89Wifi(device) => &device.location,
             Self::BroadcomWifi(device) => &device.location,
@@ -611,6 +622,8 @@ impl Link for Adapter {
         match self {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.diagnostic(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
             Self::Pch(device) => device.diagnostic(),
             Self::UsbVendor(device) => device.diagnostic(),
@@ -653,6 +666,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.slowest_step(),
             Self::MediatekWifi(device) => device.slowest_step(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.slowest_step(),
             Self::RealtekWifi(device) => device.slowest_step(),
             Self::Rtw89Wifi(device) => device.slowest_step(),
             Self::BroadcomWifi(device) => device.slowest_step(),
@@ -678,6 +693,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.mac(),
             Self::MediatekWifi(device) => device.mac(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.mac(),
             Self::RealtekWifi(device) => device.mac(),
             Self::Rtw89Wifi(device) => device.mac(),
             Self::BroadcomWifi(device) => device.mac(),
@@ -702,6 +719,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.carrier(),
             Self::MediatekWifi(device) => device.carrier(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.carrier(),
             Self::RealtekWifi(device) => device.carrier(),
             Self::Rtw89Wifi(device) => device.carrier(),
             Self::BroadcomWifi(device) => device.carrier(),
@@ -726,6 +745,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.carrier_wait_us(),
             Self::MediatekWifi(device) => device.carrier_wait_us(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.carrier_wait_us(),
             Self::RealtekWifi(device) => device.carrier_wait_us(),
             Self::Rtw89Wifi(device) => device.carrier_wait_us(),
             Self::BroadcomWifi(device) => device.carrier_wait_us(),
@@ -750,6 +771,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.signals(),
             Self::MediatekWifi(device) => device.signals(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.signals(),
             Self::RealtekWifi(device) => device.signals(),
             Self::Rtw89Wifi(device) => device.signals(),
             Self::BroadcomWifi(device) => device.signals(),
@@ -766,6 +789,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.due_us(),
             Self::MediatekWifi(device) => device.due_us(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.due_us(),
             Self::RealtekWifi(device) => device.due_us(),
             Self::Rtw89Wifi(device) => device.due_us(),
             Self::BroadcomWifi(device) => device.due_us(),
@@ -777,6 +802,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.take_diagnostic(),
             Self::MediatekWifi(device) => device.take_diagnostic(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.take_diagnostic(),
             Self::RealtekWifi(device) => device.take_diagnostic(),
             Self::BroadcomWifi(device) => device.take_diagnostic(),
             _ => None,
@@ -787,6 +814,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.take_join(),
             Self::MediatekWifi(device) => device.take_join(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.take_join(),
             Self::RealtekWifi(device) => device.take_join(),
             Self::Rtw89Wifi(device) => device.take_join(),
             Self::BroadcomWifi(device) => device.take_join(),
@@ -799,6 +828,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.scan_generation(),
             Self::MediatekWifi(device) => device.scan_generation(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.scan_generation(),
             Self::RealtekWifi(device) => device.scan_generation(),
             Self::Rtw89Wifi(device) => device.scan_generation(),
             Self::BroadcomWifi(device) => device.scan_generation(),
@@ -810,6 +841,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.scan_results(),
             Self::MediatekWifi(device) => device.scan_results(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.scan_results(),
             Self::RealtekWifi(device) => device.scan_results(),
             Self::Rtw89Wifi(device) => device.scan_results(),
             Self::BroadcomWifi(device) => device.scan_results(),
@@ -821,6 +854,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.request_scan(),
             Self::MediatekWifi(device) => device.request_scan(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.request_scan(),
             Self::RealtekWifi(device) => device.request_scan(),
             Self::Rtw89Wifi(device) => device.request_scan(),
             Self::BroadcomWifi(device) => device.request_scan(),
@@ -832,6 +867,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.hold_joins(hold),
             Self::MediatekWifi(device) => device.hold_joins(hold),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.hold_joins(hold),
             Self::RealtekWifi(device) => device.hold_joins(hold),
             Self::Rtw89Wifi(device) => device.hold_joins(hold),
             Self::BroadcomWifi(device) => device.hold_joins(hold),
@@ -843,6 +880,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.join_network(ssid, secret),
             Self::MediatekWifi(device) => device.join_network(ssid, secret),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.join_network(ssid, secret),
             Self::RealtekWifi(device) => device.join_network(ssid, secret),
             Self::Rtw89Wifi(device) => device.join_network(ssid, secret),
             Self::BroadcomWifi(device) => device.join_network(ssid, secret),
@@ -854,6 +893,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.association(),
             Self::MediatekWifi(device) => device.association(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.association(),
             Self::RealtekWifi(device) => device.association(),
             Self::Rtw89Wifi(device) => device.association(),
             Self::BroadcomWifi(device) => device.association(),
@@ -879,6 +920,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.transmit(frame),
             Self::MediatekWifi(device) => device.transmit(frame),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.transmit(frame),
             Self::RealtekWifi(device) => device.transmit(frame),
             Self::Rtw89Wifi(device) => device.transmit(frame),
             Self::BroadcomWifi(device) => device.transmit(frame),
@@ -903,6 +946,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.receive(),
             Self::MediatekWifi(device) => device.receive(),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.receive(),
             Self::RealtekWifi(device) => device.receive(),
             Self::Rtw89Wifi(device) => device.receive(),
             Self::BroadcomWifi(device) => device.receive(),
@@ -927,6 +972,8 @@ impl Link for Adapter {
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(device) => device.receive_reusing(frame),
             Self::MediatekWifi(device) => device.receive_reusing(frame),
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi7000(device) => device.receive_reusing(frame),
             Self::RealtekWifi(device) => device.receive_reusing(frame),
             Self::Rtw89Wifi(device) => device.receive_reusing(frame),
             Self::BroadcomWifi(device) => device.receive_reusing(frame),
@@ -1717,6 +1764,7 @@ impl Devices {
             // device.
             Error::Realtek(_) | Error::Tg3(_) | Error::Aqtion(_) | Error::Pch(_) => "network",
             Error::IntelWifi(_)
+            | Error::IntelWifi7000(_)
             | Error::MediatekWifi(_)
             | Error::RealtekWifi(_)
             | Error::Rtw89Wifi(_)
@@ -2110,6 +2158,57 @@ unsafe fn intel_wifi(
         );
         Err((Error::IntelWifi(AttachError::NoNamespace), None))
     }
+}
+
+/// Attach the Wireless-AC 3165 `device` at `address` for `wifi.network`,
+/// once the regulatory database loaded.
+///
+/// # Safety
+/// As for [`intel_wifi`].
+#[cfg(feature = "native-acpi")]
+#[allow(
+    clippy::result_large_err,
+    reason = "a failed attach hands back the owners that must outlive the device"
+)]
+unsafe fn intel_wifi_7000(
+    services: &dyn NativeServices,
+    address: Address,
+    device: u16,
+    wifi: &WifiInputs<'_>,
+    regulatory: &Option<
+        Result<
+            crate::net::wifi::regulatory::database::Database,
+            crate::net::wifi::regulatory::database::LoadError,
+        >,
+    >,
+) -> Result<
+    (
+        native::Located<native::IntelWifi7000>,
+        net::wifi::intel::gen1::radio::Found,
+        native::wifi_claim::Quiesced,
+    ),
+    native::Failure,
+> {
+    use net::wifi::intel::gen1::attach::{AttachError, Inputs};
+    let Some(Ok(database)) = regulatory else {
+        return Err((
+            Error::IntelWifi7000(AttachError::NoRegulatoryDatabase),
+            None,
+        ));
+    };
+    let inputs = Inputs {
+        device,
+        firmware: wifi.firmware,
+        pages: services.pages(),
+        clock: wifi.clock,
+        database: database.clone(),
+        network: wifi.network.clone(),
+        entropy: services
+            .entropy()
+            .map_err(|error| (Error::Native(error), None))?,
+    };
+    // SAFETY: forwarded from the caller.
+    unsafe { native::intel_wifi_7000(services, address, inputs) }
 }
 
 /// Attach the MediaTek Wi-Fi function at `address` for `wifi.network`, its
@@ -3565,6 +3664,32 @@ unsafe fn attach_native(
                     .push((address, function.class, NO_WIFI_NETWORK));
                 return;
             };
+            #[cfg(feature = "native-acpi")]
+            if net::wifi::intel::gen1::is(function.vendor, function.device) {
+                // SAFETY: as for tg3 below.
+                match unsafe {
+                    intel_wifi_7000(
+                        services,
+                        address,
+                        function.device,
+                        wifi,
+                        &devices.regulatory,
+                    )
+                } {
+                    Ok((link, found, quiesced)) => {
+                        wifi_quiesced(devices, address, quiesced);
+                        devices
+                            .warnings
+                            .push((address, Warning::Text(alloc::format!("{found}"))));
+                        devices.nics.push(Adapter::IntelWifi7000(Box::new(link)));
+                    }
+                    Err((error, kept)) => {
+                        devices.failures.push((address, error));
+                        devices.owners.extend(kept);
+                    }
+                }
+                return;
+            }
             // SAFETY: as for tg3 below; the companion is this
             // function's own.
             match unsafe {

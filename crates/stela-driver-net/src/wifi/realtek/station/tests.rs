@@ -20,26 +20,26 @@ extern crate std;
 const CLOCK: Clock = Clock {
     ticks_per_microsecond: 1_000,
 };
-const LOCAL: [u8; 6] = [2, 0x12, 0x34, 0x56, 0x78, 0x9a];
-const AP: [u8; 6] = [2, 3, 4, 5, 6, 7];
-const RSN: [u8; 22] = [
+pub(in crate::wifi) const LOCAL: [u8; 6] = [2, 0x12, 0x34, 0x56, 0x78, 0x9a];
+pub(in crate::wifi) const AP: [u8; 6] = [2, 3, 4, 5, 6, 7];
+pub(in crate::wifi) const RSN: [u8; 22] = [
     48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
 ];
 /// An AP's HT capabilities and operation on channel 1, one stream at 20 MHz.
-const HT: [u8; 52] = [
+pub(in crate::wifi) const HT: [u8; 52] = [
     45, 26, 0x2c, 1, 0x17, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     61, 22, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 /// A WMM parameter element: best effort at the defaults of each class.
-const WMM: [u8; 26] = [
+pub(in crate::wifi) const WMM: [u8; 26] = [
     221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0,
     0x62, 0x32, 0x2f, 0,
 ];
-const SSID: &[u8] = b"test";
+pub(in crate::wifi) const SSID: &[u8] = b"test";
 
 /// Each read one byte over the last, from 0x5a.
 #[derive(Default)]
-struct FixedEntropy(AtomicU8);
+pub(in crate::wifi) struct FixedEntropy(AtomicU8);
 
 impl Entropy for FixedEntropy {
     fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
@@ -372,7 +372,7 @@ fn rates(channel: u16) -> [u8; 4] {
 }
 
 /// An AP's management frame to the station.
-fn management(subtype: u8, body: &[u8]) -> Vec<u8> {
+pub(in crate::wifi) fn management(subtype: u8, body: &[u8]) -> Vec<u8> {
     let mut frame = vec![0; 24];
     frame[0] = subtype;
     frame[4..10].copy_from_slice(&LOCAL);
@@ -423,7 +423,7 @@ fn advertised(air: &Air, channel: u8) -> Vec<u8> {
 
 /// A data frame from the AP to `receiver`, with `key` its index and packet
 /// number.
-fn data(
+pub(in crate::wifi) fn data(
     receiver: [u8; 6],
     sequence: u16,
     kind: [u8; 2],
@@ -450,7 +450,7 @@ fn data(
 }
 
 /// What the station sent past `frame`'s header, IV and LLC when it is EAPOL.
-fn eapol(frame: &[u8]) -> Option<&[u8]> {
+pub(in crate::wifi) fn eapol(frame: &[u8]) -> Option<&[u8]> {
     if frame[0] & 0x0c != 8 {
         return None;
     }
@@ -550,7 +550,7 @@ fn connected_under(
 }
 
 /// An IPv4 frame to the AP under `tos`.
-fn ip(tos: u8) -> Vec<u8> {
+pub(in crate::wifi) fn ip(tos: u8) -> Vec<u8> {
     let mut ethernet = vec![0; 14];
     ethernet[..6].copy_from_slice(&AP);
     ethernet[6..12].copy_from_slice(&LOCAL);

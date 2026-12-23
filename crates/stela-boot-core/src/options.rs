@@ -182,6 +182,9 @@ pub const NO_INTEL_WIFI_WIDE: &str = "--no-intel-wifi-wide";
 /// Sets up the Bluetooth of an Intel Wireless 3165 or 7265 (USB 8087:0a2a),
 /// a legacy ROM chip whose setup is new, so it stays off without this.
 pub const INTEL_BLUETOOTH_ROM: &str = "--intel-bluetooth-rom";
+/// Starts the Wi-Fi of an Intel Wireless-AC 3165 (PCI 8086:3165 and 3166),
+/// whose driver is new, so it stays off without this.
+pub const INTEL_WIFI_7000: &str = "--intel-wifi-7000";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -1078,6 +1081,9 @@ pub struct System {
     /// ([`INTEL_BLUETOOTH_ROM`], `stela_drivers`' `bluetooth::intel::rom`).
     /// Off unless given.
     pub intel_bluetooth_rom: bool,
+    /// Start the Wi-Fi of an Intel Wireless-AC 3165 ([`INTEL_WIFI_7000`],
+    /// `stela_drivers`' `net::wifi::intel::gen1`). Off unless given.
+    pub intel_wifi_7000: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1252,6 +1258,7 @@ impl Default for System {
             intel_wifi_wide: false,
             no_intel_wifi_wide: false,
             intel_bluetooth_rom: false,
+            intel_wifi_7000: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -2003,6 +2010,7 @@ impl fmt::Display for System {
         line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
         line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
         line.flag(INTEL_BLUETOOTH_ROM, self.intel_bluetooth_rom)?;
+        line.flag(INTEL_WIFI_7000, self.intel_wifi_7000)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

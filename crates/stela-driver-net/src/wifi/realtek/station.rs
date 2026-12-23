@@ -142,6 +142,8 @@ pub struct CamKey<'a> {
     pub kind: u8,
     pub group: bool,
     pub peer: Mac,
+    /// The AP's management frames to the station come under its key too.
+    pub protects_management: bool,
     pub material: &'a [u8; 16],
 }
 
@@ -153,6 +155,20 @@ pub trait Device {
     /// Whether the station may ask for transmit Block Ack agreements, and join
     /// data into A-MSDUs.
     const AGGREGATES: bool = true;
+    /// [`keeper::Radio::RETURNS_AT_ONCE`], each end of a link told with its
+    /// reason.
+    const RETURNS_AT_ONCE: bool = false;
+    /// How long an AP may stay silent before its link is given up, past
+    /// mac80211's own probes.
+    const PATIENCE_US: u64 = 0;
+    /// Whether a frame of an SAE exchange waits for
+    /// [`Self::prepare_exchange`]'s stay to begin.
+    const STAYS_FOR_EXCHANGES: bool = false;
+    /// Whether a station no country was named to keeps its power within the
+    /// rules of the AP's, as `regulatory_hint_country_ie` does.
+    const HEEDS_AP_COUNTRY: bool = false;
+    /// How long a network stays listed after it was last heard.
+    const BSS_EXPIRY_US: u64 = BSS_EXPIRY_US;
     /// The HT and VHT capabilities, as elements of an association request.
     fn capabilities(band: Band) -> Vec<u8> {
         capability_elements(band)
@@ -172,9 +188,9 @@ pub trait Device {
         Ok(false)
     }
     /// A receive Block Ack agreement on `tid` from the sequence number
-    /// `start`, or its end. The host reorders either way.
-    fn set_block_ack(&mut self, _tid: u8, _start: Option<u16>) -> Result<(), String> {
-        Ok(())
+    /// `start`, or its end. False refuses it. The host reorders either way.
+    fn set_block_ack(&mut self, _tid: u8, _start: Option<u16>) -> Result<bool, String> {
+        Ok(true)
     }
     /// `rtw_set_channel`. While `scanning`, no calibration follows.
     fn tune(
@@ -235,6 +251,10 @@ pub trait Device {
     fn limitation(&mut self) -> Option<&'static str> {
         None
     }
+    /// Its state in a line for the log, with no address or name in it.
+    fn diagnostic(&self) -> Option<String> {
+        None
+    }
     /// The device was quarantined: no call reaches it again until a
     /// [`Self::recover`] that is [`Recovery::Done`].
     fn lost(&self) -> bool {
@@ -249,6 +269,10 @@ pub trait Device {
     /// [`Recovery::Done`].
     fn recover(&mut self) -> Result<Recovery, String> {
         Err(String::from("no chip reset"))
+    }
+    /// `drv_mgd_prepare_tx` ahead of a frame of an SAE exchange.
+    fn prepare_exchange(&mut self) -> Result<(), String> {
+        Ok(())
     }
     /// Nothing holds frames back: a calibration [`Self::prepare_transmit`]
     /// began has ended. Each [`Self::receive`] takes a step of it.
@@ -600,6 +624,8 @@ pub struct Rtl8822c<D: Device> {
     address: Mac,
     clock: Clock,
     country: Country,
+    /// The country the AP last approached names.
+    ap_country: Option<Country>,
     channels: Vec<(Channel, u32)>,
     station: Station,
     scanner: Scanner,
@@ -657,6 +683,12 @@ pub struct Rtl8822c<D: Device> {
     /// A join whose authentication waits for the calibration
     /// `rtw_ops_mgd_prepare_tx` began, as mac80211 waits for that call.
     pending_join: Option<(usize, Join)>,
+    /// The established links that ended other than by this station.
+    ended: u32,
+    /// The silences an AP came back from.
+    silences: u32,
+    /// A stay was asked for the exchange's frame at the outbox's head.
+    staying: bool,
 }
 
 impl<D: Device> Rtl8822c<D> {
@@ -672,6 +704,7 @@ impl<D: Device> Rtl8822c<D> {
             address,
             clock,
             country,
+            ap_country: None,
             channels,
             station: Station::new(address).map_err(Error::Station)?,
             scanner: Scanner::new(address).map_err(Error::Scan)?,
@@ -709,6 +742,9 @@ impl<D: Device> Rtl8822c<D> {
             reported: Vec::new(),
             dropped: 0,
             pending_join: None,
+            ended: 0,
+            silences: 0,
+            staying: false,
         })
     }
 
@@ -721,6 +757,7 @@ impl<D: Device> Rtl8822c<D> {
             address,
             clock,
             country: _,
+            ap_country: _,
             channels: _,
             station,
             scanner,
@@ -758,7 +795,11 @@ impl<D: Device> Rtl8822c<D> {
             reported: _,
             dropped: _,
             pending_join,
+            ended: _,
+            silences: _,
+            staying,
         } = self;
+        *staying = false;
         *station = Station::new(*address).map_err(Error::Station)?;
         *scanner = Scanner::new(*address).map_err(Error::Scan)?;
         *hop = None;
@@ -808,7 +849,36 @@ impl<D: Device> Rtl8822c<D> {
 
     /// `chan->max_reg_power` of the channel at `frequency_mhz`.
     fn eirp_mbm(&self, frequency_mhz: u16) -> i32 {
-        self.regulated_power_dbm(frequency_mhz) * 100
+        let own = self.regulated_power_dbm(frequency_mhz);
+        if !D::HEEDS_AP_COUNTRY || self.country.alpha2() != *b"00" {
+            return own * 100;
+        }
+        let there = self
+            .ap_country
+            .as_ref()
+            .map(|country| country.channel(frequency_mhz))
+            .filter(|regulated| regulated.flags & DISABLED == 0)
+            .map(|regulated| regulated.max_reg_dbm);
+        let most = match there {
+            Some(dbm) => dbm,
+            // Europe's 25 mW, the least a country allows there.
+            None if frequency_mhz >= 5725 => 14,
+            None => own,
+        };
+        own.min(most) * 100
+    }
+
+    /// The rules of the country that `elements` name.
+    fn country_of(&self, elements: &[u8]) -> Option<Country> {
+        let mut rest = elements;
+        while let [id, length, tail @ ..] = rest {
+            let (body, next) = tail.split_at_checked(usize::from(*length))?;
+            if let (7, [first, second, _, ..]) = (*id, body) {
+                return self.country.neighbour([*first, *second]);
+            }
+            rest = next;
+        }
+        None
     }
 
     fn unsupported(&mut self, operation: &'static str) {
@@ -846,14 +916,48 @@ impl<D: Device> Rtl8822c<D> {
             self.events
                 .push_back(keeper::Event::SaeEnded(format!("{failure:?}")));
         }
+        if D::RETURNS_AT_ONCE
+            && self.port_open
+            && let Some(failure) = failure
+        {
+            self.tell_end(&format!("{failure:?}"));
+            self.events.push_back(keeper::Event::ConnectionLost);
+        }
         self.departing = Some(ticket);
         self.left = true;
         self.port_open = false;
         self.admitted = None;
         self.outbox.clear();
+        self.staying = false;
         self.held.clear();
         self.parked.clear();
         self.end_aggregation();
+    }
+
+    /// Say why a link ended. The count keeps each line its own, where the
+    /// keeper tells a repeated one once.
+    fn tell_end(&mut self, why: &str) {
+        if D::RETURNS_AT_ONCE {
+            self.ended = self.ended.saturating_add(1);
+            self.events.push_back(keeper::Event::Notice(format!(
+                "{}: link {} ended: {why}",
+                D::NAME,
+                self.ended
+            )));
+        }
+    }
+
+    /// Tell a silence the link outlived, the first few of them.
+    fn quiet(&mut self, silence_us: u64) {
+        self.silences = self.silences.saturating_add(1);
+        if D::RETURNS_AT_ONCE && self.silences <= 20 {
+            self.events.push_back(keeper::Event::Notice(format!(
+                "{}: silence {} of the AP lasted {} ms and the link held",
+                D::NAME,
+                self.silences,
+                silence_us / 1000
+            )));
+        }
     }
 
     /// `ieee80211_sta_tear_down_BA_sessions`, with no frame left to send.
@@ -922,6 +1026,9 @@ impl<D: Device> Rtl8822c<D> {
     /// `ieee80211_prep_channel` for the exchange ahead of an association.
     fn approach(&mut self, bss: &Bss) -> Result<(), Error> {
         Self::hardware(self.device.filter_beacons(true))?;
+        if D::HEEDS_AP_COUNTRY {
+            self.ap_country = self.country_of(&bss.elements);
+        }
         let eirp_mbm = self.eirp_mbm(bss.channel.frequency_mhz);
         Self::hardware(self.device.tune(&twenty(bss.channel), false, eirp_mbm))?;
         self.tuned = Some(bss.channel);
@@ -1092,9 +1199,22 @@ impl<D: Device> Rtl8822c<D> {
             if self.silent() {
                 return Ok(());
             }
+            // `ieee80211_auth` has the driver hold the channel for each frame
+            // of the exchange, which the computing before it may outlast.
+            let exchange = D::STAYS_FOR_EXCHANGES
+                && ticket.is_none()
+                && self.station.phase() == Peering::ExternalAuthenticating;
+            if exchange {
+                if !core::mem::replace(&mut self.staying, true) {
+                    Self::hardware(self.device.prepare_exchange())?;
+                }
+                if !self.device.ready() {
+                    return Ok(());
+                }
+            }
             let band = self.tuned.map_or(Band::Ghz2, |channel| channel.band);
             let basic = self.context.as_ref().map(|c| c.negotiated().legacy.basic);
-            let report = ticket.is_some().then_some(self.report);
+            let report = (ticket.is_some() || exchange).then_some(self.report);
             let bytes = if bytes[1] & 0x40 != 0 {
                 self.seal(&bytes)?
             } else {
@@ -1105,9 +1225,12 @@ impl<D: Device> Rtl8822c<D> {
                 return Ok(());
             }
             self.outbox.pop_front();
-            if let Some(ticket) = ticket {
+            self.staying = false;
+            if report.is_some() {
                 self.reporting = report;
                 self.report = self.report.wrapping_add(4);
+            }
+            if let Some(ticket) = ticket {
                 self.station.submitted(ticket).map_err(Error::Station)?;
             }
         }
@@ -1506,9 +1629,13 @@ impl<D: Device> Rtl8822c<D> {
                 }
                 if self.reporting == Some(number) {
                     self.reporting = None;
-                    self.station
-                        .management_status(acknowledged, now)
-                        .map_err(Error::Station)?;
+                    // A frame of an exchange the AP missed goes again after
+                    // its wait, not at once: the AP may be away for a moment.
+                    if acknowledged || self.station.phase() != Peering::ExternalAuthenticating {
+                        self.station
+                            .management_status(acknowledged, now)
+                            .map_err(Error::Station)?;
+                    }
                 }
                 Ok(())
             }
@@ -1920,12 +2047,13 @@ impl<D: Device> Rtl8822c<D> {
                         REORDER_TICKS_PER_SECOND,
                     ) {
                         Ok(reorder) => {
-                            Self::hardware(
-                                self.device
-                                    .set_block_ack(session.tid(), Some(session.start_sequence())),
-                            )?;
-                            self.agreements[tid] = Some(reorder);
-                            Completion::Accepted
+                            let start = Some(session.start_sequence());
+                            if Self::hardware(self.device.set_block_ack(session.tid(), start))? {
+                                self.agreements[tid] = Some(reorder);
+                                Completion::Accepted
+                            } else {
+                                Completion::RejectedAndIdle
+                            }
                         }
                         Err(_) => {
                             self.unsupported("a Block Ack window the host cannot hold");
@@ -1998,6 +2126,8 @@ impl<D: Device> Rtl8822c<D> {
             let (handle, join) = self.pending_join.take().ok_or(Error::Pending)?;
             self.begin_join(handle, join)?;
         }
+        // The join above ran the station's clock on.
+        let now = self.clock.now_us();
         Self::hardware(self.device.coexist(now))?;
         self.announce_streams()?;
         self.watchdog(now)?;
@@ -2123,6 +2253,10 @@ impl<D: Device> Link for Rtl8822c<D> {
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         Ok(self.received.pop_front())
     }
+    fn diagnostic(&mut self) -> Option<String> {
+        let state = self.device.diagnostic()?;
+        Some(format!("phase={:?} {state}", self.station.phase()))
+    }
 }
 
 impl<D: Device> Radio for Rtl8822c<D> {
@@ -2132,6 +2266,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
     type Error = Error;
 
     const NAME: &'static str = D::NAME;
+    const RETURNS_AT_ONCE: bool = D::RETURNS_AT_ONCE;
     /// rtw88 leaves `max_listen_interval` at mac80211's default.
     const LISTEN_INTERVAL: u16 = 5;
 
@@ -2236,7 +2371,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
         self.pending_join = None;
         self.power_save(false)?;
         self.observed
-            .retain(|heard| now.saturating_sub(heard.at) < BSS_EXPIRY_US);
+            .retain(|heard| now.saturating_sub(heard.at) < D::BSS_EXPIRY_US);
         let channels = request.channels().to_vec();
         let mut policy = Admitted(&self.channels);
         let ticket = self
@@ -2297,6 +2432,12 @@ impl<D: Device> Radio for Rtl8822c<D> {
 
     fn observation(&self, handle: usize) -> Result<Arc<NativeBssObservation>, Error> {
         self.observed(handle)
+    }
+
+    fn heard_since(&self, handle: usize, at: u64) -> bool {
+        self.observed
+            .get(handle)
+            .is_some_and(|heard| heard.at >= at)
     }
 
     fn join(&mut self, handle: usize, join: Join, _: ()) -> Result<(), Error> {
@@ -2395,7 +2536,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
         if let Some(wmm) = &context.negotiated().wmm {
             Self::hardware(self.device.set_edca(&wmm.access_categories, slot))?;
         }
-        let following = follow::Following::new(&context, self.clock.now_us());
+        let following = follow::Following::new(&context, D::PATIENCE_US, self.clock.now_us());
         let info = rate_info(&context, following.width(), true, 0);
         self.following = Some(following);
         Self::hardware(self.device.adapt_rates(&context, info))?;
@@ -2484,6 +2625,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
             kind,
             group: !pairwise,
             peer: if pairwise { peer } else { Mac::BROADCAST },
+            protects_management: self.station.requires_protected_management(),
             material: temporal,
         }))?;
         slot.complete_install(ticket, InstallOutcome::Accepted)
@@ -2593,4 +2735,4 @@ impl<D: Device> Radio for Rtl8822c<D> {
 
 mod follow;
 #[cfg(test)]
-mod tests;
+pub(in crate::wifi) mod tests;

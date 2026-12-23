@@ -150,7 +150,13 @@ fn read(volume: &mut FileSystem) -> Option<Choices> {
         .and_then(|bytes| String::from_utf8(bytes).map_err(|_| refuse!("choices.cfg is not UTF-8")))
         .and_then(|text| Ok(Choices::parse(&text)?));
     match choices {
-        Ok(choices) => Some(choices),
+        Ok(choices) => {
+            // The menu offers the Wi-Fi of a chip an entry would start.
+            stela_drivers::net::wifi::intel::gen1::enable(choices.entries.iter().any(|entry| {
+                System::parse(&entry.options).is_ok_and(|system| system.intel_wifi_7000)
+            }));
+            Some(choices)
+        }
         Err(error) => {
             output::arguments(format_args!("CHOICES refused: {error}\n"));
             None

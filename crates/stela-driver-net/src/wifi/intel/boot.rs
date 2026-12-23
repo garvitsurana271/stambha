@@ -124,14 +124,22 @@ pub const WINDOW: u32 = 16384;
 /// Whether an access of `width` bytes at `register` is aligned and inside
 /// [`WINDOW`].
 pub fn reach(register: u32, width: u32) -> Result<usize, power::AccessError> {
+    reach_within(WINDOW, register, width)
+}
+/// [`reach`] in a window of `bytes`.
+fn reach_within(bytes: u32, register: u32, width: u32) -> Result<usize, power::AccessError> {
     match register.checked_add(width) {
-        Some(end) if register.is_multiple_of(width) && end <= WINDOW => Ok(register as usize),
+        Some(end) if register.is_multiple_of(width) && end <= bytes => Ok(register as usize),
         _ => Err(power::AccessError::Bounds),
     }
 }
+/// BAR0 of a Wireless-AC 3165, which holds no MSI-X registers.
+pub const GEN1_WINDOW: u32 = 8192;
 #[derive(Clone)]
 pub struct NativeBootIo {
     registers: Mmio,
+    /// The bytes of BAR0 it reaches.
+    bytes: u32,
     minimum: Rc<dyn crate::bus::pci::power::Timer>,
     owner: Rc<dyn FunctionOwner>,
 }
@@ -149,6 +157,29 @@ impl NativeBootIo {
         owner: Rc<dyn FunctionOwner>,
         minimum: Rc<dyn crate::bus::pci::power::Timer>,
     ) -> Result<Self, Error> {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::over(window.cast(), WINDOW, owner, minimum) }
+    }
+    /// [`Self::from_window`] for a Wireless-AC 3165.
+    ///
+    /// # Safety
+    /// As there, with a mapping of the [`GEN1_WINDOW`] bytes `window` names.
+    pub unsafe fn from_gen1_window(
+        window: NonNull<[u8; GEN1_WINDOW as usize]>,
+        owner: Rc<dyn FunctionOwner>,
+        minimum: Rc<dyn crate::bus::pci::power::Timer>,
+    ) -> Result<Self, Error> {
+        // SAFETY: forwarded from the caller.
+        unsafe { Self::over(window.cast(), GEN1_WINDOW, owner, minimum) }
+    }
+    /// # Safety
+    /// As for [`Self::from_window`], with `bytes` mapped at `window`.
+    unsafe fn over(
+        window: NonNull<u8>,
+        bytes: u32,
+        owner: Rc<dyn FunctionOwner>,
+        minimum: Rc<dyn crate::bus::pci::power::Timer>,
+    ) -> Result<Self, Error> {
         minimum
             .check()
             .map_err(|error| Error::Pci(crate::block::BlockError::PciPower(error)))?;
@@ -157,7 +188,8 @@ impl NativeBootIo {
         }
         Ok(Self {
             // SAFETY: covered by this function's own safety contract.
-            registers: unsafe { Mmio::new(window.as_ptr().cast::<u8>() as u64, WINDOW as usize) },
+            registers: unsafe { Mmio::new(window.as_ptr() as u64, bytes as usize) },
+            bytes,
             minimum,
             owner,
         })
@@ -165,10 +197,13 @@ impl NativeBootIo {
 }
 impl Csr for NativeBootIo {
     fn read32(&mut self, register: u32) -> Result<u32, power::AccessError> {
-        Ok(self.registers.read32(reach(register, 4)?))
+        Ok(self
+            .registers
+            .read32(reach_within(self.bytes, register, 4)?))
     }
     fn write32(&mut self, register: u32, value: u32) -> Result<(), power::AccessError> {
-        self.registers.write32(reach(register, 4)?, value);
+        self.registers
+            .write32(reach_within(self.bytes, register, 4)?, value);
         Ok(())
     }
     fn delay_us(&mut self, microseconds: u32) -> Result<(), power::AccessError> {
@@ -180,7 +215,8 @@ impl Csr for NativeBootIo {
 // SAFETY: construction requires the owned exclusive requester/BAR.
 unsafe impl BootIo for NativeBootIo {
     fn write8(&mut self, register: u32, value: u8) -> Result<(), power::AccessError> {
-        self.registers.write8(reach(register, 1)?, value);
+        self.registers
+            .write8(reach_within(self.bytes, register, 1)?, value);
         Ok(())
     }
     fn reset_function(&mut self) -> Result<bool, crate::block::BlockError> {

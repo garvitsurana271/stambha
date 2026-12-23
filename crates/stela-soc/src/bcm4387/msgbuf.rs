@@ -1423,7 +1423,10 @@ impl Dongle {
                     self.requests.push_back(Request::AbortScans);
                     self.log.push(String::from("WLAN scan abort requested\n"));
                 } else {
-                    self.requests.push_back(Request::Scan { sync_id });
+                    self.requests.push_back(Request::Scan {
+                        sync_id,
+                        params: value.to_vec(),
+                    });
                     self.log
                         .push(format!("WLAN scan requested, sync {sync_id}\n"));
                 }

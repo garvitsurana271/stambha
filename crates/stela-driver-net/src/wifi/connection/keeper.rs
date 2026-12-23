@@ -129,6 +129,11 @@ pub trait Radio: Link {
     /// diagnostics ([`Link::take_diagnostic`]): the contract a radio whose
     /// boot handling is proven on it keeps.
     const FAILS_THROUGH_RECEIVE: bool = false;
+    /// Whether an established link that ends is sought at once on the channel
+    /// it was on, ahead of every other, and its first few refusals wait
+    /// [`RETURN_US`] instead of wpa_supplicant's `wpas_auth_failed` delay,
+    /// which is for a network that never let the station in.
+    const RETURNS_AT_ONCE: bool = false;
 
     /// Whether `error` only asks to try again once queued frames drain.
     fn deferred(error: &Self::Error) -> bool;
@@ -203,6 +208,11 @@ pub trait Radio: Link {
     ) -> Result<Option<scan::Request>, Self::Error>;
     fn bss(&self) -> Vec<(Self::Handle, &Bss)>;
     fn observation(&self, handle: Self::Handle) -> Result<Arc<NativeBssObservation>, Self::Error>;
+    /// Whether the BSS was heard at `at` or later, for a radio that
+    /// [`Self::RETURNS_AT_ONCE`].
+    fn heard_since(&self, _: Self::Handle, _: u64) -> bool {
+        true
+    }
 
     fn join(
         &mut self,
@@ -341,6 +351,16 @@ const BEACON_LISTENS: u8 = 4;
 const SCAN_INTERVAL_US: u64 = 5_000_000;
 /// The delay before reconnecting once the AP drops the association.
 const RECONNECT_US: u64 = 100_000;
+/// The attempts [`Radio::RETURNS_AT_ONCE`] speaks of, and the wait after each.
+const RETURNS: u8 = 3;
+const RETURN_US: u64 = 500_000;
+/// The scans of the lost link's channel alone before one of every channel,
+/// and the pause between them.
+const SEEKS: u8 = 12;
+const SEEK_US: u64 = 250_000;
+/// An AP that sent no key this long after association, where hostapd sends
+/// its first at once and again each second, is asked anew.
+const FIRST_KEY_US: u64 = 3_000_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
 const HANDSHAKE_TIMEOUT_US: u64 = 10_000_000;
 /// How long a MediaTek join may wait for the AP's association answer.
@@ -387,6 +407,17 @@ pub(crate) fn outranks(a: (usize, i8), b: (usize, i8)) -> bool {
         (true, false) => true,
         (false, true) => false,
         _ => a.1 > b.1,
+    }
+}
+
+/// What 5 GHz is worth over 2.4 GHz to an access point heard well on both,
+/// in dB: with its channels of 80 MHz `wpa_scan_result_compar` ranks it first
+/// by throughput wherever the signal carries its fast rates.
+fn advantage(band: Band, signal_dbm: i8) -> i8 {
+    if band == Band::Ghz5 && signal_dbm >= -67 {
+        40
+    } else {
+        0
     }
 }
 
@@ -641,6 +672,20 @@ pub struct Keeper<R: Radio> {
     state: State<R::Handle, R::Management>,
     /// wpa_supplicant's `auth_failures` for the network.
     failures: u32,
+    /// The attempts left at returning to a link that ended.
+    returns: u8,
+    /// The channel of the link that ended, and the scans left to give it
+    /// alone.
+    ended_on: Option<Channel>,
+    seeks: u8,
+    /// The BSS of the running attempt, and the one that last failed, which
+    /// stands behind the network's others as wpa_supplicant's
+    /// `bssid_ignore` has it.
+    tried: Option<Mac>,
+    avoided: Option<Mac>,
+    /// When the latest scan began, if it was one of those: only what it heard
+    /// is there to return to.
+    narrow: Option<u64>,
     /// The latest failure, which `receive` reports once, for a radio that
     /// [`Radio::FAILS_THROUGH_RECEIVE`]; such a radio queues no notices.
     failure: Option<String>,
@@ -806,6 +851,12 @@ impl<R: Radio> Keeper<R> {
             clock,
             state: State::Waiting { at: 0 },
             failures: 0,
+            returns: 0,
+            ended_on: None,
+            seeks: 0,
+            tried: None,
+            avoided: None,
+            narrow: None,
             failure: None,
             reported: None,
             notices: VecDeque::new(),
@@ -961,6 +1012,12 @@ impl<R: Radio> Keeper<R> {
             retried: false,
         });
         self.failures = 0;
+        self.returns = u8::from(R::RETURNS_AT_ONCE);
+        self.ended_on = None;
+        // Asked again for the network that just failed, take its other band.
+        if self.network.ssid != ssid {
+            self.avoided = None;
+        }
         // The next scan names the network, which may hide its name.
         self.directed = true;
         self.hold_until = None;
@@ -1207,6 +1264,9 @@ impl<R: Radio> Keeper<R> {
     /// waits after `failures` attempts. One that resumed a cached PMKSA
     /// drops it, as `wpa_sm_aborted_cached` does, so the next runs SAE.
     fn failed(&mut self, now: u64, message: String) {
+        if !matches!(self.state, State::Connected { .. } | State::Open) {
+            self.avoided = self.tried.take();
+        }
         let resumed = self.resuming.take();
         if let Some(bssid) = resumed {
             self.pmksa.retain(|entry| entry.bssid != bssid);
@@ -1232,23 +1292,28 @@ impl<R: Radio> Keeper<R> {
             return;
         }
         // A guest's join that failed short of its key tells the guest so.
-        if self
-            .trial
-            .as_ref()
-            .is_some_and(|trial| trial.ssid == self.network.ssid)
+        if self.returns == 0
+            && self
+                .trial
+                .as_ref()
+                .is_some_and(|trial| trial.ssid == self.network.ssid)
         {
             self.note_join(crate::Join::Failed {
                 ssid: self.network.ssid.clone(),
             });
         }
-        self.failures = self.failures.saturating_add(1);
+        let delay = if self.returns > 0 {
+            self.returns -= 1;
+            RETURN_US
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            failure_delay_us(self.failures)
+        };
         self.fail(message);
         if self.link.stage() != Stage::Idle {
             let _ = self.link.deauthenticate(LEAVING);
         }
-        self.state = State::Leaving {
-            at: now + failure_delay_us(self.failures),
-        };
+        self.state = State::Leaving { at: now + delay };
     }
 
     /// Service the link, take its notices and advance the connection, and
@@ -1311,10 +1376,16 @@ impl<R: Radio> Keeper<R> {
                 Event::SaeEnded(failure) if matches!(self.state, State::Authenticating(_)) => {
                     // The AP refused the exchange: for a guest's join, the
                     // password it gave (wpa_supplicant's WRONG_KEY for SAE).
-                    if self
-                        .trial
-                        .as_ref()
-                        .is_some_and(|trial| trial.ssid == self.network.ssid)
+                    // One that went unanswered says nothing of the password.
+                    let refused = !matches!(failure.as_str(), "Timeout" | "Transmit");
+                    if refused {
+                        self.returns = 0;
+                    }
+                    if refused
+                        && self
+                            .trial
+                            .as_ref()
+                            .is_some_and(|trial| trial.ssid == self.network.ssid)
                     {
                         self.note_join(crate::Join::WrongPassword {
                             ssid: self.network.ssid.clone(),
@@ -1336,6 +1407,18 @@ impl<R: Radio> Keeper<R> {
                 Event::Notice(line) => self.fail(line),
                 Event::ConnectionLost => {
                     self.fail(format!("{}: the AP ended the association", R::NAME));
+                    if R::RETURNS_AT_ONCE
+                        && matches!(self.state, State::Connected { .. } | State::Open)
+                    {
+                        self.returns = RETURNS;
+                        self.seeks = SEEKS;
+                        self.ended_on = self.chosen.as_ref().and_then(|chosen| {
+                            let bss = self.link.bss();
+                            bss.iter()
+                                .find(|(_, bss)| bss.bssid == chosen.bssid)
+                                .map(|(_, bss)| bss.channel)
+                        });
+                    }
                     self.state = State::Leaving {
                         at: now + RECONNECT_US,
                     };
@@ -1421,11 +1504,19 @@ impl<R: Radio> Keeper<R> {
                 }
                 self.failed(now, message);
             }
+            State::Handshake { deadline, .. }
+                if R::RETURNS_AT_ONCE
+                    && self.eapol_seen.heard == 0
+                    && now + HANDSHAKE_TIMEOUT_US >= *deadline + FIRST_KEY_US =>
+            {
+                self.failed(now, format!("{}: the AP sent no key", R::NAME));
+            }
             State::Handshake {
                 deadline,
                 mic_failed,
                 ..
             } if now >= *deadline => {
+                self.returns = 0;
                 let message = if *mic_failed {
                     "the 4-way handshake failed: the passphrase may be wrong"
                 } else {
@@ -1490,6 +1581,22 @@ impl<R: Radio> Keeper<R> {
     /// stays off the air.
     fn scan(&mut self, now: u64) {
         self.listens = 0;
+        self.narrow = None;
+        if self.seeks == 0 {
+            self.ended_on = None;
+        }
+        if let Some(channel) = self.ended_on {
+            self.seeks -= 1;
+            let ssids = if self.link.probes(channel) {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+            if let Ok(part) = scan::Request::new(vec![channel], ssids, Vec::new()) {
+                self.narrow = Some(now);
+                return self.next_scan(now, vec![part]);
+            }
+        }
         let mut ssids = vec![Vec::new()];
         if self.directed {
             // The wildcard and as many saved names as a scan carries,
@@ -1613,10 +1720,22 @@ impl<R: Radio> Keeper<R> {
         // The candidate index and why its BSS was refused, the preferred
         // network's reason first.
         let mut refusal: Option<(usize, String)> = None;
-        let signal = |bss: &Bss| bss.signal_dbm.unwrap_or(i8::MIN);
+        let avoided = self.avoided;
+        let signal = |bss: &Bss| match bss.signal_dbm {
+            _ if !R::RETURNS_AT_ONCE => bss.signal_dbm.unwrap_or(i8::MIN),
+            _ if avoided == Some(bss.bssid) => i8::MIN,
+            Some(signal) => signal.saturating_add(advantage(bss.channel.band, signal)),
+            None => i8::MIN + 1,
+        };
         let six = self.link.channels(Band::Ghz6);
         let observed = self.link.bss();
         for &(handle, bss) in &observed {
+            if self
+                .narrow
+                .is_some_and(|began| !self.link.heard_since(handle, began))
+            {
+                continue;
+            }
             let Some(index) = self
                 .candidates
                 .iter()
@@ -1712,6 +1831,10 @@ impl<R: Radio> Keeper<R> {
             self.listens += 1;
             return self.next_scan(now, vec![listen]);
         }
+        if best.is_none() && self.narrow.is_some() {
+            self.state = State::Waiting { at: now + SEEK_US };
+            return;
+        }
         let Some((index, handle, bss, security)) = best else {
             let preferred = String::from_utf8_lossy(&self.candidates[0].0.ssid).into_owned();
             let others = self.candidates.len() - 1;
@@ -1741,6 +1864,7 @@ impl<R: Radio> Keeper<R> {
         };
         let bss = bss.clone();
         drop(observed);
+        self.tried = Some(bss.bssid);
         self.chosen = crate::Scanned::of(&bss);
         // The rest of the attempt (SAE, association, the handshake) is the
         // chosen network's.

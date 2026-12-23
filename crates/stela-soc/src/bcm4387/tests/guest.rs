@@ -202,6 +202,60 @@ fn an_escan_lists_every_network_the_station_heard() {
     assert!(matches!(commands[..], [HostCommand::Scan]));
 }
 
+/// The log says which listed network a scan names and what each one is, once
+/// for an unchanged list and question, and never a name or an address.
+#[test]
+fn a_scan_s_question_and_list_are_logged_without_names() {
+    let mut host = started();
+    let mut networks = around();
+    networks[2]
+        .elements
+        .extend([221, 4, 0x00, 0x17, 0xf2, 0x06]);
+    let ask = |host: &mut Host, name: &[u8]| {
+        let mut escan = vec![0u8; 6 + 1232];
+        escan[..6].copy_from_slice(b"escan\0");
+        escan[6] = 3;
+        // `wl_scan_params_v2`: a version and a length, the name, the counts.
+        escan[6 + 8..6 + 12].copy_from_slice(&[2, 0, 0xc8, 4]);
+        escan[6 + 12] = name.len() as u8;
+        escan[6 + 76..6 + 80].copy_from_slice(&[38, 0, 1, 0]);
+        escan[6 + 16..6 + 16 + name.len()].copy_from_slice(name);
+        assert_eq!(host.ioctl(263, &escan, 0).0, 0);
+    };
+    let lines =
+        |host: &mut Host, networks: &[Scanned], now: u64| {
+            let _ = host.serve(&view(now, networks, 3));
+            let _ = host.events();
+            let lines: Vec<String> = host.chip.take_trace();
+            assert!(lines.iter().all(|line| !line.contains("Home")
+                && !line.contains("Cafe")
+                && !line.contains("a0:")));
+            lines
+                .into_iter()
+                .filter(|line| line.contains("asks for") || line.contains("WLAN network"))
+                .collect::<Vec<_>>()
+        };
+    ask(&mut host, b"Cafe");
+    let first = lines(&mut host, &networks, 1_000);
+    assert_eq!(first.len(), 4, "{first:?}");
+    assert!(
+        first[0].contains(
+            "listed network 3 by name: a first name of 4 bytes, 1 more names, 38 channels"
+        ),
+        "{first:?}"
+    );
+    assert!(first[1].contains("Ghz2 channel 6, PSK") && first[1].contains("-48 dBm"));
+    assert!(!first[1].contains("Apple") && first[3].contains("an Apple element"));
+    // The same question, only a signal moved: nothing new to say.
+    networks[0].signal_dbm = -50;
+    ask(&mut host, b"Cafe");
+    assert!(lines(&mut host, &networks, 2_000).is_empty());
+    ask(&mut host, b"");
+    let last = lines(&mut host, &networks[..2], 3_000);
+    assert_eq!(last.len(), 3, "{last:?}");
+    assert!(last[0].contains("no listed network by name"));
+}
+
 /// What the host card hears: 40 access points, hidden and 32-byte names,
 /// 2.4, 5 and 6 GHz, each with HT, VHT and HE elements and vendor ones, of
 /// every length modulo 8 up to more than a result holds. Each result stays

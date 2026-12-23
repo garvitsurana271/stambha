@@ -188,6 +188,7 @@ impl ParseState<'_> {
             "--intel-wifi-wide" => options.intel_wifi_wide = true,
             NO_INTEL_WIFI_WIDE => options.no_intel_wifi_wide = true,
             INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
+            INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,

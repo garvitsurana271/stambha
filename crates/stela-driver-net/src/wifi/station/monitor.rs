@@ -50,6 +50,10 @@ pub struct Monitor {
     /// `conn_mon_timer`.
     idle_due: u64,
     probe: Option<Probe>,
+    /// How long a silent AP is still probed before it counts as lost, and
+    /// when it last gave a sign of itself.
+    patience_us: u64,
+    heard_at: u64,
 }
 
 impl Monitor {
@@ -61,7 +65,22 @@ impl Monitor {
             beacon_due: now + beacon_timeout_us,
             idle_due: now + IDLE_US,
             probe: None,
+            patience_us: 0,
+            heard_at: now,
         }
+    }
+
+    /// Go on probing an AP until it was silent for `patience_us`, where Linux
+    /// gives it up with its first unanswered probes: one that shares its
+    /// radio with other work comes back to a station it still knows.
+    pub fn patient(mut self, patience_us: u64) -> Self {
+        self.patience_us = patience_us;
+        self
+    }
+
+    /// How long ago the AP gave its last sign.
+    pub fn silence(&self, now: u64) -> u64 {
+        now.saturating_sub(self.heard_at)
     }
 
     /// `IEEE80211_STA_CONNECTION_POLL`.
@@ -72,6 +91,7 @@ impl Monitor {
     /// `ieee80211_reset_ap_probe` without its check: nothing is in question.
     pub fn restart(&mut self, now: u64) {
         self.probe = None;
+        self.heard_at = now;
         self.beacon_due = now + self.beacon_timeout_us;
         self.idle_due = now + IDLE_US;
     }
@@ -81,11 +101,13 @@ impl Monitor {
         if self.probe.is_some() {
             self.restart(now);
         }
+        self.heard_at = now;
         self.beacon_due = now + self.beacon_timeout_us;
     }
 
     /// A frame came from the AP to this station, `last_rx`.
     pub fn heard(&mut self, now: u64) {
+        self.heard_at = now;
         self.idle_due = now + IDLE_US;
     }
 
@@ -117,7 +139,19 @@ impl Monitor {
             probe.until = now + PROBE_WAIT_US;
             Step::Probe
         } else if probe.failed || now >= probe.until {
-            Step::Lost
+            if now.saturating_sub(self.heard_at) >= self.patience_us {
+                return Step::Lost;
+            }
+            // Two refusals can come within a millisecond: wait the rest.
+            if now < probe.until {
+                return Step::Wait;
+            }
+            *probe = Probe {
+                tries: 1,
+                failed: false,
+                until: now + PROBE_WAIT_US,
+            };
+            Step::Probe
         } else {
             Step::Wait
         }
@@ -163,6 +197,31 @@ mod tests {
         assert_eq!(monitor.poll(2 * LOSS), Step::Probe);
         monitor.acknowledged(false, 2 * LOSS);
         assert_eq!(monitor.poll(2 * LOSS), Step::Lost);
+    }
+
+    #[test]
+    fn a_patient_monitor_probes_on_until_its_time() {
+        let mut monitor = Monitor::new(100, 0).patient(5_000_000);
+        let (mut probes, mut now) = (0, 0);
+        loop {
+            match monitor.poll(now) {
+                Step::Probe => {
+                    probes += 1;
+                    monitor.acknowledged(false, now);
+                }
+                Step::Wait => {}
+                Step::Lost => break,
+            }
+            now += 5_000;
+        }
+        assert_eq!(now, 5_000_000);
+        assert!((14..=20).contains(&probes), "{probes}");
+        // A beacon in between starts it all over.
+        let mut monitor = Monitor::new(100, 0).patient(5_000_000);
+        assert_eq!(monitor.poll(LOSS), Step::Probe);
+        monitor.beacon(4_000_000);
+        assert_eq!(monitor.poll(4_000_000 + LOSS), Step::Probe);
+        assert_eq!(monitor.silence(4_000_000 + LOSS), LOSS);
     }
 
     #[test]

@@ -542,10 +542,10 @@ pub(super) fn bundle_summary() -> String {
 #[cfg(test)]
 pub(super) const BUILT_BUNDLE: (usize, &str) =
     match (cfg!(feature = "amdgpu-port"), cfg!(feature = "intel-port")) {
-        (true, true) => (507, "265.3"),
-        (true, false) => (480, "259.9"),
-        (false, true) => (158, "204.8"),
-        (false, false) => (131, "199.3"),
+        (true, true) => (508, "266.3"),
+        (true, false) => (481, "260.9"),
+        (false, true) => (159, "205.8"),
+        (false, false) => (132, "200.3"),
     };
 
 /// Download every file of the complete bundle that neither the cache nor

@@ -22,6 +22,8 @@ use crate::wifi::station::{
 
 /// One TU.
 const TU_US: u64 = 1024;
+/// A silence worth telling: Linux would have ended the link in it.
+const QUIET_US: u64 = 1_200_000;
 
 /// `ieee80211_handle_bss_capability`'s slot.
 pub(super) fn short_slot(band: Band, capabilities: u16) -> bool {
@@ -43,9 +45,9 @@ pub(super) struct Following {
 }
 
 impl Following {
-    pub(super) fn new(context: &AssociationContext, now: u64) -> Self {
+    pub(super) fn new(context: &AssociationContext, patience_us: u64, now: u64) -> Self {
         Self {
-            monitor: Monitor::new(context.beacon().beacon_interval, now),
+            monitor: Monitor::new(context.beacon().beacon_interval, now).patient(patience_us),
             watch: Watch {
                 committed: true,
                 ..Watch::default()
@@ -102,6 +104,13 @@ impl<D: Device> Rtl8822c<D> {
         {
             return Ok(());
         }
+        let silence = following.monitor.silence(now);
+        if following.monitor.probing() && silence >= QUIET_US {
+            self.quiet(silence);
+        }
+        let Some(following) = &mut self.following else {
+            return Ok(());
+        };
         following.monitor.beacon(now);
         following.heard_beacon = true;
         let bytes = frame.bytes();
@@ -253,6 +262,7 @@ impl<D: Device> Rtl8822c<D> {
 
     /// `ieee80211_sta_connection_lost`, which sends nothing to a lost AP.
     fn lose(&mut self) -> Result<(), Error> {
+        self.tell_end("the AP went quiet");
         self.events.push_back(keeper::Event::ConnectionLost);
         let action = self.station.disconnect().map_err(Error::Station)?;
         self.act(action);

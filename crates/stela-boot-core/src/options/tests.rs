@@ -1393,6 +1393,20 @@ fn intel_bluetooth_rom_is_off_unless_given() {
     assert!(options.to_string().contains(INTEL_BLUETOOTH_ROM));
 }
 
+/// The Wireless-AC 3165's driver is new: no line gets it unless it asks.
+#[test]
+fn intel_wifi_7000_is_off_unless_given() {
+    assert!(!System::default().intel_wifi_7000);
+    for line in ["--system", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_wifi_7000, "{line}");
+        assert!(!options.to_string().contains(INTEL_WIFI_7000), "{line}");
+    }
+    let options = System::parse("--system --wifi HomeNet --intel-wifi-7000").unwrap();
+    assert!(options.intel_wifi_7000);
+    assert!(options.to_string().contains(INTEL_WIFI_7000));
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;

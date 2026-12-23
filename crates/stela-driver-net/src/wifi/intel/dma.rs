@@ -148,6 +148,21 @@ impl Chunk {
         }
         Ok(())
     }
+    /// The bytes of `range`, whose device writes have ended.
+    pub(super) unsafe fn read_completed(
+        &self,
+        range: core::ops::Range<usize>,
+    ) -> Result<Vec<u8>, Error> {
+        let pointer = self.cpu.address(range.start, range.len())?;
+        let mut bytes = alloc::vec![0; range.len()];
+        // SAFETY: covered by this function's own safety contract; `address`
+        // checked the range against the allocation.
+        unsafe {
+            self.complete_for_cpu(range)?;
+            core::ptr::copy_nonoverlapping(pointer.as_ptr(), bytes.as_mut_ptr(), bytes.len());
+        }
+        Ok(bytes)
+    }
     /// The entire allocation is exclusively CPU-owned after real completion;
     /// return it to device visibility before a new descriptor publication.
     pub(super) unsafe fn ready_for_device(&self) -> Result<(), Error> {

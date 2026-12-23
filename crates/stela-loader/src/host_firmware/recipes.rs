@@ -987,6 +987,12 @@ const fn mediatek_wifi(member: &'static str, length: usize, sha256: &'static str
 /// Each image the Intel driver asks for, with the PNVM beside it. The driver
 /// names a bare file, as `iwlwifi` does.
 pub const INTEL_WIFI: &[Recipe] = &[
+    // The Wireless-AC 3165's, `IWL7265D_UCODE_API_MAX`.
+    intel_wifi(
+        "intel/iwlwifi/iwlwifi-7265D-29.ucode",
+        1036312,
+        "c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e",
+    ),
     intel_wifi(
         "intel/iwlwifi/iwlwifi-cc-a0-77.ucode",
         1368100,
@@ -1872,6 +1878,8 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
 /// has no recipe, so an MA MAC with an HR radio needs the observed inventory.
 fn intel_wifi_images(device: u16) -> &'static [&'static str] {
     match device {
+        // Wireless-AC 3165.
+        0x3165 | 0x3166 => &["iwlwifi-7265D-29.ucode"],
         // AX200.
         0x2723 => &["iwlwifi-cc-a0-77.ucode"],
         // AX210.

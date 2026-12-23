@@ -1,5 +1,5 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/canvas-night.svg"><img src="assets/readme/canvas-dawn.svg" width="100%" alt="Stambha: Apple-silicon macOS, on the PC you already have. It runs the real, unmodified Apple-silicon macOS on an ordinary Intel or AMD PC, translating it as it runs. Status: NVIDIA works; AMD and Intel experimental; macOS's own Wi-Fi menu works on RTL8852CE, Intel AX201 and AX211; laptops partly; sound and Bluetooth new. Speed: Stambha 0.6 is about 1.5x the code it started from; V2 is being rebuilt for speed."></picture></p>
-<p align="center"><a href="https://github.com/garvitsurana271/stambha/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-download-night.svg"><img src="assets/readme/btn-download-dawn.svg" width="32%" alt="Download Stambha 0.6.6"></picture></a>&nbsp;<a href="https://discord.gg/M66z9fPJy5"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-discord-night.svg"><img src="assets/readme/btn-discord-dawn.svg" width="32%" alt="Join the Discord"></picture></a>&nbsp;<a href="https://garvitsurana271.github.io/stambha/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-website-night.svg"><img src="assets/readme/btn-website-dawn.svg" width="32%" alt="Website"></picture></a></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/canvas-night.svg"><img src="assets/readme/canvas-dawn.svg" width="100%" alt="Stambha: Apple-silicon macOS, on the PC you already have. It runs the real, unmodified Apple-silicon macOS on an ordinary Intel or AMD PC, translating it as it runs. Status: NVIDIA and AMD Radeon work; Intel graphics experimental; macOS's own Wi-Fi menu works on RTL8852CE, Intel AX201 and AX211, MediaTek MT7921 and MT7922; laptops, sound and Bluetooth partly. Speed: Stambha 0.6 is about 1.5x Stela 0.5.0; V2 is being rebuilt for speed."></picture></p>
+<p align="center"><a href="https://github.com/garvitsurana271/stambha/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-download-night.svg"><img src="assets/readme/btn-download-dawn.svg" width="32%" alt="Download Stambha"></picture></a>&nbsp;<a href="https://discord.gg/M66z9fPJy5"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-discord-night.svg"><img src="assets/readme/btn-discord-dawn.svg" width="32%" alt="Join the Discord"></picture></a>&nbsp;<a href="https://garvitsurana271.github.io/stambha/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-website-night.svg"><img src="assets/readme/btn-website-dawn.svg" width="32%" alt="Website"></picture></a></p>
 <p align="center"><sub>Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source.</sub></p>
 
 <!-- SCREENSHOTS: add community showcase shots here once their owners say yes, each with "by @name" under it -->
@@ -8,13 +8,13 @@
 
 | | What it means |
 |---|---|
-| 🖥️ **macOS on your PC** | Apple-silicon macOS boots, with NVIDIA GPU acceleration (GTX 16, RTX 20/30/40/50) |
+| 🖥️ **macOS on your PC** | Apple-silicon macOS boots, with GPU acceleration on NVIDIA (GTX 16, RTX 20/30/40/50) and AMD Radeon (RX 6000, 7000 and 9000) |
 | ⚡ **About 1.5x faster than the code it started from** | Hundreds of translator and engine improvements, and Apple's matrix engine (AMX) running natively on your CPU |
 | 🛡️ **Steady** | No Wi-Fi freezes, laptop touchpads stay working, and a macOS crash stops cleanly with the log saved |
-| 📶 **macOS's own Wi-Fi menu** | Click the Wi-Fi icon, pick your network, type the password. Works on Realtek RTL8852CE, Intel AX201 and AX211. Experimental on Intel AX200/AX210/BE201, MediaTek MT7920/MT7921/MT7922/MT7925/MT7902, Realtek RTL8822CE/RTL8821CE/RTL8852BE and Broadcom BCM4350 (Dell DW1820A, WPA2 only) |
+| 📶 **macOS's own Wi-Fi menu** | Click the Wi-Fi icon, pick your network, type the password. Works on Realtek RTL8852CE, Intel AX201 and AX211, and MediaTek MT7921 and MT7922 (AMD RZ616). Experimental on Intel AX200/AX210/BE200/BE201, MediaTek MT7920/MT7925/MT7902, Realtek RTL8822CE/RTL8821CE/RTL8852BE and Broadcom BCM4350 (Dell DW1820A, WPA2 only) |
 | 🔊 **Sound and Bluetooth** | macOS plays through your PC's speakers or headphone jack, and pairs mice, keyboards, headphones and phones. Microphones don't work yet |
 | 💻 **Laptops** | Touchpad, battery, lid and brightness keys are on by default. Real sleep isn't here yet |
-| 🎮 **AMD & Intel graphics** | Experimental, in the same download: Radeon RX 6000 and RX 7000 cards boot macOS, and Intel Iris Xe and UHD built-in graphics reach the macOS desktop (RX 9000 in testing; early builds on Discord) |
+| 🎮 **AMD & Intel graphics** | In the same download. Radeon RX 6000, RX 7000 and RX 9000 cards work, though some apps may draw wrong. Built-in graphics (Intel Iris Xe and UHD, and Ryzen) are experimental: they reach the desktop on some PCs |
 
 ## Safe for the system you already have
 
@@ -29,6 +29,8 @@ Installing macOS next to Windows or Linux should never risk them. Stambha's inst
 > Experimental. It may not boot on your hardware, and it's slower than a real Mac. Back up anything you care about.
 
 ## Get started
+
+**New here? Follow the [install guide](https://garvitsurana271.github.io/stambha/guide/)**: it checks your PC and walks you through every step.
 
 1. **[Download Stambha](https://github.com/garvitsurana271/stambha/releases/latest)** for Windows or Linux. One download
    covers NVIDIA, AMD and Intel graphics; test builds are on Discord.
@@ -46,9 +48,9 @@ Stuck? **[Join the Discord](https://discord.gg/M66z9fPJy5)**: help, hardware rep
 | CPU | Intel or AMD x86-64-v2 or newer (Intel Nehalem, AMD Bulldozer). AVX2 and AVX-512 are used when present. |
 | Memory | 8 GB or more with a graphics card (16 GB recommended). Built-in graphics borrow part of the RAM, so use 12 GB or more |
 | Firmware | 64-bit UEFI with Secure Boot off |
-| GPU | NVIDIA GeForce GTX 16 or RTX 20/30/40/50 series. Laptops with a MUX switch: use dGPU-only mode. AMD and Intel: experimental |
+| GPU | NVIDIA GeForce GTX 16 or RTX 20/30/40/50 series. Laptops with a MUX switch: use dGPU-only mode. AMD Radeon RX 6000, 7000 or 9000. Built-in Intel and Ryzen graphics: experimental |
 | Disk | NVMe, or SATA in AHCI mode, with **60 GB or more of unallocated space** (shrink a partition, leave the space empty) |
-| Network | Ethernet (Intel, Realtek, Broadcom, Aquantia, Qualcomm Atheros, common USB adapters) or Wi-Fi: Realtek RTL8852CE works, the other cards listed above should work. To install over Wi-Fi, pick a network in the boot menu first. Broadcom Wi-Fi: only the BCM4350 (DW1820A, 14e4:43a3), experimental and WPA2 only. No cable or Wi-Fi? Plug in an Android phone and turn on USB tethering before you start the PC (experimental, not yet tested on real phones). iPhone USB tethering: experimental, on by default: the iPhone must already trust this PC and have Personal Hotspot on before you start the PC; `--no-iphone-tethering` turns it off |
+| Network | Ethernet (Intel, Realtek, Broadcom, Aquantia, Qualcomm Atheros, common USB adapters) or Wi-Fi: the cards listed above. To install over Wi-Fi, pick a network in the boot menu first. Broadcom Wi-Fi: only the BCM4350 (DW1820A, 14e4:43a3), experimental and WPA2 only. No cable or Wi-Fi? Plug in an Android phone and turn on USB tethering before you start the PC (experimental). iPhone USB tethering: experimental, on by default: the iPhone must already trust this PC and have Personal Hotspot on before you start the PC; `--no-iphone-tethering` turns it off |
 | USB stick | 8 GB or more |
 
 </details>
@@ -70,8 +72,9 @@ Linux and `target/release/stambha.exe` on Windows.
 
 ## What's next
 
-- **0.6.6 (out now):** macOS's own Wi-Fi menu, Bluetooth, sound, laptop battery and brightness keys, a smoother pointer,
-  and many fixes from your logs ([full changelog](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.6))
+- **0.6.6 (out now):** experimental support for 8 GB PCs with built-in graphics, more Wi-Fi cards (RTL8852BE, MT7920,
+  BCM4350, RTL8821CE), internet from your phone over USB, and fixes for many more PCs
+  ([full changelog](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.6))
 - **The next big release:** big speed work, real sleep, and an installer app with a hardware check
 
 ## Contributing

@@ -701,10 +701,10 @@ fn a_scan_is_asked_of_the_host_and_its_results_come_back_as_events() {
     escan[6 + 6..6 + 8].copy_from_slice(&0x42u16.to_le_bytes());
     let (status, _) = host.ioctl(263, &escan, 0);
     assert_eq!(status, 0);
-    assert_eq!(
+    assert!(matches!(
         host.chip.take_request(),
-        Some(Request::Scan { sync_id: 0x42 })
-    );
+        Some(Request::Scan { sync_id: 0x42, .. })
+    ));
     let bss = Bss {
         bssid: [0xa0, 1, 2, 3, 4, 5],
         ssid: b"Home".to_vec(),

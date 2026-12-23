@@ -1552,6 +1552,7 @@ mod tests {
             kind: 4,
             group: true,
             peer: Mac([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            protects_management: false,
             material: &material,
         };
         let words = cam_words(&key);

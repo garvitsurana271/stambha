@@ -329,10 +329,21 @@ fn generate(output: &Path) {
         println!("cargo:rerun-if-changed={}", rules.display());
         stela_c_build::linux_build::run(
             Command::new(&program)
-                .arg(&rules)
-                .arg(generated.join(name).with_extension("c"))
-                .arg(generated.join(name).with_extension("h")),
+                .arg(forward(&rules))
+                .arg(forward(&generated.join(name).with_extension("c")))
+                .arg(forward(&generated.join(name).with_extension("h"))),
         );
+    }
+}
+
+/// The generator names its enumerators after the header, which it finds past
+/// the path's last `/`. Windows reads both separators, so hand it that one.
+fn forward(path: &Path) -> String {
+    let path = path.to_str().expect("UTF-8 generator path");
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
     }
 }
 

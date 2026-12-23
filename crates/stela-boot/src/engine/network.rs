@@ -2518,8 +2518,7 @@ impl GuestNetwork {
                 Ok(Some(frame)) => {
                     self.facts.inbound(&frame);
                     self.kinds.inbound(&frame, self.guest_mac.0);
-                    self.pace
-                        .inbound(&frame, output::millis_since(self.opened));
+                    self.pace.inbound(&frame, output::millis_since(self.opened));
                     self.dhcp.inbound(&frame);
                     self.received.push_back(frame);
                 }

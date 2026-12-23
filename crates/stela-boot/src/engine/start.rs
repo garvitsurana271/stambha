@@ -3290,7 +3290,7 @@ fn start_platform(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
         options.io_cstates,
     );
-    super::power::report_smi_sources(handoff.power.as_ref());
+    super::power::report_smi_sources(handoff.power.as_ref(), handoff.tsc_hz);
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {
         takeover_part("PCI ports", &PCI_PORTS);
         super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz);

@@ -82,6 +82,46 @@ pub fn taken_line(count: u32, milliseconds: u64) -> Option<String> {
     })
 }
 
+/// `SMI_EN`'s timers, which raise SMIs over and over by themselves: a
+/// firmware that polls in its own code runs one until an operating system
+/// enters ACPI mode.
+pub const TIMERS: u32 = (1 << 6) | (1 << 14);
+/// How long a boot times the SMIs of a [`TIMERS`] source: the slowest of the
+/// software timer's rates is one every 64 ms.
+pub const TIMED_MS: u64 = 80;
+
+/// How long SMIs held the processor that timed them, in TSC ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub count: u32,
+    pub total: u64,
+    pub longest: u64,
+}
+
+impl Held {
+    /// `count` SMIs lie within `ticks` between two looks at the counter.
+    pub fn add(&mut self, count: u32, ticks: u64) {
+        self.count = self.count.saturating_add(count);
+        self.total = self.total.saturating_add(ticks);
+        self.longest = self.longest.max(ticks);
+    }
+
+    /// The line of a look `milliseconds` long, where an SMI came in it.
+    pub fn line(&self, milliseconds: u64, tsc_hz: u64) -> Option<String> {
+        let mhz = tsc_hz / 1_000_000;
+        if self.count == 0 || mhz == 0 {
+            return None;
+        }
+        Some(format!(
+            "HOST SMI timed over {milliseconds} ms: {} held every processor {} us each, {} us at \
+             most\n",
+            self.count,
+            self.total / mhz / u64::from(self.count),
+            self.longest / mhz,
+        ))
+    }
+}
+
 /// The FADT's `SMI_CMD` (ACPI 6.5 table 5.9, offset 48, four bytes): the
 /// I/O port whose writes call the firmware's system management code, as
 /// its AML and ACPI's enable do. `None` where the FADT has none.
@@ -175,6 +215,19 @@ mod tests {
             sources_line(0, 0),
             "HOST SMI sources enable=0x00000000 (-) status=0x00000000 (-) global=0\n"
         );
+    }
+
+    #[test]
+    fn timed_smis_get_a_line_with_their_mean_and_their_longest() {
+        let mut held = Held::default();
+        assert_eq!(held.line(80, 2_808_000_000), None);
+        held.add(1, 2808 * 500);
+        held.add(1, 2808 * 700);
+        assert_eq!(
+            held.line(80, 2_808_000_000).unwrap(),
+            "HOST SMI timed over 80 ms: 2 held every processor 600 us each, 700 us at most\n"
+        );
+        assert_eq!(held.line(80, 0), None);
     }
 
     #[test]

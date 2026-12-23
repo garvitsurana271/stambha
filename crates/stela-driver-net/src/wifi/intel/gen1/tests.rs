@@ -1101,14 +1101,7 @@ fn shake(
     mut ap: Authenticator,
     rsn: &[u8],
     extra: &[u8],
-) {
-    let answers = |board: &Board| {
-        board
-            .taken
-            .iter()
-            .filter_map(|taken| eapol(&taken.frame).map(<[u8]>::to_vec))
-            .collect::<Vec<_>>()
-    };
+) -> Authenticator {
     let first = data(LOCAL, 0, [0x88, 0x8e], &ap.message_1(), None);
     board.borrow_mut().air.push_back((first, false));
     assert!(run(wifi, board, |_, board| !answers(board).is_empty()));
@@ -1117,6 +1110,14 @@ fn shake(
     board.borrow_mut().air.push_back((third, false));
     assert!(run(wifi, board, |_, board| answers(board).len() > 1));
     assert!(wifi.carrier());
+    ap
+}
+
+/// The EAPOL frames the station sent.
+fn answers(board: &Board) -> Vec<Vec<u8>> {
+    let sent = board.taken.iter();
+    sent.filter_map(|taken| eapol(&taken.frame).map(<[u8]>::to_vec))
+        .collect()
 }
 
 #[test]
@@ -1645,6 +1646,80 @@ fn a_hotspot_that_changes_channel_keeps_its_link() {
         let list = scan.len() - 512 - 16 - 480;
         assert_eq!((scan[4], half(scan, list + 4)), (1, Some(to)));
     }
+}
+
+/// The AP renews its group key, then the link's own, with data on the way.
+#[test]
+fn a_link_goes_on_when_its_keys_are_renewed() {
+    let board = board(36);
+    let (mut wifi, ap) = proved(&board);
+    let mut ap = shake(&mut wifi, &board, ap, &RSN_BOTH, &IGTK_KDE);
+    let mut sequence = 1;
+    let mut exchange = |wifi: &mut Station, receiver: [u8; 6], key: (u8, u8)| {
+        sequence += 1;
+        let value = [0x45, 0, 0, 20, key.0, key.1];
+        wifi.transmit(&ip(key.1)).unwrap();
+        let down = data(receiver, sequence, [8, 0], &value, Some(key));
+        board.borrow_mut().air.push_back((down, true));
+        board.borrow_mut().pass();
+        wifi.carrier();
+        let came = wifi.receive().unwrap().map(|frame| frame[14..].to_vec());
+        assert_eq!(came, Some(value.to_vec()), "{key:?}");
+    };
+    // The AP says its group has had seven frames.
+    const EVERYONE: [u8; 6] = [0xff; 6];
+    exchange(&mut wifi, LOCAL, (0, 1));
+    exchange(&mut wifi, EVERYONE, (1, 8));
+    // The group's, asked and answered under the link's own key: the other
+    // index each time, so that the third takes the first's place.
+    for (round, index) in [2, 1, 2].into_iter().enumerate() {
+        let (round, own) = (round as u8, 2 + 3 * round as u8);
+        let group = ap.group_message_with(index, &[0x60 + round; 16]);
+        let first = data(
+            LOCAL,
+            100 + u16::from(own),
+            [0x88, 0x8e],
+            &group,
+            Some((0, own)),
+        );
+        board.borrow_mut().air.push_back((first, true));
+        let told = answers(&board.borrow()).len();
+        assert!(run(&mut wifi, &board, |_, board| answers(board).len() > told));
+        ap.signed_reply(&answers(&board.borrow())[told], 0x300);
+        exchange(&mut wifi, LOCAL, (0, own + 1));
+        exchange(&mut wifi, EVERYONE, (index, 8));
+        exchange(&mut wifi, LOCAL, (0, own + 2));
+    }
+    // The link's: its packet numbers start over with it.
+    let told = answers(&board.borrow()).len();
+    let first = data(LOCAL, 120, [0x88, 0x8e], &ap.message_1(), Some((0, 20)));
+    board.borrow_mut().air.push_back((first, true));
+    assert!(run(&mut wifi, &board, |_, board| answers(board).len() > told));
+    ap.message_2(&answers(&board.borrow())[told]);
+    let third = ap.message_3_with(&RSN_BOTH, &IGTK_KDE);
+    let third = data(LOCAL, 121, [0x88, 0x8e], &third, Some((0, 21)));
+    board.borrow_mut().air.push_back((third, true));
+    assert!(run(&mut wifi, &board, |_, board| answers(board).len()
+        > told + 1));
+    let before = board.borrow().taken.len();
+    exchange(&mut wifi, LOCAL, (0, 1));
+    exchange(&mut wifi, EVERYONE, (1, 8));
+    exchange(&mut wifi, LOCAL, (0, 2));
+    let mut looks = 0;
+    assert!(run(&mut wifi, &board, |_, _| {
+        looks += 1;
+        looks > 1000
+    }));
+    assert!(wifi.carrier());
+    let held = board.borrow();
+    assert_eq!(requests(&held).len(), 1);
+    // What the station sent after it, and its own numbers from one again.
+    let numbers: Vec<u8> = held.taken[before..]
+        .iter()
+        .filter(|taken| taken.frame[0] == 0x88)
+        .map(|taken| taken.frame[26])
+        .collect();
+    assert_eq!(numbers[..3], [1, 2, 3]);
 }
 
 /// An AP whose handshake after SAE goes nowhere is joined by WPA2 soon.

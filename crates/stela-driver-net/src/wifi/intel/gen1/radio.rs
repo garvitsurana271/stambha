@@ -1205,6 +1205,8 @@ impl<Q: BootIo> Device for Radio<Q> {
         if self.peer.is_none() {
             return Err(String::from("a key without a peer"));
         }
+        // `ieee80211_key_replace` takes the old one out first.
+        self.clear_key(key.entry)?;
         let bytes = wire::key(
             key.entry,
             key.index,

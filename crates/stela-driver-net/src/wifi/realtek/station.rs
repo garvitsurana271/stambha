@@ -973,6 +973,20 @@ impl<D: Device> Rtl8822c<D> {
         }
     }
 
+    /// mac80211 keeps the AP's station authorized across a rekey; the station
+    /// layer authorizes one PTK and GTK, which a newer key leaves behind. The
+    /// keeper installs a key only from an authenticated handshake.
+    fn reauthorize(&mut self) -> Result<(), Error> {
+        if !self.port_open {
+            return Ok(());
+        }
+        let epoch = self
+            .station
+            .association_epoch()
+            .ok_or(Error::Refused("no association"))?;
+        keeper::Radio::authorize_port(self, epoch)
+    }
+
     /// `ieee80211_sta_tear_down_BA_sessions`, with no frame left to send.
     fn end_aggregation(&mut self) {
         for tid in 0..8 {
@@ -2652,6 +2666,26 @@ impl<D: Device> Radio for Rtl8822c<D> {
             .station
             .pairwise_peer()
             .ok_or(Error::Refused("no peer"))?;
+        let known = self
+            .keys
+            .iter()
+            .position(|key| key.pairwise == pairwise && key.index == index);
+        // `ieee80211_key_identical`: a key given again keeps its counters.
+        if let Some(at) = known
+            && self.keys[at].material[..] == *material
+            && let Some(identity) = self.keys[at].slot.installed()
+        {
+            let key = self.keys.remove(at);
+            self.keys.push(key);
+            self.reauthorize()?;
+            return Ok(identity);
+        }
+        if pairwise && known.is_some() {
+            // What waits under the old key goes now or not at all: the new
+            // one counts its packets from the start.
+            self.send_data()?;
+            self.held.retain(|(_, packet, _)| packet.security == 0);
+        }
         let scope = if pairwise {
             KeyScope::Pairwise(peer)
         } else {
@@ -2690,6 +2724,7 @@ impl<D: Device> Radio for Rtl8822c<D> {
             entry,
             material: Zeroizing::new(material.to_vec()),
         });
+        self.reauthorize()?;
         Ok(identity)
     }
 

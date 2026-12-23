@@ -673,6 +673,75 @@ fn tkip_mic(body: &[u8]) -> [u8; 8] {
     michael::michael(&key, &[0xff; 6], &AP, 0, &msdu)
 }
 
+/// The AP's group keys take indices one and two in turn, and the port stays
+/// open on the newest with nothing of the link's own data lost.
+#[test]
+fn data_goes_on_under_each_new_group_key() {
+    let (mut wifi, model) = connected();
+    let mut number = 0;
+    for (round, index) in [2u8, 1, 2, 1].into_iter().enumerate() {
+        let key = [0x70 + round as u8; 16];
+        // The second time as a repeated message gives it: its count goes on.
+        for again in [false, true] {
+            wifi.radio_mut()
+                .install_key(false, index, &key, ReplaySeed::ZERO)
+                .unwrap();
+            number += 1;
+            let own = data(
+                LOCAL,
+                number.into(),
+                [8, 0],
+                &[number; 46],
+                Some((0, number)),
+            );
+            let group = data(
+                [0xff; 6],
+                (50 + number).into(),
+                [8, 0],
+                &[50 + number; 46],
+                Some((index, 1)),
+            );
+            model.0.borrow_mut().hear(own, true);
+            model.0.borrow_mut().hear(group, true);
+            wifi.carrier();
+            let both = [number, 50 + number];
+            assert_eq!(delivered(&mut wifi), both[..2 - usize::from(again)]);
+            wifi.transmit(&ip(number)).unwrap();
+            let up = [0x45, number];
+            assert!(run(&mut wifi, &model, |_, air| {
+                let mut sent = air.sent.iter();
+                sent.any(|(_, _, bytes)| bytes.windows(2).any(|at| at == up))
+            }));
+        }
+    }
+    assert!(wifi.carrier());
+}
+
+/// A frame held under the old key does not leave under the new one, whose
+/// packet numbers start over.
+#[test]
+fn a_new_pairwise_key_drops_what_waits_under_the_old_one() {
+    let (mut wifi, model) = connected();
+    // The packet number past the header, and `ip`'s own.
+    let data = |air: &Air, from: usize| -> Vec<(u8, u8)> {
+        let sent = air.sent[from..].iter();
+        sent.filter(|(_, packet, _)| packet.security != 0)
+            .map(|(_, _, bytes)| (bytes[26], bytes[bytes.len() - 45]))
+            .collect()
+    };
+    let before = model.0.borrow().sent.len();
+    model.0.borrow_mut().full = true;
+    wifi.transmit(&ip(2)).unwrap();
+    assert!(!wifi.radio_mut().held.is_empty());
+    wifi.radio_mut()
+        .install_key(true, 0, &[0x99; 16], ReplaySeed::ZERO)
+        .unwrap();
+    model.0.borrow_mut().full = false;
+    wifi.transmit(&ip(3)).unwrap();
+    assert!(run(&mut wifi, &model, |_, air| !data(air, before).is_empty()));
+    assert_eq!(data(&model.0.borrow(), before), [(1, 3)]);
+}
+
 #[test]
 fn a_tkip_group_key_reaches_the_cam_by_its_temporal_half() {
     let (_, model) = tkip_group();

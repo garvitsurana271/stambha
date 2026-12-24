@@ -50,6 +50,7 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec}
 use stela_drivers::block::{
     BlockDevice, BlockError, Extent, Finished, Identity, Request, Submission,
 };
+use stela_soc_data::ans::BLOCK_BYTES;
 
 /// The latency assumed before any transfer completed: 100 us of the 24 MHz
 /// counter.
@@ -370,6 +371,18 @@ impl HostDisk {
             .is_some_and(|zeroes| zeroes.unmap)
     }
 
+    /// The bytes at a time to gather a write of `bytes` in, so that the disk
+    /// takes each piece as one command, uncopied: its transfer limit, or the
+    /// whole write where that cuts one of the guest's blocks.
+    pub(super) fn write_piece(&self, bytes: usize) -> usize {
+        let identity = self.identity();
+        let block = identity.block_size as usize;
+        match identity.features.transfer_limit(false) / block * block {
+            limit if limit != 0 && limit.is_multiple_of(BLOCK_BYTES as usize) => limit.min(bytes),
+            _ => bytes,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         self.device.read(address, buffer)
@@ -420,6 +433,11 @@ impl HostDisk {
                 let block = u64::from(self.identity().block_size);
                 Some((*lba, *lba + data.len() as u64 / block))
             }
+            Request::WritePieces { lba, pieces, .. } => {
+                let block = u64::from(self.identity().block_size);
+                let bytes: usize = pieces.iter().map(Vec::len).sum();
+                Some((*lba, *lba + bytes as u64 / block))
+            }
             Request::WriteZeroes { lba, blocks, .. } => Some((*lba, *lba + *blocks)),
             _ => None,
         }
@@ -429,7 +447,7 @@ impl HostDisk {
     /// back whatever the answer.
     fn held(&mut self, request: &Request) -> bool {
         match request {
-            Request::Write { .. } | Request::WriteZeroes { .. } => {
+            Request::Write { .. } | Request::WritePieces { .. } | Request::WriteZeroes { .. } => {
                 let (start, end) = self.written_blocks(request).expect("a write");
                 self.discards.written(start, end)
             }

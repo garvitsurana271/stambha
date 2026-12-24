@@ -1553,6 +1553,80 @@ impl Rig {
     }
 }
 
+#[test]
+fn a_large_write_reaches_the_disk_in_its_commands_as_encrypted_whole() {
+    let engine = crate::inline_key::Engine::default();
+    engine.provision(zeroize::Zeroizing::new([9; 32]));
+    let key = [0x3c; 32];
+    let wrapped = engine.wrap(&key).unwrap();
+    let mut raw = [0; 64];
+    raw[32..].copy_from_slice(&key);
+    let key = crate::inline_key::InlineKey::raw(&raw).unwrap();
+    const UNIT: u32 = u32::MAX - 40;
+    // A limit that cuts a guest block, on a disk of 512-byte blocks, has the
+    // block layer split the write instead.
+    let disks = [
+        (128 * 1024, 4096u32),
+        (0, 4096),
+        (128 * 1024, 512),
+        (6144, 512),
+    ];
+    for (limit, block) in disks {
+        for bytes in [4096, 128 * 1024, 132 * 1024, 1024 * 1024] {
+            for (first, keyed) in [
+                (LARGE, false),
+                (LARGE, true),
+                (LARGE + 0x404, false),
+                (LARGE + 0x404, true),
+            ] {
+                let mut identity = RamDisk::new("sink", 1, block).identity;
+                identity.blocks = 4 * 1024 * 1024 / u64::from(block);
+                identity.features.max_transfer = limit;
+                let taken = Rc::new(RefCell::new(Vec::new()));
+                let mut rig = large_rig(Box::new(Sink {
+                    identity,
+                    taken: Rc::clone(&taken),
+                }));
+                rig.ans.inline = engine.clone();
+                rig.name(first, bytes);
+                let mut expected: Vec<u8> = (0..bytes).map(|at| ((at * 31) >> 7) as u8).collect();
+                assert!(rig.ram.write(first, &expected));
+                let (mode, area, unit) = if keyed {
+                    (1, wrapped, UNIT)
+                } else {
+                    (0, [0; 64], 0)
+                };
+                let command = Command {
+                    opcode: 1,
+                    nsid: 1,
+                    prp: first,
+                    words: [3, 0, (bytes / 4096 - 1) as u32, 0, unit, 0],
+                };
+                rig.submit_keyed(1, 2, command, None, mode, area).unwrap();
+                if keyed {
+                    key.transform(UNIT.into(), &mut expected, true).unwrap();
+                }
+                let most = if limit == 0 { bytes } else { limit };
+                // One poll admits at most 64 commands.
+                let commands: Vec<_> = expected
+                    .chunks(most)
+                    .enumerate()
+                    .map(|(index, data)| stela_drivers::block::Command::Write {
+                        lba: ((3 * 4096 + index * most) / block as usize) as u64,
+                        data: data.to_vec(),
+                        fua: false,
+                    })
+                    .take(64)
+                    .collect();
+                assert!(
+                    taken.borrow()[..] == commands[..],
+                    "{bytes} bytes from {first:#x} at {limit}, keyed={keyed}"
+                );
+            }
+        }
+    }
+}
+
 /// The time a write of each size holds the devices' lock from its doorbell
 /// until the host disk took its commands, with and without a key: the
 /// medians. The disk splits at 128 KiB, as the AHCI and NVMe drivers do.

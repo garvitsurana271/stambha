@@ -152,6 +152,14 @@ impl Prps {
         Ok(())
     }
 
+    /// The transfer's bytes from its start, for [`Gather::next`].
+    pub fn gather(&self) -> Gather<'_> {
+        Gather {
+            ranges: self.ranges(),
+            done: 0,
+        }
+    }
+
     pub fn write(&self, port: &mut Port<'_, '_>, data: &[u8]) -> Result<()> {
         let mut at = 0;
         for &(address, bytes) in self.ranges() {
@@ -163,9 +171,42 @@ impl Prps {
     }
 }
 
+/// What is left of a transfer that [`Prps::gather`] reads in pieces.
+pub(super) struct Gather<'a> {
+    ranges: &'a [(u64, usize)],
+    /// The bytes of the first range already read.
+    done: usize,
+}
+
+impl Gather<'_> {
+    /// The transfer's next `bytes` bytes, or what is left of it. The vector
+    /// grows by a page at a time, so what clears its bytes for the copy
+    /// stays in the nearest cache, where clearing it whole first writes all
+    /// of its memory twice.
+    pub fn next(&mut self, port: &mut Port<'_, '_>, bytes: usize) -> Result<Vec<u8>> {
+        let mut data = Vec::with_capacity(bytes);
+        while data.len() < bytes
+            && let Some((&(address, range), rest)) = self.ranges.split_first()
+        {
+            let at = data.len();
+            let part = (range - self.done).min(bytes - at);
+            data.resize(at + part, 0);
+            port.read(address + self.done as u64, &mut data[at..])
+                .map_err(dma_error_at(address, range))?;
+            self.done += part;
+            if self.done == range {
+                self.ranges = rest;
+                self.done = 0;
+            }
+        }
+        Ok(data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
     use {
         stela_contracts::bus::Access,
         stela_contracts::dma::test_support::Ram,
@@ -199,6 +240,48 @@ mod tests {
         assert!(Prps::new(&mut port, base, base + 1, 8192, 4096).is_err());
         assert!(Prps::new(&mut port, base, base + 0x10000, 12288, 4096).is_err());
         assert!(Prps::new(&mut port, 0, 0, 4096, 4096).is_err());
+    }
+
+    #[test]
+    fn a_gathered_transfer_is_the_read_one_in_pieces() {
+        let mut ram = Ram::new(0x8000_0000, 0x20000);
+        for (at, byte) in ram.bytes.iter_mut().enumerate() {
+            *byte = ((at * 31) >> 4) as u8;
+        }
+        let base = ram.base;
+        let mut latch = InterruptLatch::new();
+        let mut access = Access::new(0, 0, &mut latch);
+        // Pages out of order, and a first one entered past its start, so
+        // that ranges end inside pieces.
+        for index in 0..8u64 {
+            ram.put_u64(base + 8 * index, base + 0x1f000 - index * 0x2000);
+        }
+        let mut port = Port {
+            iommu: &mut Physical,
+            stream: 0,
+            memory: &mut ram,
+            access: &mut access,
+        };
+        for first in [base + 0x2000, base + 0x2404] {
+            for bytes in [4096, 7 * 4096] {
+                let second = if bytes == 4096 { base + 0x3000 } else { base };
+                let prps = Prps::new(&mut port, first, second, bytes, 4096).unwrap();
+                let mut whole = alloc::vec![0; bytes];
+                prps.read(&mut port, &mut whole).unwrap();
+                for piece in [4096, 2 * 4096, 7 * 4096, 32 * 4096] {
+                    let mut gather = prps.gather();
+                    for part in whole.chunks(piece) {
+                        assert_eq!(gather.next(&mut port, piece).unwrap(), part);
+                    }
+                    assert!(gather.next(&mut port, piece).unwrap().is_empty());
+                }
+            }
+        }
+        // A range that is not RAM fails as the plain read of it does.
+        let prps = Prps::new(&mut port, base + 0x1f404, base + 0x20000, 4096, 4096).unwrap();
+        let read = prps.read(&mut port, &mut [0; 4096]).unwrap_err();
+        let gathered = prps.gather().next(&mut port, 4096).unwrap_err();
+        assert_eq!(gathered.to_string(), read.to_string());
     }
 
     #[test]

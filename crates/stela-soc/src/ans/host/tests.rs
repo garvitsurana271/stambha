@@ -135,6 +135,15 @@ fn write(lba: u64) -> Request {
     }
 }
 
+/// A write of one block a piece.
+fn write_pieces(lba: u64, pieces: usize) -> Request {
+    Request::WritePieces {
+        lba,
+        pieces: vec![vec![7; 4096]; pieces],
+        durable: false,
+    }
+}
+
 fn release(log: &Log, tag: u32) {
     log.0.borrow_mut().1.push(tag);
 }
@@ -189,6 +198,50 @@ fn a_write_waits_out_the_batch_it_overlaps() {
     assert_eq!(log.started().len(), 3, "the held write started");
     release(&log, 1);
     release(&log, 2);
+    let mut keys: Vec<u32> = disk.poll(0).iter().map(|(key, _)| *key).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [1, 2]);
+}
+
+#[test]
+fn a_write_in_pieces_keeps_every_pieces_blocks_from_a_later_batch() {
+    let (mut disk, log) = queued(256, false);
+    disk.discard(0, 8);
+    assert!(disk.submit(1, write_pieces(2, 3), 0).is_none());
+    for tag in 0..3 {
+        release(&log, tag);
+    }
+    assert_eq!(disk.poll(0).len(), 1);
+    assert_eq!(log.started().len(), 3, "no batch while transfers run");
+    assert!(disk.poll(DISCARD_QUIET).is_empty());
+    assert_eq!(
+        log.started().last().unwrap(),
+        &Command::Discard {
+            extents: vec![Extent { lba: 0, blocks: 2 }, Extent { lba: 5, blocks: 3 }],
+        }
+    );
+}
+
+/// The batch overlaps the last piece alone: the whole write waits, as its
+/// pieces are one request, while one that ends where the batch starts goes.
+#[test]
+fn a_write_in_pieces_waits_out_a_batch_its_last_piece_overlaps() {
+    let (mut disk, log) = queued(256, false);
+    disk.discard(4, 4);
+    disk.poll(0);
+    assert!(disk.submit(1, write_pieces(2, 2), 0).is_none());
+    assert_eq!(log.started().len(), 3);
+    assert!(disk.discards.held.is_empty());
+    assert!(disk.submit(2, write_pieces(2, 3), 0).is_none());
+    assert_eq!(disk.discards.held.len(), 1);
+    assert!(disk.poll(0).is_empty());
+    assert_eq!(log.started().len(), 3, "no piece beside the batch");
+    release(&log, 0);
+    assert!(disk.poll(0).is_empty());
+    assert_eq!(log.started().len(), 6, "the held write started");
+    for tag in 1..6 {
+        release(&log, tag);
+    }
     let mut keys: Vec<u32> = disk.poll(0).iter().map(|(key, _)| *key).collect();
     keys.sort_unstable();
     assert_eq!(keys, [1, 2]);
@@ -274,6 +327,32 @@ fn an_urgent_discard_waits_for_a_running_write_to_its_blocks() {
     );
     release(&log, 1);
     assert!(disk.poll(30).is_empty());
+    assert_eq!(log.started().last(), Some(&Command::Flush));
+}
+
+/// The same for a write in pieces and a deallocation of its last piece's
+/// block alone, until every piece completed.
+#[test]
+fn an_urgent_discard_waits_for_every_piece_of_a_running_write() {
+    let (mut disk, log) = queued(256, true);
+    assert!(disk.submit(1, write_pieces(2, 3), 0).is_none());
+    disk.discard(4, 1);
+    assert!(disk.submit(2, Request::Flush, 10).is_none());
+    assert!(disk.poll(10).is_empty());
+    release(&log, 0);
+    release(&log, 1);
+    assert!(disk.poll(20).is_empty());
+    assert_eq!(log.started().len(), 3, "no discard beside the last piece");
+    release(&log, 2);
+    assert_eq!(disk.poll(30).len(), 1);
+    assert_eq!(
+        log.started().last(),
+        Some(&Command::Discard {
+            extents: vec![Extent { lba: 4, blocks: 1 }],
+        })
+    );
+    release(&log, 3);
+    assert!(disk.poll(40).is_empty());
     assert_eq!(log.started().last(), Some(&Command::Flush));
 }
 

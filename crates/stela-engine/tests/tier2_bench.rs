@@ -5,10 +5,12 @@
 //! BLR and RET (objc_msgSend's hit path), a character-class scan (string
 //! loops), integer arithmetic with a select, and a leaf function with an
 //! if/else ladder called in a loop (the loop-free branchy code tier 2's
-//! superblocks are for). The copy and the probe run again at EL1, as the
-//! kernel's code, whose accesses take the two-sided range check; the host
-//! maps the lower half alone, so their addresses stay there, which passes
-//! the same check an upper-half kernel address does.
+//! superblocks are for), and load-acquires (LDAR and LDAPR), aligned as
+//! compilers emit them and at an unaligned address inside one granule. The
+//! copy, the probe and the load-acquires run again at EL1, as the kernel's
+//! code, whose accesses take the two-sided range check; the host maps the
+//! lower half alone, so their addresses stay there, which passes the same
+//! check an upper-half kernel address does.
 //!
 //! Each program runs once to compile (and, for tier 2, to promote its hot
 //! blocks), then five times timed; the fastest counts. Both tiers must end
@@ -172,11 +174,65 @@ fn programs() -> Vec<Program> {
             },
             el1: false,
         },
+        Program {
+            name: "aligned load-acquires",
+            words: vec![
+                0xc8df_fc03, // 1: ldar x3,[x0]
+                0xf8bf_c024, //    ldapr x4,[x1]
+                0x88df_fc05, //    ldar w5,[x0]
+                0xb8bf_c026, //    ldapr w6,[x1]
+                0x8b03_00e7, //    add x7,x7,x3
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_ff41, //    b.ne 1b
+            ],
+            setup: |base, state| {
+                state.x[0] = base;
+                state.x[1] = base + 64;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
+        Program {
+            // The check a dispatch_once or swift_once call starts with.
+            name: "once-token check",
+            words: vec![
+                0xf8bf_c008, // 1: ldapr x8,[x0]
+                0xb100_051f, //    cmn x8,#1
+                0x5400_0060, //    b.eq 2f                 (never)
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_ff81, //    b.ne 1b
+                0xd503_201f, // 2: nop
+            ],
+            setup: |base, state| {
+                state.x[0] = base;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
+        Program {
+            // Neither access is naturally aligned: the first lies in its
+            // quadword, the second crosses it.
+            name: "unaligned load-acquires in a granule",
+            words: vec![
+                0x88df_fc03, // 1: ldar w3,[x0]
+                0xf8bf_c024, //    ldapr x4,[x1]
+                0x8b03_00e7, //    add x7,x7,x3
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_ff81, //    b.ne 1b
+            ],
+            setup: |base, state| {
+                state.x[0] = base + 1;
+                state.x[1] = base + 5;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
     ];
-    // The copy and the probe again as kernel code at EL1.
+    // The copy, the probe and the load-acquires again as kernel code at EL1.
     for (at, name) in [
         (0, "memcpy 16-byte loop at EL1"),
         (1, "objc_msgSend-like probe and call at EL1"),
+        (5, "aligned load-acquires at EL1"),
     ] {
         let program = Program {
             name,

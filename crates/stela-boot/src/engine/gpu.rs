@@ -5766,14 +5766,7 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
                 break;
             }
         }
-        let next = match gpu.domain.next_deadline()? {
-            Some(next) => {
-                let left = next.saturating_sub(gpu.time.now_ns()?);
-                host::rdtsc().saturating_add(gpu.tsc_after(left))
-            }
-            None => u64::MAX,
-        };
-        gpu.next.store(next, Ordering::Relaxed);
+        update_next_deadline(gpu)?;
         Ok(())
     };
     // A waiting PE waits briefly for the lock: a poster running Linux for
@@ -5835,6 +5828,21 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     PUMPS.longest.fetch_max(took, Ordering::Relaxed);
 }
 
+/// Refresh Linux's next timer deadline on `gpu` before leaving a dispatch,
+/// under the host drivers' lock the dispatch holds: the run loop and
+/// [`ready_since`] know no other time a timer comes due.
+fn update_next_deadline(gpu: &Installed) -> Result<(), WorkError> {
+    let next = match gpu.domain.next_deadline()? {
+        Some(next) => {
+            let left = next.saturating_sub(gpu.time.now_ns()?);
+            host::rdtsc().saturating_add(gpu.tsc_after(left))
+        }
+        None => u64::MAX,
+    };
+    gpu.next.store(next, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Run Linux on this processor, not the boot CPU, for a call it posted and
 /// waits for (`client::spin`), while `waiting`: in the boot CPU's place, as
 /// the boot CPU would in its run loop, for [`POSTER_PUMP_NS`] at most or
@@ -5867,6 +5875,7 @@ fn serve_posted(gpu: &Installed, waiting: &dyn Fn() -> bool) -> Option<bool> {
                 break;
             }
         }
+        update_next_deadline(gpu)?;
         Ok(())
     })?;
     if let Err(error) = ran {

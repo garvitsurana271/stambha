@@ -260,7 +260,7 @@ pub struct GlobalSpan {
 }
 
 impl GlobalSpan {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             first: AtomicU64::new(u64::MAX),
             last: AtomicU64::new(0),
@@ -283,7 +283,7 @@ impl GlobalSpan {
         first < lower || last > upper
     }
 
-    fn overlaps(&self, first: u64, last: u64) -> bool {
+    pub(super) fn overlaps(&self, first: u64, last: u64) -> bool {
         self.first.load(Ordering::SeqCst) <= last && self.last.load(Ordering::SeqCst) >= first
     }
 

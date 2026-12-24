@@ -5,7 +5,7 @@ pub use completion::HeldRamService;
 
 use super::super::publication;
 use super::*;
-use crate::machine::engine::{HostClock, NativeView, OUTSIDE_KINDS};
+use crate::machine::engine::{GlobalSpan, HostClock, NativeView, OUTSIDE_KINDS};
 use crate::machine::{InstallError, NativeCode, NativeExit, Regime, mmu};
 use publication::{
     HostEffect, HostEffectCommand, HostEffectReceipt, WithPayload, WorkerId, WorkerServices,
@@ -369,6 +369,13 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
             self.local.set_regime(regime);
         }
     }
+    fn share_lower_globals(&mut self, span: Arc<GlobalSpan>) {
+        // The span is of the PE this machine runs, whose data faults only the
+        // local host fills: without it they never widen the span, and another
+        // PE's TLBI by ASID passes this one by while its shadow still holds a
+        // global translation the TLBI removes.
+        self.local.share_lower_globals(span);
+    }
     fn isolate_predictions(&mut self) {
         if self.source_service() {
             self.effect(HostEffect::IsolatePredictions);
@@ -524,6 +531,8 @@ pub(in crate::machine::engine::shared_memory) mod tests {
     };
     use anyhow::Result;
     use stela_contracts::refuse;
+    /// The lower-half global leaf [`Local`] takes into a span it is given.
+    const LOCAL_GLOBAL: (u64, u64) = (0x4000, 0x7fff);
     /// Where [`Local`] says its root sets lie; nothing reads there.
     const LOCAL_SETS: u64 = 0x5e75_0000;
     pub(in crate::machine::engine::shared_memory) struct Local;
@@ -583,6 +592,10 @@ pub(in crate::machine::engine::shared_memory) mod tests {
                 ..HostClock::default()
             }
         }
+        fn share_lower_globals(&mut self, span: Arc<GlobalSpan>) {
+            // As a data fault through the global leaf `LOCAL_GLOBAL` does.
+            span.widen(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1);
+        }
         fn native_view(&mut self, _: &Regime, _: &Regime) -> Option<NativeView> {
             Some(NativeView {
                 sets: LOCAL_SETS,
@@ -624,6 +637,19 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         assert_eq!(host.native_ticks(), 11);
         assert_eq!(host.outside(), [[3, 5]; OUTSIDE_KINDS]);
         assert_eq!(host.clock().samples, 13);
+    }
+
+    /// Other PEs' TLBIs read the span to decide whether this PE may hold a
+    /// global translation they remove, and only the local host's data faults
+    /// can tell it of theirs.
+    #[test]
+    fn the_wrapper_shares_the_lower_global_span_with_the_local_host() {
+        let (.., ram) = super::super::policy::tests::fixture();
+        let mut host = ServiceHost::new(Local, OneWorker(None), ram);
+        let span = Arc::new(GlobalSpan::new());
+        assert!(!span.overlaps(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1));
+        host.share_lower_globals(Arc::clone(&span));
+        assert!(span.overlaps(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1));
     }
 
     /// Native code runs on the local host alone, so what it needs of that

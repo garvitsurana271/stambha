@@ -713,6 +713,7 @@ fn native_interruption_gate_costs() {
                             ExitKind::Direct,
                             7,
                             probes + CELL_PROBE_ENTRY as u64,
+                            Some(entry.entry),
                         )
                         .unwrap(),
                     ),

@@ -3627,9 +3627,13 @@ pub const STAMPING_PROBE_ENTRY: usize = PROBE_ENTRY + 640;
 /// Bytes in a tail's call of a probe: `mov edx, word`, `call probe` and
 /// `jmp r9` into the block the probe found.
 pub const TAIL_BYTES: usize = 5 + 5 + 3;
-/// Bytes in a [`cell_tail`]: the target's and the cell's MOVABS and the
-/// call of the cell probe.
-pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES;
+/// Bytes in a [`cell_tail`], padded: the target's and the cell's MOVABS,
+/// the call of the cell probe, and before the tail's `jmp r9` the compare
+/// with the linked entry, `jne` and direct jump of [`linked_jump`]. 47
+/// bytes take the 48 that a tail without those takes in an arena of 16-byte
+/// steps.
+pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES + 7 + 2 + 5;
+const _: () = assert!(CELL_TAIL_BYTES <= 48);
 
 /// The probes the per-site tails of the exits of branches that set `btype`
 /// jump to ([`lookup_tail`]): the target in RAX, the tail's word in EDX.
@@ -3647,7 +3651,9 @@ pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES;
 /// Every tail calls its probe, which returns to it with the block's code in
 /// R9 for the tail's own `jmp r9`: the host predicts that jump per site,
 /// where one shared indirect jump in the probes mispredicted across many
-/// hot sites. The return pops the call's return stack entry, so the stack
+/// hot sites. A cell's tail jumps straight to the block it was linked with
+/// when R9 holds that one ([`linked_jump`]). The return pops the call's
+/// return stack entry, so the stack
 /// stays as the tail found it; a cell probe that goes on to the table probe
 /// jumps there with the return address kept, and an exit to the engine
 /// reloads RSP ([`EXIT_RETURN`]).
@@ -3888,8 +3894,10 @@ fn stamp(asm: &mut crate::x86_64::asm::Asm) {
     asm.bind(kept);
 }
 
-/// Bytes in a [`stamped_tail`]: 132 at most, with a 32-bit displacement
-/// for the stamp of a cell numbered 8 or above.
+/// Bytes in a [`stamped_tail`], padded: the longest, of a nonzero BTYPE
+/// with aliases sharing translations and a 32-bit displacement for the
+/// stamp of a cell numbered 8 or above, fits
+/// (`the_longest_stamped_tail_fits_its_bytes`).
 pub const STAMPED_TAIL_BYTES: usize = 176;
 
 /// The tail at host address `at` of a hot direct exit to `target` out of
@@ -4069,8 +4077,11 @@ fn stamped_with_policy(
     for patch in to_tail {
         crate::x86_64::asm::resolve(&mut code, patch, tail_at);
     }
-    let cell_code = cell_tail(at + tail_at as u64, cell, target, word, ran, probe)?;
-    code.asm().fixed(&cell_code);
+    code.asm().mov_imm64(Rax, target);
+    code.asm().mov_imm64(R9, cell);
+    call_probe(&mut code, at, word, ran, probe)?;
+    linked_jump(&mut code, at, entry, Compare::Whole)?;
+    code.asm().jmp_rm(R9);
     let padding = STAMPED_TAIL_BYTES.checked_sub(code.len())?;
     for _ in 0..padding {
         code.asm().int3();
@@ -4509,7 +4520,13 @@ fn fill_jump_cache(asm: &mut crate::x86_64::asm::Asm) {
 /// the target in RAX, which the exit's patch point did not load, the word
 /// in EDX as in a [`lookup_tail`], then a call of the cell probe at `probe`
 /// ([`CELL_PROBE_ENTRY`]), which returns only when it found the block, and
-/// the tail's own jump into it. `None` as for a [`lookup_tail`].
+/// the tail's own jump into it: a direct one while the block is at `linked`,
+/// the entry the cell held at the link ([`linked_jump`]), else through R9.
+///
+/// `linked` is compared by its low half, so the caller names one only when
+/// every block the probes can find lies in one window of at most 4 GiB
+/// with it. Without one, or with one out of a direct jump's reach, the tail
+/// has the jump through R9 alone. `None` as for a [`lookup_tail`].
 pub fn cell_tail(
     at: u64,
     cell: u64,
@@ -4517,12 +4534,92 @@ pub fn cell_tail(
     word: impl Into<ExitWord>,
     ran: u32,
     probe: u64,
+    linked: Option<u64>,
 ) -> Option<[u8; CELL_TAIL_BYTES]> {
     let mut code = Code::new();
     code.asm().mov_imm64(Rax, target);
-    code.asm().mov_imm64(R9, cell);
-    tail(&mut code, at, word.into(), ran, probe)?;
+    through_cell(&mut code, at, cell, word.into(), ran, probe, linked)?;
+    let padding = CELL_TAIL_BYTES.checked_sub(code.len())?;
+    for _ in 0..padding {
+        code.asm().int3();
+    }
     code.try_into().ok()
+}
+
+/// A [`cell_tail`] in `code` after its target, unpadded.
+fn through_cell(
+    code: &mut Code,
+    at: u64,
+    cell: u64,
+    word: ExitWord,
+    ran: u32,
+    probe: u64,
+    linked: Option<u64>,
+) -> Option<()> {
+    code.asm().mov_imm64(R9, cell);
+    call_probe(code, at, word, ran, probe)?;
+    if let Some(linked) = linked {
+        // Out of reach it adds nothing, and the jump through R9 serves.
+        let _ = linked_jump(code, at, linked, Compare::LowHalf);
+    }
+    code.asm().jmp_rm(R9);
+    Some(())
+}
+
+/// How [`linked_jump`] compares the found block's address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// All of it, through R8: 10 bytes.
+    Whole,
+    /// Its low 32 bits, exact only where every block lies in one window of
+    /// at most 4 GiB: 7 bytes, which keep a [`cell_tail`] within 48.
+    LowHalf,
+}
+
+/// In a tail in `code`, which runs from `at`, after its probe returned the
+/// found block's code in R9: a direct jump to `linked`, the entry the cell
+/// held when the tail was made, taken when R9 is that address; else the
+/// tail goes on to its `jmp r9`.
+///
+/// A direct exit has one target, so its cell nearly always holds the block
+/// it was linked with, yet the host knows where `jmp r9` goes only once its
+/// predictor has met it: at each of many sites that run seldom, its front
+/// end waited for the probe's loads. It decodes a direct jump without them,
+/// and predicts an unmet `jne` not taken. On a Ryzen 5 5600G `jmp r9`
+/// mispredicted at every transfer of a ring of 4096 cell tails
+/// (`linked_cell_tail_costs`). A tail whose block was replaced since costs
+/// a taken `jne` more where the host has met it, and no more than before
+/// where it has not. The probe's checks decide the block as before: one
+/// replaced since the link has another address, or is the block at this one.
+///
+/// `None`, with nothing added, when `linked` is out of a direct jump's
+/// reach.
+fn linked_jump(code: &mut Code, at: u64, linked: u64, compare: Compare) -> Option<()> {
+    const JNE_BYTES: usize = 2;
+    let start = code.len();
+    let compared = match compare {
+        Compare::Whole => 10,
+        Compare::LowHalf => 7,
+    };
+    let jump_at = at + (start + compared + JNE_BYTES) as u64;
+    let to_linked = jump(jump_at, linked)?;
+    // From the end of the LEA, for the whole compare.
+    let displacement = relative(at + (start + 7) as u64, linked)?;
+    let mut asm = code.asm();
+    match compare {
+        Compare::Whole => {
+            // lea r8, [rip + linked]
+            asm.fixed(&[0x4c, 0x8d, 0x05]);
+            asm.fixed(&displacement.to_le_bytes());
+            asm.alu(Alu::Cmp, Qword, R9, R8);
+        }
+        Compare::LowHalf => asm.alu_imm32(Alu::Cmp, Dword, R9, linked as u32 as i32),
+    }
+    let other = asm.jcc8(Cond::Ne);
+    debug_assert_eq!(asm.len(), start + compared + JNE_BYTES);
+    asm.fixed(&to_linked);
+    asm.bind(other);
+    Some(())
 }
 
 /// A [`cell_tail`] that takes the target in RAX as it is: for tests that
@@ -4534,10 +4631,10 @@ fn rax_cell_tail(
     word: impl Into<ExitWord>,
     ran: u32,
     probe: u64,
+    linked: Option<u64>,
 ) -> Option<Vec<u8>> {
     let mut code = Code::new();
-    code.asm().mov_imm64(R9, cell);
-    tail(&mut code, at, word.into(), ran, probe)?;
+    through_cell(&mut code, at, cell, word.into(), ran, probe, linked)?;
     Some(code.into_bytes())
 }
 
@@ -4617,6 +4714,13 @@ pub fn open_predicted_tail(
 /// `mov edx` with `word` and `ran`, `call probe` and `jmp r9`, the site's
 /// own jump into the block the probe found ([`lookup_dispatcher`]).
 fn tail(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Option<()> {
+    call_probe(code, at, word, ran, probe)?;
+    code.asm().jmp_rm(R9);
+    Some(())
+}
+
+/// [`tail`] up to its call, which returns with the found block's code in R9.
+fn call_probe(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Option<()> {
     if ran >= 1 << (u32::BITS - ExitWord::RAN_SHIFT) {
         return None;
     }
@@ -4625,7 +4729,6 @@ fn tail(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Optio
     let call = asm.call();
     let relative = relative(at + call.end() as u64, probe)?;
     code.patch(call.offset(), relative.to_le_bytes());
-    code.asm().jmp_rm(R9);
     Some(())
 }
 
@@ -6231,6 +6334,7 @@ mod tests {
             ExitKind::Return,
             3,
             0x2000,
+            None,
         )
         .unwrap();
         assert_eq!(&cell[..2], &[0x48, 0xb8]);
@@ -6240,7 +6344,31 @@ mod tests {
         assert_eq!(&cell[20..25], &expected[..5]);
         // call probe; jmp r9.
         assert_eq!(&cell[25..30], &[0xe8, 0xe2, 0x0f, 0, 0]);
-        assert_eq!(&cell[30..], &[0x41, 0xff, 0xe1]);
+        assert_eq!(&cell[30..33], &[0x41, 0xff, 0xe1]);
+        assert!(cell[33..].iter().all(|byte| *byte == 0xcc));
+        // With the entry linked: cmp r9d, entry; jne +5; jmp entry; jmp r9.
+        let linked = |entry: u64| {
+            let word = ExitKind::Return;
+            cell_tail(
+                0x1000,
+                0xdead_beef_0000,
+                0x4000,
+                word,
+                3,
+                0x2000,
+                Some(entry),
+            )
+            .unwrap()
+        };
+        let direct = linked(0x9000_1234);
+        // Beyond a direct jump's reach the tail is the one without an entry.
+        assert_eq!(direct, cell);
+        let direct = linked(0x7000_1234);
+        assert_eq!(direct[..30], cell[..30]);
+        assert_eq!(&direct[30..37], &[0x41, 0x81, 0xf9, 0x34, 0x12, 0, 0x70]);
+        assert_eq!(&direct[37..39], &[0x75, 5]);
+        assert_eq!(&direct[39..44], &jump(0x1000 + 39, 0x7000_1234).unwrap());
+        assert_eq!(&direct[44..], &[0x41, 0xff, 0xe1]);
         assert!(lookup_tail(0, ExitKind::Return, 0, 1 << 40, 0).is_none());
         assert!(lookup_tail(0, ExitKind::Return, 1 << 12, 0, 0).is_none());
         for btype in 0..4 {
@@ -6251,6 +6379,32 @@ mod tests {
             }
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             assert!(dispatcher_with_policy(btype, Interruption::Legacy).is_some());
+        }
+    }
+
+    /// The longest form: aliases sharing translations, a nonzero BTYPE, the
+    /// last stamped cell and the most instructions run.
+    #[test]
+    fn the_longest_stamped_tail_fits_its_bytes() {
+        for btype in 0..4 {
+            let tail = stamped_branch_tail_for(
+                0x1000,
+                0xdead_beef_0000,
+                STAMPED_CELLS as u32 - 1,
+                0xffff_fe00_1234_5678,
+                ExitKind::Indirect,
+                (1 << (u32::BITS - ExitWord::RAN_SHIFT)) - 1,
+                i32::MAX as u32,
+                0x7000_1234,
+                0x2000,
+                btype,
+                true,
+            )
+            .expect("a stamped tail");
+            // The padding begins right after the tail's last jump.
+            let end = tail.iter().rposition(|byte| *byte != 0xcc).unwrap() + 1;
+            assert_eq!(&tail[end - 3..end], &[0x41, 0xff, 0xe1]);
+            std::println!("BTYPE {btype}: {end} bytes");
         }
     }
 

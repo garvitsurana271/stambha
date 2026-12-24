@@ -3903,7 +3903,9 @@ fn returns_and_exits_out_of_the_page_go_through_lookup_dispatchers() {
             let targets = raw.targets & chain::META_TARGETS;
             assert_eq!(chain::LookupEntry { targets, ..raw }, cell);
             let entry = probes + chain::CELL_PROBE_ENTRY as u64;
-            chain::cell_tail(at, cell_at, target, kind, ran, entry)
+            // Without an arena no window holds every block: no entry to
+            // compare with.
+            chain::cell_tail(at, cell_at, target, kind, ran, entry, None)
                 .unwrap()
                 .to_vec()
         } else {

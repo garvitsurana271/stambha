@@ -1,18 +1,24 @@
 //! Operand-derived legacy, REX2, VEX and vector EVEX prefixes.
+use alloc::vec::Vec;
+
 use super::{Asm, Disp, Evex, Gpr, Map, Mem, Rm, Size, Vex};
 
 /// The bytes of one instruction, built on the stack and appended to the
 /// code at once: each push to the code checks its room, and an
 /// instruction's prefixes, opcode and operand bytes were a dozen pushes.
+///
+/// An instruction has at most 15 bytes; the sixteenth makes the append one
+/// copy of a length the compiler knows, where one of the instruction's own
+/// length is a call of `memcpy`.
 struct Encoding {
-    bytes: [u8; 15],
+    bytes: [u8; 16],
     len: usize,
 }
 
 impl Encoding {
     const fn new() -> Self {
         Self {
-            bytes: [0; 15],
+            bytes: [0; 16],
             len: 0,
         }
     }
@@ -20,12 +26,15 @@ impl Encoding {
         self.bytes[self.len] = byte;
         self.len += 1;
     }
-    fn extend(&mut self, bytes: &[u8]) {
-        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
+    fn extend<const N: usize>(&mut self, bytes: [u8; N]) {
+        self.bytes[self.len..self.len + N].copy_from_slice(&bytes);
+        self.len += N;
     }
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
+    /// Append the instruction to `code`.
+    fn append_to(&self, code: &mut Vec<u8>) {
+        let end = code.len() + self.len;
+        code.extend_from_slice(&self.bytes);
+        code.truncate(end);
     }
 }
 
@@ -39,7 +48,7 @@ impl Asm<'_> {
     fn modrm_scaled(&mut self, reg: u8, rm: Rm, scale: u8) {
         let mut encoding = Encoding::new();
         self.modrm_into(&mut encoding, reg, rm, scale);
-        self.code.extend_from_slice(encoding.as_slice());
+        encoding.append_to(self.code);
     }
 
     /// [`Self::modrm_scaled`] into `out`.
@@ -56,7 +65,7 @@ impl Asm<'_> {
             }) => {
                 debug_assert!(index.is_none(), "RIP-relative addressing has no index");
                 out.push(reg | 5);
-                out.extend(&displacement.to_le_bytes());
+                out.extend(displacement.to_le_bytes());
             }
             Rm::Mem(Mem {
                 base: Some(base),
@@ -87,7 +96,7 @@ impl Asm<'_> {
                 };
                 match index {
                     None if base.low() != 4 => out.push(mode << 6 | reg | base.low()),
-                    None => out.extend(&[mode << 6 | reg | 4, 0x24]),
+                    None => out.extend([mode << 6 | reg | 4, 0x24]),
                     Some((index, scale)) => {
                         debug_assert!(index != Gpr::Rsp, "RSP cannot be an index");
                         let scale = match scale {
@@ -97,7 +106,7 @@ impl Asm<'_> {
                             8 => 3,
                             _ => unreachable!("scale of 1, 2, 4 or 8"),
                         };
-                        out.extend(&[
+                        out.extend([
                             mode << 6 | reg | 4,
                             scale << 6 | index.low() << 3 | base.low(),
                         ]);
@@ -105,7 +114,7 @@ impl Asm<'_> {
                 }
                 match mode {
                     1 => out.push((displacement / scale) as u8),
-                    2 => out.extend(&displacement.to_le_bytes()),
+                    2 => out.extend(displacement.to_le_bytes()),
                     _ => {}
                 }
             }
@@ -145,9 +154,11 @@ impl Asm<'_> {
             encoding.push(prefix);
         }
         let skip = opcode_prefix_into(&mut encoding, size, byte_rex, opcode, reg, rm);
-        encoding.extend(&opcode[skip..]);
+        for &byte in &opcode[skip..] {
+            encoding.push(byte);
+        }
         self.modrm_into(&mut encoding, reg, rm, 1);
-        self.code.extend_from_slice(encoding.as_slice());
+        encoding.append_to(self.code);
         self.count();
     }
 
@@ -162,7 +173,7 @@ impl Asm<'_> {
     ) -> usize {
         let mut encoding = Encoding::new();
         let skip = opcode_prefix_into(&mut encoding, size, force, opcode, reg, rm);
-        self.code.extend_from_slice(encoding.as_slice());
+        encoding.append_to(self.code);
         skip
     }
 }
@@ -188,7 +199,7 @@ fn opcode_prefix_into(
             (!map1 && opcode.len() == 1) || (map1 && opcode.len() == 2),
             "REX2 supports only legacy maps zero and one"
         );
-        out.extend(&[
+        out.extend([
             0xd5,
             u8::from(map1) << 7
                 | u8::from(r4) << 6

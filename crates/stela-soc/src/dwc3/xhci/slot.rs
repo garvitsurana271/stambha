@@ -51,6 +51,11 @@
 //! without halting the endpoint. A ring still empty at the ESIT after its
 //! last TD posts one Ring Underrun (OUT) or Ring Overrun (IN) event with a
 //! zero TRB pointer, and the stream restarts at the next doorbell.
+//!
+//! The whole packets of a bulk or interrupt TD that stay inside one TRB
+//! move as a run: the function still answers each, with the budget each
+//! costs, but one DMA transfer carries them all. No TRB completes and no
+//! event posts within a run, so the guest sees what single packets show it.
 use super::{
     CONTEXT_STATE_ERROR, CYCLE, Event, LINK, MAX_SLOTS, MICROFRAME, PARAMETER_ERROR,
     SLOT_NOT_ENABLED, SUCCESS, TOGGLE, TRANSACTION_ERROR, TRB_BYTES, TRB_ERROR, Xhci,
@@ -69,6 +74,9 @@ const CONTEXT: u64 = 32;
 const MAX_TD_TRBS: usize = 64;
 /// Packets one service may move before yielding to the engine.
 const PACKETS_PER_SERVICE: usize = 512;
+/// Bytes one run of whole packets moves at most: a DART page, as DMA splits
+/// there anyway.
+const RUN_BYTES: usize = 16 * 1024;
 /// Frames ahead of its stream's next ESIT an isochronous Frame ID may name
 /// (xHCI 4.11.2.5: less than half the 2048-frame counter period).
 const LAST_SCHEDULE_FRAME: u64 = 895;
@@ -1232,6 +1240,17 @@ impl Xhci {
                         Reply::Stall => return self.halt(port, id, dci, STALL_ERROR),
                     }
                 }
+                _ if let Some(run) = self.run_bytes(id, dci, max_packet, *budget) => {
+                    let step = if in_direction {
+                        self.run_in(port, function, id, dci, max_packet, run, budget)?
+                    } else {
+                        self.run_out(port, function, id, dci, max_packet, run, budget)?
+                    };
+                    match step {
+                        Some(step) => return Ok(step),
+                        None => continue,
+                    }
+                }
                 _ if in_direction => match self.packet_in(port, function, id, dci, max_packet)? {
                     Some(step) => return Ok(step),
                     None => continue,
@@ -1405,25 +1424,175 @@ impl Xhci {
                 break;
             }
         }
-        let td = self.td(id, dci);
-        if n < max_packet && td.remaining() > 0 {
-            // Short packet: the TRB it ended in reports it; the TD's later
-            // Event Data TRBs run, the rest of its data TRBs do not.
-            td.short = true;
-            let trb = td.trbs[td.index];
-            let residual = trb.length() - td.offset;
-            td.index += 1;
-            td.offset = 0;
-            self.complete(&trb, residual, SHORT_PACKET, id, dci)?;
-            let td = self.td(id, dci);
-            let events: Vec<Trb> = td
-                .trbs
-                .drain(td.index..)
-                .filter(|t| t.kind() == EVENT_DATA)
-                .collect();
-            td.trbs.extend(events);
+        if n < max_packet && self.td(id, dci).remaining() > 0 {
+            self.end_short(id, dci)?;
         }
         Ok(None)
+    }
+
+    /// Ends the TD at the short packet that just moved: the TRB it ended in
+    /// reports it; the TD's later Event Data TRBs run, the rest of its data
+    /// TRBs do not.
+    fn end_short(&mut self, id: usize, dci: usize) -> Result<()> {
+        let td = self.td(id, dci);
+        td.short = true;
+        let trb = td.trbs[td.index];
+        let residual = trb.length() - td.offset;
+        td.index += 1;
+        td.offset = 0;
+        self.complete(&trb, residual, SHORT_PACKET, id, dci)?;
+        let td = self.td(id, dci);
+        let events: Vec<Trb> = td
+            .trbs
+            .drain(td.index..)
+            .filter(|t| t.kind() == EVENT_DATA)
+            .collect();
+        td.trbs.extend(events);
+        Ok(())
+    }
+
+    /// The bytes of the whole packets that can move from the cursor in one
+    /// DMA transfer, when there are at least two: a bulk or interrupt
+    /// endpoint's, all inside the current TRB and short of its end, so that
+    /// none of them completes a TRB or posts an event. `budget` is what the
+    /// service has left after the first of them. An OUT TRB's first packet
+    /// goes alone: a function NAKs at the start of a transfer, and is then
+    /// asked again every microframe.
+    fn run_bytes(
+        &mut self,
+        id: usize,
+        dci: usize,
+        max_packet: usize,
+        budget: usize,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        if self.single_packets {
+            return None;
+        }
+        let endpoint = &self.enabled_slot(id).endpoints[dci - 1];
+        if dci == 1 || endpoint.isoch() || !(1..=1024).contains(&max_packet) {
+            return None;
+        }
+        let td = endpoint.td.as_ref().expect(RUNNING_TD);
+        let trb = &td.trbs[td.index];
+        if trb.control & IDT != 0 || !td.in_direction && td.offset == 0 {
+            return None;
+        }
+        let room = (trb.length() - td.offset) as usize;
+        let packets = (room.saturating_sub(1).min(RUN_BYTES) / max_packet).min(budget + 1);
+        (packets >= 2).then_some(packets * max_packet)
+    }
+
+    /// The staging buffer, taken for a run; the run puts it back.
+    fn take_staging(&mut self) -> Vec<u8> {
+        let mut staging = core::mem::take(&mut self.staging);
+        staging.resize(RUN_BYTES, 0);
+        staging
+    }
+
+    /// The run's `bytes` moved at the cursor, inside its TRB.
+    fn advance(&mut self, id: usize, dci: usize, bytes: usize) {
+        let td = self.td(id, dci);
+        td.offset += bytes as u32;
+        td.accumulated += bytes as u32;
+    }
+
+    /// [`Self::packet_in`] for the `run` bytes [`Self::run_bytes`] allows:
+    /// the function answers packet by packet, and what it sent up to a short
+    /// packet, a NAK or a STALL reaches the guest in one DMA write. A packet
+    /// after the first takes its share of `budget` before it is asked for.
+    #[allow(clippy::too_many_arguments)]
+    fn run_in(
+        &mut self,
+        port: &mut Port<'_, '_>,
+        function: &mut dyn Function,
+        id: usize,
+        dci: usize,
+        max_packet: usize,
+        run: usize,
+        budget: &mut usize,
+    ) -> Result<Option<Step>> {
+        let at = self.run_address(id, dci);
+        let mut staging = self.take_staging();
+        let mut filled = 0;
+        let end = loop {
+            let packet = &mut staging[filled..filled + max_packet];
+            packet.fill(0);
+            match function.packet(address(dci), Token::In, packet) {
+                Ok(Reply::Ack(n)) => {
+                    filled += n;
+                    if n != max_packet || filled == run {
+                        break Ok(Reply::Ack(n));
+                    }
+                }
+                end => break end,
+            }
+            *budget -= 1;
+        };
+        let written = match filled {
+            0 => Ok(()),
+            _ => port.write(at, &staging[..filled]),
+        };
+        self.staging = staging;
+        written.map_err(|_| refuse!("xHCI transfer buffer DMA fault"))?;
+        self.advance(id, dci, filled);
+        match end? {
+            // A run stops inside its TRB: data remains after a short packet.
+            Reply::Ack(n) if n < max_packet => self.end_short(id, dci).map(|()| None),
+            Reply::Ack(_) => Ok(None),
+            Reply::Nak => Ok(Some(Step::Nak)),
+            Reply::Stall => self.halt(port, id, dci, STALL_ERROR).map(Some),
+        }
+    }
+
+    /// [`Self::packet_out`] for the `run` bytes [`Self::run_bytes`] allows,
+    /// read in one DMA transfer; the cursor passes the packets the function
+    /// took, so a NAK resends the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn run_out(
+        &mut self,
+        port: &mut Port<'_, '_>,
+        function: &mut dyn Function,
+        id: usize,
+        dci: usize,
+        max_packet: usize,
+        run: usize,
+        budget: &mut usize,
+    ) -> Result<Option<Step>> {
+        let at = self.run_address(id, dci);
+        let mut staging = self.take_staging();
+        let read = port.read(at, &mut staging[..run]);
+        let mut sent = 0;
+        let end = loop {
+            if read.is_err() {
+                break Err(refuse!("xHCI transfer buffer DMA fault"));
+            }
+            let packet = &mut staging[sent..sent + max_packet];
+            match function.packet(address(dci), Token::Out, packet) {
+                Ok(Reply::Ack(n)) if n == max_packet => sent += n,
+                Ok(Reply::Ack(_)) => {
+                    break Err(refuse!("function acknowledged part of an OUT packet"));
+                }
+                end => break end,
+            }
+            if sent == run {
+                break Ok(Reply::Ack(max_packet));
+            }
+            *budget -= 1;
+        };
+        self.staging = staging;
+        self.advance(id, dci, sent);
+        match end? {
+            Reply::Ack(_) => Ok(None),
+            Reply::Nak => Ok(Some(Step::Nak)),
+            Reply::Stall => self.halt(port, id, dci, STALL_ERROR).map(Some),
+        }
+    }
+
+    /// The I/O address at the cursor, which is in a data TRB.
+    fn run_address(&mut self, id: usize, dci: usize) -> u64 {
+        let td = self.td(id, dci);
+        td.trbs[td.index].parameter + u64::from(td.offset)
     }
 
     /// One OUT data packet gathered from the TD's TRBs from the cursor (or
@@ -1763,6 +1932,152 @@ mod tests {
             ],
         );
         slot.endpoints[dci - 1].rung = true;
+    }
+
+    /// A small deterministic generator for the random schedules.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+    }
+
+    /// A function whose answers its generator picks, and the OUT packets it
+    /// was sent.
+    struct Fickle {
+        rng: Rng,
+        sent: Vec<(bool, Vec<u8>)>,
+    }
+    impl crate::usb::BusPeer for Fickle {
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn packet(&mut self, _: u8, token: Token, data: &mut [u8]) -> Result<Reply> {
+            let reply = match self.rng.below(48) {
+                0 => Reply::Nak,
+                1 if self.rng.below(4) == 0 => Reply::Stall,
+                2 if token == Token::In => Reply::Ack(self.rng.below(data.len() as u64) as usize),
+                _ => Reply::Ack(data.len()),
+            };
+            if token == Token::Out {
+                self.sent
+                    .push((reply == Reply::Ack(data.len()), data.to_vec()));
+            } else if let Reply::Ack(n) = reply {
+                for byte in &mut data[..n] {
+                    *byte = self.rng.below(256) as u8;
+                }
+            }
+            Ok(reply)
+        }
+    }
+    impl Function for Fickle {
+        fn set_time(&mut self, _: u64) {}
+        fn ready_at(&self, _: u8) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// Everything a guest or the function can tell of a random schedule:
+    /// each service's budget left, endpoint and events, then the RAM, the
+    /// trace and what the function was sent. Beside them, whether a run of
+    /// whole packets moved.
+    fn random_schedule(seed: u64, single_packets: bool) -> (Vec<String>, Vec<u8>, bool) {
+        use stela_contracts::dma::Memory;
+        let mut rng = Rng(seed);
+        let dci = 3 + rng.below(2) as usize;
+        let max_packet = [8, 64, 512, 1024][rng.below(4) as usize];
+        let mut ram = canonical();
+        let mut fill = vec![0u8; ((PAGES - 3) * PAGE) as usize];
+        fill.iter_mut().for_each(|b| *b = rng.below(256) as u8);
+        put(&mut ram, RAM + BUFFER, &fill);
+        let mut at = RAM + RING;
+        for _ in 0..3 {
+            let buffers = 1 + rng.below(3);
+            let event_data = rng.below(2) == 1;
+            for n in 0..buffers {
+                let length = match rng.below(4) {
+                    0 => rng.below(3) * u64::from(max_packet),
+                    1 => rng.below(2000),
+                    _ => rng.below(20_000),
+                };
+                let last = n + 1 == buffers && !event_data;
+                let flags = [0, IOC, ISP, IOC | ISP][rng.below(4) as usize];
+                let words = [
+                    (BUFFER + n * 0x6000 + rng.below(0x1000)) as u32,
+                    0,
+                    length as u32,
+                    NORMAL << 10 | flags | if last { 0 } else { CH } | CYCLE,
+                ];
+                for word in words {
+                    put(&mut ram, at, &word.to_le_bytes());
+                    at += 4;
+                }
+            }
+            if event_data {
+                for word in [at as u32, 0, 0, EVENT_DATA << 10 | IOC | CYCLE] {
+                    put(&mut ram, at, &word.to_le_bytes());
+                    at += 4;
+                }
+            }
+        }
+        let mut x = configured();
+        x.single_packets = single_packets;
+        ring_bulk(&mut x, dci, max_packet);
+        let mut function = Fickle {
+            rng: Rng(seed ^ 0x9e37_79b9_7f4a_7c15),
+            sent: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        for _ in 0..10_000 {
+            let mut budget = 1 + rng.below(60) as usize;
+            let given = budget;
+            with_port(&mut ram, |port| {
+                x.run_endpoint(port, Some(&mut function), 1, dci, &mut budget)
+                    .unwrap();
+            });
+            let e = &x.slots[0].as_ref().unwrap().endpoints[dci - 1];
+            let td = e.td.as_ref().map(|td| {
+                let left = td.trbs.len();
+                (td.index, td.offset, td.accumulated, td.short, left)
+            });
+            seen.push(format!(
+                "{given}->{budget} {:?} {:#x} {} {} {} {td:?}",
+                e.state, e.ring.dequeue, e.rung, e.waiting, e.next
+            ));
+            let done = e.state != EpState::Running || !e.rung;
+            for event in x.pending.drain(..) {
+                seen.push(format!(
+                    "{} {:x?} {}",
+                    event.interrupter, event.trb, event.interrupt
+                ));
+            }
+            if done {
+                break;
+            }
+        }
+        seen.extend(core::iter::from_fn(|| x.take_trace()));
+        seen.extend(function.sent.iter().map(|sent| format!("{sent:x?}")));
+        let mut after = vec![0u8; fill.len()];
+        assert!(ram.read(RAM + BUFFER, &mut after));
+        (seen, after, !x.staging.is_empty())
+    }
+
+    #[test]
+    fn runs_of_whole_packets_move_and_report_what_single_packets_do() {
+        let mut ran = 0;
+        for seed in 1..=1500u64 {
+            let seed = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let (single, single_ram, none) = random_schedule(seed, true);
+            let (runs, runs_ram, some) = random_schedule(seed, false);
+            assert!(!none);
+            ran += u32::from(some);
+            assert_eq!(runs, single, "seed {seed:#x}");
+            assert!(runs_ram == single_ram, "seed {seed:#x}: guest RAM differs");
+        }
+        assert!(ran > 1000, "only {ran} schedules had a run");
     }
 
     /// What one 512-byte packet of an NCM transfer block costs, over the

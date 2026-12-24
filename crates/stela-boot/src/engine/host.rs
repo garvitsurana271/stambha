@@ -889,7 +889,8 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
             reset_causes: [0; CAUSES],
             control_fields: [0; FIELDS],
             last_controls: None,
-            extents: [Extents::new(), Extents::new()],
+            // A TLBI of another ASID visits lower halves alone.
+            extents: [Extents::new(), Extents::without_global()],
             lower_globals: None,
             lower_used: [0; ROOT_ENTRIES / 64],
             upper_used: [0; ROOT_ENTRIES / 64],

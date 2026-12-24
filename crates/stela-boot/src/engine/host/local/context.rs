@@ -482,6 +482,10 @@ impl Owner {
         if roots.iter().any(|r| *r == 0 || r & !ADDRESS != 0) {
             return Err(WorkError::corrupt());
         }
+        // `check_irq_cpu` finds a root by binary search.
+        if !roots.is_sorted() {
+            return Err(WorkError::corrupt());
+        }
         let mut ram = alloc::vec::Vec::new();
         ram.try_reserve_exact(state.ram.len())
             .map_err(unavailable)?;

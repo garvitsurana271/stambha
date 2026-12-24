@@ -1,8 +1,8 @@
 //! Bitfield moves using shifts and masks. Guest NZCV is untouched.
 //!
 //! An extraction (SBFM, UBFM) is computed in the destination's host register
-//! when it has one, from wherever the source lives. Under data independent
-//! timing every move keeps the recipe audited for it, staged in RAX
+//! when it has one, from wherever the source lives. An insertion (BFM) masks
+//! with immediates where they can hold it ([`insert_masks`]). Under data independent timing every move keeps the recipe audited for it, staged in RAX
 //! ([`emit_staged`]).
 use super::{Register, Shift, Width, load, right_operand, store};
 use crate::TargetCpu;
@@ -129,10 +129,14 @@ pub(super) fn emit_after(code: &mut Code, operand: &Operand, target: TargetCpu, 
         code.asm().nop();
     } else if is_low_dword_insert(operand) {
         insert_low_dword(code, operand.destination, operand.source);
-    } else if code.constant_time() || operand.kind == Kind::Insert {
+    } else if code.constant_time() {
         emit_staged(code, operand);
-    } else {
+    } else if operand.kind != Kind::Insert {
         extract(code, operand, target, held);
+    } else if let Some(masks) = insert_masks(operand) {
+        insert(code, operand, masks, target, held);
+    } else {
+        emit_staged(code, operand);
     }
 }
 
@@ -247,6 +251,80 @@ fn extend(
         }
     }
     true
+}
+
+/// The masks [`insert`] takes for a field: its bits, and the immediate that
+/// keeps the destination's others. None where the field reaches bit 32, or in
+/// an X form bit 31: the second mask is sign-extended.
+fn insert_masks(operand: &Operand) -> Option<(i32, i32)> {
+    let Field {
+        bits, left, width, ..
+    } = Field::of(operand);
+    if left + width > if bits == 64 { 31 } else { 32 } {
+        return None;
+    }
+    let field = u32::MAX >> (32 - width) << left;
+    Some((field as i32, !field as i32))
+}
+
+/// BFM with `field` and `keep` from [`insert_masks`]: the source rotated in
+/// RAX so that its field lies at its place, and the destination, its old
+/// field cleared, takes it. The old value passes the clearing AND and the OR
+/// alone. Flipping the bits that differ with XOR, AND and XOR needs no second
+/// mask but puts all three on it: a loop that packs words field by field then
+/// ran 28% slower than with [`emit_staged`]. The destination is written after
+/// the source is read, so they may be the same, and by a 32-bit instruction in
+/// a W form, which clears its upper half.
+fn insert(
+    code: &mut Code,
+    operand: &Operand,
+    (field, keep): (i32, i32),
+    target: TargetCpu,
+    held: bool,
+) {
+    let mut asm = code.asm();
+    let size = Size::of(operand.width == Width::X64);
+    let destination = asm
+        .guest(operand.destination)
+        .expect("a discarded result emits no insertion");
+    let source = match asm.guest(operand.source) {
+        Some(Rm::Mem(_)) if held => Some(Rax.into()),
+        source => source,
+    };
+    if let Some(source) = source {
+        let Field {
+            bits, low, left, ..
+        } = Field::of(operand);
+        // One of `low` and `left` is zero.
+        let rotation = if left == 0 { low } else { bits - left };
+        if rotation != 0 && target.supports(TargetCpu::Bmi2) {
+            asm.rorx(size, Rax, source, rotation);
+        } else {
+            if source != Rm::Reg(Rax) {
+                asm.mov_load(size, Rax, source);
+            }
+            if rotation != 0 {
+                asm.shift_imm(ShiftOp::Ror, size, Rax, rotation);
+            }
+        }
+        asm.alu_imm(Alu::And, Size::Dword, Rax, field);
+    }
+    let Rm::Reg(host) = destination else {
+        // RAX ends as the stored result, as [`super::rax_after`] says.
+        let old = if source.is_some() { Rcx } else { Rax };
+        asm.mov_load(size, old, destination);
+        asm.alu_imm(Alu::And, size, old, keep);
+        if source.is_some() {
+            asm.alu(Alu::Or, size, Rax, Rcx);
+        }
+        store(code, operand.destination);
+        return;
+    };
+    // BFC, whose source is XZR, only clears.
+    asm.alu_imm(Alu::And, size, host, keep);
+    if source.is_some() {
+        asm.alu(Alu::Or, size, host, Rax);
+    }
 }
 
 /// Any bitfield move staged in RAX.
@@ -693,14 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn insert_masks_preserve_only_bits_outside_the_selected_destination_field() {
+    fn staged_insert_masks_preserve_only_bits_outside_the_selected_destination_field() {
         for (rotation, mask_end, keep_mask) in [
             (8, 15, 0xffffffffffffff00u64),
             (60, 7, 0xfffffffffffff00f),
             (0, 63, 0),
             (1, 0, 0x7fffffffffffffff),
         ] {
-            let emitted = code(Width::X64, Kind::Insert, rotation, mask_end);
+            let emitted = staged(Width::X64, Kind::Insert, rotation, mask_end);
             let mask_offset = emitted
                 .windows(2)
                 .position(|bytes| bytes == [0x48, 0xba])
@@ -711,7 +789,7 @@ mod tests {
                 keep_mask.to_le_bytes()
             );
         }
-        let emitted = code(Width::W32, Kind::Insert, 28, 7);
+        let emitted = staged(Width::W32, Kind::Insert, 28, 7);
         let mask_offset = emitted
             .windows(2)
             .position(|bytes| bytes == [0x81, 0xe1])
@@ -725,8 +803,9 @@ mod tests {
     }
 
     #[test]
-    fn aliased_insert_stages_both_original_operands_before_the_only_state_store() {
+    fn staged_aliased_insert_stages_both_original_operands_before_the_only_state_store() {
         let mut emitted = Code::new();
+        emitted.set_constant_time(true);
         emit(
             &mut emitted,
             &Operand {
@@ -753,6 +832,59 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_insert_below_bit_31_masks_with_immediates_in_the_pinned_destination() {
+        let bfm = |width, destination, source, rotation, mask_end| Operand {
+            width,
+            kind: Kind::Insert,
+            destination,
+            source,
+            rotation,
+            mask_end,
+        };
+        let (x0, x1, x2) = (Register::X(0), Register::X(1), Register::X(2));
+        // bfi x0, x1, #4, #12. GNU as: rorx rax,rbp,60; and eax,0xfff0;
+        // and r15,~0xfff0; or r15,rax.
+        let bfi = bfm(Width::X64, x0, x1, 60, 11);
+        let masked = [
+            0x81, 0xe0, 0xf0, 0xff, 0, 0, 0x49, 0x81, 0xe7, 0x0f, 0, 0xff, 0xff, 0x49, 0x09, 0xc7,
+        ];
+        assert_eq!(
+            pinned(bfi, TargetCpu::Bmi2),
+            (
+                [&[0xc4, 0xe3, 0xfb, 0xf0, 0xc5, 60][..], &masked].concat(),
+                4
+            )
+        );
+        // Without BMI2: mov rax,rbp; ror rax,60.
+        assert_eq!(
+            pinned(bfi, TargetCpu::Baseline),
+            (
+                [&[0x48, 0x8b, 0xc5, 0x48, 0xc1, 0xc8, 60][..], &masked].concat(),
+                5
+            )
+        );
+        for (operand, expected) in [
+            // bfxil w0, w1, #0, #8 needs no rotation.
+            (bfm(Width::W32, x0, x1, 0, 7), 4),
+            // bfc x0, #4, #12, its source XZR: and r15,~0xfff0.
+            (bfm(Width::X64, x0, Register::Zero, 60, 11), 1),
+            // bfi x2, x1, #4, #12 in the frame: rorx, and, mov, and, or, mov.
+            (bfm(Width::X64, x2, x1, 60, 11), 6),
+        ] {
+            let (_, instructions) = pinned(operand, TargetCpu::Bmi2);
+            assert_eq!(instructions, expected, "{operand:?}");
+        }
+        // An X field that reaches bit 31 keeps the 64-bit mask, as the sign
+        // of the other would clear bit 32 and up.
+        for (rotation, mask_end, wide) in [(60, 26, false), (60, 27, true), (32, 0, true)] {
+            let operand = bfm(Width::X64, x0, x1, rotation, mask_end);
+            let (emitted, _) = pinned(operand, TargetCpu::Bmi2);
+            let movabs = emitted.windows(2).any(|bytes| bytes == [0x48, 0xba]);
+            assert_eq!(movabs, wide, "{operand:?}");
+        }
     }
 
     #[test]

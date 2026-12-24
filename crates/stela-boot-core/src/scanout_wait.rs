@@ -31,14 +31,25 @@ impl PendingComposition {
     }
 }
 
-/// Whether the display takes another frame at `now` while `pending` may still
-/// be composed. Without `hold` (`--hold-swaps on`) it always does: the newer
-/// frame is composed over the older one, which is then never shown. With it
-/// the older frame is shown first and the newer one waits, for
-/// [`SETTLE_MS`] from the older one's commit at most, so a stalled GPU still
-/// reaches the CPU fallback.
-pub fn admits(hold: bool, pending: Option<PendingComposition>, now: u64) -> bool {
-    !hold || pending.is_none_or(|frame| !frame.waiting(now))
+/// Whether the display takes another frame at `now` while the one before it
+/// may still be in `composing`, or be `unflipped`: seen complete, but its
+/// flip not taken by the driver. Without `hold` (`--hold-swaps on`) it always
+/// does: the newer frame is composed over the older one, which is then never
+/// shown. With it the older frame's flip goes first and the newer one waits.
+///
+/// Seeing the composition complete is not enough to end that wait: any
+/// processor may, but only the boot CPU asks for flips, and the newer frame
+/// would replace one nobody had asked to show. Both waits end [`SETTLE_MS`]
+/// from the older frame's commit, so a stalled GPU still reaches the CPU
+/// fallback and a flip never taken stops no swap.
+pub fn admits(
+    hold: bool,
+    composing: Option<PendingComposition>,
+    unflipped: Option<PendingComposition>,
+    now: u64,
+) -> bool {
+    let waits = |frame: Option<PendingComposition>| frame.is_some_and(|frame| frame.waiting(now));
+    !hold || !(waits(composing) || waits(unflipped))
 }
 
 #[cfg(test)]
@@ -62,7 +73,7 @@ mod tests {
         let frame = PendingComposition::new(1, 1_000, 1_000_000);
         for now in [0, 998, 999] {
             assert!(frame.waiting(now), "{now}");
-            assert!(!admits(true, Some(frame), now), "{now}");
+            assert!(!admits(true, Some(frame), None, now), "{now}");
         }
         // Without a counter rate there is no deadline to wait for.
         assert!(!PendingComposition::new(2, 1_000, 0).waiting(999));
@@ -71,10 +82,13 @@ mod tests {
     #[test]
     fn a_frame_waits_for_the_one_before_it_only_when_swaps_are_held() {
         let pending = Some(PendingComposition::new(1, 1_000, 1_000_000));
-        assert!(admits(false, pending, 1_000));
-        assert!(!admits(true, pending, 1_000));
-        assert!(!admits(true, pending, 50_999));
-        assert!(admits(true, pending, 51_000));
-        assert!(admits(true, None, 1_000));
+        // Composed or waiting for its flip, until one deadline.
+        for (composing, unflipped) in [(pending, None), (None, pending)] {
+            assert!(admits(false, composing, unflipped, 1_000));
+            assert!(!admits(true, composing, unflipped, 1_000));
+            assert!(!admits(true, composing, unflipped, 50_999));
+            assert!(admits(true, composing, unflipped, 51_000));
+        }
+        assert!(admits(true, None, None, 1_000));
     }
 }

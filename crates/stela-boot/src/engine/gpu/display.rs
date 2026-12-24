@@ -315,7 +315,9 @@ impl Scanout for KmsScanout {
     }
 
     fn accepts_present(&self) -> bool {
-        self.composition.accepts_present()
+        self.display
+            .as_ref()
+            .is_none_or(|(_, display)| self.composition.accepts_present(display))
     }
 
     fn busy_flips(&self) -> Option<u64> {

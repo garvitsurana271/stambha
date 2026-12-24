@@ -3851,9 +3851,13 @@ struct FlipBench {
     commits: usize,
     /// Whether the sink wants its flips early (`--early-flip on`).
     early: bool,
-    /// Whether the sink takes no frame while one is composed
-    /// (`--hold-swaps on`).
+    /// Whether the sink takes no frame until the one composed before it
+    /// flips, for [`Self::SETTLE`] at most (`--hold-swaps on`).
     hold: bool,
+    /// Whether each vblank's look is taken by a processor that may ask for
+    /// no flip, as any but the boot CPU, and whether this look is.
+    vblanks_elsewhere: bool,
+    elsewhere: bool,
     /// Whether the sink wants repeats of a busy flip spaced out
     /// (`--pace-flips on`).
     pace: bool,
@@ -3888,6 +3892,8 @@ impl FlipBench {
     /// How long before a blank the display engine needs a flip to show at
     /// it: 0.2 ms, this simulation's assumption.
     const ARM: u64 = 4_800;
+    /// The boot program's `scanout_wait::SETTLE_MS`, 50 ms.
+    const SETTLE: u64 = COUNTER_HZ / 20;
 
     /// A flush; `held`, without asking again for a busy flip, and whether
     /// one was left be.
@@ -3899,6 +3905,9 @@ impl FlipBench {
             self.composing = None;
             self.queued = Some(commit);
             self.refused = false;
+        }
+        if self.elsewhere {
+            return false;
         }
         if held && self.queued.is_some() && self.refused {
             self.held += 1;
@@ -3953,7 +3962,8 @@ impl Scanout for FlipScreen {
     }
     fn accepts_present(&self) -> bool {
         let bench = self.0.lock().unwrap();
-        !bench.hold || bench.composing.is_none()
+        let before = bench.composing.map(|(commit, _)| commit).or(bench.queued);
+        !bench.hold || before.is_none_or(|commit| bench.now - commit >= FlipBench::SETTLE)
     }
     fn busy_flips(&self) -> Option<u64> {
         let bench = self.0.lock().unwrap();
@@ -4021,6 +4031,7 @@ fn run_flips(bench: FlipBench, every: u32) -> Flips {
                 now = now.min(bench.now + bench.traffic);
             }
             bench.now = now;
+            bench.elsewhere = bench.vblanks_elsewhere && methods.next_refresh <= now;
         }
         if methods.next_refresh <= now && frames < FRAMES {
             vblanks += 1;
@@ -4214,6 +4225,67 @@ fn a_gpu_late_frame_after_frame_shows_its_frames_only_when_swaps_are_held() {
         assert_eq!((off.shown.len(), off.replaced), (1, 59), "{early}");
         assert_eq!((on.shown.len(), on.replaced), (60, 0), "{early}");
     }
+}
+
+/// Another processor sees each composition complete at the vblank, where it
+/// may not ask for its flip, and the next swap is ready there: the frame was
+/// drawn over with no flip ever asked for. Held, the swap waits for the boot
+/// CPU's next look, which asks.
+#[test]
+fn a_frame_another_processor_saw_composed_still_shows_when_swaps_are_held() {
+    let ms = COUNTER_HZ / 1000;
+    let [off, on] = [false, true].map(|hold| {
+        let bench = FlipBench {
+            composes: std::vec![16 * ms],
+            traffic: 15 * ms,
+            vblanks_elsewhere: true,
+            hold,
+            ..FlipBench::default()
+        };
+        run_flips(bench, 1)
+    });
+    assert_eq!((off.shown.len(), off.replaced), (1, 59));
+    assert_eq!((on.shown.len(), on.replaced), (60, 0));
+    assert_eq!(off.busy + on.busy, 0, "never busy, only not asked for");
+}
+
+/// Whoever takes the vblanks' looks, and whatever the compositions, no
+/// composed frame is lost to the next. The price: after a late one the
+/// frames show later. Run with `--nocapture` for the table.
+#[test]
+fn no_composed_frame_is_replaced_unseen_while_swaps_are_held() {
+    let ms = COUNTER_HZ / 1000;
+    let mut replaced = [0; 2];
+    std::println!("composes_ms traffic_us early elsewhere hold shown replaced commit_to_blank_ms");
+    for composes in [&[3, 12, 5, 14][..], &[10], &[16], &[4, 20]] {
+        // Without another access nobody would ask after a vblank elsewhere.
+        for (traffic, elsewhere) in [(0, false), (ms / 4, false), (3 * ms, true), (15 * ms, true)] {
+            for early in [false, true] {
+                for hold in [false, true] {
+                    let bench = FlipBench {
+                        composes: composes.iter().map(|compose| compose * ms).collect(),
+                        traffic,
+                        early,
+                        vblanks_elsewhere: elsewhere,
+                        hold,
+                        ..FlipBench::default()
+                    };
+                    let flips = run_flips(bench, 1);
+                    std::println!(
+                        "{composes:?} {} {early} {elsewhere} {hold} {} {} {:.2}",
+                        traffic * 1000 / ms,
+                        flips.shown.len(),
+                        flips.replaced,
+                        flips.latency as f64 / ms as f64
+                    );
+                    assert_eq!(flips.shown.len() + flips.replaced as usize, 60);
+                    replaced[usize::from(hold)] += flips.replaced;
+                }
+            }
+        }
+    }
+    assert!(replaced[0] > 0);
+    assert_eq!(replaced[1], 0);
 }
 
 /// Every access of macOS to the display controller asks for a flip the

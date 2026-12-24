@@ -357,16 +357,16 @@ pub const EARLY_FLIP: &str = "--early-flip";
 /// opt-in setup never writes, so the options revision stays 13.
 pub const VBLANK_HOLD: &str = "--vblank-hold";
 
-/// Keeps a ready swap queued while the GPU still composes the frame before
-/// it (`--hold-swaps on|off`), for 50 ms at most: that frame's flip is then
-/// asked for, and the newest swap follows it. Off, the newer frame is
-/// composed over the unfinished one, which is never shown. A composed frame
-/// whose flip the display engine is still too busy to take is replaced by a
-/// newer one either way. Off by default, as it trades one for the other: a
-/// single late composition then shows the newer frame a refresh later, while
-/// a GPU that is late frame after frame no longer replaces each frame before
-/// it is seen. A hand-written opt-in setup never writes, so the options
-/// revision stays 13.
+/// Keeps a ready swap queued until the display engine took the flip of the
+/// frame the GPU composed before it (`--hold-swaps on|off`), for 50 ms from
+/// that frame's commit at most: the newest swap then follows it. Off, the
+/// newer frame is composed over one still being composed, or whose flip was
+/// busy or not asked for yet, as only the boot CPU asks; that one is never
+/// shown. Off by default, as it trades one for the other: after a single
+/// late composition, or a flip that waits for the boot CPU, the newer frame
+/// shows a refresh later or more, while a GPU that is late frame after frame
+/// no longer replaces each frame before it is seen. A hand-written opt-in
+/// setup never writes, so the options revision stays 13.
 pub const HOLD_SWAPS: &str = "--hold-swaps";
 
 /// Spaces out the repeats of a flip the display engine was too busy to take

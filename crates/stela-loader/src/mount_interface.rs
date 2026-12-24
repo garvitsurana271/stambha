@@ -62,8 +62,8 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// keeps the monitor's vblank interrupt on across short pauses: no line
 /// setup writes holds it.
 /// So does the fork's `--hold-swaps on|off`, a hand-written opt-in that
-/// keeps a ready swap queued while the GPU composes the frame before it: no
-/// line setup writes holds it.
+/// keeps a ready swap queued until the flip of the frame composed before it
+/// is taken: no line setup writes holds it.
 /// So does the fork's `--pace-flips on|off`, a hand-written opt-in that
 /// spaces out repeats of a flip the display engine was too busy to take: no
 /// line setup writes holds it.

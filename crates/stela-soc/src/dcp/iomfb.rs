@@ -348,7 +348,8 @@ pub struct Pacing {
     /// completed.
     pub overlapped: u32,
     pub most_unanswered: usize,
-    /// Vblanks with a swap ready while the scanout still had a frame in flight.
+    /// Vblanks with a swap ready while the scanout still had a frame to
+    /// compose or to flip, and took no other ([`Scanout::accepts_present`]).
     pub scanout_blocked: u32,
     /// Swaps composed on the GPU and on the CPU, and what became of the
     /// GPU's frames ([`Scanout::take_gpu_stats`]).

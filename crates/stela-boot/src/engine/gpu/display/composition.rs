@@ -9,15 +9,15 @@
 //! the service shows it complete. A newer frame before then is composed
 //! over it, the GPU running both in order, so the older one is replaced,
 //! never torn. With `--hold-swaps on` the DCP keeps the newer swaps queued
-//! instead ([`Composition::accepts_present`]), for [`SETTLE_MS`] from the
-//! commit at most. A frame the CPU draws waits for the composition until
-//! that same deadline. One still running then is drawn over: its rows,
-//! an older frame's, land after the CPU's, in a buffer that may be on
-//! screen by then. Once it ends, every buffer is drawn whole again when it
-//! is next the hidden one ([`Display::invalidate`]), so its rows show for a
-//! frame or two at most, where they stayed until the guest drew those rows
-//! again (dev64's Iris Xe, 2026-12-04: after a display wake, under the lock
-//! screen's GPU load, its screen glitched in parts).
+//! until the driver took that flip ([`Composition::accepts_present`]), for
+//! [`SETTLE_MS`] from the commit at most. A frame the CPU draws waits for
+//! the composition until that same deadline. One still running then is drawn
+//! over: its rows, an older frame's, land after the CPU's, in a buffer that
+//! may be on screen by then. Once it ends, every buffer is drawn whole again
+//! when it is next the hidden one ([`Display::invalidate`]), so its rows
+//! show for a frame or two at most, where they stayed until the guest drew
+//! those rows again (dev64's Iris Xe, 2026-12-04: after a display wake,
+//! under the lock screen's GPU load, its screen glitched in parts).
 //!
 //! A lost device takes the shared buffers with it: the CPU composes until
 //! the service serves a reopened device, a new generation
@@ -70,7 +70,7 @@ pub(in crate::engine) fn set_hybrid(on: bool) {
     stela_drivers::gpu::metal::kms::set_system_scanout(on);
 }
 
-/// Whether a new frame waits for the composition before it
+/// Whether a new frame waits until the one composed before it flips
 /// (`--hold-swaps on`).
 static HOLD_SWAPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -213,11 +213,12 @@ impl Composition {
     }
 
     /// Whether the DCP may present another frame ([`scanout_wait::admits`]):
-    /// always without `--hold-swaps on`, and a stalled composition leaves
-    /// the CPU fallback reachable.
-    pub(super) fn accepts_present(&self) -> bool {
+    /// always without `--hold-swaps on`, else once `display`'s driver took
+    /// the last composed frame's flip. A stalled composition leaves the CPU
+    /// fallback reachable.
+    pub(super) fn accepts_present(&self, display: &Display<Node>) -> bool {
         let hold = HOLD_SWAPS.load(core::sync::atomic::Ordering::Relaxed);
-        scanout_wait::admits(hold, self.pending, host::rdtsc())
+        scanout_wait::admits(hold, self.pending, self.unflipped(display), host::rdtsc())
     }
 
     /// Queues the flip of the hidden buffer's composed frame once its

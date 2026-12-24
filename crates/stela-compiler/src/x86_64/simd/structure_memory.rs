@@ -79,6 +79,24 @@ pub(super) fn emit(
             );
         }
     }
+    if let Some(index) = one_lane_load(operand)
+        && code.vector_cache().active()
+    {
+        // One access, so no order to keep: as LDR and INS.
+        element_load(code, operand.element_bytes, 0);
+        super::rearrange::insert_lane(
+            code,
+            Gpr::Rcx,
+            operand.first_vector,
+            index * operand.element_bytes,
+            operand.element_bytes,
+            target,
+        );
+        if operand.post_index != PostIndex::None {
+            super::super::memory_writeback(code, operand.base, AddressMode::PostIndex);
+        }
+        return;
+    }
     // A checked SP is 16-byte aligned; an unchecked one is an ordinary base.
     let aligned_sp = operand.base == Register::Sp && checks.stack_alignment;
     if operand.transferred_bytes() == BYTE_BYTES
@@ -109,6 +127,35 @@ pub(super) fn emit(
     }
     if operand.post_index != PostIndex::None {
         super::super::memory_writeback(code, operand.base, AddressMode::PostIndex);
+    }
+}
+
+/// The lane LD1 (single structure) loads; `None` for every other form.
+fn one_lane_load(operand: &Operand) -> Option<u8> {
+    match (operand.direction, operand.layout) {
+        (
+            Direction::Load,
+            Layout::Lane {
+                structures: 1,
+                index,
+            },
+        ) => Some(index),
+        _ => None,
+    }
+}
+
+/// What `operand` asks of the vectors the block keeps in registers: LD1 of
+/// one lane inserts it in its vector's home, so that the loads that gather a
+/// vector lane by lane neither store nor reload it. The other forms reach
+/// the state themselves.
+pub(super) fn vector_use(operand: &Operand, target: TargetCpu) -> crate::x86_64::block::VectorUse {
+    use crate::x86_64::block::VectorUse::{Access, Settle};
+    if one_lane_load(operand).is_some()
+        && super::rearrange::inserts_in_registers(operand.element_bytes, target)
+    {
+        Access
+    } else {
+        Settle
     }
 }
 

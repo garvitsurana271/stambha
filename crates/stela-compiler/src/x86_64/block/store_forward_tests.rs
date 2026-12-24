@@ -35,6 +35,24 @@ const CASES: &[Case] = &[
         name: "fmov d[1], fadd",
         words: &[0x9eaf_0040, FADD_V2_V0_V3], // fmov v0.d[1],x2
     },
+    Case {
+        name: "ld1 b, fadd",
+        words: &[0x0d40_0c00, FADD_V2_V0_V3], // ld1 {v0.b}[3],[x0]
+    },
+    Case {
+        name: "ldr d, ld1 d, fadd",
+        words: &[0xfd40_0000, 0x4d40_8480, FADD_V2_V0_V3], // ld1 {v0.d}[1],[x4]
+    },
+    Case {
+        name: "ld1 s four times, fadd",
+        words: &[
+            0x0d40_8000, // ld1 {v0.s}[0],[x0]
+            0x0d40_9080, // ld1 {v0.s}[1],[x4]
+            0x4d40_80a0, // ld1 {v0.s}[2],[x5]
+            0x4d40_90c0, // ld1 {v0.s}[3],[x6]
+            FADD_V2_V0_V3,
+        ],
+    },
 ];
 
 /// The case's words as a loop that X19 counts, compiled.

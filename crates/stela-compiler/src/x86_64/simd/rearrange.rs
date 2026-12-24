@@ -280,9 +280,23 @@ pub(super) fn extract(code: &mut Code, operand: &Operand, held: bool, target: Ta
     super::super::store(code, destination);
 }
 
-fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: TargetCpu) {
-    if code.vector_cache().active() && (bytes == 2 || target >= TargetCpu::Sse41) {
-        // RAX's lane straight into the destination's home: one PINSR. Where
+/// Whether [`insert_lane`] keeps to the vector cache's operand layer.
+pub(super) fn inserts_in_registers(bytes: u8, target: TargetCpu) -> bool {
+    bytes == 2 || target >= TargetCpu::Sse41
+}
+
+/// `source`'s low `bytes` into the lane at `byte` of guest vector
+/// `destination`, whose other lanes stay. RAX, RCX and RDX survive.
+pub(super) fn insert_lane(
+    code: &mut Code,
+    source: Gpr,
+    destination: u8,
+    byte: u8,
+    bytes: u8,
+    target: TargetCpu,
+) {
+    if code.vector_cache().active() && inserts_in_registers(bytes, target) {
+        // The lane straight into the destination's home: one PINSR. Where
         // commits go to the state, one store of the whole vector: whatever
         // reads the vector next could not take its data from a store of the
         // lane alone, and would wait until that store reached the cache.
@@ -294,11 +308,11 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
                 Some(0x66),
                 &[0x0f, 0x3a, 0x20],
                 home.xmm,
-                Rm::Reg(Rax),
+                Rm::Reg(source),
                 lane,
             ),
-            2 => asm.pinsrw(home.xmm, Rm::Reg(Rax), lane),
-            4 => asm.pinsrd(home.xmm, Rm::Reg(Rax), lane),
+            2 => asm.pinsrw(home.xmm, Rm::Reg(source), lane),
+            4 => asm.pinsrd(home.xmm, Rm::Reg(source), lane),
             _ => {
                 asm.legacy(
                     Size::Qword,
@@ -306,7 +320,7 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
                     &[0x0f, 0x3a, 0x22],
                     home.xmm,
                     false,
-                    Rm::Reg(Rax),
+                    Rm::Reg(source),
                 );
                 asm.data(&[lane]);
             }
@@ -327,7 +341,7 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
     code.asm().mov_store(
         size,
         guest(vector_offset(destination) + u32::from(byte)),
-        Rax,
+        source,
     );
 }
 
@@ -930,7 +944,7 @@ pub(super) fn emit(code: &mut Code, operand: &Operand, target: TargetCpu, held: 
             lane_bytes,
         } => {
             load_lane(code, source, lane_bytes, target);
-            insert_lane(code, destination, byte, lane_bytes, target);
+            insert_lane(code, Rax, destination, byte, lane_bytes, target);
         }
         Operand::Extract { .. } => extract(code, operand, false, target),
         Operand::ByteExtract(operand) => byte_extract(code, operand, target, held),

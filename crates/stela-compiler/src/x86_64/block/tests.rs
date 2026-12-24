@@ -4310,8 +4310,9 @@ fn chaining_block(words: &[u32]) -> crate::block::CompiledBlock {
 fn a_return_looks_at_its_calls_frame_in_its_own_block() {
     use crate::x86_64::chain;
     const ADD: u32 = 0x9100_0400; // add x0, x0, #1
-    // ret 40: into the frame's continuation.
-    let returns = |code: &[u8]| code.windows(3).filter(|end| *end == [0xc2, 40, 0]).count();
+    // `ret` past the rest of the frame, into its continuation.
+    let ret_frame = [0xc2, (chain::FRAME_BYTES - 8) as u8, 0];
+    let returns = |code: &[u8]| code.windows(3).filter(|end| *end == ret_frame).count();
     let ret = chaining_block(&[ADD, 0xd65f_03c0]).native.x86_64_code;
     assert_eq!(returns(&ret), 1);
     let exit = ret.len() - chain::DYNAMIC_EXIT_BYTES;

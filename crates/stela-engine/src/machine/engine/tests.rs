@@ -142,6 +142,10 @@ pub(super) struct FakeHost {
     /// over and over, for the run loop's timings; and the turns so far.
     pub(super) cycle: Vec<NativeExit>,
     turn: usize,
+    /// What each of [`Self::cycle`]'s runs does to the caches, and the time
+    /// between them ([`Away`]), for the benches that time an exit as a
+    /// boot's `PES EXIT TIME` does.
+    pub(super) away: Option<Away>,
     /// A translation store, for the tests that give the host one.
     pub(super) store: Option<stored::tests::MemoryStore>,
     /// Pages whose fetch the host refuses, and its answers.
@@ -193,6 +197,52 @@ pub(super) struct FakeHost {
     pub(super) sets: Option<Box<FakeSets>>,
     /// Page-table descriptors read ([`Host::read_ram_descriptor`]).
     pub(super) descriptor_reads: usize,
+}
+
+/// Guest code as an exit's cost sees it: each run writes the next `lines`
+/// lines of a buffer larger than the last cache, so the engine finds its
+/// own lines as far away as guest code leaves them, and the time from each
+/// run's return to the next entry is summed, the run itself left out.
+pub(super) struct Away {
+    data: Vec<[u64; 8]>,
+    lines: usize,
+    at: usize,
+    returned: Option<u64>,
+    /// Time stamp counter ticks outside the runs, and the exits they hold.
+    pub(super) ticks: u64,
+    pub(super) exits: u64,
+}
+
+impl Away {
+    pub(super) fn new(bytes: usize, each: usize) -> Self {
+        Self {
+            data: vec![[0; 8]; (bytes / 64).max(1)],
+            lines: each / 64,
+            at: 0,
+            returned: None,
+            ticks: 0,
+            exits: 0,
+        }
+    }
+
+    fn run(&mut self) {
+        let entered = super::board::timestamp();
+        if let Some(returned) = self.returned {
+            self.ticks += entered.wrapping_sub(returned);
+            self.exits += 1;
+        }
+        for _ in 0..self.lines {
+            self.data[self.at][0] = self.data[self.at][0].wrapping_add(1);
+            self.at = (self.at + 1) % self.data.len();
+        }
+        core::hint::black_box(&mut self.data);
+        self.returned = Some(super::board::timestamp());
+    }
+
+    /// The next run ends no exit: what came before it was no exit's cost.
+    pub(super) fn pause(&mut self) {
+        self.returned = None;
+    }
 }
 
 /// A host's root sets as `x86_64::table_switch` reads them, one per TTBR0
@@ -442,6 +492,9 @@ impl Host for FakeHost {
         if self.exits.is_empty() && !self.cycle.is_empty() {
             let exit = self.cycle[self.turn % self.cycle.len()];
             self.turn = self.turn.wrapping_add(1);
+            if let Some(away) = &mut self.away {
+                away.run();
+            }
             return exit;
         }
         assert!(!self.exits.is_empty(), "unit tests do not run native code");
@@ -764,6 +817,7 @@ pub(super) fn board_on<D: Devices>(
         chained: None,
         exits: Vec::new(),
         cycle: Vec::new(),
+        away: None,
         turn: 0,
         store: None,
         refused: Vec::new(),

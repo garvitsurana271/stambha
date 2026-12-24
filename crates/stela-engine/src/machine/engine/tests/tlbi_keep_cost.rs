@@ -321,3 +321,85 @@ fn fetch_path_cost() {
         ns as f64 / fetched.max(1) as f64,
     );
 }
+
+/// Host timing of an exit whose target's page the ITLB lacks, against one
+/// it holds, on the same PE shape: a RET that ends each run at the next
+/// page of an address space's working set, each run taking `EXIT_KIB` of
+/// other data through the caches as guest code does ([`Away`]), with a TLBI
+/// of everything before each address space's turn or none, and nothing
+/// walked ahead, so that every page's first fetch misses. The time is
+/// what `PES EXIT TIME` counts: from a run's return to the next entry.
+/// Manual: `cargo test -p stela-engine --release --lib missed_exit_cost --
+/// --ignored --nocapture` (`EXIT_ROUNDS`, default 400).
+#[test]
+#[ignore = "manual: opt-in"]
+fn missed_exit_cost() {
+    use stela_compiler::block::ExitKind;
+    let rounds = number("EXIT_ROUNDS", 400) as u64;
+    let busy = 27;
+    let per_ns = tsc_per_ns();
+    for kib in [0, 64, 256] {
+        for missed in [false, true] {
+            let bytes = (TABLES_AT + busy * TABLES_BYTES) as usize;
+            let mut machine = machine(&[]);
+            machine.host.ram.resize(bytes, 0);
+            for frame in 0..PRIVATE_FRAMES + SHARED_FRAMES {
+                let at = (FRAMES_AT + frame * 0x1000) as usize;
+                machine.host.ram[at..at + 4].copy_from_slice(&RET.to_le_bytes());
+            }
+            machine.host.real_counter = true;
+            machine.set_refill_limits(0, 0);
+            normal_memory(&mut machine, false);
+            for space in 0..busy {
+                build(&mut machine, space, BUSY_PAGES);
+            }
+            for space in 0..busy {
+                select(&mut machine, space);
+                for page in (0..BUSY_PAGES).chain(SHARED_PAGE..SHARED_PAGE + SHARED_PAGES) {
+                    run(&mut machine, page);
+                }
+            }
+            // A working set's pages in no order a prefetcher follows.
+            let pages: Vec<u64> = (0..BUSY_PAGES)
+                .chain(SHARED_PAGE..SHARED_PAGE + SHARED_PAGES)
+                .collect();
+            let count = pages.len() as u64;
+            let order: Vec<u64> = (0..count)
+                .map(|n| pages[(n * 101 % count) as usize])
+                .collect();
+            machine.host.cycle = (0..order.len())
+                .map(|n| NativeExit::Exit {
+                    next_pc: pc(order[(n + 1) % order.len()]),
+                    kind: ExitKind::Return as u64,
+                })
+                .collect();
+            machine.host.away = Some(Away::new(64 << 20, kib << 10));
+            // The fake host's code links nothing: each exit's dispatcher
+            // would be made again at every run.
+            for slot in 0.. {
+                match machine.code.blocks.get(slot) {
+                    Some(_) => machine.code.blocks.record(slot).close_dynamic(),
+                    None => break,
+                }
+            }
+            let misses = machine.statistics.itlb[0];
+            for round in 0..rounds {
+                machine.host.away.as_mut().unwrap().pause();
+                select(&mut machine, round % busy);
+                if missed {
+                    all(&mut machine);
+                }
+                machine.cpu.pc = pc(order[0]);
+                let blocks = machine.statistics.blocks;
+                assert_eq!(machine.run(blocks + count), Stop::Budget);
+            }
+            let misses = machine.statistics.itlb[0] - misses;
+            let away = machine.host.away.as_ref().unwrap();
+            println!(
+                "bench exit kib={kib} missed={missed}: ns_per_exit={:.1} exits={} misses={misses}",
+                away.ticks as f64 / per_ns / away.exits as f64,
+                away.exits,
+            );
+        }
+    }
+}

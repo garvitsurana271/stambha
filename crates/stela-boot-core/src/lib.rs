@@ -172,6 +172,7 @@ pub mod tsc;
 pub mod uart;
 pub mod usb_audio_output;
 pub mod usb_legacy;
+pub mod vblank_dating;
 pub mod vfct;
 pub mod video_bios;
 #[cfg(target_arch = "x86_64")]

@@ -121,9 +121,12 @@ struct KmsScanout {
     tsc_hz: u64,
     /// A refused look was reported.
     reported: bool,
-    /// The counter at the display's last vertical blank as the last look
-    /// read it, when it could ([`Display::last_vblank_ns`]).
+    /// The counter at the display's last vertical blank as it was last
+    /// read, when it could be ([`Self::date_vblank`]).
     vblank_tsc: Option<u64>,
+    /// When it is read again, and the display's mode sets at the last read.
+    dating: stela_boot_core::vblank_dating::Dating,
+    dated_sets: u64,
     /// The display's frames its GPU composes.
     composition: composition::Composition,
     /// The outputs' power as the guest's display sleep and the lid's
@@ -240,8 +243,8 @@ impl Scanout for KmsScanout {
         Ok(())
     }
 
-    /// The display's vertical blanks run on from the one the last look
-    /// read; the model takes the age past whole periods.
+    /// The display's vertical blanks run on from the one last read
+    /// ([`Self::date_vblank`]); the model takes the age past whole periods.
     fn vblank_age_ns(&self) -> Option<u64> {
         let tsc = self.vblank_tsc?;
         let elapsed = host::rdtsc().saturating_sub(tsc);
@@ -277,6 +280,7 @@ impl Scanout for KmsScanout {
             let flushed = display.flush();
             finish_present(display, flushed)?;
         }
+        self.date_vblank();
         self.follow_lid();
         self.follow_brightness();
         self.look();
@@ -420,10 +424,45 @@ impl KmsScanout {
             tsc_hz,
             reported: false,
             vblank_tsc: None,
+            dating: stela_boot_core::vblank_dating::Dating::default(),
+            dated_sets: 0,
             composition: composition::Composition::default(),
             panel: stela_boot_core::lid_panel::PanelPower::new(),
             last_backlight: None,
         }
+    }
+
+    /// Read the display's last vertical blank when it is due, on the boot
+    /// CPU: as a frame just flipped, or seldom on a still screen, where the
+    /// read alone takes the display engine out of its idle state and back
+    /// ([`stela_boot_core::vblank_dating`]).
+    fn date_vblank(&mut self) {
+        let Some((_, display)) = &mut self.display else {
+            return;
+        };
+        if !on_boot_cpu() {
+            return;
+        }
+        // A mode set started the blanks anew: the model keeps its own grid
+        // until they are read.
+        if core::mem::replace(&mut self.dated_sets, display.mode_sets()) != display.mode_sets() {
+            self.vblank_tsc = None;
+        }
+        let dated = self.vblank_tsc.is_some();
+        if !self
+            .dating
+            .due(host::rdtsc(), self.tsc_hz, display.flips(), dated)
+        {
+            return;
+        }
+        // Linux's clock and the counter read together date the blank on the
+        // counter.
+        self.vblank_tsc = display.last_vblank_ns().and_then(|blank| {
+            let (tsc, now) = (host::rdtsc(), client::now_ns());
+            let age = u128::from(now.checked_sub(blank)?);
+            let ticks = age * u128::from(self.tsc_hz) / 1_000_000_000;
+            Some(tsc.saturating_sub(u64::try_from(ticks).ok()?))
+        });
     }
 
     /// When a look is due and this is the boot CPU: watch the display's
@@ -437,14 +476,6 @@ impl KmsScanout {
         self.looks = self.looks.wrapping_add(1);
         match &mut self.display {
             Some((name, display)) => {
-                // Linux's clock and the counter read together date the
-                // blank on the counter.
-                self.vblank_tsc = display.last_vblank_ns().and_then(|blank| {
-                    let (tsc, now) = (host::rdtsc(), client::now_ns());
-                    let age = u128::from(now.checked_sub(blank)?);
-                    let ticks = age * u128::from(self.tsc_hz) / 1_000_000_000;
-                    Some(tsc.saturating_sub(u64::try_from(ticks).ok()?))
-                });
                 // A monitor connected under a closed lid, as a dock's: the
                 // display lights, so this look shows the picture there.
                 if self.panel.lid_dark() && display.external_waiting() {

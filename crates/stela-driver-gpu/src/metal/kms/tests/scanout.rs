@@ -290,3 +290,29 @@ fn an_invalidated_display_draws_each_buffer_whole_once() {
     prepared.present().unwrap();
     assert_eq!(filled, [0, 1, 2, 3]);
 }
+
+#[test]
+fn flips_and_mode_sets_are_counted_as_the_first_output_takes_them() {
+    let mut card = Card::new(vec![mode(2, 2, PREFERRED)]);
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    assert_eq!((display.flips(), display.mode_sets()), (0, 1));
+    let rows = vec![0; 2 * 2 * 4];
+    display.present(&rows).unwrap();
+    assert_eq!(display.flips(), 1);
+    // A flip the engine is busy with counts once it takes it.
+    display.drm.busy = 1;
+    display.present(&rows).unwrap();
+    assert_eq!(display.flips(), 1);
+    display.flush().unwrap();
+    assert_eq!(display.flips(), 2);
+    // Turning the output off sets no mode; lighting it again does.
+    display.set_power(false).unwrap();
+    assert_eq!(display.mode_sets(), 1);
+    display.set_power(true).unwrap();
+    assert_eq!((display.flips(), display.mode_sets()), (2, 2));
+    // A refused set starts nothing.
+    display.set_power(false).unwrap();
+    display.drm.set_error = Some(-22);
+    assert!(display.set_power(true).is_err());
+    assert_eq!(display.mode_sets(), 2);
+}

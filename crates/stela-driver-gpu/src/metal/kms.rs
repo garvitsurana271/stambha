@@ -528,6 +528,10 @@ pub struct Display<D> {
     listings: Vec<Listing>,
     /// The connector [`Self::join`] or [`Self::restore`] last read.
     looked: Option<Listing>,
+    /// The flips the pacing output took ([`Self::flips`]).
+    flips: u64,
+    /// The mode sets the outputs took ([`Self::mode_sets`]).
+    mode_sets: u64,
 }
 
 /// Looks at which a shown output connected again is set once more, or a
@@ -1919,6 +1923,8 @@ impl<D: Drm> Display<D> {
             retime: None,
             listings,
             looked: None,
+            flips: 0,
+            mode_sets: 0,
         };
         if let Err(error) = display.light(0) {
             release_all(&mut display.drm, &display.buffers);
@@ -1982,7 +1988,9 @@ impl<D: Drm> Display<D> {
             mode: head.mode,
             ..Crtc::default()
         };
-        call(&mut self.drm, SET_CRTC, &mut set)
+        call(&mut self.drm, SET_CRTC, &mut set)?;
+        self.mode_sets += 1;
+        Ok(())
     }
 
     /// Turn head `index`'s controller off.
@@ -2473,6 +2481,19 @@ impl<D: Drm> Display<D> {
             .filter(|&ns| ns != 0)
     }
 
+    /// How many flips the output that paces took so far: a new one has the
+    /// vblank interrupt on until its frame shows.
+    pub fn flips(&self) -> u64 {
+        self.flips
+    }
+
+    /// How many times an output was set in a mode so far. A new one may
+    /// start the vertical blanks at another time than
+    /// [`Self::last_vblank_ns`] told before.
+    pub fn mode_sets(&self) -> u64 {
+        self.mode_sets
+    }
+
     /// The monitor's image size in millimetres, when its EDID gave one.
     pub fn size_mm(&self) -> Option<(u32, u32)> {
         self.size_mm
@@ -2709,6 +2730,7 @@ impl<D: Drm> Display<D> {
             match self.flip(pacer, self.buffers[2].framebuffer) {
                 0 => {
                     self.queued = false;
+                    self.flips += 1;
                     self.buffers.rotate_right(1);
                     self.stale.rotate_right(1);
                     for (index, head) in self.heads.iter_mut().enumerate() {

@@ -363,7 +363,8 @@ impl Disk {
     /// What Linux `ata_dev_configure`, which `ata_dev_revalidate` reruns,
     /// asks of the disk. The quirk table's entry accumulates; a 1.5 Gbps
     /// limit on a faster link asks for another reset. `ata_dev_config_ncq`
-    /// enables first-party DMA auto-activation; a failure other than the
+    /// leaves NCQ off for a disk whose quirk says so, for some only behind an
+    /// ATI controller, and enables first-party DMA auto-activation; a failure other than the
     /// device's refusal marks it broken and fails the configuration.
     /// `ata_dev_config_lpm` forces max_power for broken LPM and turns DIPM
     /// off on a host without it, as Software Settings Preservation may have
@@ -386,7 +387,9 @@ impl Disk {
                 return Err(AGAIN);
             }
         }
-        let ncq = found.ncq && self.quirks & quirks::NONCQ == 0;
+        let ncq = found.ncq
+            && self.quirks & quirks::NONCQ == 0
+            && !(self.quirks & quirks::NO_NCQ_ON_ATI != 0 && self.vendor == VENDOR_ATI);
         self.ncq.device = self.ncq.host && ncq;
         self.ncq.depth = found.queue_depth;
         self.ncq.autosense = found.ncq_autosense;

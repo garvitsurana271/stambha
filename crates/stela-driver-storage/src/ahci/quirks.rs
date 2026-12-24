@@ -28,7 +28,9 @@ const NO_NCQ_TRIM: u32 = 1 << 18;
 const ZERO_AFTER_TRIM: u32 = 1 << 19;
 const NOTRIM: u32 = 1 << 20;
 const NO_FUA: u32 = 1 << 21;
-const NO_NCQ_ON_ATI: u32 = 1 << 22;
+/// `ATA_QUIRK_NO_NCQ_ON_ATI`: queued commands are broken behind ATI's
+/// controllers, though not behind AMD's.
+pub(super) const NO_NCQ_ON_ATI: u32 = 1 << 22;
 /// `ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD`: link power management is broken behind
 /// ATI's and AMD's controllers.
 pub(super) const NO_LPM_ON_ATI_AND_AMD: u32 = 1 << 23;

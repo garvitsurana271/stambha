@@ -301,6 +301,39 @@ fn programs() -> Vec<Program> {
             },
             el1: false,
         },
+        // The same moves where nothing waits on them but the sums: each
+        // round's word is the last one plus a constant, so the host's width
+        // bounds the loop, not a chain through the fields.
+        Program {
+            name: "fields of independent words",
+            words: vec![
+                0x8b02_0021, // 1: add x1,x1,x2
+                0xd349_fc29, //    lsr x9,x1,#9
+                0xd343_2c2a, //    ubfx x10,x1,#3,#9
+                0x5300_1c28, //    uxtb w8,w1
+                0xd37d_f030, //    lsl x16,x1,#3
+                0x9340_7c2b, //    sxtw x11,w1
+                0x530c_482c, //    ubfx w12,w1,#12,#7
+                0xca0a_0129, //    eor x9,x9,x10
+                0x8b10_0108, //    add x8,x8,x16
+                0xca0c_016b, //    eor x11,x11,x12
+                0xd358_7c30, //    ubfx x16,x1,#24,#8
+                0x927c_0c2a, //    and x10,x1,#0xf0
+                0x8b08_0129, //    add x9,x9,x8
+                0xca10_016b, //    eor x11,x11,x16
+                0x8b0a_0129, //    add x9,x9,x10
+                0x8b0b_0000, //    add x0,x0,x11
+                0xca09_0000, //    eor x0,x0,x9
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_fdc1, //    b.ne 1b
+            ],
+            setup: |_, state| {
+                state.x[1] = 0x2545_f491_4f6c_dd1d;
+                state.x[2] = 0x9e37_79b9_7f4a_7c15;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
         // A descriptor's packing: BFI and BFXIL into live words, W and X.
         Program {
             name: "fields packed into words",

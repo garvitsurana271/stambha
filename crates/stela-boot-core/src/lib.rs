@@ -131,6 +131,7 @@ pub mod passthrough;
 pub mod pci_map;
 pub mod pe;
 pub mod pm_timer;
+pub mod pmu_events;
 pub mod poll_timer;
 pub mod posted_call;
 pub mod power_button;

@@ -38,10 +38,11 @@
 //! slots left empty by the front end / by back-end stalls, PMCx0AA umask
 //! 07h ops dispatched and PMCx0C1 ops retired, the top-down split of Zen 4
 //! and 5: 6 or 8 slots per cycle, and dispatched less retired ops is bad
-//! speculation). Other AMD families count cycles,
-//! instructions and mispredicts. Intel counts the architectural events
-//! CPUID leaf 0Ah reports (cycles, instructions, mispredicted branches, LLC
-//! misses); the rest are unsupported there, said once.
+//! speculation). Zen 3 takes stall-cycle events in place of the slots,
+//! which stay 0 on it ([`stela_boot_core::pmu_events`]). Other AMD families
+//! count cycles, instructions and mispredicts. Intel counts the
+//! architectural events CPUID leaf 0Ah reports (cycles, instructions,
+//! mispredicted branches, LLC misses); the rest are unsupported there, said once.
 use super::super::interrupts::Frame;
 use crate::output;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -52,6 +53,7 @@ use core::arch::{
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
 use stela_boot_core::host_samples::SAMPLED;
+use stela_boot_core::pmu_events::{self, Event, event};
 use stela_engine::machine::engine::step_timing::Phase;
 
 /// Counters this module uses at most.
@@ -264,33 +266,8 @@ fn rdpmc(counter: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Event {
-    name: &'static str,
-    code: u16,
-    umask: u8,
-}
-
-const fn event(name: &'static str, code: u16, umask: u8) -> Event {
-    Event { name, code, umask }
-}
-
 const CYCLES_AMD: Event = event("cyc", 0x076, 0);
 const INSTRUCTIONS_AMD: Event = event("ins", 0x0c0, 0);
-const ZEN: [Event; 12] = [
-    event("brmisp", 0x0c3, 0),
-    event("icmiss", 0x18e, 0x18),
-    event("itlbh", 0x084, 0),
-    event("itlbw", 0x085, 0x0f),
-    event("dtlbh", 0x045, 0x0f),
-    event("dtlbw", 0x045, 0xf0),
-    event("l2miss", 0x064, 0x09),
-    event("dram", 0x044, 0x48),
-    event("feslot", 0x1a0, 0x01),
-    event("beslot", 0x1a0, 0x1e),
-    event("disp", 0x0aa, 0x07),
-    event("retops", 0x0c1, 0),
-];
 const CYCLES_INTEL: Event = event("cyc", 0x3c, 0);
 const INSTRUCTIONS_INTEL: Event = event("ins", 0xc0, 0);
 const MISPREDICTS_INTEL: Event = event("brmisp", 0xc5, 0);
@@ -313,13 +290,16 @@ struct Layout {
 const AMD_VENDOR: [u32; 3] = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
 const INTEL_VENDOR: [u32; 3] = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
 
-fn family() -> u32 {
+/// The display family and model, an AMD processor's: the extended model
+/// counts where the base family is 0Fh, as every Zen's is.
+fn family_model() -> (u32, u32) {
     let eax = __cpuid(1).eax;
     let base = (eax >> 8) & 0xf;
+    let model = (eax >> 4) & 0xf;
     if base == 0xf {
-        base + ((eax >> 20) & 0xff)
+        (base + ((eax >> 20) & 0xff), model | (eax >> 12) & 0xf0)
     } else {
-        base
+        (base, model)
     }
 }
 
@@ -341,9 +321,9 @@ fn layout() -> Option<Layout> {
             (4, 0xc001_0000, 1)
         };
         let counters = counters.min(MAX_COUNTERS);
-        let family = family();
+        let (family, model) = family_model();
         let zen = matches!(family, 0x19 | 0x1a);
-        let rotating = if zen { ZEN.to_vec() } else { ZEN[..1].to_vec() };
+        let rotating = pmu_events::rotating(family, model);
         Some(Layout {
             counters,
             select,
@@ -353,7 +333,7 @@ fn layout() -> Option<Layout> {
             fixed: alloc::vec![CYCLES_AMD, INSTRUCTIONS_AMD],
             rotating,
             described: format!(
-                "AMD family {family:#x} counters={counters} core_ext={core_ext} perfmon_v2={v2}{}",
+                "AMD family {family:#x} model {model:#x} counters={counters} core_ext={core_ext} perfmon_v2={v2}{}",
                 if zen {
                     ""
                 } else {

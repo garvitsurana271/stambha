@@ -272,6 +272,40 @@ fn programs() -> Vec<Program> {
         },
     ];
     // The copy, the probe and the load-acquires again as kernel code at EL1.
+    // The lookup's cost does not depend on the index bytes, so the copy's
+    // data serves as indices.
+    for (name, tbl) in [
+        ("two-register TBL loop", 0x4e10_2091),
+        ("three-register TBL loop", 0x4e10_4091),
+        ("four-register TBL loop", 0x4e10_6091),
+    ] {
+        programs.push(Program {
+            name,
+            words: vec![
+                0x3cc1_0430, // 1: ldr q16,[x1],#16
+                tbl,         //    tbl v17.16b,{v4.16b-..},v16.16b
+                0x3c81_0411, //    str q17,[x0],#16
+                0xf100_4042, //    subs x2,x2,#16
+                0x54ff_ff81, //    b.ne 1b
+                0xd100_0529, //    sub x9,x9,#1
+                0xd104_0021, //    sub x1,x1,#256
+                0xd104_0000, //    sub x0,x0,#256
+                0xd280_2002, //    mov x2,#256
+                0xb5ff_fee9, //    cbnz x9,1b
+            ],
+            setup: |base, state| {
+                state.x[1] = base;
+                state.x[0] = base + 2 * PAGE;
+                state.x[2] = 256;
+                state.x[9] = 4000;
+                for (at, vector) in state.v[4..8].iter_mut().enumerate() {
+                    *vector = [0x0706_0504_0302_0101 + at as u64, 0x0f0e_0d0c_0b0a_0908];
+                }
+            },
+            el1: false,
+        });
+    }
+    // The copy and the probe again as kernel code at EL1.
     for (at, name) in [
         (0, "memcpy 16-byte loop at EL1"),
         (1, "objc_msgSend-like probe and call at EL1"),

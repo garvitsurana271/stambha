@@ -1430,6 +1430,14 @@ fn run_machine<H: Host>(
              {pages} pages of each forgotten context's key\n"
         ));
     }
+    machine.set_refill_learning(options.refill_learn());
+    if options.refill_learn() {
+        output::arguments(format_args!(
+            "REFILL LEARN on (--refill-learn on): after a TLBI of everything a page that missed \
+             as soon as it was left out is walked again up to 15 times in a row; compare PES \
+             ITLBSRC fills_lower/fills_upper/refilled\n"
+        ));
+    }
     let hle = stela_engine::hle::Config::boot(options.hle, &options.hle_off);
     if options.hle {
         output::arguments(format_args!("HLE {}\n", hle.describe(&options.hle_off)));

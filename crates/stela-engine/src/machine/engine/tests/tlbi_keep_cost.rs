@@ -403,3 +403,94 @@ fn missed_exit_cost() {
         }
     }
 }
+
+/// Host timing of a TLBI of everything and the fetches after it with
+/// `--refill-learn` off and on, where native code reaches the pages the
+/// ITLB holds without the engine, as in a boot: between two TLBIs an
+/// address space uses each page of its working set with a probability
+/// (`often`, percent; `mixed`, half the pages 95 and half 5), and only a
+/// page the ITLB lacks is fetched. Every use takes 64 KiB of other data
+/// through the caches ([`Away`]), outside the time. Prints, per TLBI, the
+/// time, the pages missed and those refilled. Manual: `cargo test -p
+/// stela-engine --release --lib refill_learn_cost -- --ignored
+/// --nocapture` (`LEARN_ROUNDS`, default 300).
+#[test]
+#[ignore = "manual: opt-in"]
+fn refill_learn_cost() {
+    let rounds = number("LEARN_ROUNDS", 300) as u64;
+    let warm = 60;
+    let per_ns = tsc_per_ns();
+    for (name, often) in [
+        ("5", [5, 5]),
+        ("20", [20, 20]),
+        ("35", [35, 35]),
+        ("50", [50, 50]),
+        ("80", [80, 80]),
+        ("95", [95, 95]),
+        ("mixed", [95, 5]),
+    ] {
+        for learn in [false, true] {
+            let mut machine = machine(&[]);
+            let bytes = (TABLES_AT + TABLES_BYTES) as usize;
+            machine.host.ram.resize(bytes, 0);
+            for frame in 0..PRIVATE_FRAMES + SHARED_FRAMES {
+                let at = (FRAMES_AT + frame * 0x1000) as usize;
+                machine.host.ram[at..at + 4].copy_from_slice(&RET.to_le_bytes());
+            }
+            machine.set_refill_learning(learn);
+            normal_memory(&mut machine, false);
+            build(&mut machine, 0, BUSY_PAGES);
+            select(&mut machine, 0);
+            for page in 0..BUSY_PAGES {
+                run(&mut machine, page);
+            }
+            let mut draws = 0x9e37_79b9_7f4a_7c15u64;
+            let mut draw = |below: u64| {
+                draws ^= draws << 13;
+                draws ^= draws >> 7;
+                draws ^= draws << 17;
+                draws % below
+            };
+            let mut away = Away::new(64 << 20, 64 << 10);
+            let counts = |machine: &M| {
+                let refilled = ItlbSource::Refilled as usize;
+                [
+                    machine.statistics.itlb[0],
+                    machine.statistics.itlb_sources[refilled],
+                ]
+            };
+            let mut before = counts(&machine);
+            for round in 0..warm + rounds {
+                if round == warm {
+                    before = counts(&machine);
+                    (away.ticks, away.exits) = (0, 0);
+                }
+                away.run();
+                all(&mut machine);
+                run(&mut machine, 0);
+                away.run();
+                away.pause();
+                for n in 1..BUSY_PAGES {
+                    let page = n * 101 % BUSY_PAGES;
+                    if draw(100) >= often[(page % 2) as usize]
+                        || machine.current_key(pc(page)).is_some()
+                    {
+                        continue;
+                    }
+                    away.run();
+                    run(&mut machine, page);
+                    away.run();
+                    away.pause();
+                }
+            }
+            let after = counts(&machine);
+            let each = |n: usize| (after[n] - before[n]) as f64 / rounds as f64;
+            println!(
+                "bench learn={learn} often={name}: us_per_tlbi={:.1} missed={:.1} refilled={:.1}",
+                away.ticks as f64 / per_ns / rounds as f64 / 1000.0,
+                each(0),
+                each(1),
+            );
+        }
+    }
+}

@@ -108,6 +108,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateRefillCap);
                 }
             }
+            REFILL_LEARN => {
+                let on = match value() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(Error::RefillLearn),
+                };
+                if options.refill_learn.replace(on).is_some() {
+                    return Err(Error::DuplicateRefillLearn);
+                }
+            }
             TLBI_VERIFY_CHECK => flag(
                 &mut options.tlbi_verify_check,
                 Error::DuplicateTlbiVerifyCheck,

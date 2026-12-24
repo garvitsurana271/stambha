@@ -110,6 +110,9 @@ pub(crate) struct Settings {
     /// `--refill-cap` ([`stela_boot_core::options::System::refill_cap`]),
     /// as on the home machine.
     pub refill_cap: Option<usize>,
+    /// `--refill-learn` ([`stela_boot_core::options::System::refill_learn`]),
+    /// as on the home machine.
+    pub refill_learn: bool,
     /// `--hle` and `--hle-off`: the functions native routines replace, as
     /// on the home machine.
     pub hle: stela_engine::hle::Config,
@@ -150,6 +153,7 @@ pub(crate) fn spawn<H: Host>(
             tlbi_keep: settings.tlbi_keep,
             share_aliases: settings.share_aliases,
             refill_cap: settings.refill_cap,
+            refill_learn: settings.refill_learn,
             hle: settings.hle.clone(),
             tier2: settings.tier2,
         };
@@ -178,6 +182,7 @@ struct Pe {
     tlbi_keep: (bool, bool),
     share_aliases: bool,
     refill_cap: Option<usize>,
+    refill_learn: bool,
     hle: stela_engine::hle::Config,
     tier2: Option<stela_engine::machine::engine::tier2::Tier2Options>,
 }
@@ -196,6 +201,7 @@ impl Pe {
             tlbi_keep,
             share_aliases,
             refill_cap,
+            refill_learn,
             hle,
             tier2,
         } = self;
@@ -227,6 +233,7 @@ impl Pe {
             let (_, unhit) = machine.refill_limits();
             machine.set_refill_limits(pages, unhit);
         }
+        machine.set_refill_learning(refill_learn);
         machine.set_hle(hle);
         machine.set_tier2(tier2);
         if step_timing {

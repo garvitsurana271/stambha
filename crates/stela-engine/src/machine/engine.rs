@@ -98,6 +98,7 @@ mod page_sets;
 mod processors;
 mod recovery;
 pub mod refill;
+mod refill_learn;
 mod refill_marks;
 mod scalable;
 mod shared_memory;
@@ -1075,6 +1076,9 @@ pub struct Machine<H: Host, D: Devices> {
     /// What a TLBI of everything leaves to walk again
     /// ([`Self::set_refill_limits`]).
     refill_limits: RefillLimits,
+    /// Each page's own limit of refills unreached, where learning is on
+    /// (`--refill-learn on`, [`refill_learn`]).
+    refill_learned: refill_learn::Learned,
     /// The pages TLBIs by VA dropped of each live context, by its number:
     /// the next fetch in the context walks them again
     /// ([`Self::refill_dropped`]).
@@ -1596,6 +1600,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             refill_marks: Default::default(),
             refill_mark_sets: Vec::new(),
             refill_limits: RefillLimits::default(),
+            refill_learned: refill_learn::Learned::default(),
             dropped_refills: BTreeMap::new(),
             mail_returned: 0,
             applying_mail: false,

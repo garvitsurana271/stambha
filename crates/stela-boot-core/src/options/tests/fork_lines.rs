@@ -198,6 +198,17 @@ fn forks() -> [Fork; 31] {
             duplicate: Some(Error::DuplicateRefillCap),
         },
         Fork {
+            valid: &["--refill-learn on", "--refill-learn off"],
+            set: |o, t| o.refill_learn = Some(on(t)),
+            bad: &[
+                ("--refill-learn", Error::RefillLearn),
+                ("--refill-learn yes", Error::RefillLearn),
+                ("--refill-learn ON", Error::RefillLearn),
+                ("--refill-learn 1", Error::RefillLearn),
+            ],
+            duplicate: Some(Error::DuplicateRefillLearn),
+        },
+        Fork {
             valid: &["--tlbi-verify-check"],
             set: |o, _| o.tlbi_verify_check = true,
             bad: &[],

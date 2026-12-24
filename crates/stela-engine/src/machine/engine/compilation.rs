@@ -356,6 +356,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
     }
 
+    /// Whether each page's own misses set how many refills in a row it
+    /// takes unreached, past the limit all share ([`refill_learn`]).
+    /// Nothing learnt before stays.
+    pub fn set_refill_learning(&mut self, on: bool) {
+        self.refill_learned = refill_learn::Learned::new(on);
+    }
+
     /// [`Self::set_refill_limits`]'s pages and refills in a row.
     pub fn refill_limits(&self) -> (usize, u8) {
         (self.refill_limits.pages, self.refill_limits.unhit)
@@ -584,6 +591,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // Finder still `context` misses).
         if !held_page && matches!(taken, Taken::Fetch) {
             self.log_fill(page, context);
+            self.refill_learned.missed(page, context);
         }
         if !held_page && shared && half == 0 {
             self.statistics.itlb_sources[ItlbSource::SharedFills as usize] += 1;
@@ -878,7 +886,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
             match spaces.live(context) {
                 Some(space) => {
                     unhit += 1;
-                    if refilled >= limits.unhit {
+                    if refilled >= self.refill_learned.limit(page, context, limits.unhit) {
+                        self.refill_learned.left_out(page, context);
                         return false;
                     }
                     let list = match lists.iter().position(|(key, _)| *key == space.key) {

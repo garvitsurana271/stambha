@@ -1716,6 +1716,7 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         tlbi_keep: options.tlbi_keep(),
         share_aliases: options.share_aliases(),
         refill_cap: options.refill_cap(),
+        refill_learn: options.refill_learn(),
         hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
         tier2: super::tier2_options(options),
     };

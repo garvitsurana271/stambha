@@ -590,6 +590,15 @@ pub const REFILL_CAP: &str = "--refill-cap";
 /// [`REFILL_CAP`]'s bound: the engine's fill log.
 pub const REFILL_CAP_PAGES: usize = 8192;
 
+/// Let each page's own misses set how often the refill after a TLBI of
+/// everything walks it again while no engine fetch reaches it, up to 15
+/// times in a row, where every page is left out after one
+/// (`--refill-learn on|off`, off unless given): a page native code runs in
+/// every context then misses once in 16 of them instead of in every other
+/// one. A hand-written opt-in setup never writes, so the options revision
+/// stays 13; it stays off by default until a boot has proven it.
+pub const REFILL_LEARN: &str = "--refill-learn";
+
 /// A read-only bring-up boot (`--core-trial`): runs a prepared `--bundle`
 /// from the USB on an explicit `--native-cores` count, its disks backed by
 /// engine memory (`--storage-ram`), so nothing it does persists. It is for
@@ -1060,6 +1069,9 @@ pub struct System {
     /// [`REFILL_CAP`]'s pages, unset where the line has none
     /// ([`Self::refill_cap`]).
     pub refill_cap: Option<usize>,
+    /// [`REFILL_LEARN`]'s value, unset where the line has none
+    /// ([`Self::refill_learn`]).
+    pub refill_learn: Option<bool>,
     /// A read-only bring-up boot ([`CORE_TRIAL`]).
     pub core_trial: bool,
     /// Run tier 2 ([`TIER2`]): `Some(true)` for `on`, `Some(false)` for
@@ -1291,6 +1303,7 @@ impl Default for System {
             tlbi_verify_check: false,
             share_aliases: None,
             refill_cap: None,
+            refill_learn: None,
             core_trial: false,
             tier2: None,
             tier2_check: false,
@@ -1559,6 +1572,12 @@ impl System {
     /// ([`REFILL_CAP`]), where the line sets them.
     pub fn refill_cap(&self) -> Option<usize> {
         self.refill_cap
+    }
+
+    /// Whether each page's misses set how often a refill walks it again
+    /// ([`REFILL_LEARN`]): off unless `--refill-learn on`.
+    pub fn refill_learn(&self) -> bool {
+        self.refill_learn.unwrap_or(false)
     }
 
     /// The GPU links' power management: `--gpu-aspm`, else off on a PC
@@ -2052,6 +2071,10 @@ impl fmt::Display for System {
             self.intel_gpu_driver.map(crate::intel_driver::Choice::name),
         )?;
         line.value(REFILL_CAP, self.refill_cap)?;
+        line.value(
+            REFILL_LEARN,
+            self.refill_learn.map(|on| if on { "on" } else { "off" }),
+        )?;
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;

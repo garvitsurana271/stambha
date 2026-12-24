@@ -332,6 +332,19 @@ fn sharing_aliases_is_off_unless_asked_for() {
 }
 
 #[test]
+fn the_refill_learns_only_when_asked_to() {
+    for (text, on) in [
+        ("--system", false),
+        ("--system --refill-learn off", false),
+        ("--system --refill-learn on", true),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.refill_learn(), on, "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+}
+
+#[test]
 fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
     let plain = System::parse("--system").unwrap();
     assert_eq!(plain.tlbi_keep(), (false, false));

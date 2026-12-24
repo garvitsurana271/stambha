@@ -1515,6 +1515,7 @@ impl Xhci {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn endpoint_addresses_follow_device_context_indices() {
@@ -1654,5 +1655,234 @@ mod tests {
             "endpoint {endpoint} bytes; {visited} endpoints visited per scan, {} KiB",
             visited * endpoint / 1024
         );
+    }
+
+    /// Guest RAM as the machine's device DMA reaches it: the canonical
+    /// owner, whose writes take the reservation gate.
+    struct Canonical(stela_engine::memory::system_ram::RegisteredSystemRam);
+
+    impl stela_contracts::dma::Memory for Canonical {
+        fn read(&mut self, physical: u64, buffer: &mut [u8]) -> bool {
+            // SAFETY: a private buffer; every access goes through this owner.
+            unsafe { self.0.read_physical(physical, buffer) }.is_ok()
+        }
+        fn write(&mut self, physical: u64, data: &[u8]) -> bool {
+            // SAFETY: as in `read`.
+            unsafe { self.0.publish_physical(physical, data) }.is_ok()
+        }
+    }
+
+    const RAM: u64 = 0x8_0000_0000;
+    const PAGE: u64 = 0x4000;
+    /// I/O addresses: the page at `RAM + n * PAGE` appears at `n * PAGE`.
+    const RING: u64 = 2 * PAGE;
+    const OUTPUT: u64 = RING + 0x2000;
+    const BUFFER: u64 = 3 * PAGE;
+    const PAGES: u64 = 8;
+
+    /// Canonical RAM holding a translated stream's DART tables.
+    fn canonical() -> Canonical {
+        use alloc::sync::Arc;
+        use stela_engine::memory::system_ram::{ReservedSystemRamRange, fixture};
+        #[repr(C, align(16384))]
+        struct Pages(core::cell::UnsafeCell<[u8; (PAGES * PAGE) as usize]>);
+        // SAFETY: only the canonical owner touches the bytes.
+        unsafe impl Sync for Pages {}
+        let pages = Arc::new(Pages([0; (PAGES * PAGE) as usize].into()));
+        let base = core::ptr::NonNull::new(pages.0.get().cast::<u8>()).unwrap();
+        let range = ReservedSystemRamRange {
+            source_pa: RAM,
+            host_pa: RAM,
+            host_base: base,
+            bytes: (PAGES * PAGE) as usize,
+        };
+        // SAFETY: the owner pins the pages, and nothing else reaches them.
+        let mut ram = Canonical(unsafe { fixture(&[range], pages) });
+        put(&mut ram, RAM, &((RAM + PAGE) >> 4 | 1).to_le_bytes());
+        for n in 2..PAGES {
+            let entry = (RAM + n * PAGE) >> 4 | 0xfff << 40 | 1;
+            put(&mut ram, RAM + PAGE + n * 8, &entry.to_le_bytes());
+        }
+        ram
+    }
+
+    fn put(ram: &mut Canonical, at: u64, bytes: &[u8]) {
+        use stela_contracts::dma::Memory;
+        assert!(ram.write(at, bytes));
+    }
+
+    /// `f` with the DMA port of the stream [`canonical`] maps.
+    fn with_port<T>(ram: &mut Canonical, f: impl FnOnce(&mut Port<'_, '_>) -> T) -> T {
+        use stela_contracts::{
+            bus::{Access, MmioDevice, Width},
+            interrupt::InterruptLatch,
+        };
+        let mut dart = crate::dart::Dart::new(16, None);
+        let mut latch = InterruptLatch::new();
+        let mut access = Access::new(0, 0, &mut latch);
+        for (offset, value) in [(0xc00, 1), (0x1000, 1), (0x1400, RAM >> 14 << 2 | 1)] {
+            dart.write(offset, Width::Word, value, &mut access).unwrap();
+        }
+        f(&mut Port {
+            iommu: &mut dart,
+            stream: 0,
+            memory: ram,
+            access: &mut access,
+        })
+    }
+
+    /// A running controller whose port 1 holds slot 1's device.
+    fn configured() -> Xhci {
+        let mut x = Xhci::new();
+        x.usbsts &= !super::super::HCH;
+        x.started = Some(0);
+        x.ports[0].portsc = super::super::CCS | super::super::PED;
+        let mut slot = Slot::new();
+        slot.state = SlotState::Configured;
+        slot.context[1] = 1 << 16;
+        slot.output = OUTPUT;
+        x.slots[0] = Some(slot);
+        x
+    }
+
+    /// Slot 1's bulk endpoint `dci` started at `RING` and its doorbell rung.
+    fn ring_bulk(x: &mut Xhci, dci: usize, max_packet: u32) {
+        let kind = if dci % 2 == 1 { 6 } else { 2 };
+        let slot = x.slots[0].as_mut().unwrap();
+        slot.start(
+            dci,
+            [
+                0,
+                kind << 3 | max_packet << 16,
+                RING as u32 | 1,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        slot.endpoints[dci - 1].rung = true;
+    }
+
+    /// What one 512-byte packet of an NCM transfer block costs, over the
+    /// full-size frames a bulk transfer moves: the whole model, the
+    /// adapter's own part, and the block's bytes in one DMA transfer.
+    #[test]
+    #[ignore = "manual: opt-in"]
+    fn ncm_bulk_packet_cost() {
+        extern crate std;
+        use crate::usb::{
+            BusPeer,
+            control::{
+                SET_ADDRESS, SET_CONFIGURATION, SET_INTERFACE,
+                tests::{setup, transfer},
+            },
+            ecm::{Ecm, Model},
+        };
+        use std::time::Instant;
+        const ROUNDS: usize = 4000;
+        const FRAMES: usize = 40;
+        let mac = stela_drivers::net::Mac([0x02, 0, 0, 0, 0, 1]);
+        let mut ecm = Ecm::with_model(mac, Model::Ncm).unwrap();
+        transfer(&mut ecm, setup(0, SET_ADDRESS, 3, 0, 0), &[]).unwrap();
+        transfer(&mut ecm, setup(0, SET_CONFIGURATION, 1, 0, 0), &[]).unwrap();
+        transfer(&mut ecm, setup(0x01, SET_INTERFACE, 1, 1, 0), &[]).unwrap();
+        let mut frame = vec![0x5a; 1514];
+        frame[..6].copy_from_slice(&mac.0);
+        let fill = |ecm: &mut Ecm| (0..FRAMES).for_each(|_| ecm.deliver(&frame));
+        // The adapter alone, reading a block; the block serves OUT too.
+        let read = |ecm: &mut Ecm, block: &mut Vec<u8>| {
+            let mut packet = [0u8; 512];
+            while let Reply::Ack(n) = ecm.packet(0x81, Token::In, &mut packet).unwrap() {
+                block.extend_from_slice(&packet[..n]);
+            }
+        };
+        let mut block = Vec::with_capacity(1 << 16);
+        fill(&mut ecm);
+        read(&mut ecm, &mut block);
+        let packets = block.len().div_ceil(512);
+        let drain = |ecm: &mut Ecm| {
+            let mut frames = 0;
+            while let Some(frame) = ecm.take() {
+                assert_eq!(frame.len(), 1514);
+                ecm.recycle_outbound(frame);
+                frames += 1;
+            }
+            assert_eq!(frames, FRAMES);
+        };
+
+        let mut ram = canonical();
+        let mut x = configured();
+        // One buffer and the Event Data TRB that reports it.
+        let mut service = |ram: &mut Canonical, ecm: &mut Ecm, dci: usize, bytes: usize| {
+            let trbs = [
+                [BUFFER as u32, 0, bytes as u32, NORMAL << 10 | CH | CYCLE],
+                [1, 0, 0, EVENT_DATA << 10 | IOC | CYCLE],
+            ];
+            for (n, word) in trbs.iter().flatten().enumerate() {
+                put(ram, RAM + RING + 4 * n as u64, &word.to_le_bytes());
+            }
+            ring_bulk(&mut x, dci, 512);
+            let ns = with_port(ram, |port| {
+                let start = Instant::now();
+                x.run_transfers(port, Some(ecm)).unwrap();
+                start.elapsed().as_nanos() as f64
+            });
+            assert_eq!(x.pending.len(), 1);
+            x.pending.clear();
+            x.slots[0].as_mut().unwrap().disable(dci);
+            ns
+        };
+        let mut samples: [Vec<f64>; 6] = Default::default();
+        let mut bytes = Vec::with_capacity(1 << 16);
+        for _ in 0..ROUNDS {
+            fill(&mut ecm);
+            samples[0].push(service(&mut ram, &mut ecm, 3, 60 * 1024));
+            fill(&mut ecm);
+            bytes.clear();
+            let start = Instant::now();
+            read(&mut ecm, &mut bytes);
+            samples[1].push(start.elapsed().as_nanos() as f64);
+            assert_eq!(bytes.len(), block.len());
+            samples[2].push(with_port(&mut ram, |port| {
+                let start = Instant::now();
+                port.write(BUFFER, &block).unwrap();
+                start.elapsed().as_nanos() as f64
+            }));
+
+            samples[3].push(service(&mut ram, &mut ecm, 4, block.len()));
+            drain(&mut ecm);
+            let start = Instant::now();
+            for packet in block.chunks_mut(512) {
+                ecm.packet(0x02, Token::Out, packet).unwrap();
+            }
+            samples[4].push(start.elapsed().as_nanos() as f64);
+            drain(&mut ecm);
+            samples[5].push(with_port(&mut ram, |port| {
+                let start = Instant::now();
+                port.read(BUFFER, &mut bytes).unwrap();
+                start.elapsed().as_nanos() as f64
+            }));
+            assert_eq!(bytes[..64], block[..64]);
+        }
+        let names = [
+            "IN model",
+            "IN adapter alone",
+            "IN bytes in one DMA write",
+            "OUT model",
+            "OUT adapter alone",
+            "OUT bytes in one DMA read",
+        ];
+        for (name, samples) in names.iter().zip(&mut samples) {
+            samples.sort_by(f64::total_cmp);
+            let at = |of: usize| samples[ROUNDS * of / 100] / packets as f64;
+            std::println!(
+                "{name}: {:.1} ns per packet (10th {:.1}, 90th {:.1}; {packets} packets)",
+                at(50),
+                at(10),
+                at(90)
+            );
+        }
     }
 }

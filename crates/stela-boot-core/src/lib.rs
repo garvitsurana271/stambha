@@ -48,6 +48,7 @@ pub mod early_fault;
 pub mod entropy;
 pub mod exit_port;
 pub mod exit_times;
+pub mod fault_around;
 #[cfg(target_arch = "x86_64")]
 pub mod fiber;
 pub mod file_kind;

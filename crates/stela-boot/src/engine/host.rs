@@ -1871,18 +1871,18 @@ impl State {
 
 /// Guest page tables read through the RAM map.
 struct GuestTables<'a> {
-    state: &'a State,
+    ram: &'a [RamRange],
     descriptors: Option<stela_engine::memory::system_ram::DescriptorReader<'a>>,
 }
 
 impl<'a> GuestTables<'a> {
-    fn new(state: &'a State) -> Self {
+    fn new(
+        ram: &'a [RamRange],
+        registered: Option<&'a stela_engine::memory::RegisteredSystemRam>,
+    ) -> Self {
         Self {
-            state,
-            descriptors: state
-                .registered_ram
-                .as_ref()
-                .map(|ram| ram.descriptor_reader()),
+            ram,
+            descriptors: registered.map(|ram| ram.descriptor_reader()),
         }
     }
 }
@@ -1892,7 +1892,7 @@ impl mmu::TableMemory for GuestTables<'_> {
         if let Some(descriptors) = &mut self.descriptors {
             return descriptors.read_descriptor(physical).ok();
         }
-        let host = self.state.host_physical(physical)?;
+        let (host, _) = ram::run(self.ram, physical)?;
         // SAFETY: guest RAM through the physmap.
         Some(unsafe { (layout::physical(host) as *const u64).read_volatile() })
     }
@@ -1900,7 +1900,7 @@ impl mmu::TableMemory for GuestTables<'_> {
         if let Some(descriptors) = &self.descriptors {
             return descriptors.update_descriptor(physical, old, new).ok();
         }
-        let host = self.state.host_physical(physical)?;
+        let (host, _) = ram::run(self.ram, physical)?;
         let slot = layout::physical(host) as *mut u64;
         // SAFETY: guest RAM through the physmap; one PE, no concurrent walker.
         unsafe {

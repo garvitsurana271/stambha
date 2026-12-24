@@ -56,6 +56,19 @@ void stela_linux_count_timeout(struct task_struct *task, bool woke)
 void stela_linux_count_work(void)
 {
 	const struct worker *worker = current_wq_worker();
-	if (worker && worker->current_func)
+	if (worker && worker->current_func) {
 		stela_linux_count(&stela_linux_counts.works, (unsigned long)worker->current_func);
+		stela_linux_step_ran((unsigned long)worker->current_work,
+				     (unsigned long)worker->current_func);
+	}
+}
+
+void stela_linux_step_leave(struct task_struct *task)
+{
+	unsigned long function = task_function(task);
+	unsigned long item = 0;
+
+	if (function && (task->flags & PF_WQ_WORKER))
+		item = (unsigned long)((const struct worker *)kthread_data(task))->current_work;
+	stela_linux_step_ran(item, function);
 }

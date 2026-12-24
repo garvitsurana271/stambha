@@ -41,4 +41,16 @@ void stela_linux_count_timeout(struct task_struct *task, bool woke);
 /* Count the work item current's worker is running, if it is a worker. */
 void stela_linux_count_work(void);
 
+/* What the running step runs, which names the longest step on the host's
+ * heartbeat (step_counts.rs in stela-driver-base). `task`, the running one,
+ * is about to leave the processor: its work item or thread function ran
+ * until now. */
+void stela_linux_step_leave(struct task_struct *task);
+/* From the host: the stretch since the last one ran `function`, of the work
+ * struct at `item` (zero for a task's own code). */
+void stela_linux_step_ran(unsigned long item, unsigned long function);
+/* From the host: the time before a timer callback, and the callback's end. */
+u64 stela_linux_step_timer_begin(void);
+void stela_linux_step_timer_ran(unsigned long function, u64 began);
+
 #endif

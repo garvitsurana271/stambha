@@ -82,6 +82,7 @@ use stela_drivers::{
     platform::work::{
         WorkError,
         service::{Clock, Domain, Idle},
+        step_counts,
     },
     probe::{NativeServices, ServiceError},
 };
@@ -5363,10 +5364,10 @@ struct PumpCounts {
     delay: AtomicU64,
     delay_longest: AtomicU64,
     /// The longest single step, which no budget ends: one Linux task run
-    /// until it sleeps. With the host's mapping shootdowns during it and the
-    /// posted calls (request code plus one) workers were performing as it
-    /// began.
-    step_longest: AtomicU64,
+    /// until it sleeps. With what it ran, the host's mapping shootdowns
+    /// during it and the posted calls (request code plus one) workers were
+    /// performing as it began.
+    step_longest: step_counts::Longest,
     step_shootdowns: AtomicU64,
     step_serving: [AtomicU32; 4],
     /// Linux steps the pumps ran.
@@ -5445,7 +5446,7 @@ static PUMPS: PumpCounts = PumpCounts {
     longest: AtomicU64::new(0),
     delay: AtomicU64::new(0),
     delay_longest: AtomicU64::new(0),
-    step_longest: AtomicU64::new(0),
+    step_longest: step_counts::Longest::new(),
     step_shootdowns: AtomicU64::new(0),
     step_serving: [const { AtomicU32::new(0) }; 4],
     steps: AtomicU64::new(0),
@@ -5475,10 +5476,11 @@ fn shootdowns() -> u64 {
     0
 }
 
-/// Notes a step of `ticks` that began with `serving` and overlapped
-/// `shot` shootdowns, when it is the longest since the last report.
+/// Notes the step that just returned, of `ticks`, which began with
+/// `serving` and overlapped `shot` shootdowns, when it is the longest since
+/// the last report.
 fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
-    if PUMPS.step_longest.fetch_max(ticks, Ordering::Relaxed) < ticks {
+    if PUMPS.step_longest.note(ticks, step_counts::last_ran) {
         PUMPS.step_shootdowns.store(shot, Ordering::Relaxed);
         for (into, code) in PUMPS.step_serving.iter().zip(serving) {
             into.store(code, Ordering::Relaxed);
@@ -5957,7 +5959,8 @@ fn pump_waiting() {
 /// long ready work waited for the boot PE's pumps and the
 /// waiting PEs'. And `total_us=enter/children/steps/leave/look:…` the
 /// pumps' time by [`PumpPart`], then `part_longest_us=…` the longest each
-/// part took in one pump. Then `\nGPU LINUX timers=… works=… sleepers=… timeouts=…
+/// part took in one pump, then what the longest step ran ([`step_ran`]).
+/// Then `\nGPU LINUX timers=… works=… sleepers=… timeouts=…
 /// steps=…` ([`linux_report`]).
 pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
     let gpu = installed()?;
@@ -5984,6 +5987,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
     if serving.is_empty() {
         serving.push('-');
     }
+    let (step_longest, ran) = PUMPS.step_longest.take();
     let [device, pages, files, stacks] = UNMAPS.each_ref().map(take);
     let boot = take(&PUMPS.by_taker[Taker::Boot as usize]);
     let waiting = take(&PUMPS.by_taker[Taker::Waiting as usize]);
@@ -6011,7 +6015,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
         micros(delay.checked_div(runs).unwrap_or(0)),
         micros(take(&PUMPS.delay_longest)),
         next_timer(),
-        micros(take(&PUMPS.step_longest)),
+        micros(step_longest),
         take(&PUMPS.step_shootdowns),
         take(&PUMPS.by_taker[Taker::Poster as usize]),
         take(&PUMPS.woken),
@@ -6038,13 +6042,49 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
         .map(|part| format!("{}", micros(take(part))))
         .collect();
     let pumps = format!(
-        "{pumps} total_us={names}/{} part_longest_us={names}/{}",
+        "{pumps} total_us={names}/{} part_longest_us={names}/{} {}",
         parts.join("/"),
         longest.join("/"),
+        step_ran(ran, tsc_hz),
         names = PumpPart::NAMES.join("/"),
     );
     let linux = linux_report(take(&PUMPS.steps), tsc_hz);
     Some(pumps + &linux + &nvkm)
+}
+
+/// `step_task=ID/SEQUENCE step_works=N step_ran=work:+0x…/US step_timers=N
+/// step_timer=+0x…/US`: what the longest step ran, as [`step_counts::Ran`]
+/// kept it: its task and job, how many work items ran in it, the longest
+/// single stretch (`work` for an item, `task` for a thread's own code) with
+/// its function as an offset in this image (`-` for none, a worker between
+/// items or a hosted driver's thread) and microseconds, and the timer
+/// callbacks with the longest. `step_ran=-` alone when no step ran, or one
+/// was being noted meanwhile.
+fn step_ran(ran: Option<step_counts::StepRan>, tsc_hz: u64) -> String {
+    unsafe extern "C" {
+        static __ImageBase: u8;
+    }
+    let Some(ran) = ran else {
+        return "step_ran=-".into();
+    };
+    let base = &raw const __ImageBase as u64;
+    let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(tsc_hz.max(1));
+    let offset = |function: u64| match function {
+        0 => String::from("-"),
+        function => format!("+{:#x}", function.wrapping_sub(base)),
+    };
+    format!(
+        "step_task={}/{} step_works={} step_ran={}:{}/{} step_timers={} step_timer={}/{}",
+        ran.task,
+        ran.sequence,
+        ran.works,
+        if ran.work { "work" } else { "task" },
+        offset(ran.function),
+        micros(ran.ticks),
+        ran.timers,
+        offset(ran.timer_function),
+        micros(ran.timer_ticks),
+    )
 }
 
 /// `compat/stela/counts.h`: `struct stela_linux_count_kind`.
@@ -6125,7 +6165,7 @@ fn linux_report(steps: u64, tsc_hz: u64) -> String {
         line
     };
     let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(tsc_hz.max(1));
-    let step = stela_drivers::platform::work::step_counts::take();
+    let step = step_counts::take();
     format!(
         "\nGPU LINUX timers={} works={} sleepers={} timeouts={} steps={steps} \
          step_us={}/{}/{} empty_us={} empties={} scans={} locks={} clocks={}",

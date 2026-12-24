@@ -1489,6 +1489,7 @@ int stela_linux_task_leave(struct stela_linux_task *task,
     task->linux_task->nvcsw++;
     task->linux_task->on_rq = reason == 1 ? 0 : 1;
 	task->linux_task->on_cpu = 0;
+	stela_linux_step_leave(task->linux_task);
 	if (lease.owner)
 		rcu_note_context_switch(false);
 	stela_linux_lease_suspend(&lease);
@@ -1575,6 +1576,7 @@ int stela_linux_task_terminal_prepare(struct stela_linux_task *record,
      * normal returning owner-exit tail; no skipped owning Rust guard exists. */
     record->lease = lease;
     p->nvcsw++;
+    stela_linux_step_leave(p);
     rcu_note_context_switch(false);
     stela_linux_lease_suspend(&lease);
     record->source_terminal_prepared = true;
@@ -1742,6 +1744,7 @@ int stela_linux_task_complete(struct stela_linux_task *task,
 	task->lease = lease;
 	task->context.sequence = 0;
 	task->linux_task->on_cpu = 0;
+	stela_linux_step_leave(task->linux_task);
 	task->linux_task->on_rq = 0;
 	task->active = false;
 	publish_current(task, NULL);

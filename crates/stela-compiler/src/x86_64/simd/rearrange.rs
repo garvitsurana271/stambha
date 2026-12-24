@@ -21,6 +21,7 @@ const SWAP_WORDS_IN_DWORDS: u8 = 0xb1;
 const REVERSE_MASK: u8 = 2;
 const TABLE_INDEX_VECTOR: u8 = 1;
 const TABLE_BIAS_VECTOR: u8 = 2;
+const TABLE_STEP_VECTOR: u8 = 3;
 
 /// REV32 Vd.16B is a one-source permutation. First swap bytes within
 /// words, then swap the two words of each dword with SSE2 shuffles.
@@ -459,12 +460,17 @@ fn commit_halves(code: &mut Code, destination: u8) {
     asm.mov_store(Size::Qword, guest(vector_offset(destination) + 8), Rdx);
 }
 
+/// Every byte of `xmm` = `byte` (clobbers RAX).
+fn repeated_byte(code: &mut Code, xmm: u8, byte: u8) {
+    let mut asm = code.asm();
+    asm.mov_imm32(Rax, u32::from_le_bytes([byte; 4]));
+    asm.movd_to_xmm(xmm, Rax);
+    super::shuffle(code, xmm, xmm, 0);
+}
+
 fn prepare_single_table_indices(code: &mut Code, indices: u8) {
     read_vector(code, indices, TABLE_INDEX_VECTOR);
-    let mut asm = code.asm();
-    asm.mov_imm32(Rax, u32::from_le_bytes([0x70; 4]));
-    asm.movd_to_xmm(TABLE_BIAS_VECTOR, Rax);
-    super::shuffle(code, TABLE_BIAS_VECTOR, TABLE_BIAS_VECTOR, 0);
+    repeated_byte(code, TABLE_BIAS_VECTOR, 0x70);
     // Saturating addition leaves the low nibble of 0..15 unchanged and
     // sets bit 7 for every index >=16. PSHUFB then zeroes those lanes.
     packed(
@@ -482,6 +488,42 @@ fn single_table(code: &mut Code, destination: u8, first: u8, bytes: u8, target: 
         packed(code, Host::MoveQword, 0, 0);
     }
     commit(code, destination, 0);
+}
+
+/// XMM0 = TBL of two to four registers: one PSHUFB per register, ORed.
+///
+/// Register `k` looks up `index - 16k` (mod 256) after the saturating
+/// addition of [`prepare_single_table_indices`]. An index below its
+/// sixteen bytes wraps to 208 or more (k <= 3), and one above them leaves
+/// at least 16, so both get bit 7 and give zero: each byte comes from the
+/// one register that holds it, or from none, without a compare or a mask.
+/// Changes XMM1 to XMM5.
+fn multiple_tables(code: &mut Code, first: u8, registers: u8, indices: u8, target: TargetCpu) {
+    const BIASED: u8 = 4;
+    const TABLE: u8 = 5;
+    debug_assert!((2..=4).contains(&registers));
+    read_vector(code, indices, TABLE_INDEX_VECTOR);
+    repeated_byte(code, TABLE_BIAS_VECTOR, 0x70);
+    repeated_byte(code, TABLE_STEP_VECTOR, 16);
+    for index in 0..registers {
+        if index != 0 {
+            packed(code, Host::SubByte, TABLE_INDEX_VECTOR, TABLE_STEP_VECTOR);
+        }
+        super::three::three(
+            code,
+            Host::AddUnsignedSaturatingByte,
+            BIASED,
+            TABLE_INDEX_VECTOR,
+            TABLE_BIAS_VECTOR,
+            target,
+        );
+        let table = if index == 0 { 0 } else { TABLE };
+        read_vector(code, (first + index) % 32, table);
+        Host::ByteShuffle.register(code, table, BIASED, target);
+        if index != 0 {
+            packed(code, Host::Or, 0, TABLE);
+        }
+    }
 }
 
 struct SingleTable {
@@ -588,9 +630,17 @@ fn table(code: &mut Code, operand: &Operand, target: TargetCpu) {
             single_table(code, destination, first, bytes, target);
             return;
         }
+        if !preserve {
+            multiple_tables(code, first, registers, indices, target);
+            if bytes == 8 {
+                packed(code, Host::MoveQword, 0, 0);
+            }
+            commit(code, destination, 0);
+            return;
+        }
         read_vector(code, indices, 1);
         packed(code, Host::Xor, 0, 0); // result
-        packed(code, Host::Xor, 6, 6); // valid-index mask for TBX
+        packed(code, Host::Xor, 6, 6); // valid-index mask
         constant(code, 4, [0xf0; 16]);
         packed(code, Host::MoveAligned, 3, 1);
         packed(code, Host::And, 3, 4); // high nibble identifies table register, including unsigned OOB
@@ -603,11 +653,9 @@ fn table(code: &mut Code, operand: &Operand, target: TargetCpu) {
             packed(code, Host::And, 2, 5);
             packed(code, Host::Or, 0, 2);
         }
-        if preserve {
-            read_vector(code, destination, 2);
-            packed(code, Host::AndNot, 6, 2);
-            packed(code, Host::Or, 0, 6);
-        }
+        read_vector(code, destination, 2);
+        packed(code, Host::AndNot, 6, 2);
+        packed(code, Host::Or, 0, 6);
         if bytes == 8 {
             packed(code, Host::MoveQword, 0, 0);
         }

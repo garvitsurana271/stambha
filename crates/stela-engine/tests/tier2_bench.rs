@@ -3,7 +3,7 @@
 //! (exits, links, lookups) included, on loops of the shapes macOS runs hot:
 //! a 16-byte copy (memcpy), a hashed method-cache probe and call through
 //! BLR and RET (objc_msgSend's hit path), a character-class scan (string
-//! loops), integer arithmetic with a select, and a leaf function with an
+//! loops), integer arithmetic with a select, a leaf function with an
 //! if/else ladder called in a loop (the loop-free branchy code tier 2's
 //! superblocks are for), and load-acquires (LDAR and LDAPR), aligned as
 //! compilers emit them and at an unaligned address inside one granule. The
@@ -224,6 +224,49 @@ fn programs() -> Vec<Program> {
                 state.x[0] = base + 1;
                 state.x[1] = base + 5;
                 state.x[19] = 100_000;
+            },
+            el1: false,
+        },
+        // What clang emits for __builtin_popcountll without FEAT_CSSC, each
+        // count feeding the next, as a bitboard's or bitset's loop does.
+        Program {
+            name: "popcount of a register (FMOV, CNT, ADDV, FMOV)",
+            words: vec![
+                0x9e67_0020, // 1: fmov d0,x1
+                0x0e20_5800, //    cnt v0.8b,v0.8b
+                0x0e31_b800, //    addv b0,v0.8b
+                0x1e26_0002, //    fmov w2,s0
+                0x8b02_0063, //    add x3,x3,x2
+                0x93c1_1c21, //    ror x1,x1,#7
+                0x8b02_0021, //    add x1,x1,x2
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_ff01, //    b.ne 1b
+            ],
+            setup: |_, state| {
+                state.x[1] = 0x9e37_79b9_7f4a_7c15;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
+        Program {
+            name: "popcount of a page (LDR Q, CNT, UADDLV, FMOV)",
+            words: vec![
+                0x3cc1_0400, // 1: ldr q0,[x0],#16
+                0x4e20_5800, //    cnt v0.16b,v0.16b
+                0x6e30_3800, //    uaddlv h0,v0.16b
+                0x1e26_0002, //    fmov w2,s0
+                0x8b02_0063, //    add x3,x3,x2
+                0xf100_0484, //    subs x4,x4,#1
+                0x54ff_ff41, //    b.ne 1b
+                0xd140_0400, //    sub x0,x0,#1,lsl #12
+                0xd280_2004, //    mov x4,#256
+                0xd100_0529, //    sub x9,x9,#1
+                0xb5ff_fec9, //    cbnz x9,1b
+            ],
+            setup: |base, state| {
+                state.x[0] = base;
+                state.x[4] = 256;
+                state.x[9] = 400;
             },
             el1: false,
         },

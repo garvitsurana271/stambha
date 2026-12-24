@@ -109,6 +109,14 @@ fn move_context(asm: &mut Asm, half: i32, by: i8) {
 }
 const CONTEXTS_AT: i32 = core::mem::offset_of!(ChainControl, contexts) as i32;
 
+/// [`super::super::paired_call`] whose continuation is a jump, which the
+/// test binds where it emits the continuation's code.
+fn paired_call(asm: &mut Asm, return_address: GuestAddress) -> Patch {
+    let mut continuation = None;
+    super::super::paired_call(asm, return_address, |asm| continuation = Some(asm.jmp()));
+    continuation.unwrap()
+}
+
 /// Code that calls [`RETURN`] with a paired frame, the call's exit linked
 /// straight into a callee that runs `callee`, then returns to the target in
 /// RSI, and whose continuation returns [`CONTINUED`].

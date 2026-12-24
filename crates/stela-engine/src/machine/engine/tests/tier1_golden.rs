@@ -1,11 +1,9 @@
 //! Tier 1's output, pinned: a deterministic corpus of blocks compiled with
 //! the options the system-mode engine compiles with, each result's digest
 //! compared against the golden set `tier1_golden.txt`, which the compiler
-//! of `72a0c83c0` (before tier 2 existed) produced, but for the blocks with
-//! a load-acquire from a general register, written again when tier 1's
-//! LDAR and LDAPR began to test natural alignment first, and the blocks that
-//! end with RET or RETA*, whose exits changed since: a return looks at its
-//! call's frame in its own block.
+//! of `72a0c83c0` (before tier 2 existed) produced, but for the blocks whose
+//! code changed since by intent, each change proven against the reference:
+//! see this file's history.
 //!
 //! Tier 2 (`--tier2`) must leave every tier-1 compilation byte for byte as
 //! it was: the native code, its source map, relocations, direct exits,

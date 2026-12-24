@@ -64,7 +64,10 @@ pub(crate) fn align_exits(
             Some(_) => align_relative_exit(code, exit.offset, 0),
             None => align_direct_exit(code, exit.offset, 0),
         };
-        terminal = terminal.min(exit.offset - slot);
+        // A paired call's continuation lies before the terminal's own exit.
+        if !exit.is_continuation() {
+            terminal = terminal.min(exit.offset - slot);
+        }
     }
     if let Some(offset) = terminal.checked_sub(DYNAMIC_EXIT_BYTES) {
         align_dynamic_exit(code, offset, 0);
@@ -2759,7 +2762,8 @@ pub(crate) fn successor_exits(
 }
 
 /// The direct exits that end `code`, a block's of `ran` instructions: a
-/// paired call's ([`paired_exit`]) end with its continuation's.
+/// paired call's ([`paired_exit`]) are its own, if it has one, and its
+/// continuation's, which lies before it.
 fn terminal_exits(
     code: &[u8],
     terminal: Option<&(GuestAddress, Terminator)>,
@@ -2789,10 +2793,18 @@ fn terminal_exits(
         return terminal_exits_before(code, terminal, fallthrough, linked, home);
     }
     let word = continuation_word(ran);
-    let Some(offset) = code.len().checked_sub(exit_bytes) else {
-        return vec![];
+    // BL's exit has a static target; every other call's goes to RAX.
+    let own = match terminal.map(|(_, terminal)| terminal) {
+        Some(Terminator::DirectCall(target)) => {
+            link_slot(linked, *target, ExitKind::Call) + exit_bytes
+        }
+        _ => super::chain::DYNAMIC_EXIT_BYTES,
     };
-    if !is_exit(&code[offset..], fallthrough, word, home) {
+    let after = own + super::chain::PAIR_REFUSED_BYTES;
+    let offset = code.len().checked_sub(after + exit_bytes);
+    let Some(offset) = offset
+        .filter(|&offset| is_exit(&code[offset..offset + exit_bytes], fallthrough, word, home))
+    else {
         // Under `--share-aliases on`, a call whose return lies in another page
         // pairs no frame (`paired_exit`): its exit ends the code.
         let skipped_cross_page_pair =
@@ -2801,11 +2813,8 @@ fn terminal_exits(
             true => terminal_exits_before(code, terminal, fallthrough, linked, home),
             false => vec![],
         };
-    }
-    let Some(before) = offset.checked_sub(link_slot(linked, fallthrough, word.kind)) else {
-        return vec![];
     };
-    let mut exits = terminal_exits_before(&code[..before], terminal, fallthrough, linked, home);
+    let mut exits = terminal_exits_before(code, terminal, fallthrough, linked, home);
     exits.push(DirectExit {
         offset,
         target: fallthrough,
@@ -2815,7 +2824,7 @@ fn terminal_exits(
     exits
 }
 
-/// [`terminal_exits`] up to a paired call's continuation.
+/// [`terminal_exits`] but a paired call's continuation.
 fn terminal_exits_before(
     code: &[u8],
     terminal: Option<&(GuestAddress, Terminator)>,
@@ -3074,9 +3083,9 @@ fn paired_return(code: &mut Code, ran: usize, behind: impl FnOnce(&mut Code)) {
 
 /// The exit of a call to a guest return address of `return_address` from a
 /// block of `ran` instructions, which `exit` emits: in code that chains,
-/// after a paired frame and a host call of it (`chain::paired_call`), then
-/// the frame's continuation, an exit to `return_address` that leaves all
-/// `ran` unrun, as the call's exit counted them. Elsewhere `exit` alone.
+/// after a paired frame, a host call of it (`chain::paired_call`) and the
+/// frame's continuation, an exit to `return_address` that leaves all `ran`
+/// unrun, as the call's exit counted them. Elsewhere `exit` alone.
 fn paired_exit(
     code: &mut Code,
     return_address: GuestAddress,
@@ -3098,10 +3107,10 @@ fn paired_exit(
         exit(&mut asm);
         return;
     }
-    let continuation = super::chain::paired_call(&mut asm, return_address);
+    super::chain::paired_call(&mut asm, return_address, |asm| {
+        direct_exit_with(asm, return_address, continuation_word(ran));
+    });
     exit(&mut asm);
-    asm.bind(continuation);
-    direct_exit_with(&mut asm, return_address, continuation_word(ran));
 }
 
 /// The word of a paired call's continuation from a block of `ran`

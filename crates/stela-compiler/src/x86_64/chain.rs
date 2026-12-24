@@ -323,6 +323,13 @@ pub struct DirectExit {
 }
 
 impl DirectExit {
+    /// Whether this is a paired call's continuation ([`paired_call`]),
+    /// which lies before the call's own exit: of the exits a block falls
+    /// through at, the one that leaves instructions unrun, all of them.
+    pub fn is_continuation(&self) -> bool {
+        self.kind == ExitKind::Fallthrough && self.skipped != 0
+    }
+
     pub fn word(&self) -> ExitWord {
         ExitWord {
             kind: self.kind,
@@ -3454,13 +3461,17 @@ fn link_body(
 /// block, thunk and tail leaves RSP as it found it but for these. A run
 /// that leaves native code at any exit leaves every frame with it, as the
 /// exit reloads RSP: an exit the called code takes before its return, or
-/// the call's own exit while unlinked, discards the frames whole. The jump
-/// to the continuation is the patch this returns, which the caller binds
-/// after the call's exit.
+/// the call's own exit while unlinked, discards the frames whole.
+///
+/// `continuation` emits the continuation, which nothing falls out of, right
+/// where the call returns to: a return then runs into it with no jump over
+/// the call's exit, in the cache line the call left. The caller emits that
+/// exit after this, [`PAIR_REFUSED_BYTES`] past the continuation.
 pub(crate) fn paired_call(
     asm: &mut crate::x86_64::asm::Asm,
     return_address: GuestAddress,
-) -> crate::x86_64::asm::Patch {
+    continuation: impl FnOnce(&mut crate::x86_64::asm::Asm),
+) {
     asm.place(Rcx, CONTROL);
     asm.test(Qword, Rcx, Rcx);
     let uncontrolled = asm.jcc(Cond::E);
@@ -3475,7 +3486,8 @@ pub(crate) fn paired_call(
     asm.guest_imm64(R8, return_address);
     asm.push(R8);
     let call = asm.call();
-    let continuation = asm.jmp();
+    continuation(asm);
+    let refusal = asm.len();
     asm.bind(refused);
     asm.alu_imm8(
         Alu::Add,
@@ -3483,10 +3495,14 @@ pub(crate) fn paired_call(
         Mem::base(Rcx, PairCount::Refused.offset()),
         1,
     );
+    debug_assert_eq!(asm.len() - refusal, PAIR_REFUSED_BYTES);
     asm.bind(call);
     asm.bind(uncontrolled);
-    continuation
 }
+
+/// Bytes between a [`paired_call`]'s continuation and the call's own exit:
+/// the count of a call past the room.
+pub(crate) const PAIR_REFUSED_BYTES: usize = 8;
 
 /// The start of a return to the target in RAX, from a block that ran `ran`
 /// instructions, in code that RCX, R8 and flags are free in, before its

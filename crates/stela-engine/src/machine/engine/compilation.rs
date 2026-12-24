@@ -1767,9 +1767,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // PAC thunk of one that ends with its PAC exit has one too. Only
         // side exits follow a terminal's, and of the direct exits only a
         // terminal that has one precedes them: what a thunk completes has
-        // none, whatever a side exit just before it leaves unrun.
+        // none, whatever a side exit just before it leaves unrun. A paired
+        // call's continuation lies before the call's own exit.
         let terminal_end = direct_exits
             .iter()
+            .filter(|exit| !exit.is_continuation())
             .map(|exit| exit.offset - chain::link_slot(Some(pc), exit.target, exit.kind))
             .min()
             .unwrap_or(chain::without_failures(code_bytes).len());
@@ -2015,7 +2017,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             spans.push((start as u32, exit.offset as u32, Link));
             let end = exit.offset + chain::DIRECT_EXIT_BYTES;
             spans.push((exit.offset as u32, end as u32, Exit));
-            terminal_end = terminal_end.min(start);
+            if !exit.is_continuation() {
+                terminal_end = terminal_end.min(start);
+            }
         }
         // RET, BR and BLR end their terminal with an exit to RAX; a block
         // whose exits are not linked ends with its direct exit.

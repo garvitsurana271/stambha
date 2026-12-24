@@ -1470,6 +1470,99 @@ fn pinned_carry_matches_fallback_for_widths_aliases_and_zero_registers() {
     }
 }
 
+/// ADC, ADCS, SBC and SBCS that read C from the frame, after each way the
+/// frame gets it: the entry, a capture, a CCMP's constant and MSR NZCV.
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn a_carry_read_from_the_frame_is_the_architectures_for_every_nzcv() {
+    use crate::{
+        Options, TargetCpu,
+        block::{BlockProfile, CompilationPlan, Features},
+        context::ExecutionContext,
+        x86_64::{asm::vector_extensions::execution::Native, pinned::entered},
+    };
+    const MUL: u32 = 0x9b04_7c86; // MUL X6,X4,X4
+    let compile = |words: &[u32]| {
+        let source: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let options = Options::new(
+            BlockProfile::new(Features::SYSTEM_MODE),
+            TargetCpu::detect(),
+        );
+        let body = CompilationPlan::new(&source, GuestAddress(0x100000), &options)
+            .unwrap()
+            .compile()
+            .unwrap();
+        Native::new(&entered(&body.native.x86_64_code))
+    };
+    // The setter, and the C it leaves from the entry's NZCV and X9.
+    type Carry = fn(u32, u64) -> bool;
+    let setters: [(&[u32], Carry); 5] = [
+        (&[MUL], |nzcv, _| nzcv >> 29 & 1 != 0),
+        // ADDS XZR,X9,#1; SUBS XZR,X9,#1; MSR NZCV,X9.
+        (&[0xb100_053f, MUL], |_, x9| x9 == u64::MAX),
+        (&[0xf100_053f, MUL], |_, x9| x9 >= 1),
+        (&[0xd51b_4209, MUL], |_, x9| x9 >> 29 & 1 != 0),
+        // CCMP X9,X9,#2,EQ: C from the compare and from the immediate alike.
+        (&[0xfa49_0122, MUL], |_, _| true),
+    ];
+    for (setter, carry_of) in setters {
+        for wide in [0, 1u32 << 31] {
+            for kind in [0, 1u32 << 29, 1 << 30, 3 << 29] {
+                // Rd X5, Rn X2, Rm X3.
+                let mut words = setter.to_vec();
+                words.push(0x1a03_0045 | wide | kind);
+                let native = compile(&words);
+                for nzcv in 0..16u32 {
+                    for x9 in [0, 1, u64::MAX, u64::from(nzcv) << 28] {
+                        for (left, right) in [
+                            (0, 0),
+                            (0, u64::MAX),
+                            (u64::MAX, 0),
+                            (0x7fff_ffff_7fff_ffff, 0),
+                            (0x8000_0000_8000_0000, 0x7fff_ffff_7fff_ffff),
+                            (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+                        ] {
+                            let mut state = crate::GuestState {
+                                nzcv: nzcv << 28,
+                                ..Default::default()
+                            };
+                            state.x[2] = left;
+                            state.x[3] = right;
+                            state.x[4] = 0x1_0000_0001;
+                            state.x[9] = x9;
+                            native.run(&mut state, &mut ExecutionContext::default());
+                            // AddWithCarry of the pseudocode.
+                            let bits = if wide != 0 { 64 } else { 32 };
+                            let mask = u64::MAX >> (64 - bits);
+                            let addend = if kind >> 30 & 1 != 0 { !right } else { right } & mask;
+                            let carry = carry_of(nzcv << 28, x9);
+                            let sum =
+                                u128::from(left & mask) + u128::from(addend) + u128::from(carry);
+                            let result = sum as u64 & mask;
+                            let case =
+                                std::format!("{words:08x?} {nzcv:x} {x9:x} {left:x} {right:x}");
+                            assert_eq!(state.x[5], result, "{case}");
+                            if kind >> 29 & 1 != 0 {
+                                let sign = bits - 1;
+                                let overflow = !(left ^ addend) & (left ^ result) & 1 << sign != 0;
+                                let expected = (result >> sign) as u32 & 1
+                                    | u32::from(result == 0) << 1
+                                    | u32::from(sum >> bits != 0) << 2
+                                    | u32::from(overflow) << 3;
+                                let actual = state.nzcv >> 31 & 1
+                                    | (state.nzcv >> 30 & 1) << 1
+                                    | (state.nzcv >> 29 & 1) << 2
+                                    | (state.nzcv >> 28 & 1) << 3;
+                                assert_eq!(actual, expected, "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_pinned_run_access_recovers_the_locals_it_wrote() {
     use crate::{

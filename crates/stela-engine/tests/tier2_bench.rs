@@ -3,14 +3,18 @@
 //! (exits, links, lookups) included, on loops of the shapes macOS runs hot:
 //! a 16-byte copy (memcpy), a hashed method-cache probe and call through
 //! BLR and RET (objc_msgSend's hit path), a character-class scan (string
-//! loops), integer arithmetic with a select, a leaf function with an
-//! if/else ladder called in a loop (the loop-free branchy code tier 2's
-//! superblocks are for), and load-acquires (LDAR and LDAPR), aligned as
-//! compilers emit them and at an unaligned address inside one granule. The
-//! copy, the probe and the load-acquires run again at EL1, as the kernel's
-//! code, whose accesses take the two-sided range check; the host maps the
-//! lower half alone, so their addresses stay there, which passes the same
-//! check an upper-half kernel address does.
+//! loops), integer arithmetic with a select, a leaf function with an if/else
+//! ladder called in a loop (the loop-free branchy code tier 2's superblocks
+//! are for), load-acquires (LDAR and LDAPR), aligned as compilers emit them
+//! and at an unaligned address inside one granule, the two popcounts clang
+//! emits, of a register and of a buffer, buffers mapped through two-, three-
+//! and four-register TBL (base64, UTF-8 checks, pixel swizzles), bit fields
+//! read from a hashed word and packed into others, and a store, a DMB ISH
+//! and a load (the full barrier of a lock or a queue). The copy, the probe
+//! and the load-acquires run again at EL1, as the kernel's code, whose
+//! accesses take the two-sided range check; the host maps the lower half
+//! alone, so their addresses stay there, which passes the same check an
+//! upper-half kernel address does.
 //!
 //! Each program runs once to compile (and, for tier 2, to promote its hot
 //! blocks), then five times timed; the fastest counts. Both tiers must end
@@ -203,6 +207,13 @@ fn programs() -> Vec<Program> {
                 0x54ff_ff81, //    b.ne 1b
                 0xd503_201f, // 2: nop
             ],
+            setup: |base, state| {
+                state.x[0] = base;
+                state.x[19] = 100_000;
+            },
+            el1: false,
+        },
+        Program {
             name: "store, full barrier and load",
             words: vec![
                 0xf900_0001, // 1: str x1,[x0]
@@ -369,7 +380,6 @@ fn programs() -> Vec<Program> {
             el1: false,
         },
     ];
-    // The copy, the probe and the load-acquires again as kernel code at EL1.
     // The lookup's cost does not depend on the index bytes, so the copy's
     // data serves as indices.
     for (name, tbl) in [
@@ -403,7 +413,7 @@ fn programs() -> Vec<Program> {
             el1: false,
         });
     }
-    // The copy and the probe again as kernel code at EL1.
+    // The copy, the probe and the load-acquires again as kernel code at EL1.
     for (at, name) in [
         (0, "memcpy 16-byte loop at EL1"),
         (1, "objc_msgSend-like probe and call at EL1"),

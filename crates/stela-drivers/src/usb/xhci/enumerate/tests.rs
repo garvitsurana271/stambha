@@ -179,6 +179,7 @@ fn a_port_probe_reads_as_the_boot_log_line() {
         debounce_us: 100_400,
         reset_us: 61_000,
         enumerate_us: 12_999,
+        left: None,
     };
     assert_eq!(
         format!("{probe}"),
@@ -678,4 +679,262 @@ fn a_root_device_that_fails_its_first_try_is_reset_and_enumerated_on_the_next() 
         assert_eq!(model.address_commands.len(), 2, "{speed}");
         assert!(model.address_commands.iter().all(|c| !c.1), "{speed}");
     }
+}
+
+/// What the model stick of [`Moving`] does when its USB 2 port is reset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AtReset {
+    /// The port enables, as any USB 2 device's does.
+    Stays,
+    /// It leaves, and connects on the USB 3 port this long after.
+    Moves(u64),
+    /// It leaves, and connects on the USB 2 port again this long after.
+    Returns(u64),
+    /// It leaves for good.
+    Leaves,
+    /// Every reset leaves the port disabled and the device connected.
+    NeverEnables,
+}
+
+/// Three root ports: a USB 2 port 1 and a USB 3 port 2, one connector's two
+/// halves, and an always empty USB 2 port 3. One device, the hub model's
+/// node 0, is on port 1 at first. The hub model's own port is the one the
+/// device is on.
+struct Moving {
+    inner: hub::model::RegistersModel,
+    at_reset: AtReset,
+    state: Rc<RefCell<MovingState>>,
+}
+
+#[derive(Default)]
+struct MovingState {
+    /// PORTSC of port 1 while the device is not running there.
+    usb2: u32,
+    /// The port the hub model stands for once the device runs.
+    on: Option<usize>,
+    /// When and where a device that left connects again.
+    due: Option<(u64, usize)>,
+    resets: usize,
+    /// First and last sample of port 3.
+    sampled: Option<(u64, u64)>,
+}
+
+const VIRTUAL: Clock = Clock {
+    ticks_per_microsecond: 1,
+};
+
+impl Moving {
+    fn arrive(&mut self) {
+        let mut state = self.state.borrow_mut();
+        let Some((_, port)) = state.due.take_if(|(at, _)| VIRTUAL.now_us() >= *at) else {
+            return;
+        };
+        if port == 1 {
+            state.usb2 = PP | CCS | CSC;
+            return;
+        }
+        state.on = Some(port);
+        let mut model = self.inner.0.borrow_mut();
+        model.nodes.get_mut(&0).unwrap().speed = SUPER_SPEED;
+        model.root_status = Some(PP | CCS | PED | CSC | u32::from(SUPER_SPEED) << PORT_SPEED_SHIFT);
+    }
+}
+
+impl Registers for Moving {
+    fn read32(&mut self, at: usize) -> u32 {
+        self.arrive();
+        let on = self.state.borrow().on;
+        match at {
+            HCSPARAMS1 => 3 << 24 | 32,
+            // Port 1 and port 3 speak USB 2, port 2 USB 3.
+            0x80 => 2 << 24 | 4 << 8 | SUPPORTED_PROTOCOL,
+            0x88 => 1 | 1 << 8,
+            0x90 => 3 << 24 | 4 << 8 | SUPPORTED_PROTOCOL,
+            0x98 => 2 | 1 << 8,
+            0xa0 => 2 << 24 | SUPPORTED_PROTOCOL,
+            0xa8 => 3 | 1 << 8,
+            0x440 if on == Some(1) => self.inner.read32(0x440),
+            0x440 => self.state.borrow().usb2,
+            0x450 if on == Some(2) => self.inner.read32(0x440),
+            0x450 => PP | 5 << PLS_SHIFT,
+            0x460 => {
+                let now = VIRTUAL.now_us();
+                let mut state = self.state.borrow_mut();
+                let first = state.sampled.map_or(now, |(first, _)| first);
+                state.sampled = Some((first, now));
+                PP
+            }
+            _ => self.inner.read32(at),
+        }
+    }
+
+    fn write32(&mut self, at: usize, value: u32) {
+        let on = self.state.borrow().on;
+        match at {
+            0x440 if on == Some(1) => self.inner.write32(0x440, value),
+            0x440 => {
+                let mut state = self.state.borrow_mut();
+                state.usb2 &= !(value & PORT_CHANGES);
+                if value & PR == 0 {
+                    return;
+                }
+                state.resets += 1;
+                let again = state.resets > 1;
+                let now = VIRTUAL.now_us();
+                state.due = match self.at_reset {
+                    AtReset::Moves(after) => Some((now + after, 2)),
+                    AtReset::Returns(after) if !again => Some((now + after, 1)),
+                    _ => None,
+                };
+                match self.at_reset {
+                    AtReset::NeverEnables => state.usb2 |= PRC,
+                    AtReset::Stays | AtReset::Returns(_)
+                        if again || self.at_reset == AtReset::Stays =>
+                    {
+                        state.on = Some(1);
+                        let speed = u32::from(HIGH_SPEED) << PORT_SPEED_SHIFT;
+                        self.inner.0.borrow_mut().root_status = Some(PP | CCS | PED | PRC | speed);
+                    }
+                    _ => state.usb2 = PP | PRC | CSC,
+                }
+            }
+            0x450 if on == Some(2) => self.inner.write32(0x440, value),
+            0x450 | 0x460 => {}
+            _ => self.inner.write32(at, value),
+        }
+    }
+}
+
+struct Scan {
+    devices: Vec<Device>,
+    failures: Vec<(String, BlockError)>,
+    probes: Vec<PortProbe>,
+    resets: usize,
+    /// How long the scan took, and how long port 3 was looked at.
+    took_us: u64,
+    empty_us: u64,
+}
+
+/// The first enumeration of [`Moving`], its ports quiet when `connected_at_first`
+/// is false, as they are for a while after a controller's reset.
+fn scan(at_reset: AtReset, connected_at_first: bool) -> Scan {
+    let nodes = BTreeMap::from([(0, hub::model::Node::leaf(HIGH_SPEED))]);
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let model = Rc::new(RefCell::new(hub::model::Hardware::new(32, nodes)));
+    let state = Rc::new(RefCell::new(MovingState {
+        usb2: if connected_at_first { PP | CCS } else { PP },
+        ..MovingState::default()
+    }));
+    let minimum = crate::minimum_model::owned(VIRTUAL);
+    if !connected_at_first {
+        state.borrow_mut().due = Some((VIRTUAL.now_us() + 60_000, 1));
+    }
+    let mut controller = Controller::new(
+        Box::new(Moving {
+            inner: hub::model::RegistersModel(model),
+            at_reset,
+            state: state.clone(),
+        }),
+        VIRTUAL,
+        &mut dma,
+        "two halves".into(),
+        minimum,
+    )
+    .unwrap();
+    assert_eq!(controller.port_major, [2, 3, 2]);
+    let (mut failures, mut probes) = (Vec::new(), Vec::new());
+    let start = VIRTUAL.now_us();
+    let devices = controller.enumerate_timed(&mut dma, &mut failures, &mut probes);
+    let took_us = VIRTUAL.now_us() - start;
+    let state = state.borrow();
+    let (first, last) = state.sampled.unwrap();
+    Scan {
+        devices,
+        failures,
+        probes,
+        resets: state.resets,
+        took_us,
+        empty_us: last - first,
+    }
+}
+
+/// A USB 3 stick the firmware ran at USB 2 left its USB 2 port at the reset
+/// and connected on its USB 3 port, which had already counted as empty: it
+/// was lost to the boot. It is found, whether its first port connected at
+/// once or only within the settle time, and no failure is left.
+#[test]
+fn a_device_that_leaves_its_usb2_port_at_the_reset_is_found_on_its_usb3_port() {
+    for connected_at_first in [true, false] {
+        for after in [50_000, 200_000, 450_000] {
+            let scan = scan(AtReset::Moves(after), connected_at_first);
+            assert!(scan.failures.is_empty(), "{after}: {:?}", scan.failures);
+            assert_eq!(scan.devices.len(), 1, "{after}");
+            assert_eq!(scan.devices[0].speed, SUPER_SPEED);
+            assert_eq!(scan.devices[0].location, "two halves port 2");
+            assert_eq!(scan.resets, 1);
+            assert_eq!(scan.probes.len(), 3, "one probe for each port");
+            let probe = |port| scan.probes.iter().find(|probe| probe.port == port).unwrap();
+            let (port, steady_us) = probe(1).left.unwrap().found.unwrap();
+            assert_eq!(port, 2);
+            assert!(steady_us <= CONNECT_SETTLE_US + DEBOUNCE_STABLE_US);
+            assert!(probe(2).connected && !probe(3).connected);
+        }
+    }
+}
+
+/// The extra look is one settle time and one debounce at most, and the
+/// failure is reported once.
+#[test]
+fn a_device_that_leaves_for_good_is_reported_once_within_the_settle_time() {
+    for at_reset in [AtReset::Leaves, AtReset::NeverEnables] {
+        for connected_at_first in [true, false] {
+            let scan = scan(at_reset, connected_at_first);
+            assert!(scan.devices.is_empty());
+            assert_eq!(
+                scan.failures,
+                [(
+                    String::from("two halves port 1 enable/reset port"),
+                    NOT_ENABLED
+                )],
+                "{at_reset:?}"
+            );
+            let left = scan.probes.iter().find_map(|probe| probe.left).unwrap();
+            assert_eq!(left.found, None);
+            assert!(
+                scan.took_us
+                    <= 2 * (CONNECT_SETTLE_US + DEBOUNCE_STABLE_US) + 2 * RESET_RECOVERY_US,
+                "{at_reset:?}: {}",
+                scan.took_us
+            );
+        }
+    }
+}
+
+#[test]
+fn a_device_that_returns_to_the_usb2_port_it_left_is_enumerated_there() {
+    let scan = scan(AtReset::Returns(200_000), true);
+    assert!(scan.failures.is_empty(), "{:?}", scan.failures);
+    assert_eq!(scan.devices.len(), 1);
+    assert_eq!(scan.devices[0].speed, HIGH_SPEED);
+    assert_eq!(scan.resets, 2);
+    let left = scan.probes.iter().find_map(|probe| probe.left).unwrap();
+    assert_eq!(left.found.unwrap().0, 1);
+}
+
+/// Without a failed reset the empty ports are looked at as before: for what
+/// is left of one settle time, and never again.
+#[test]
+fn a_device_that_stays_at_usb2_starts_there_and_no_port_is_looked_at_again() {
+    let scan = scan(AtReset::Stays, true);
+    assert!(scan.failures.is_empty(), "{:?}", scan.failures);
+    assert_eq!(scan.devices.len(), 1);
+    assert_eq!(scan.devices[0].speed, HIGH_SPEED);
+    assert_eq!(scan.resets, 1);
+    assert!(scan.probes.iter().all(|probe| probe.left.is_none()));
+    // The samples are a step apart, so the last may be one step late.
+    assert!(
+        scan.empty_us <= CONNECT_SETTLE_US + DEBOUNCE_STEP_US,
+        "{}",
+        scan.empty_us
+    );
 }

@@ -104,7 +104,7 @@ pub(crate) use bind::AFTER_BOOT;
 pub use bind::Plan;
 use bind::bind_with_provider;
 pub use descriptor::Device;
-pub use enumerate::PortProbe;
+pub use enumerate::{LeftAtReset, PortProbe};
 pub use identity::{DeviceAccess, DeviceRef, SlotId};
 pub use iso::{IsoCompletion, IsoSchedule, IsoStatus, IsoTransfer};
 pub use lifecycle::{Changes, Host};

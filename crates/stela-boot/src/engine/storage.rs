@@ -2504,6 +2504,15 @@ pub unsafe fn open(
             stela_drivers::usb::xhci::failure_line(location, error)
         ));
     }
+    // Also where the device was found, when no failure is left to say so.
+    for (address, probe) in &devices.usb_port_probes {
+        if let Some(left) = &probe.left {
+            output::arguments(format_args!(
+                "USB MOVED xhci {address} port {} {left}\n",
+                probe.port
+            ));
+        }
+    }
     for (location, why) in &devices.usb_unused {
         output::arguments(format_args!("USB UNUSED {location}: {why}\n"));
     }

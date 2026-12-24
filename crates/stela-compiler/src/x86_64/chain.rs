@@ -76,9 +76,11 @@
 //! stack pointer first ([`EXIT_RETURN`]), so native code may leave words
 //! on the host stack between blocks: a guest call pushes a paired frame
 //! and calls its own exit ([`paired_call`]), and the return whose target
-//! and key (retire epoch and context moves) are the frame's takes a host `ret` into the call's
-//! continuation ([`paired_return`], [`paired_tail`]), which the CPU's
-//! return predictor serves, instead of a probe and an indirect jump.
+//! and key (retire epoch and context moves) are the frame's takes a host
+//! `ret` into the call's continuation, in its own block
+//! ([`paired_return_in_block`]) or its exit's tail ([`paired_tail`]), which
+//! the CPU's return predictor serves, instead of a probe and an indirect
+//! jump.
 use crate::x86_64::asm::{
     Alu, BitTest, Code, Cond,
     Gpr::{self, R8, R9, R10, R11, Rax, Rcx, Rdx},
@@ -3511,12 +3513,56 @@ pub(crate) fn paired_return(asm: &mut crate::x86_64::asm::Asm, ran: u32) -> Opti
     paired_return_for(asm, ran, false)
 }
 
+/// [`paired_return`] at the end of a return's own block, before its exit:
+/// a return whose call paired a frame, as nearly every one has, then goes
+/// from its block to its caller by one host `ret`, where the exit's jump
+/// to a tail elsewhere ([`paired_tail`]) came first. Over a program of
+/// thousands of functions that jump is a branch the host's predictor has
+/// no room for and a cache line it has not fetched. A return that takes no
+/// frame takes the jump this gives, past what the caller puts behind the
+/// `ret`, to the exit, and counts there: its tail looks again.
+pub(crate) fn paired_return_in_block(
+    asm: &mut crate::x86_64::asm::Asm,
+    ran: u32,
+) -> Option<crate::x86_64::asm::Patch> {
+    let (misses, empty) = paired_return_hit(asm, ran, false)?;
+    for miss in misses {
+        asm.bind(miss);
+    }
+    asm.bind(empty);
+    Some(asm.jmp())
+}
+
 /// [`paired_return`] for code whose aliases share translations
-/// (`sharing`): the continuation runs at the page of the frame's address,
-/// which the state's page base takes first ([`enter_page`]). A position
-/// independent block pairs only a call whose return address is in its
-/// own page (`x86_64::block::paired_exit`), so that page is the caller's.
+/// (`sharing`), whose frames not taken it counts.
 fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool) -> Option<()> {
+    let (misses, empty) = paired_return_hit(asm, ran, sharing)?;
+    for miss in misses {
+        asm.bind(miss);
+    }
+    asm.alu_imm8(
+        Alu::Add,
+        Qword,
+        Mem::base(Rcx, PairCount::Missed.offset()),
+        1,
+    );
+    asm.bind(empty);
+    Some(())
+}
+
+/// The check of [`paired_return`] and the `ret` of a frame it takes, with
+/// the short jumps of a frame it does not take and of a stack without one.
+/// Where aliases share translations (`sharing`) the continuation runs at
+/// the page of the frame's address, which the state's page base takes
+/// first ([`enter_page`]). A position independent block pairs only a call
+/// whose return address is in its own page (`x86_64::block::paired_exit`),
+/// so that page is the caller's.
+#[allow(clippy::type_complexity)]
+fn paired_return_hit(
+    asm: &mut crate::x86_64::asm::Asm,
+    ran: u32,
+    sharing: bool,
+) -> Option<(Vec<crate::x86_64::asm::Patch>, crate::x86_64::asm::Patch)> {
     let ran = i32::try_from(i64::from(ran) << ACCOUNT_LANE_BITS).ok()?;
     let frame = |word: FrameWord| Mem::base(Gpr::Rsp, word as i32);
     asm.alu_load(
@@ -3549,17 +3595,7 @@ fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool)
     enter_page(asm, sharing, Rax, R8);
     // ret 24: into the continuation, the rest of the frame taken.
     asm.fixed(&[0xc2, (FRAME_BYTES - 8) as u8, 0]);
-    for miss in misses {
-        asm.bind(miss);
-    }
-    asm.alu_imm8(
-        Alu::Add,
-        Qword,
-        Mem::base(Rcx, PairCount::Missed.offset()),
-        1,
-    );
-    asm.bind(empty);
-    Some(())
+    Some((misses, empty))
 }
 
 /// Bytes of the cell probe of a [`lookup_dispatcher`], which comes first.

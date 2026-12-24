@@ -4293,3 +4293,30 @@ fn non_pi_cross_page_call_does_not_pair_when_sharing_aliases() {
     );
     assert_eq!(same_exits.len(), 2);
 }
+
+/// `words` at 0x4000 in a system-mode block, whose exits chain.
+fn chaining_block(words: &[u32]) -> crate::block::CompiledBlock {
+    let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    crate::testing::block_for(
+        &source,
+        GuestAddress(0x4000),
+        crate::block::BlockProfile::new(crate::block::Features::SYSTEM_MODE),
+        crate::TargetCpu::Baseline,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_return_looks_at_its_calls_frame_in_its_own_block() {
+    use crate::x86_64::chain;
+    const ADD: u32 = 0x9100_0400; // add x0, x0, #1
+    // ret 40: into the frame's continuation.
+    let returns = |code: &[u8]| code.windows(3).filter(|end| *end == [0xc2, 40, 0]).count();
+    let ret = chaining_block(&[ADD, 0xd65f_03c0]).native.x86_64_code;
+    assert_eq!(returns(&ret), 1);
+    let exit = ret.len() - chain::DYNAMIC_EXIT_BYTES;
+    assert!(chain::is_dynamic_exit(&ret[exit..], ExitKind::Return));
+    // BR X0 pairs with no call.
+    let branch = chaining_block(&[ADD, 0xd61f_0000]).native.x86_64_code;
+    assert_eq!(returns(&branch), 0);
+}

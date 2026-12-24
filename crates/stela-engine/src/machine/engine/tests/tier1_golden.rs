@@ -3,7 +3,9 @@
 //! compared against the golden set `tier1_golden.txt`, which the compiler
 //! of `72a0c83c0` (before tier 2 existed) produced, but for the blocks with
 //! a load-acquire from a general register, written again when tier 1's
-//! LDAR and LDAPR began to test natural alignment first.
+//! LDAR and LDAPR began to test natural alignment first, and the blocks that
+//! end with RET or RETA*, whose exits changed since: a return looks at its
+//! call's frame in its own block.
 //!
 //! Tier 2 (`--tier2`) must leave every tier-1 compilation byte for byte as
 //! it was: the native code, its source map, relocations, direct exits,
@@ -394,7 +396,8 @@ fn lines() -> Vec<String> {
 /// the shared cache's two slides, 0xdf88000 apart, is one copy, the same
 /// code with no field to relocate, its source map, exits and fault rows
 /// those of the other moved by the slide; every other block is the plain
-/// compile byte for byte, and a refusal refuses either way.
+/// compile byte for byte, but for how a return leaves, and a refusal refuses
+/// either way.
 #[test]
 fn position_independent_blocks_are_one_copy_at_every_slide() {
     use stela_compiler::block::PackedRecovery;
@@ -403,7 +406,7 @@ fn position_independent_blocks_are_one_copy_at_every_slide() {
     for index in 0..CASES {
         let (words, pc) = case(index);
         let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        for options in variants() {
+        for (variant, options) in variants().into_iter().enumerate() {
             let sharing = options.with_position_independent(true);
             let at = |pc| stela_compiler::compile(&source, GuestAddress(pc), &sharing);
             let plain = stela_compiler::compile(&source, GuestAddress(pc), &options);
@@ -417,6 +420,25 @@ fn position_independent_blocks_are_one_copy_at_every_slide() {
                 here.position_independent, there.position_independent,
                 "{index}"
             );
+            // Where aliases share, only a return's tail looks at its call's
+            // frame, whose page it enters; elsewhere its block does too.
+            let last = here.source_bytes / size_of::<u32>() - 1;
+            // Variant 2 keeps no PAC cells, so its RETA* leave as they did.
+            let returns = match words[last] {
+                0xd65f_03c0 => true,
+                word => word >> 16 == 0xd65f && variant != 2,
+            };
+            if !here.position_independent && returns {
+                let plain = plain.expect("the plain compile");
+                assert_eq!(here.source_bytes, plain.source_bytes, "{index}");
+                assert_eq!(here.native.source_map, plain.native.source_map, "{index}");
+                assert_eq!(here.cold, plain.cold, "{index}");
+                assert!(
+                    here.native.x86_64_code.len() < plain.native.x86_64_code.len(),
+                    "{index}"
+                );
+                continue;
+            }
             if !here.position_independent {
                 assert_eq!(digest(&Ok(here.clone())), digest(&plain), "{index}");
                 continue;

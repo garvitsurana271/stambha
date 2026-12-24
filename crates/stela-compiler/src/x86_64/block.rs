@@ -2936,7 +2936,21 @@ fn emit_terminal(
                 let transfer = native
                     .pointer
                     .zip(super::pointer::inline::transfer(request.operation));
-                if let Some((cells, kind)) = transfer {
+                if let Some((cells, ExitKind::Return)) = transfer
+                    && returns_in_block(code, sharing)
+                {
+                    // RETA* authenticates in line, then returns as RET
+                    // does.
+                    let slow = super::pointer::inline::authenticate_return(
+                        code,
+                        request.operation,
+                        *pc,
+                        cells,
+                    );
+                    paired_return(code, source_map.len(), |code| {
+                        super::pointer::inline::place(code, slow, cells)
+                    });
+                } else if let Some((cells, kind)) = transfer {
                     // RETA*, BRA* and BLRA* authenticate in line, then
                     // branch as RET, BR and BLR do.
                     super::pointer::inline::authenticate_transfer(
@@ -3011,7 +3025,8 @@ fn emit_terminal(
 
 /// The exit of BR, BLR or RET (`kind`) to the target in RAX, from a block
 /// of `ran` instructions that falls through to `fallthrough`: a call links
-/// X30 first and pairs its frame ([`paired_exit`]).
+/// X30 first and pairs its frame ([`paired_exit`]), and in code that chains
+/// a return takes that frame ([`paired_return`]).
 fn register_transfer(
     code: &mut Code,
     kind: ExitKind,
@@ -3028,11 +3043,33 @@ fn register_transfer(
         paired_exit(code, fallthrough, ran, sharing, |asm| {
             exit_kind_with(asm, ExitKind::Call)
         });
+    } else if kind == ExitKind::Return && returns_in_block(code, sharing) {
+        paired_return(code, ran, |_| {});
     } else {
-        // A return's frame check is its lookup tail's
-        // (`chain::paired_tail`).
         exit_kind(code, kind);
     }
+}
+
+/// Whether a return in `code` looks at its call's frame itself
+/// ([`paired_return`]): in code that chains, but where aliases share
+/// translations, whose frames enter another page's code
+/// (`chain::paired_tail_for`): there its exit's tail alone does.
+fn returns_in_block(code: &mut Code, sharing: bool) -> bool {
+    !sharing && code.asm().linked_block().is_some()
+}
+
+/// The exit of a return to the target in RAX from a block of `ran`
+/// instructions, in code that chains: its call's paired frame if the host
+/// stack holds it (`chain::paired_return_in_block`), else the exit, whose
+/// tail looks for the frame again (`chain::paired_tail`). `behind` emits
+/// what lies behind the frame's `ret`, which nothing falls into.
+fn paired_return(code: &mut Code, ran: usize, behind: impl FnOnce(&mut Code)) {
+    let ran = u32::try_from(ran).expect("bounded block instructions");
+    let to_exit = super::chain::paired_return_in_block(&mut code.asm(), ran)
+        .expect("bounded block instructions");
+    behind(code);
+    code.asm().bind(to_exit);
+    exit_kind(code, ExitKind::Return);
 }
 
 /// The exit of a call to a guest return address of `return_address` from a

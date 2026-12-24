@@ -5,6 +5,9 @@ use super::super::parallel::{Hub, Kick};
 use super::*;
 
 const RET: u32 = 0xd65f_03c0;
+/// The word of the smallest block that ends with a transfer, for tests of
+/// how many a window holds: a RET's block also looks at its call's frame.
+const BR_X0: u32 = 0xd61f_0000;
 const ADD: u32 = 0x9100_0400; // add x0, x0, #1
 /// A window of four parts of a page each: a few blocks fill a part.
 const WINDOW: usize = 4 * 4096;
@@ -1664,7 +1667,8 @@ fn pes_of_every_shard_install_link_and_retire_at_once_and_the_index_stays_whole(
 #[test]
 fn the_board_counts_why_it_compiles_a_block_again() {
     let mut memory = vec![0u8; WINDOW];
-    let mut machine = arena_machine(&mut memory);
+    let words = vec![BR_X0; 4 * FETCH_PAGE as usize / 4];
+    let mut machine = arena_machine_of(&words, &mut memory);
     let base = machine.cpu.pc;
     let churn = |machine: &Machine<FakeHost, NoDevices>| machine.code.churn_counts();
     // A loop over more blocks than the ring holds: once round, each block
@@ -1746,7 +1750,7 @@ fn hot_blocks_survive_many_turns_of_cold_code_in_the_tenured_generation() {
     // Sixteen parts of a page: about 128 blocks each, and cold code that
     // comes back only after eight turns, past the age that promotes.
     let mut memory = vec![0u8; 16 * 4096];
-    let words = vec![RET; 16 * 1024];
+    let words = vec![BR_X0; 16 * 1024];
     let mut machine = arena_machine_over(&words, &mut memory);
     let base = machine.cpu.pc;
     const HOT: u64 = 64;

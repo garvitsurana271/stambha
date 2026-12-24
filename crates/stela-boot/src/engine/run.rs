@@ -678,7 +678,7 @@ fn device_exits_report<H: Host>(
 fn hot_blocks_report<H: Host>(
     machine: &mut Machine<H, parallel::Board>,
     dynamic: &mut step_timing::DynamicSites,
-    total: &mut step_timing::HotBlocks,
+    total: &mut step_timing::HotTotal,
     whole: bool,
 ) {
     use stela_engine::machine::engine::step_timing::Level;
@@ -711,33 +711,40 @@ fn hot_blocks_report<H: Host>(
         }
         output::arguments(format_args!("{line}\n"));
     }
-    hot_asids_report("PES HOT", &hot.asids, 10, 3, 8);
+    let asids = &hot.asids;
+    let missing = format!("no_block={}", asids.no_block);
+    hot_asids_report("PES HOT", &asids.spaces, &missing, 10, 3, |asid| {
+        asids.top_blocks(asid, 8)
+    });
 }
 
-/// `{prefix} ASIDS samples=N other=M asid:user/kernel/guarded ...`: the
-/// samples by the guest address space they ran in (`step_timing::AsidSamples`;
+/// `{prefix} ASIDS samples=N other=M no_block=B asid:user/kernel/guarded ...`:
+/// the samples by the guest address space they ran in (`step_timing::AsidSamples`;
 /// per beat, and under `PES HOT TOTAL` over the [`HOT_TOTAL_BEATS`] beats
 /// since the last total),
-/// the `spaces` with most first, then for the `named` first of them a
-/// `{prefix} ASID asid pc:count ...` line of its `blocks` most sampled EL0
-/// blocks, whose frameworks name the process: how much of the guest's time
+/// the `shown` spaces with most first, then for the `named` first of them a
+/// `{prefix} ASID asid pc:count ...` line of its most sampled EL0 blocks
+/// (`blocks`), whose frameworks name the process: how much of the guest's time
 /// one process takes, in user code and in the kernel on its behalf, where
-/// the per-level lines mix every process.
+/// the per-level lines mix every process. `missing` is the EL0 samples in
+/// no block: those that found a beat's table full (`no_block=`), and in a
+/// total those of blocks folded for having the fewest (`folded=`).
 fn hot_asids_report(
     prefix: &str,
-    asids: &step_timing::AsidSamples,
-    spaces: usize,
+    spaces: &step_timing::AsidSpaces,
+    missing: &str,
+    shown: usize,
     named: usize,
-    blocks: usize,
+    blocks: impl Fn(u16) -> Vec<step_timing::AsidBlock>,
 ) {
-    let top = asids.top(spaces);
+    let top = spaces.top(shown);
     if top.is_empty() {
         return;
     }
-    let samples: u64 = asids.spaces.iter().map(|space| space.total()).sum();
+    let samples: u64 = spaces.counted().map(|space| space.total()).sum();
     let mut line = format!(
-        "{prefix} ASIDS samples={samples} other={} asid:user/kernel/guarded",
-        asids.other
+        "{prefix} ASIDS samples={samples} other={} {missing} asid:user/kernel/guarded",
+        spaces.other
     );
     for space in &top {
         let [user, kernel, guarded] = space.samples;
@@ -745,7 +752,7 @@ fn hot_asids_report(
     }
     output::arguments(format_args!("{line}\n"));
     for space in top.iter().take(named) {
-        let shown = asids.top_blocks(space.asid, blocks);
+        let shown = blocks(space.asid);
         if shown.is_empty() {
             continue;
         }
@@ -803,12 +810,14 @@ fn push_hot_block(line: &mut String, level: step_timing::Level, block: &step_tim
     }
 }
 
-/// `PES HOT SHARE level samples=N blocks=B top24= top100= top1000= top8192=`
+/// `PES HOT SHARE level samples=N other=O folded=F blocks=B top24= top100= top1000= top8192=`
 /// in per mille of the level's samples since the first beat, then
 /// `PES HOT TOTAL level` with its most sampled blocks: how concentrated
-/// native time is, which the per-beat lines cannot show. Samples that found
-/// the table full count in `samples` and in no top share.
-fn hot_total_report(total: &step_timing::HotBlocks) {
+/// native time is, which the per-beat lines cannot show. Samples of every
+/// level that found a beat's table full (`other`) or whose blocks the total
+/// folded for having the fewest (`folded`) count in `samples` and in no top
+/// share.
+fn hot_total_report(total: &step_timing::HotTotal) {
     use stela_engine::machine::engine::step_timing::Level;
     const SHOWN: usize = 128;
     for (level, name) in [
@@ -822,11 +831,12 @@ fn hot_total_report(total: &step_timing::HotBlocks) {
         }
         let blocks = total.top(level, usize::MAX);
         let mut line = format!(
-            "PES HOT SHARE {name} samples={samples} other={} blocks={}",
+            "PES HOT SHARE {name} samples={samples} other={} folded={} blocks={}",
             total.other,
+            total.blocks.folded,
             blocks.len()
         );
-        for shown in [24, 100, 1000, step_timing::HOT_BLOCKS] {
+        for shown in [24, 100, 1000, 8192] {
             let counted: u64 = blocks.iter().take(shown).map(|block| block.count).sum();
             line.push_str(&format!(" top{shown}={}", counted * 1000 / samples));
         }
@@ -837,7 +847,11 @@ fn hot_total_report(total: &step_timing::HotBlocks) {
         }
         output::arguments(format_args!("{line}\n"));
     }
-    hot_asids_report("PES HOT TOTAL", &total.asids, 16, 6, 24);
+    let asids = &total.asids;
+    let missing = format!("no_block={} folded={}", asids.no_block, asids.blocks.folded);
+    hot_asids_report("PES HOT TOTAL", &asids.spaces, &missing, 16, 6, |asid| {
+        asids.top_blocks(asid, 24)
+    });
 }
 
 /// The end of the `PES STAMPED` line under step timing: for RET, BLR, BR
@@ -1722,7 +1736,7 @@ pub(super) struct Heartbeat {
     /// (`hot_blocks_report`).
     pub(super) dynamic: step_timing::DynamicSites,
     /// The hot blocks sampled since the first beat (`hot_total_report`).
-    pub(super) hot_total: step_timing::HotBlocks,
+    pub(super) hot_total: step_timing::HotTotal,
     /// The host's samples of native code by block since the first beat
     /// (`pc_blocks_report`).
     pub(super) pc_total: step_timing::PcSamples,

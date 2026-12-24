@@ -211,6 +211,11 @@ impl HostInput {
         }
     }
 
+    /// Whether there is a host keyboard or pointer to read.
+    pub fn any(&self) -> bool {
+        !self.inputs.devices.is_empty()
+    }
+
     /// With `--host-cursor on`, turn the pointer inputs [`Self::read`] read
     /// at TSC `now` into the guest's absolute pointer's, at the host's
     /// position ([`host_cursor::Pointer::convert`]); otherwise leave them.

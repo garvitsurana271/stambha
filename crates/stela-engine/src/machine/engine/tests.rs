@@ -121,6 +121,8 @@ pub(super) struct FakeHost {
     invalidations: usize,
     /// Calls of [`Host::isolate_predictions`].
     pub(super) isolations: usize,
+    /// Calls of [`Host::speculation_barrier`].
+    pub(super) speculation_barriers: core::cell::Cell<usize>,
     /// The pages of [`Host::code_invalidated`] calls.
     pub(super) code_invalidations: Vec<Option<u64>>,
     /// The reaches and scopes of [`Host::invalidate_reach`] calls.
@@ -298,6 +300,11 @@ impl Host for FakeHost {
         let mut bytes = [0; 8];
         self.read_ram(physical, &mut bytes)
             .then(|| u64::from_le_bytes(bytes))
+    }
+
+    fn speculation_barrier(&self) {
+        self.speculation_barriers
+            .set(self.speculation_barriers.get() + 1);
     }
 
     fn memory_barrier(&mut self) {
@@ -747,6 +754,7 @@ pub(super) fn board_on<D: Devices>(
         regimes: Vec::new(),
         invalidations: 0,
         isolations: 0,
+        speculation_barriers: core::cell::Cell::new(0),
         code_invalidations: Vec::new(),
         reaches: Vec::new(),
         installed: Vec::new(),

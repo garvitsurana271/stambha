@@ -225,6 +225,9 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
         self.local.native_timing_work_end(work, started);
     }
     fn read_ram(&mut self, physical: u64, buffer: &mut [u8]) -> bool {
+        // The engine reads guest RAM only once its translation allowed it, and
+        // leaves that order to the host (`Host::speculation_barrier`).
+        self.local.speculation_barrier();
         // SAFETY: the canonical owner supplies mapping and all-reader
         // exclusion. No identity/raw-RAM fallback is admitted by this adapter.
         unsafe { self.ram.read_physical(physical, buffer).is_ok() }
@@ -650,6 +653,21 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         assert!(!span.overlaps(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1));
         host.share_lower_globals(Arc::clone(&span));
         assert!(span.overlaps(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1));
+    }
+
+    /// The engine issues no barrier of its own before a RAM read: a host that
+    /// identifies FEAT_CSV3 must not read ahead of the translation's checks.
+    #[test]
+    fn a_ram_read_through_the_wrapper_follows_a_speculation_barrier() {
+        let (.., ram) = super::super::policy::tests::fixture();
+        let (start, ..) = ram.placements().next().unwrap();
+        let local = crate::machine::engine::tests::machine(&[]).host;
+        let mut host = ServiceHost::new(local, OneWorker(None), ram);
+        assert_eq!(host.local.speculation_barriers.get(), 0);
+        assert!(host.read_ram(start, &mut [0; 16]));
+        assert_eq!(host.local.speculation_barriers.get(), 1);
+        assert!(host.read_ram_descriptor(start).is_some());
+        assert_eq!(host.local.speculation_barriers.get(), 2);
     }
 
     /// Native code runs on the local host alone, so what it needs of that

@@ -35,6 +35,8 @@ struct Rig {
     sart: Sart,
     ram: Ram,
     latch: InterruptLatch,
+    /// The next commands' PRP2: a second page or a list.
+    second: u64,
 }
 impl Rig {
     fn new() -> Self {
@@ -59,6 +61,7 @@ impl Rig {
             sart: Sart::new(Bounds::Exclusive),
             ram: Ram::new(RAM, 0x100000),
             latch: InterruptLatch::new(),
+            second: 0,
         };
         let mut access = Access::new(0, 0, &mut rig.latch);
         for (offset, value) in [(0x40, RAM / 4096), (0x80, 0x20), (0, 0xff)] {
@@ -164,6 +167,7 @@ impl Rig {
         cmd[2..4].copy_from_slice(&tag.to_le_bytes());
         cmd[4..8].copy_from_slice(&nsid.to_le_bytes());
         cmd[24..32].copy_from_slice(&prp.to_le_bytes());
+        cmd[32..40].copy_from_slice(&self.second.to_le_bytes());
         for (i, word) in words.iter().enumerate() {
             cmd[40 + 4 * i..44 + 4 * i].copy_from_slice(&word.to_le_bytes());
         }
@@ -171,6 +175,7 @@ impl Rig {
         tcb[2] = tag as u8;
         tcb[4..6].copy_from_slice(&(words[2] as u16).to_le_bytes());
         tcb[24..32].copy_from_slice(&prp.to_le_bytes());
+        tcb[32..40].copy_from_slice(&self.second.to_le_bytes());
         tcb[1] = grant.unwrap_or_else(|| commands::Command(cmd).direction(queue).unwrap_or(0));
         tcb[1] |= mode << 2;
         tcb[56..64].copy_from_slice(&cmd[56..64]);
@@ -1479,10 +1484,126 @@ fn a_deferred_read_whose_copy_fails_ends_as_a_failed_copy_in_place() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// A queued host disk that takes each command and moves nothing, as the
+/// boot's staged disk does under the devices' lock, and completes it at the
+/// next look.
+struct Sink {
+    identity: stela_drivers::block::Identity,
+    taken: Rc<RefCell<Vec<stela_drivers::block::Command>>>,
+}
+
+impl BlockDevice for Sink {
+    fn identity(&self) -> &stela_drivers::block::Identity {
+        &self.identity
+    }
+    fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), BlockError> {
+        Err(BlockError::Unsupported("a sink"))
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::Unsupported("a sink"))
+    }
+    fn depth(&self) -> usize {
+        64
+    }
+    fn room(&self) -> bool {
+        true
+    }
+    fn start(&mut self, command: stela_drivers::block::Command) -> Result<u32, BlockError> {
+        let mut taken = self.taken.borrow_mut();
+        taken.push(command);
+        Ok(taken.len() as u32 - 1)
+    }
+    fn finish(&mut self, _: u32) -> Option<stela_drivers::block::Finished> {
+        Some(Ok(None))
+    }
+    fn posted(&self) -> bool {
+        true
+    }
+}
+
+/// Guest RAM for transfers of up to [`prp::MAX_TRANSFER`], and where a
+/// large one's PRP list and data are in it.
+const LARGE_RAM: usize = 0x400000;
+const LIST: u64 = RAM + 0x10000;
+const LARGE: u64 = RAM + 0x200000;
+
+/// A rig over `disk` with [`LARGE_RAM`], and the I/O queues up.
+fn large_rig(disk: Box<dyn BlockDevice>) -> Rig {
+    let mut rig = Rig::with_disk(disk, QueueGeometry::DEFAULT);
+    rig.ram = Ram::new(RAM, LARGE_RAM);
+    rig.io_queues();
+    rig
+}
+
+impl Rig {
+    /// Name `bytes` of guest memory from `first`, contiguous there, by the
+    /// next commands' PRPs.
+    fn name(&mut self, first: u64, bytes: usize) {
+        let page = first - first % 4096 + 4096;
+        let rest = (first + bytes as u64).saturating_sub(page);
+        let pages = rest.div_ceil(4096);
+        for index in 0..pages {
+            self.ram.put_u64(LIST + 8 * index, page + 4096 * index);
+        }
+        self.second = match pages {
+            0 => 0,
+            1 => page,
+            _ => LIST,
+        };
+    }
+}
+
+/// The time a write of each size holds the devices' lock from its doorbell
+/// until the host disk took its commands, with and without a key: the
+/// medians. The disk splits at 128 KiB, as the AHCI and NVMe drivers do.
+fn write_lock_costs(engine: &crate::inline_key::Engine, area: [u8; 64]) {
+    const ROUNDS: usize = 1000;
+    for bytes in [4096, 128 * 1024, 1024 * 1024] {
+        for keyed in [false, true] {
+            let mut identity = RamDisk::new("sink", 1, 4096).identity;
+            identity.blocks = 1024;
+            identity.features.max_transfer = 128 * 1024;
+            let taken = Rc::new(RefCell::new(Vec::new()));
+            let sink = Sink {
+                identity,
+                taken: Rc::clone(&taken),
+            };
+            let mut rig = large_rig(Box::new(sink));
+            rig.ans.inline = engine.clone();
+            rig.name(LARGE, bytes);
+            let mut times = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let tag = 2 + (round % 2) as u16;
+                let command = Command {
+                    opcode: 1,
+                    nsid: 1,
+                    prp: LARGE,
+                    words: [0, 0, (bytes / 4096 - 1) as u32, 0, 0, 0],
+                };
+                let (mode, area) = if keyed { (1, area) } else { (0, [0; 64]) };
+                let started = std::time::Instant::now();
+                rig.submit_keyed(1, tag, command, None, mode, area).unwrap();
+                times.push(started.elapsed().as_nanos());
+                rig.run().unwrap();
+                rig.retire(1, tag);
+                assert_eq!(taken.borrow().len(), bytes.div_ceil(128 * 1024));
+                taken.borrow_mut().clear();
+            }
+            times.sort_unstable();
+            std::println!(
+                "{} {} KiB write: {} ns under the lock",
+                if keyed { "keyed" } else { "plain" },
+                bytes / 1024,
+                times[ROUNDS / 2],
+            );
+        }
+    }
+}
+
 /// Host micro-benchmark: the time a keyed 4 KiB read holds the devices'
 /// lock with its copy in place, against its run under the lock and its
-/// copy outside. `cargo test --release -p stela-soc --lib read_lock_costs
-/// -- --ignored --nocapture`.
+/// copy outside, then what writes hold it for. `cargo test --release
+/// -p stela-soc --lib read_lock_costs -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual: opt-in"]
 fn read_lock_costs() {
@@ -1535,6 +1656,7 @@ fn read_lock_costs() {
         ns(times[1]),
         ns(times[2]),
     );
+    write_lock_costs(&engine, area);
 }
 
 /// The driver's clean shutdown: I/O queues deleted, then CC.SHN normal

@@ -1713,9 +1713,14 @@ fn finish<H: Host>(
             if machine.step_timing().is_none() && machine.hle_enabled() {
                 run::hle_report(machine);
             }
-            // The run is over: its blocks' memory goes to proving the new
-            // ones.
-            machine.discard_every_block();
+            // The other PEs leave guest code and the translation stores
+            // before those are written.
+            let end = machine.discard_every_block();
+            for (pe, state) in &end.late {
+                output::arguments(format_args!(
+                    "STOP PE {pe} did not park within the wait: {state}\n"
+                ));
+            }
             let started = output::now();
             #[cfg(feature = "nvk")]
             pipelines::write();
@@ -1734,10 +1739,12 @@ fn finish<H: Host>(
                 _ => 0,
             };
             output::arguments(format_args!(
-                "STOP TIMES service_ms={} report_ms={} pipelines_ms={pipelines} \
-                 translations_ms={translations} hold_ms={}\n",
+                "STOP TIMES service_ms={} report_ms={} discard_ms={} park_ms={} \
+                 pipelines_ms={pipelines} translations_ms={translations} hold_ms={}\n",
                 times.service,
                 times.report,
+                end.discard / (host::COUNTER_HZ / 1000),
+                end.wait / (host::COUNTER_HZ / 1000),
                 hold * 1000
             ));
             match reset.transition {

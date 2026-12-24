@@ -76,7 +76,7 @@ pub use monitor::{MonitorEvent, MonitorKind, MonitorLocation};
 pub use native_timing::{NativeInstructionSample, NativeTimingPhase, NativeTimingWork};
 pub use parallel::{
     BroadcastCounts, BroadcastKind, BroadcastProfile, Call, Counts, GlobalSpan, GuestWatch, Hub,
-    Kick, LockTimes, MaterializedSource, ParallelAdmissionError, Pending, SharedDevices,
+    Kick, LockTimes, MaterializedSource, ParallelAdmissionError, Pending, RunEnd, SharedDevices,
     SourceObservation, SourcePhase,
 };
 pub use rebase::RebaseCounts;

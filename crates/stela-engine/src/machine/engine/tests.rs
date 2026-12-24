@@ -10594,6 +10594,7 @@ mod pstate_features;
 mod recovery;
 mod reinstall_cost;
 mod retire_cost;
+mod run_end;
 mod run_overhead;
 mod share_aliases;
 mod shared_code;

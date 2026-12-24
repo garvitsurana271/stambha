@@ -1723,8 +1723,12 @@ impl Hub {
 
     /// End the run: every PE but `home` parks for good and frees its blocks,
     /// waited for while `waiting` holds. A PE that does not get there only
-    /// keeps its memory.
-    fn finish(&self, home: usize, mut waiting: impl FnMut() -> bool) {
+    /// keeps its memory: those PEs, and where each is.
+    fn finish(
+        &self,
+        home: usize,
+        mut waiting: impl FnMut() -> bool,
+    ) -> Vec<(usize, super::PeState)> {
         self.finishing.store(true, Ordering::Release);
         self.stopped.store(true, Ordering::SeqCst);
         for pe in self.others(home) {
@@ -1738,9 +1742,19 @@ impl Hub {
                 core::hint::spin_loop();
             }
         }
+        self.others(home)
+            .filter(|&pe| !self.inboxes[pe].discarded.load(Ordering::Acquire))
+            .map(|pe| (pe, self.waiting_state(pe)))
+            .collect()
     }
 
-    fn restart_others(&self) {
+    /// Make PE `pe`'s machine the home one.
+    #[cfg(test)]
+    pub(super) fn set_home(&self, pe: usize) {
+        self.home.store(pe, Ordering::Relaxed);
+    }
+
+    pub(super) fn restart_others(&self) {
         self.stopped.store(false, Ordering::Release);
     }
 
@@ -1752,7 +1766,7 @@ impl Hub {
         self.section(pe);
     }
 
-    fn set_parked(&self, pe: usize, parked: bool) {
+    pub(super) fn set_parked(&self, pe: usize, parked: bool) {
         self.inboxes[pe].parked.store(parked, Ordering::SeqCst);
         self.section(pe);
     }
@@ -1885,6 +1899,23 @@ impl core::error::Error for ParallelAdmissionError {}
 /// reported, as a fraction of a second of the system count: half a second,
 /// the time a PE may spend in one exit before XNU's watchdog panics.
 pub(super) const MAINTENANCE_WAIT_DIVISOR: u64 = 2;
+
+/// How long the end of a run waits for the other PEs
+/// ([`Machine::discard_every_block`]): a second of the system count.
+pub(super) const END_WAIT: u64 = 24_000_000;
+
+/// What the end of a run took ([`Machine::discard_every_block`]), in ticks
+/// of the system count: a stop's log tells the home PE's own work from its
+/// wait, and names a PE that used the wait up.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RunEnd {
+    /// The home PE's discard of its blocks.
+    pub discard: u64,
+    /// Its wait for the other PEs to park and discard theirs.
+    pub wait: u64,
+    /// The PEs that had not when the wait ended, and where each was.
+    pub late: Vec<(usize, super::PeState)>,
+}
 
 /// One unique PE claim kept by its control owner through all native
 /// invocations. The inbox independently keeps the budget allocation.
@@ -3024,19 +3055,29 @@ impl<H: Host, D: Devices> Machine<H, D> {
         applied
     }
 
-    /// The run is over: stop every other PE and free every PE's blocks for
-    /// proving them. A second of the system count bounds the wait.
-    pub fn discard_every_block(&mut self) {
-        const WAIT: u64 = 24_000_000;
+    /// The run is over: every PE forgets its blocks and every other one
+    /// parks, out of guest code and of the translation stores, which are
+    /// written next. A machine that keeps its code alone frees its block
+    /// table; a board's blocks only leave the shared index. A second of the
+    /// system count (`END_WAIT`) bounds the wait. What each part took, and
+    /// the PEs the wait left behind.
+    pub fn discard_every_block(&mut self) -> RunEnd {
+        let began = self.host.counter();
         self.discard_blocks();
+        let started = self.host.counter();
+        let mut end = RunEnd {
+            discard: started.wrapping_sub(began),
+            ..RunEnd::default()
+        };
         if let Some(hub) = self.parallel.clone() {
-            let started = self.host.counter();
             // Each check is a turn of the wait ([`Host::relax`]).
-            hub.finish(self.current, || {
+            end.late = hub.finish(self.current, || {
                 self.host.relax();
-                self.host.counter().wrapping_sub(started) < WAIT
+                self.host.counter().wrapping_sub(started) < END_WAIT
             });
+            end.wait = self.host.counter().wrapping_sub(started);
         }
+        end
     }
 
     /// Run no guest code while the home machine has stopped the others.

@@ -321,6 +321,9 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
             self.local.discard_code();
         }
     }
+    fn code_partitions(&self) -> Option<super::super::CodePartitions> {
+        self.local.code_partitions()
+    }
     fn reclaim_code(&mut self) -> Option<core::ops::Range<usize>> {
         self.native_entry();
         self.local.reclaim_code()
@@ -536,13 +539,19 @@ pub(in crate::machine::engine::shared_memory) mod tests {
     use super::*;
     use crate::machine::{
         Stop,
-        engine::NoDevices,
         engine::publication::{WorkerBinding, WorkerOwner, WorkerPublications},
+        engine::{CodePartitions, NoDevices},
     };
     use anyhow::Result;
     use stela_contracts::refuse;
     /// The lower-half global leaf [`Local`] takes into a span it is given.
     const LOCAL_GLOBAL: (u64, u64) = (0x4000, 0x7fff);
+    /// [`Local`]'s own code arena.
+    const LOCAL_PARTS: CodePartitions = CodePartitions {
+        base: 0x8000,
+        bytes_per_part: 0x1000,
+        parts: 2,
+    };
     /// Where [`Local`] says its root sets lie; nothing reads there.
     const LOCAL_SETS: u64 = 0x5e75_0000;
     pub(in crate::machine::engine::shared_memory) struct Local;
@@ -605,6 +614,9 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         fn share_lower_globals(&mut self, span: Arc<GlobalSpan>) {
             // As a data fault through the global leaf `LOCAL_GLOBAL` does.
             span.widen(LOCAL_GLOBAL.0, LOCAL_GLOBAL.1);
+        }
+        fn code_partitions(&self) -> Option<CodePartitions> {
+            Some(LOCAL_PARTS)
         }
         fn native_view(&mut self, _: &Regime, _: &Regime) -> Option<NativeView> {
             Some(NativeView {
@@ -675,6 +687,13 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         assert_eq!(host.local.speculation_barriers.get(), 1);
         assert!(host.read_ram_descriptor(start).is_some());
         assert_eq!(host.local.speculation_barriers.get(), 2);
+    }
+
+    #[test]
+    fn the_wrapper_keeps_the_local_code_parts() {
+        let (.., ram) = super::super::policy::tests::fixture();
+        let host = ServiceHost::new(Local, OneWorker(None), ram);
+        assert_eq!(host.code_partitions(), Some(LOCAL_PARTS));
     }
 
     /// Every aligned doubleword of RAM reads as the byte copy reads it, and

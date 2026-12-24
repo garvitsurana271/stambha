@@ -193,16 +193,25 @@ impl RootIdentity {
     }
     /// Read-only clock admission for ONLY the Host root or its manager's
     /// entered original loader root. No arbitrary guest/root or task permission.
+    ///
+    /// One validation with IF clear covers the walk after it: until the
+    /// restore nothing runs on this processor but these reads, no task
+    /// switch, callback or root change, and an NMI returns to the same root
+    /// and descriptors. [`ProcessRootScope::observe_original`] validates
+    /// before and after each walk because its callers hold the scope across
+    /// other work; here that made three validations per Linux clock read.
     pub(crate) fn check_clock_root(&self) -> Result<(), WorkError> {
-        self.affinity()?;
         let saved = disable();
         let result = (|| {
-            let scope = self.process_root()?;
+            // The CPU and its descriptors, IF, the root and its shared window.
+            self.validate_process_root()?;
             // Revalidate the original catalog's shared-window metadata
             // and page ownership; returned leaf data is not memory permission.
             let address = crate::layout::physical(self.loader_tables.root());
-            let observed = scope
-                .observe_original(address)?
+            // SAFETY: the same HostOwner/original loader owner, kept shared
+            // aliases and IF0 were checked immediately above. No callbacks.
+            let observed = unsafe { self.loader_tables.observe_shared(address) }
+                .map_err(unavailable)?
                 .ok_or_else(|| WorkError::corrupt())?;
             if observed.physical != self.loader_tables.root() || observed.user || !observed.writable
             {

@@ -647,7 +647,8 @@ pub struct Counts {
     pub shared: u64,
     /// Self-loops it compiled, their entries and the instructions their
     /// iterations retired past each entry's first ([`super::Statistics::self_loops`],
-    /// `ChainControl::loop_entries`, `loop_iterated`).
+    /// `ChainControl::loop_entries`, `loop_iterated`): the last two are 0
+    /// without [`Machine::set_loop_counts`].
     pub loops: [u64; 3],
     /// Its installs at EL0 and above by where the block came from
     /// ([`super::Statistics::store_sources`]).

@@ -106,6 +106,9 @@ pub(crate) struct Settings {
     pub watches: Vec<(u64, u64)>,
     /// `--profile`: time each engine phase, as the home machine does.
     pub step_timing: bool,
+    /// `--profile-loops`, as on the home machine: the PEs share blocks
+    /// only under one context.
+    pub loop_counts: bool,
     /// `--amx-native`: the AMX register operations the reference model
     /// completes alone, by number, as on the home machine.
     pub amx_model: u32,
@@ -157,6 +160,7 @@ pub(crate) fn spawn<H: Host>(
             traces: settings.traces.clone(),
             watches: settings.watches.clone(),
             step_timing: settings.step_timing,
+            loop_counts: settings.loop_counts,
             amx_model: settings.amx_model,
             tlbi_keep: settings.tlbi_keep,
             share_aliases: settings.share_aliases,
@@ -186,6 +190,7 @@ struct Pe {
     traces: Vec<u64>,
     watches: Vec<(u64, u64)>,
     step_timing: bool,
+    loop_counts: bool,
     amx_model: u32,
     tlbi_keep: (bool, bool),
     share_aliases: bool,
@@ -205,6 +210,7 @@ impl Pe {
             traces,
             watches,
             step_timing,
+            loop_counts,
             amx_model,
             tlbi_keep,
             share_aliases,
@@ -234,6 +240,7 @@ impl Pe {
             .start(cpu, owner.host(), devices, pe)
             .unwrap_or_else(|error| output::fatal(error));
         machine.set_step_timing(step_timing);
+        machine.set_loop_counts(loop_counts);
         machine.set_amx_model(amx_model);
         machine.set_tlbi_keep(tlbi_keep.0, tlbi_keep.1);
         machine.set_share_aliases(share_aliases);

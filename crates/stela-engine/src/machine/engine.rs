@@ -1115,6 +1115,9 @@ pub struct Machine<H: Host, D: Devices> {
     /// iterations inside themselves (`NativeSystem::self_loops`): on, but
     /// for tests that compare both forms.
     self_loops: bool,
+    /// Whether self-loops count their entries and iterations
+    /// ([`Machine::set_loop_counts`]).
+    loop_counts: bool,
     /// The [`Self::event_sample`] the event stream native WFEs sample
     /// was published for ([`Self::enter_events`]); `None` once the
     /// streams' controls may have changed.
@@ -1614,6 +1617,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             derived_version: 0,
             fetch_variant: None,
             self_loops: true,
+            loop_counts: false,
             regions: true,
             event_sample: None,
             stream_sample: None,

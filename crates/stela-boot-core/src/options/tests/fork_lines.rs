@@ -381,6 +381,12 @@ fn forks() -> [Fork; 34] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--profile-loops"],
+            set: |o, _| o.profile_loops = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -448,6 +454,8 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.realtek_link_per_run);
         assert!(!options.network_retarget);
         assert!(!options.disk_look_any_pe);
+        // `--profile` alone does not count self-loops.
+        assert!(!options.profile_loops);
     }
 }
 

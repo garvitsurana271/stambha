@@ -1390,6 +1390,13 @@ fn run_machine<H: Host>(
         }
     }
     machine.set_step_timing(options.profile);
+    machine.set_loop_counts(options.profile_loops);
+    if options.profile_loops {
+        output::arguments(format_args!(
+            "PROFILE LOOPS on (--profile-loops): self-loops count their entries and iterations, \
+             and no translation saved without the option is used\n"
+        ));
+    }
     let (tlbi_keep, tlbi_verify_check) = options.tlbi_keep();
     machine.set_tlbi_keep(tlbi_keep, tlbi_verify_check);
     if tlbi_keep {

@@ -643,6 +643,14 @@ pub const TIER2: &str = "--tier2";
 /// standing. A debug mode, hand-written as [`TIER2`] is.
 pub const TIER2_CHECK: &str = "--tier2-check";
 
+/// Counts the entries and iterations of self-loops, for the heartbeat's
+/// `loops=` (`--profile-loops`, off by default): every block then has the
+/// counters' translation context, so none of the saved translations a boot
+/// without it wrote is found, and those it saves are of no use to one.
+/// `--profile` alone therefore leaves it off. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
+pub const PROFILE_LOOPS: &str = "--profile-loops";
+
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
 /// given): large sequential reads of the USB on idle time, never ahead of a
@@ -1065,6 +1073,8 @@ pub struct System {
     /// Time the engine's phases and report them with each heartbeat
     /// (`--profile`).
     pub profile: bool,
+    /// Count what self-loops do ([`PROFILE_LOOPS`]); off by default.
+    pub profile_loops: bool,
     /// What the host does with its lid (`--lid`); [`Lid::Ignore`] unless
     /// given ([`Self::lid`]).
     pub lid: Option<Lid>,
@@ -1342,6 +1352,7 @@ impl Default for System {
             native_rounds: false,
             parallel: true,
             profile: false,
+            profile_loops: false,
             lid: None,
             lid_sleep: false,
             brightness_keys: false,
@@ -2114,6 +2125,7 @@ impl fmt::Display for System {
             self.native_rounds || self.native_shared_check || self.native_bootstrap_check;
         line.flag("--serialized", !self.parallel && !implied_serial)?;
         line.flag("--profile", self.profile)?;
+        line.flag(PROFILE_LOOPS, self.profile_loops)?;
         line.value("--lid", self.lid.map(Lid::name))?;
         line.flag("--lid-sleep", self.lid_sleep)?;
         line.flag("--brightness-keys", self.brightness_keys)?;

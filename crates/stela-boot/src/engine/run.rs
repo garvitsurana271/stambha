@@ -3178,18 +3178,20 @@ impl Heartbeat {
         // gathered follow in stages of their own ([`BeatStage::Profile`]).
         self.stamped = stamped_line;
         // Self-loops since boot, every PE together: compiled, then with
-        // `--profile` their entries and the instructions their iterations
-        // retired past each entry's first (0/0 without it).
+        // `--profile-loops` their entries and the instructions their
+        // iterations retired past each entry's first, `off/off` without it.
         let loops = per_pe.iter().fold([0u64; 3], |sum, counts| {
             core::array::from_fn(|at| sum[at].wrapping_add(counts.loops[at]))
         });
+        let counts = match machine.loop_counts() {
+            true => format!("{}/{}", loops[1], loops[2]),
+            false => String::from("off/off"),
+        };
         output::arguments(format_args!(
-            "GUEST PERFORMANCE retired={retired} interval_retired={instructions} instructions_per_second={} instructions_per_block_milli={} loops={}/{}/{}\n",
+            "GUEST PERFORMANCE retired={retired} interval_retired={instructions} instructions_per_second={} instructions_per_block_milli={} loops={}/{counts}\n",
             instructions.saturating_mul(u128::from(tsc_hz)) / u128::from(elapsed.max(1)),
             instructions.saturating_mul(1000) / u128::from((next.blocks - self.beat.blocks).max(1)),
             loops[0],
-            loops[1],
-            loops[2],
         ));
         self.retired = retired;
     }

@@ -471,7 +471,7 @@ fn settle_loop(asm: &mut Asm, less: u8, counts: bool) {
     if less != 0 {
         asm.alu_imm8(Alu::Sub, Size::Qword, Gpr::Rax, less as i8);
     }
-    // The engine's counts, while it profiles: the entry and what its
+    // The engine's counts, when asked for: the entry and what its
     // iterations retired.
     if counts {
         asm.place(Gpr::Rcx, super::chain::CONTROL_PLACE);

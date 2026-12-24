@@ -1718,6 +1718,7 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         traces: options.traces.clone(),
         watches: options.watches.clone(),
         step_timing: options.profile,
+        loop_counts: options.profile_loops,
         amx_model: options.amx_model().0,
         tlbi_keep: options.tlbi_keep(),
         share_aliases: options.share_aliases(),

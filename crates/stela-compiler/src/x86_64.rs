@@ -217,8 +217,9 @@ pub struct NativeSystem {
     #[serde(default)]
     pub self_loops: bool,
     /// Self-loops count their entries and iterations in the PE's chain
-    /// control (`chain::ChainControl::loop_entries`): only while the engine
-    /// profiles.
+    /// control (`chain::ChainControl::loop_entries`): only when the engine is
+    /// asked to (`--profile-loops`), as it is part of every block's stored
+    /// context.
     #[serde(default)]
     pub loop_counts: bool,
     /// A block runs on past the branches it would end at, to a terminal

@@ -1734,6 +1734,7 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
             );
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
             service.set_library_budget(gpu.tsc_hz / 1_000_000 * LIBRARY_MICROS);
+            native::set_in_turn_budget(gpu.tsc_hz / 1_000_000 * native::IN_TURN_CALL_MICROS);
             if let Some(compiling) = Stack::map(gpu.window, STACK_BYTES) {
                 if let Some(free) = COMPILE_STACKS
                     .iter()

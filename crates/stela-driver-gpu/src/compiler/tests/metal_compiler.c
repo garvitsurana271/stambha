@@ -5335,6 +5335,29 @@ buffer_reads_name_each_accessed_slot(void)
    stela_metal_release(shader);
 }
 
+/* A pipeline lookup's cost is told by what it hashes, not by the allocator's
+ * slabs: within a factor of two and a fixed part, for the NIR a boot
+ * restores. */
+static void
+estimates_follow_the_serialized_size(void)
+{
+   struct stela_air_error error = {0};
+   struct stela_metal_specialization specialization = {.workgroup_size = {64, 1, 1}};
+   nir_shader *shader = compile(guarded, "guarded", &specialization, &error);
+   assert(shader);
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, shader, false);
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   nir_shader *restored = nir_deserialize(NULL, shader->options, &reader);
+   size_t estimate = stela_metal_serialized_estimate(restored);
+   assert(estimate <= 2 * blob.size + 1024 && blob.size <= 2 * estimate + 1024);
+   ralloc_free(restored);
+   blob_finish(&blob);
+   stela_metal_release(shader);
+}
+
 int
 main(void)
 {
@@ -5402,6 +5425,7 @@ main(void)
    linked_modules_specialize_their_function_constants();
    command_encoding_reflects_barriers();
    buffer_reads_name_each_accessed_slot();
+   estimates_follow_the_serialized_size();
    helper_invocations_read_only_mapped_memory();
    framebuffer_reads_access_storage_attachments();
    framebuffer_reads_run_their_own_fragment_tests();

@@ -2082,6 +2082,7 @@ unsafe extern "C" {
         size: usize,
         target: *const ffi::Target,
     ) -> *mut c_void;
+    fn stela_metal_serialized_estimate(shader: *const c_void) -> usize;
     fn free(pointer: *mut c_void);
 }
 
@@ -2181,9 +2182,26 @@ fn deserialize(blob: &[u8], target: &ffi::Target) -> Option<*mut c_void> {
     }
 }
 
-/// The bytes `shader`'s NIR takes, for the cache's budget and for what a
-/// pipeline creation's hashing of it costs.
-pub(crate) fn nir_bytes(shader: *mut c_void) -> usize {
+/// About the bytes `code`'s NIR serializes to, which is what a pipeline
+/// lookup serializes and hashes (`stela_metal_serialized_estimate`). Not
+/// [`nir_bytes`]: Mesa's allocator takes memory in slabs of 32 KiB for each
+/// size of block, so a shader of 2 KiB holds 131 KiB.
+pub(crate) fn serialized_estimate(code: ShaderCode) -> usize {
+    #[cfg(all(feature = "metal-linked", target_os = "uefi"))]
+    {
+        // SAFETY: the service's live NIR, which the call only reads.
+        unsafe { stela_metal_serialized_estimate(code.0 as usize as *const c_void) }
+    }
+    #[cfg(not(all(feature = "metal-linked", target_os = "uefi")))]
+    {
+        // A hosted service's shaders are not NIR this image can measure.
+        let _ = code;
+        8 << 10
+    }
+}
+
+/// The bytes `shader`'s NIR takes, for the cache's budget.
+fn nir_bytes(shader: *mut c_void) -> usize {
     #[cfg(all(feature = "metal-linked", target_os = "uefi"))]
     {
         unsafe extern "C" {

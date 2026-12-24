@@ -10,7 +10,7 @@ use crate::machine::{InstallError, NativeCode, NativeExit, Regime, mmu};
 use publication::{
     HostEffect, HostEffectCommand, HostEffectReceipt, WithPayload, WorkerId, WorkerServices,
 };
-use stela_compiler::{GuestState, context::ExecutionContext};
+use stela_compiler::{GuestState, context::ExecutionContext, x86_64::table_switch};
 
 /// Synchronous transport to the already-held native owner. Failure must
 /// stop before any later source/controller effect or ACK can occur.
@@ -391,6 +391,24 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
             self.local.native_view(from, to)
         }
     }
+    fn native_sets(&mut self) -> Option<(u64, table_switch::Cr3)> {
+        // Where the local host's sets lie and how its code reaches CR3, which
+        // no service changes. A thunk built from `None` switches TTBR0
+        // without CR3: the local core would run on in the old address space.
+        self.local.native_sets()
+    }
+    fn native_set(&mut self, controls: &mmu::Controls) -> Option<(u64, u64)> {
+        // Inside a source service the regime is the stopped worker's, not the
+        // one `set_regime` last gave the local host.
+        if self.source_service() {
+            None
+        } else {
+            self.local.native_set(controls)
+        }
+    }
+    fn isolates_predictions(&self) -> bool {
+        self.local.isolates_predictions()
+    }
     fn code_invalidated(&mut self, page: Option<u64>) {
         if self.source_service() {
             self.effect(HostEffect::CodeInvalidated(page));
@@ -506,6 +524,8 @@ pub(in crate::machine::engine::shared_memory) mod tests {
     };
     use anyhow::Result;
     use stela_contracts::refuse;
+    /// Where [`Local`] says its root sets lie; nothing reads there.
+    const LOCAL_SETS: u64 = 0x5e75_0000;
     pub(in crate::machine::engine::shared_memory) struct Local;
     impl Host for Local {
         fn read_native(&mut self, code: NativeCode, output: &mut [u8]) -> bool {
@@ -563,6 +583,25 @@ pub(in crate::machine::engine::shared_memory) mod tests {
                 ..HostClock::default()
             }
         }
+        fn native_view(&mut self, _: &Regime, _: &Regime) -> Option<NativeView> {
+            Some(NativeView {
+                sets: LOCAL_SETS,
+                root: 0,
+                class: 1,
+                view_at: 0,
+                view: 0,
+                ac: 0,
+            })
+        }
+        fn native_sets(&mut self) -> Option<(u64, table_switch::Cr3)> {
+            Some((LOCAL_SETS, table_switch::Cr3::Register))
+        }
+        fn native_set(&mut self, _: &mmu::Controls) -> Option<(u64, u64)> {
+            Some((19, 23))
+        }
+        fn isolates_predictions(&self) -> bool {
+            true
+        }
         fn arm_timer(&mut self, _: Option<u64>) {}
         fn wait_for_interrupt(&mut self) {
             unreachable!()
@@ -585,6 +624,165 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         assert_eq!(host.native_ticks(), 11);
         assert_eq!(host.outside(), [[3, 5]; OUTSIDE_KINDS]);
         assert_eq!(host.clock().samples, 13);
+    }
+
+    /// Native code runs on the local host alone, so what it needs of that
+    /// host's root sets is the local answer. The current view and set are
+    /// the local regime's, which a source service's is not; where the sets
+    /// lie and what a switch must isolate stay true inside one.
+    #[test]
+    fn the_wrapper_gives_native_code_the_local_root_sets() {
+        let (mut machine, _) = memory_service_machine(false);
+        let regime = Regime {
+            controls: machine.cpu.translating_controls(machine.cpu.regime()),
+            requester: machine.cpu.requester(),
+            watch: machine.watch,
+            tag_checks: machine.tag_checks,
+        };
+        let sets = Some((LOCAL_SETS, table_switch::Cr3::Register));
+        let view = machine.host.native_view(&regime, &regime).unwrap();
+        assert_eq!((view.sets, view.class), (LOCAL_SETS, 1));
+        assert_eq!(machine.host.native_sets(), sets);
+        assert_eq!(machine.host.native_set(&regime.controls), Some((19, 23)));
+        assert!(machine.host.isolates_predictions());
+        let held = machine.hold_native_services().unwrap();
+        assert!(machine.host.native_view(&regime, &regime).is_none());
+        assert_eq!(machine.host.native_sets(), sets);
+        assert_eq!(machine.host.native_set(&regime.controls), None);
+        assert!(machine.host.isolates_predictions());
+        machine.release_native_services(held);
+        assert!(machine.host.native_view(&regime, &regime).is_some());
+        assert_eq!(machine.host.native_set(&regime.controls), Some((19, 23)));
+    }
+
+    /// The boot PE's machine is wrapped, every other PE's is not, and they
+    /// run each other's thunks out of one arena. A native TTBR0 switch on
+    /// the wrapped one loads the CR3 the engine path's switch does, and a
+    /// GENTER after it in the same native run moves to the guarded view of
+    /// the set it switched to, then ends the run, as its record's lookup
+    /// contexts are the old address space's.
+    #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn a_native_switch_and_transition_under_the_wrapper_match_the_engine_path() {
+        use crate::machine::cpu::Cpu;
+        use crate::machine::engine::tests::{FakeHost, FakeSets};
+        use crate::machine::engine::transitions::tests::{
+            ENTER, GENTER_WORD, call_native, enter_native, gxf2,
+        };
+        use crate::machine::engine::{
+            SystemRegister, TABLE_BASE_KEPT, TRANSITIONS, cell_place, table_switch_places,
+        };
+        use stela_compiler::{
+            GuestAddress,
+            block::ExitKind,
+            x86_64::transition::{self, GUARDED_ENTER},
+        };
+        const MSR_TTBR0: u32 = 0xd518_2003; // msr ttbr0_el1, x3
+        const GEXIT: u32 = 0x0020_1400;
+        // The upper half's code, which a switch thunk serves.
+        const PC: u64 = 0xffff_fe00_0001_0000;
+        const FIRST: u64 = 1 << 48 | 0x8000;
+        const OTHER: u64 = 2 << 48 | 0xc000;
+        const GUARDED: usize = 3;
+
+        /// FIRST and OTHER kept by engine-path switches, the last to OTHER,
+        /// whose set the GENTER's record is made in.
+        fn kept<H: Host>(machine: &mut Machine<H, NoDevices>) {
+            machine.derived_changed();
+            machine.sync_regime();
+            let switch = |machine: &mut Machine<H, NoDevices>, value| {
+                machine.cpu.pc = PC;
+                machine.cpu.state.x[3] = value;
+                machine.system_instruction(MSR_TTBR0).unwrap();
+            };
+            for value in [FIRST, OTHER, FIRST, OTHER] {
+                switch(machine, value);
+            }
+            for _ in 0..2 {
+                machine.cpu.pc = PC + 4;
+                machine.system_instruction(GENTER_WORD).unwrap();
+                machine.finish_transition(1);
+                machine.system_instruction(GEXIT).unwrap();
+                machine.finish_transition(1);
+            }
+            machine.mirrors.lines_until = u64::MAX;
+            machine.cpu.state.x[3] = FIRST;
+            machine.cpu.pc = PC;
+            let contexts = machine.switch_contexts();
+            machine.chain.set_contexts(contexts);
+        }
+
+        /// The switch to FIRST and the GENTER in one native run, through
+        /// thunks built as the engine builds them; CR3 after each.
+        fn natively<H: Host>(
+            machine: &mut Machine<H, NoDevices>,
+            cr3: impl Fn(&Machine<H, NoDevices>) -> u64,
+        ) -> [u64; 2] {
+            let sets = machine.host.native_sets();
+            machine.mirrors.table_switch.sets = sets.map_or(0, |(at, _)| at);
+            let recipe = sets.map(|(_, cr3)| cr3);
+            let places = table_switch_places(recipe, machine.host.isolates_predictions());
+            let written = machine.register_fixed_bits(SystemRegister::TTBR0_EL1);
+            let cell = cell_place(TABLE_BASE_KEPT);
+            let switch = table_switch::switch_thunk(GuestAddress(PC), 3, cell, written, &places);
+            enter_native(machine);
+            let exit = call_native(machine, &switch.code);
+            assert_eq!(exit, (PC + 4, ExitKind::Fallthrough as u64));
+            let root = |cr3: u64| cr3 & !table_switch::KEEP_ENTRIES;
+            let switched = root(cr3(machine));
+            assert_eq!(switched, FakeSets::cr3_of(1, 1), "FIRST's root is loaded");
+            let table = &machine.mirrors.transitions;
+            let record = &table.records[2][GUARDED_ENTER];
+            assert_eq!(record.generation, table.generation, "the record holds");
+            assert_ne!(record.sets, 0, "and moves the host's view");
+            assert_ne!(
+                record.contexts_generation, table.contexts_generation,
+                "but its code runs once the engine found its contexts"
+            );
+            let syndrome = Cpu::guarded_enter_syndrome(3) as u32;
+            let places = transition::Places {
+                cr3: recipe.expect("the host keeps sets"),
+                ..TRANSITIONS
+            };
+            let enter = transition::guarded_enter_thunk(GuestAddress(PC + 4), syndrome, &places, 0);
+            let exit = call_native(machine, &enter.code);
+            assert_eq!(exit, (ENTER, ExitKind::Return as u64));
+            [switched, root(cr3(machine))]
+        }
+
+        let sets = || {
+            let mut machine = gxf2();
+            machine.host.sets = Some(FakeSets::new());
+            machine
+        };
+        // Set 0 is TTBR0's reset value's, set 1 FIRST's.
+        let expected = [FakeSets::cr3_of(1, 1), FakeSets::cr3_of(1, GUARDED)];
+        // The engine's own path.
+        let mut engine = sets();
+        kept(&mut engine);
+        let loaded =
+            |machine: &Machine<FakeHost, NoDevices>| machine.host.sets.as_ref().unwrap().cr3;
+        engine.system_instruction(MSR_TTBR0).unwrap();
+        let switched = loaded(&engine);
+        engine.cpu.pc = PC + 4;
+        engine.system_instruction(GENTER_WORD).unwrap();
+        assert_eq!([switched, loaded(&engine)], expected);
+        // The other PEs' host, then the boot PE's.
+        let mut bare = sets();
+        kept(&mut bare);
+        assert_eq!(natively(&mut bare, loaded), expected);
+        let Machine {
+            cpu, host, profile, ..
+        } = sets();
+        let (.., ram) = super::super::policy::tests::fixture();
+        let target = ram.target();
+        let host = ServiceHost::new(host, OneWorker(None), ram);
+        let mut wrapped = Machine::new(cpu, host, NoDevices, profile, target);
+        kept(&mut wrapped);
+        let loaded = |machine: &Machine<ServiceHost<FakeHost, OneWorker>, NoDevices>| {
+            machine.host.local.sets.as_ref().unwrap().cr3
+        };
+        assert_eq!(natively(&mut wrapped, loaded), expected);
     }
     pub(in crate::machine::engine::shared_memory) struct OneWorker(
         pub(in crate::machine::engine::shared_memory) Option<WorkerOwner>,

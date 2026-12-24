@@ -38,6 +38,27 @@ impl Asm<'_> {
     pub(crate) fn mfence(&mut self) {
         self.fixed(&[0x0f, 0xae, 0xf0]);
     }
+    /// `lock or dword [rsp], 0` (F0 83 /1 ib): order every earlier load and
+    /// store of write-back memory before every later one, as MFENCE does,
+    /// in far less time: a loop of a store, the barrier and a load takes 7
+    /// ticks an iteration on a Ryzen 5 5600G, 70 with MFENCE. A locked
+    /// instruction is totally ordered with loads and stores (Intel SDM Vol.
+    /// 3A, memory ordering), so Linux's `smp_mb` is one too
+    /// (`arch/x86/include/asm/barrier.h`).
+    ///
+    /// It writes back the bytes it read, at the top of the host stack. No
+    /// emitter gives RSP to a guest register, and every block runs with
+    /// RSP at the return address of its entry's `call`, at a frame a
+    /// guest call pushed ([`crate::x86_64::chain`]) or below one of them
+    /// at scratch it reserved: always at memory this processor owns and
+    /// has mapped writable, eight bytes aligned, so inside one cache line.
+    ///
+    /// Unlike MFENCE it changes the host flags, and it does not promise
+    /// the order of loads from write-combining memory.
+    pub(crate) fn locked_stack_or(&mut self) {
+        self.lock();
+        self.alu_imm8(Alu::Or, Size::Dword, Mem::base(Gpr::Rsp, 0), 0);
+    }
     /// `lfence` (0F AE E8): no later instruction starts until every earlier
     /// one has completed locally, which orders `rdtsc` against the loads
     /// around it (Intel SDM Vol. 2B, RDTSC).
@@ -115,6 +136,10 @@ mod tests {
             ),
             (&[0x0f, 0xae, 0xf0], one(|a| a.mfence())),
             (&[0x0f, 0xae, 0xe8], one(|a| a.lfence())),
+            (
+                &[0xf0, 0x83, 0x0c, 0x24, 0x00],
+                one(|a| a.locked_stack_or()),
+            ),
             (&[0x3c, 12], one(|a| a.alu_accumulator_imm8(Alu::Cmp, 12))),
             (
                 &[0x4c, 0x0f, 0xad, 0xc0],

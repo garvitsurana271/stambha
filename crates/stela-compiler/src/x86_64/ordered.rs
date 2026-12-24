@@ -1,7 +1,10 @@
 //! Acquire/release accesses and DMB on write-back memory.
 //!
-//! Release stores use XCHG so a later acquire load cannot pass them, and a
-//! full DMB is MFENCE. Checked loads crossing eight bytes read one aligned
+//! Release stores use XCHG so a later acquire load cannot pass them. A full
+//! DMB of the inner shareable or non-shareable domain is a locked OR of zero
+//! to the host stack ([`Asm::locked_stack_or`](crate::x86_64::asm::Asm)), and
+//! one of the outer shareable domain or the full system is MFENCE
+//! ([`stack_or_orders`]). Checked loads crossing eight bytes read one aligned
 //! 16-byte snapshot. For PSTATE.DIT ([`super::plain_ordering`]), which the
 //! engine admits only while one PE runs, every access is a plain load or
 //! store and a DMB emits nothing: no other agent observes guest memory, and
@@ -17,6 +20,10 @@ use crate::{
     },
 };
 
+/// DMB's CRm of a full barrier of the non-shareable and the inner shareable
+/// domain (Arm ARM C6.2, DMB).
+const NON_SHAREABLE: u8 = 0b0111;
+const INNER_SHAREABLE: u8 = 0b1011;
 const BYTE_BYTES: u8 = 1;
 const HALFWORD_BYTES: u8 = 2;
 const DWORD_BYTES: u8 = 4;
@@ -125,6 +132,23 @@ pub(super) fn requires_atomic_load16(
                 > i32::from(BASELINE_ATOMIC_BYTES - bytes))
 }
 
+/// Whether a full DMB with this CRm needs no more than the locked OR. Its
+/// domain is this machine's PEs: their accesses are ordinary loads and
+/// stores of guest RAM, which the host maps write-back alone (the shadow
+/// tables' leaves carry no caching bits, `stela_boot_core::shadow_leaf`, and
+/// `stela-boot`'s `native_smp::canonical` checks that the RAM behind them is
+/// write-back), and a device access leaves native code. A locked instruction
+/// is as strong as MFENCE there: MFENCE adds only the order of weaker memory
+/// types and non-temporal accesses, which native code never makes.
+///
+/// A guest names the outer shareable domain and the full system, or a
+/// reserved option that acts as SY, for observers past its PEs, such as a
+/// device about to read a buffer. Those keep the fence that orders every
+/// memory type.
+const fn stack_or_orders(option: u8) -> bool {
+    matches!(option, INNER_SHAREABLE | NON_SHAREABLE)
+}
+
 pub(super) fn emit(
     code: &mut Code,
     operand: &Operand,
@@ -133,11 +157,15 @@ pub(super) fn emit(
 ) {
     let plain = super::plain_ordering(target, checks);
     match *operand {
-        Operand::Barrier { requirement, .. } => {
+        Operand::Barrier {
+            option,
+            requirement,
+        } => {
             // Cached ordinary WB accesses already preserve reads→reads/writes
             // and writes→writes. Full barriers additionally close store→load,
             // which only another agent could observe.
             match requirement {
+                Barrier::All if !plain && stack_or_orders(option) => code.asm().locked_stack_or(),
                 Barrier::All if !plain => code.asm().mfence(),
                 Barrier::All | Barrier::Reads | Barrier::Writes => code.asm().nop(),
             }
@@ -422,6 +450,32 @@ mod tests {
             target.with_line_atomic(),
             MemoryChecks::DEFAULT
         ));
+    }
+
+    /// Every CRm: ISH and NSH take the locked OR, OSH, SY and the reserved
+    /// options that act as SY keep MFENCE, and the one-sided options need
+    /// nothing. With data-independent timing none emits a fence.
+    #[test]
+    fn only_a_full_barrier_among_this_machines_pes_is_a_locked_stack_or() {
+        const LOCKED_OR: &[u8] = &[0xf0, 0x83, 0x0c, 0x24, 0x00];
+        for option in 0..16_u8 {
+            let word = 0xd503_30bf | u32::from(option) << 8;
+            let operand = crate::aarch64::ordered::decode(word).unwrap();
+            let emitted = |target| {
+                let mut code = Code::new();
+                emit(&mut code, &operand, target, MemoryChecks::DEFAULT);
+                code
+            };
+            let expected = match option {
+                0b1011 | 0b0111 => LOCKED_OR,
+                _ if option & 3 == 1 || option & 3 == 2 => &[0x90],
+                _ => MFENCE,
+            };
+            assert_eq!(emitted(TargetCpu::detect()), expected, "{option:#06b}");
+            assert_eq!(emitted(TargetCpu::Baseline), expected, "{option:#06b}");
+            let timed = TargetCpu::detect().with_data_independent_timing();
+            assert_eq!(emitted(timed), [0x90], "{option:#06b}");
+        }
     }
 
     #[test]

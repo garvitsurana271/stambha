@@ -101,7 +101,9 @@ pub(crate) fn run_with_budget(code: &[u8], state: &mut GuestState, budget: &mut 
     })
 }
 
-fn run_mapped(code: &[u8], run: impl FnOnce(*mut core::ffi::c_void) -> u64) -> u64 {
+/// `run` with `code`, followed by a RET, mapped executable at its argument
+/// for the length of the call.
+pub(super) fn run_mapped(code: &[u8], run: impl FnOnce(*mut core::ffi::c_void) -> u64) -> u64 {
     use core::ffi::c_void;
     unsafe extern "C" {
         fn mmap(

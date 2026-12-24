@@ -12,10 +12,11 @@
 use super::{Listed, open, read_file};
 use crate::{firmware, handoff::Region, output, paging::PAGE, pci_io};
 use alloc::{format, string::String, vec::Vec};
-use stela_boot_core::host_resources::first_bundle;
+use stela_boot_core::{host_resources::first_bundle, laptop, options::SKIP_LATE_NVIDIA};
 use stela_loader::host_firmware::{
     MAX_IMAGE_BYTES, MAX_MANIFEST_BYTES,
     bundle::{self, Bundle, Held, Object, Pci, Room},
+    recipes::Artifact,
 };
 use uefi::{
     boot,
@@ -49,10 +50,10 @@ impl Bundled {
 /// read is named and passed over: the USB's data volume, which holds the
 /// bundle, may come after another volume whose file system Stela cannot
 /// walk.
-pub fn read(root: &mut Directory, room: Room) -> Option<Bundled> {
+pub fn read(root: &mut Directory, room: Room, skip_late_nvidia: bool) -> Option<Bundled> {
     let boot = core::iter::once_with(|| {
         let place = String::from("boot volume");
-        let found = load(root, &place, room);
+        let found = load(root, &place, room, skip_late_nvidia);
         (place, found)
     });
     let others = boot::find_handles::<SimpleFileSystem>()
@@ -65,7 +66,7 @@ pub fn read(root: &mut Directory, room: Room) -> Option<Bundled> {
             let mut volume = boot::open_protocol_exclusive::<SimpleFileSystem>(handle).ok()?;
             let mut root = volume.open_volume().ok()?;
             let place = format!("volume {index}");
-            let found = load(&mut root, &place, room);
+            let found = load(&mut root, &place, room, skip_late_nvidia);
             Some((place, found))
         });
     let (found, unreadable) = first_bundle(boot.chain(others), |place, why| {
@@ -109,14 +110,28 @@ fn functions() -> Option<Vec<Pci>> {
     }
 }
 
+/// The FADT's Preferred_PM_Profile, `None` where the firmware shows none.
+fn pm_profile() -> Option<u8> {
+    let rsdp = crate::storage::rsdp()?;
+    // SAFETY: the UEFI configuration table's ACPI root, its tables mapped
+    // while boot services last; `find` checks the table's length.
+    let fadt = unsafe { stela_runtime::pc::acpi::find(rsdp, b"FACP") }.ok()?;
+    laptop::pm_profile(fadt)
+}
+
 /// The bundle in `root`, if it has one.
-fn load(root: &mut Directory, place: &str, room: Room) -> Option<Result<Bundled, String>> {
+fn load(
+    root: &mut Directory,
+    place: &str,
+    room: Room,
+    skip_late_nvidia: bool,
+) -> Option<Result<Bundled, String>> {
     let file = match open(root, bundle::MANIFEST) {
         Ok(Some(file)) => file,
         Ok(None) => return None,
         Err(error) => return Some(Err(format!("{error}"))),
     };
-    Some(load_from(root, file, place, room))
+    Some(load_from(root, file, place, room, skip_late_nvidia))
 }
 
 fn load_from(
@@ -124,6 +139,7 @@ fn load_from(
     file: uefi::proto::media::file::RegularFile,
     place: &str,
     room: Room,
+    skip_late_nvidia: bool,
 ) -> Result<Bundled, String> {
     let started = output::now();
     let region = read_file(file, None, MAX_MANIFEST_BYTES).map_err(|error| format!("{error}"))?;
@@ -137,6 +153,38 @@ fn load_from(
         Some(functions) => bundle::select(functions),
         None => bundle::select_without_census(bundle::Ports::BUILT),
     };
+    // Every object lies in this one directory (`bundle::object_path`).
+    let mut listed = Listed::open(root, bundle::DIRECTORY);
+    if skip_late_nvidia && let Some(functions) = &functions {
+        let profile = pm_profile();
+        let held = |file: &Artifact| {
+            let named = parsed
+                .objects
+                .iter()
+                .find(|object| object.sha256 == file.sha256);
+            named.is_some_and(
+                |object| matches!(&listed, Ok(Some(directory)) if directory.has(object.path)),
+            )
+        };
+        let desktop = profile.is_some_and(laptop::desktop_class);
+        match selection.leave_out_late_nvidia(functions, desktop, held) {
+            Some(late) => output::arguments(format_args!(
+                "HOST FIRMWARE BUNDLE LATE {} left out: {} files, {} bytes, as {} asks on a {} PC \
+                 whose AMD graphics card answers; an NVIDIA GPU that answers late lacks them\n",
+                late.family,
+                late.files.len(),
+                late.bytes(),
+                SKIP_LATE_NVIDIA,
+                profile.map_or("unknown", laptop::profile_name)
+            )),
+            None => output::arguments(format_args!(
+                "HOST FIRMWARE BUNDLE {SKIP_LATE_NVIDIA} changes nothing here: it needs a desktop \
+                 or workstation (this PC's firmware says {}), an AMD graphics card with all its \
+                 files on the USB, no NVIDIA GPU and an empty PCI port\n",
+                profile.map_or("nothing", laptop::profile_name)
+            )),
+        }
+    }
     for late in &selection.late {
         output::arguments(format_args!(
             "HOST FIRMWARE BUNDLE LATE {}: {} files, {} bytes, for {}\n",
@@ -184,8 +232,6 @@ fn load_from(
     // Named by the manifest, and no such file on the volume: the USB lacks
     // it, which `stela repair` puts right, rather than a read that failed.
     let mut absent: Vec<&str> = Vec::new();
-    // Every object lies in this one directory (`bundle::object_path`).
-    let mut listed = Listed::open(root, bundle::DIRECTORY);
     for (artifact, why) in &selection.wanted {
         let Some(index) = bundled
             .bundle

@@ -107,6 +107,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--realtek-link-per-run`, a hand-written opt-in that
 /// reads a Realtek wired adapter's link once per run of received frames: no
 /// line setup writes holds it.
+/// So does the fork's `--skip-late-nvidia`, a hand-written opt-in that reads
+/// no NVIDIA firmware on a desktop whose AMD graphics card answers: no line
+/// setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.

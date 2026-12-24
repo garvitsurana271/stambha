@@ -176,6 +176,11 @@ impl Listed {
         Ok(Self { directory, names })
     }
 
+    /// Whether it lists exactly one `name`.
+    fn has(&self, name: &str) -> bool {
+        matches!(find_name(&self.names, name), Ok(Some(_)))
+    }
+
     /// The regular file `name` in it, `None` without one.
     fn file(&mut self, name: &str) -> Result<Option<RegularFile>> {
         open_listed(&mut self.directory, &self.names, name)?
@@ -238,7 +243,8 @@ fn read_file(mut file: RegularFile, expected: Option<usize>, limit: usize) -> Re
 
 /// Absence alone is optional. Any unreadable/malformed present manifest or
 /// missing/corrupt resource is a boot refusal, with no alternate-volume search.
-pub fn read(root: &mut Directory) -> Result<Resources> {
+/// `skip_late_nvidia` is `stela_boot_core::options::SKIP_LATE_NVIDIA`.
+pub fn read(root: &mut Directory, skip_late_nvidia: bool) -> Result<Resources> {
     let smbios = smbios::capture();
     let mut wifi =
         [stela_boot_core::host_resources::wifi::Capture::default(); VARIABLE_DESCRIPTORS.len()];
@@ -268,7 +274,7 @@ pub fn read(root: &mut Directory) -> Result<Resources> {
             .saturating_sub(older.map(|image| image.length).sum::<usize>())
             .saturating_sub(observed as usize),
     };
-    let bundled = bundle::read(root, room);
+    let bundled = bundle::read(root, room, skip_late_nvidia);
     if exact.is_none() && bundled.is_none() {
         output::arguments(format_args!("HOST FIRMWARE manifest=absent\n"));
         let resources = Resources {

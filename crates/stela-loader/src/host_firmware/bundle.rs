@@ -439,6 +439,24 @@ pub fn empty_ports(functions: &[Pci]) -> impl Iterator<Item = &Pci> {
     })
 }
 
+/// Whether `function` is the GPU of an AMD graphics card: a display device
+/// behind the PCIe switch such a card carries, whose ports have the GPUs'
+/// vendor ID (Linux `amdgpu_device_init_pcie_links`, amdgpu_device.c: "Skip
+/// upstream/downstream switches internal to the dGPU"). An integrated GPU is
+/// behind a bridge of the processor's vendor ID, 1022. A card from before
+/// those switches does not count, which only keeps files it did not need.
+fn amd_card(functions: &[Pci], function: &Pci) -> bool {
+    function.vendor == 0x1002
+        && function.class == 0x03
+        && functions.iter().any(|port| {
+            port.vendor == 0x1002
+                && port.segment == function.segment
+                && port
+                    .bridge
+                    .is_some_and(|(secondary, _)| secondary == function.bus)
+        })
+}
+
 /// What the firmware's PCI census can say before an install or a start
 /// about the NVIDIA GPU macOS needs to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +635,63 @@ impl Selection {
         }
     }
 
+    /// Leaves out NVIDIA's [`Late`] files on a desktop whose AMD graphics
+    /// card answers, and gives them back; `None` where any of this is not
+    /// so and they stay. On such a PC an empty PCIe port is an empty slot,
+    /// and a card in one answers the firmware, where a laptop's discrete GPU
+    /// may be off. `desktop` is the FADT's word for it, and `held` whether
+    /// the USB holds a file. No NVIDIA display device may answer, not even
+    /// one no recipe covers, and the card's own files must all be there. An
+    /// integrated GPU is no such card: a hybrid laptop has one too.
+    pub fn leave_out_late_nvidia(
+        &mut self,
+        functions: &[Pci],
+        desktop: bool,
+        held: impl Fn(&Artifact) -> bool,
+    ) -> Option<Late> {
+        let nvidia = |function: &Pci| function.vendor == 0x10de && function.class == 0x03;
+        if !desktop
+            || functions.iter().any(nvidia)
+            || !functions.iter().any(|function| {
+                amd_card(functions, function) && self.selects_amdgpu(function.device, &held)
+            })
+        {
+            return None;
+        }
+        let at = self
+            .late
+            .iter()
+            .position(|late| late.family == "NVIDIA GSP-RM")?;
+        Some(self.late.remove(at))
+    }
+
+    /// Whether every file amdgpu may ask for on `device` is wanted and
+    /// `held`.
+    #[cfg(feature = "amdgpu-port")]
+    fn selects_amdgpu(&self, device: u16, held: &impl Fn(&Artifact) -> bool) -> bool {
+        let mut inventory = Inventory::default();
+        if recipes::require_amdgpu(&mut inventory, device).is_err() {
+            return false;
+        }
+        Plan::select(&inventory).is_ok_and(|plan| {
+            !plan.selections().is_empty()
+                && plan.selections().iter().all(|selection| {
+                    let image = &selection.recipe.image;
+                    held(image)
+                        && self
+                            .wanted
+                            .iter()
+                            .any(|(wanted, _)| wanted.sha256 == image.sha256)
+                })
+        })
+    }
+
+    /// A build without the AMD port selects none of its files.
+    #[cfg(not(feature = "amdgpu-port"))]
+    fn selects_amdgpu(&self, _: u16, _: &impl Fn(&Artifact) -> bool) -> bool {
+        false
+    }
+
     /// Moves each [`Late`] family that fits whole in `room`, less what
     /// [`Self::wanted`] already takes, into [`Self::wanted`], smallest
     /// first; a family's files are of use only together. Gives back the
@@ -787,7 +862,8 @@ pub enum Held {
     /// Selected for a GPU that may answer late, and left out for want of
     /// room in the firmware handoff.
     NoRoom,
-    /// Not selected: no PCI function the firmware showed needed it.
+    /// Not selected: no PCI function the firmware showed needed it, or the
+    /// boot was asked to leave it out ([`Selection::leave_out_late_nvidia`]).
     Unread,
 }
 

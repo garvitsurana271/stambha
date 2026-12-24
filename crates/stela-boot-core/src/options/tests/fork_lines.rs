@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 35] {
+fn forks() -> [Fork; 36] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -387,6 +387,12 @@ fn forks() -> [Fork; 35] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--skip-late-nvidia"],
+            set: |o, _| o.skip_late_nvidia = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -456,6 +462,23 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.disk_look_any_pe);
         // `--profile` alone does not count self-loops.
         assert!(!options.profile_loops);
+        assert!(!options.skip_late_nvidia);
+    }
+}
+
+#[test]
+fn the_firmware_read_finds_its_option_in_a_line_that_does_not_parse_yet() {
+    assert!(skips_late_nvidia(
+        b"--system --storage @disk --skip-late-nvidia\n"
+    ));
+    for line in [
+        &b"--system --storage @disk"[..],
+        b"",
+        b"--skip-late-nvidia",
+        b"--system --skip-late-nvidia-x",
+        b"--system --skip-late-nvidia \xff",
+    ] {
+        assert!(!skips_late_nvidia(line));
     }
 }
 

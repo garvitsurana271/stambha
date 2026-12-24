@@ -67,6 +67,12 @@ pub fn mobile_class(profile: u8) -> bool {
     matches!(profile, 2 | 6 | 8)
 }
 
+/// Whether a profile names a PC whose graphics card sits in a slot: Desktop
+/// or Workstation. An unspecified one may be a laptop's.
+pub fn desktop_class(profile: u8) -> bool {
+    matches!(profile, 1 | 3)
+}
+
 /// What the boot read of the PC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {

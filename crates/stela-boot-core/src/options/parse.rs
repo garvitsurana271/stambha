@@ -160,6 +160,7 @@ impl ParseState<'_> {
             REALTEK_LINK_PER_RUN => options.realtek_link_per_run = true,
             NETWORK_RETARGET => options.network_retarget = true,
             DISK_LOOK_ANY_PE => options.disk_look_any_pe = true,
+            SKIP_LATE_NVIDIA => options.skip_late_nvidia = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

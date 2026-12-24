@@ -710,6 +710,28 @@ pub const NETWORK_RETARGET: &str = "--network-retarget";
 /// the options revision stays 13.
 pub const DISK_LOOK_ANY_PE: &str = "--disk-look-any-pe";
 
+/// Reads no NVIDIA firmware into memory on a desktop whose AMD graphics
+/// card answers and that shows no NVIDIA GPU (`--skip-late-nvidia`, off by
+/// default): its empty PCIe slots are otherwise taken for a GPU that may
+/// answer later, and 158 MB are read for it before the startup menu. Only
+/// `stela.cfg`'s own line counts ([`skips_late_nvidia`]): the files are read
+/// before the menu, so an option only a startup choice names comes too late.
+/// A hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const SKIP_LATE_NVIDIA: &str = "--skip-late-nvidia";
+
+/// Whether `stela.cfg`'s `line` gives [`SKIP_LATE_NVIDIA`]. The line may
+/// still hold a disk to be chosen, or an error the boot reports later, so
+/// its words are looked at and nothing is parsed.
+pub fn skips_late_nvidia(line: &[u8]) -> bool {
+    core::str::from_utf8(line).is_ok_and(|text| {
+        System::is_system(text)
+            && text
+                .split_ascii_whitespace()
+                .any(|word| word == SKIP_LATE_NVIDIA)
+    })
+}
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -1151,6 +1173,9 @@ pub struct System {
     /// Any PE's release of the devices' lock may look for finished disk
     /// commands ([`DISK_LOOK_ANY_PE`]); off by default.
     pub disk_look_any_pe: bool,
+    /// Read no NVIDIA firmware for an empty slot of a desktop with an AMD
+    /// graphics card ([`SKIP_LATE_NVIDIA`]); off by default.
+    pub skip_late_nvidia: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1378,6 +1403,7 @@ impl Default for System {
             realtek_link_per_run: false,
             network_retarget: false,
             disk_look_any_pe: false,
+            skip_late_nvidia: false,
             laptop: None,
             hybrid_scanout: None,
             early_flip: None,
@@ -2172,6 +2198,7 @@ impl fmt::Display for System {
         line.flag(REALTEK_LINK_PER_RUN, self.realtek_link_per_run)?;
         line.flag(NETWORK_RETARGET, self.network_retarget)?;
         line.flag(DISK_LOOK_ANY_PE, self.disk_look_any_pe)?;
+        line.flag(SKIP_LATE_NVIDIA, self.skip_late_nvidia)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

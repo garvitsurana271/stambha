@@ -426,7 +426,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 global: walk.global,
                 record,
             };
-            self.take_leaf_pages(pc, physical, leaf, current, numbers);
+            self.take_leaf_pages(pc, physical, leaf, &current, numbers);
         }
     }
 
@@ -446,16 +446,40 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if touched {
             return (variant, self.known_variant(variant));
         }
+        (variant, self.kept_variant_number(&variant, numbers))
+    }
+
+    /// [`Self::numbered_page_variant`]'s number alone.
+    fn page_variant_number(
+        &self,
+        current: &Variant,
+        physical: u64,
+        numbers: &mut PageNumbers,
+    ) -> Option<VariantId> {
+        if self.page_keeps_variant(current, physical) {
+            self.kept_variant_number(current, numbers)
+        } else {
+            self.known_variant(self.page_variant(*current, physical))
+        }
+    }
+
+    /// The number of `variant`, the fetch's in its page guard, in a page
+    /// whose sets leave it alone.
+    fn kept_variant_number(
+        &self,
+        variant: &Variant,
+        numbers: &mut PageNumbers,
+    ) -> Option<VariantId> {
         let number = &mut numbers[usize::from(variant.guarded_page)];
         if number.is_none() {
-            *number = self.known_variant(variant);
+            *number = self.known_variant(*variant);
         }
         debug_assert_eq!(
             *number,
-            self.known_variant(variant),
+            self.known_variant(*variant),
             "numbers of another variant"
         );
-        (variant, *number)
+        *number
     }
 
     /// Give the ITLB the other 4 KiB pages of the [`LEAF_FILL`] granule
@@ -479,7 +503,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             global,
             record,
         }: Leaf,
-        current: Variant,
+        current: &Variant,
         numbers: &mut PageNumbers,
     ) {
         let span = size.min(LEAF_FILL);
@@ -497,7 +521,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 continue;
             }
             let other_frame = frame.wrapping_add(other).wrapping_sub(page);
-            let (_, Some(id)) = self.numbered_page_variant(current, other_frame, numbers) else {
+            let Some(id) = self.page_variant_number(current, other_frame, numbers) else {
                 continue;
             };
             let key = self.block_key(other_frame, id);
@@ -982,6 +1006,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
     pub(super) fn refill_pages(&mut self, el: u8, context: Variant, numbers: &mut PageNumbers) {
         let generation = self.translation_generation;
         let mut quiet = QuietWalk::new(&self.cpu);
+        // The fetch's variant in each page's guard.
+        let mut current = context;
         if !self.refills.is_empty() {
             self.statistics.itlb_sources[ItlbSource::RefillBatches as usize] += 1;
         }
@@ -1000,11 +1026,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.chain.set_contexts(contexts);
                 return;
             }
-            let current = Variant {
-                guarded_page: walk.guarded,
-                ..context
-            };
-            if let (_, Some(id)) = self.numbered_page_variant(current, walk.physical, numbers) {
+            current.guarded_page = walk.guarded;
+            if let Some(id) = self.page_variant_number(&current, walk.physical, numbers) {
                 let key = self.block_key(walk.physical, id);
                 self.take_page(
                     pc,
@@ -1020,7 +1043,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 global: walk.global,
                 record: walk.record,
             };
-            self.take_leaf_pages(pc, walk.physical, leaf, current, numbers);
+            self.take_leaf_pages(pc, walk.physical, leaf, &current, numbers);
         }
     }
 

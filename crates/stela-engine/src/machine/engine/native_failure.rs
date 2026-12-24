@@ -459,6 +459,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
         (variant, touched)
     }
 
+    /// Whether the page's sets leave `variant` as it is in the fetch page
+    /// holding `physical`: [`Self::page_variant_of`] touches it exactly
+    /// where this is false. A refill asks it of each page it takes, so that
+    /// it copies no variant for the pages, nearly all, no set names.
+    pub(super) fn page_keeps_variant(&self, variant: &Variant, physical: u64) -> bool {
+        !(self.page_translated(physical) && self.host.translation_helper().is_some()
+            || self.page_tagged(physical)
+            || variant.checks.range.one_sided && self.code.two_sided.contains(physical))
+    }
+
     /// An EL0 access of the fetch page holding `physical`, by a block of
     /// the one-sided check if `one_sided`, reached the upper range, which
     /// that check refuses and its translation maps: the page goes in the

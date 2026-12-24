@@ -1077,6 +1077,35 @@ fn held_pages(machine: &Machine<FakeHost, NoDevices>, pages: u64) -> Vec<bool> {
         .collect()
 }
 
+/// `page_keeps_variant`, which a refill asks before it copies a variant,
+/// is false exactly where a page's sets touch the variant: a translated
+/// page once the host has the helper, a tagged page, and a two-sided page
+/// under the one-sided check alone.
+#[test]
+fn a_page_keeps_its_variant_exactly_where_no_set_touches_it() {
+    let [translated, tagged, two_sided, plain] = [0, 1, 2, 3].map(|n| BASE + n * FETCH_PAGE);
+    let mut machine = machine(&[]);
+    machine.translated_pages.insert(translated);
+    machine.code.tagged.insert(tagged);
+    machine.code.two_sided.insert(two_sided);
+    let mut current = machine.current_variant(false, false);
+    for helper in [None, Some(0x1000)] {
+        machine.host.translation_helper = helper;
+        for one_sided in [false, true] {
+            current.checks.range = current.checks.range.one_sided(one_sided);
+            for (page, kept) in [
+                (translated, helper.is_none()),
+                (tagged, false),
+                (two_sided, !one_sided),
+                (plain, true),
+            ] {
+                assert_eq!(machine.page_keeps_variant(&current, page + 0x40), kept);
+                assert_eq!(machine.page_variant_of(current, page + 0x40).1, !kept);
+            }
+        }
+    }
+}
+
 /// Only fetches' takes go in the fill log: a page a refill took after a
 /// TLBI of everything is walked again after the next only when an engine
 /// fetch reached it since, or while it was refilled fewer times in a row

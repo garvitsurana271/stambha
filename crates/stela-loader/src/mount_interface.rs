@@ -61,6 +61,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--vblank-hold on|off`, a hand-written opt-in that
 /// keeps the monitor's vblank interrupt on across short pauses: no line
 /// setup writes holds it.
+/// So does the fork's `--hold-swaps on|off`, a hand-written opt-in that
+/// keeps a ready swap queued while the GPU composes the frame before it: no
+/// line setup writes holds it.
 /// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
 /// hand-written options that turn the host's ACPI hardware mode on or off
 /// where a laptop runs it by default: no line setup writes holds them.

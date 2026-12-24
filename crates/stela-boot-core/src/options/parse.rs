@@ -200,6 +200,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateVblankHold);
                 }
             }
+            HOLD_SWAPS => {
+                let on = match value().ok_or(Error::HoldSwaps)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::HoldSwaps),
+                };
+                if options.hold_swaps.replace(on).is_some() {
+                    return Err(Error::DuplicateHoldSwaps);
+                }
+            }
             ASUS_MODE => {
                 let mode = AsusMode::parse(value().ok_or(Error::AsusMode)?)?;
                 if options.asus_mode.replace(mode).is_some() {

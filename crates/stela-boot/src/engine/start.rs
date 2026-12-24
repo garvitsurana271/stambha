@@ -4011,6 +4011,8 @@ fn start_devices(
             #[cfg(feature = "nvk")]
             gpu::display::set_early_flip(options.early_flip());
             gpu::display::set_vblank_hold(options.vblank_hold());
+            #[cfg(feature = "nvk")]
+            gpu::display::set_hold_swaps(options.hold_swaps());
             gpu::link::choose(
                 options,
                 host_firmware

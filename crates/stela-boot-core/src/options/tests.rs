@@ -222,6 +222,32 @@ fn the_vblank_interrupt_goes_off_between_frames_unless_vblank_hold_is_on() {
 }
 
 #[test]
+fn a_ready_swap_waits_for_no_composition_unless_hold_swaps_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.hold_swaps());
+    assert_eq!(plain.hold_swaps, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --hold-swaps on", true),
+        ("--system --hold-swaps off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.hold_swaps(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --hold-swaps", Error::HoldSwaps),
+        ("--system --hold-swaps yes", Error::HoldSwaps),
+        (
+            "--system --hold-swaps on --hold-swaps off",
+            Error::DuplicateHoldSwaps,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();

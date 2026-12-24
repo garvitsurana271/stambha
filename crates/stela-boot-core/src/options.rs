@@ -357,6 +357,16 @@ pub const EARLY_FLIP: &str = "--early-flip";
 /// opt-in setup never writes, so the options revision stays 13.
 pub const VBLANK_HOLD: &str = "--vblank-hold";
 
+/// Keeps a ready swap queued while the GPU still composes the frame before
+/// it (`--hold-swaps on|off`), for 50 ms at most: each composed frame is
+/// then shown, and the newest swap follows it. Off, the newer frame is
+/// composed over the unfinished one, which is never shown. Off by default,
+/// as it trades one for the other: a single late composition then shows the
+/// newer frame a refresh later, while a GPU that is late frame after frame
+/// no longer replaces each frame before it is seen. A hand-written opt-in
+/// setup never writes, so the options revision stays 13.
+pub const HOLD_SWAPS: &str = "--hold-swaps";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -1119,6 +1129,9 @@ pub struct System {
     /// each frame ([`VBLANK_HOLD`]); off unless given
     /// ([`Self::vblank_hold`]).
     pub vblank_hold: Option<bool>,
+    /// Whether a ready swap waits for the composition before it
+    /// ([`HOLD_SWAPS`]); off unless given ([`Self::hold_swaps`]).
+    pub hold_swaps: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -1329,6 +1342,7 @@ impl Default for System {
             hybrid_scanout: None,
             early_flip: None,
             vblank_hold: None,
+            hold_swaps: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1552,6 +1566,12 @@ impl System {
     /// each frame: `--vblank-hold`, else off.
     pub fn vblank_hold(&self) -> bool {
         self.vblank_hold.unwrap_or(false)
+    }
+
+    /// Whether a ready swap waits for the composition before it:
+    /// `--hold-swaps`, else off.
+    pub fn hold_swaps(&self) -> bool {
+        self.hold_swaps.unwrap_or(false)
     }
 
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
@@ -2115,6 +2135,10 @@ impl fmt::Display for System {
         line.value(
             VBLANK_HOLD,
             self.vblank_hold.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            HOLD_SWAPS,
+            self.hold_swaps.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;

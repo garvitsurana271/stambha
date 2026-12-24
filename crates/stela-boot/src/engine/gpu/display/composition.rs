@@ -5,12 +5,14 @@
 //! the DCP model offers ([`Scanout::try_present_gpu`]) is committed as a
 //! composition of its damaged rows into the hidden buffer, from its
 //! layers' guest pages. The hidden buffer's flip waits for the
-//! composition. While it runs the DCP keeps incoming swaps queued, up to
-//! [`SETTLE_MS`] from submission. A flush that finds it complete queues
-//! its flip. At the deadline the next frame may replace it or use the
-//! existing CPU fallback. A CPU draw waits only until that same deadline.
-//! A composition still running then is drawn over: its rows land after
-//! the CPU's, in a buffer that may be on
+//! composition: the next present or a flush on the boot CPU queues it once
+//! the service shows it complete. A newer frame before then is composed
+//! over it, the GPU running both in order, so the older one is replaced,
+//! never torn. With `--hold-swaps on` the DCP keeps the newer swaps queued
+//! instead ([`Composition::accepts_present`]), for [`SETTLE_MS`] from the
+//! commit at most. A frame the CPU draws waits for the composition until
+//! that same deadline. One still running then is drawn over: its rows,
+//! an older frame's, land after the CPU's, in a buffer that may be on
 //! screen by then. Once it ends, every buffer is drawn whole again when it
 //! is next the hidden one ([`Display::invalidate`]), so its rows show for a
 //! frame or two at most, where they stayed until the guest drew those rows
@@ -41,7 +43,7 @@ use super::{
 use crate::{engine::host, output};
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
-use stela_boot_core::scanout_wait::{PendingComposition, SETTLE_MS};
+use stela_boot_core::scanout_wait::{self, PendingComposition, SETTLE_MS};
 use stela_contracts::gate::MemoryRange;
 use stela_drivers::gpu::metal::{
     binding::ComposeFormat,
@@ -66,6 +68,15 @@ static HYBRID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 pub(in crate::engine) fn set_hybrid(on: bool) {
     HYBRID.store(on, core::sync::atomic::Ordering::Relaxed);
     stela_drivers::gpu::metal::kms::set_system_scanout(on);
+}
+
+/// Whether a new frame waits for the composition before it
+/// (`--hold-swaps on`).
+static HOLD_SWAPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `--hold-swaps`, chosen before any display is taken.
+pub(in crate::engine) fn set_hold_swaps(on: bool) {
+    HOLD_SWAPS.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The GPU's composition of the display's frames.
@@ -193,10 +204,12 @@ impl Composition {
         self.pending.is_some()
     }
 
-    /// A stalled composition must leave the CPU fallback reachable.
+    /// Whether the DCP may present another frame ([`scanout_wait::admits`]):
+    /// always without `--hold-swaps on`, and a stalled composition leaves
+    /// the CPU fallback reachable.
     pub(super) fn accepts_present(&self) -> bool {
-        self.pending
-            .is_none_or(|frame| !frame.waiting(host::rdtsc()))
+        let hold = HOLD_SWAPS.load(core::sync::atomic::Ordering::Relaxed);
+        scanout_wait::admits(hold, self.pending, host::rdtsc())
     }
 
     /// Queues the flip of the hidden buffer's composed frame once its

@@ -39,7 +39,7 @@ use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
-pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
+pub(in crate::engine) use composition::{set_hold_swaps, set_hybrid as set_hybrid_scanout};
 
 /// Whether a frame's flip is asked for soon after its composition completes
 /// (`--early-flip on`).

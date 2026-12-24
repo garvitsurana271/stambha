@@ -1,4 +1,6 @@
-//! The shared deadline for admitting another GPU composition and drawing on the CPU.
+//! The shared deadline for admitting another GPU composition and drawing on
+//! the CPU, and whether a new frame waits for the one before it at all
+//! ([`admits`]).
 
 /// Maximum time a new frame waits for the GPU to finish the previous one.
 pub const SETTLE_MS: u64 = 50;
@@ -25,6 +27,16 @@ impl PendingComposition {
     }
 }
 
+/// Whether the display takes another frame at `now` while `pending` may still
+/// be composed. Without `hold` (`--hold-swaps on`) it always does: the newer
+/// frame is composed over the older one, which is then never shown. With it
+/// the older frame is shown first and the newer one waits, for
+/// [`SETTLE_MS`] from the older one's commit at most, so a stalled GPU still
+/// reaches the CPU fallback.
+pub fn admits(hold: bool, pending: Option<PendingComposition>, now: u64) -> bool {
+    !hold || pending.is_none_or(|frame| !frame.waiting(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +51,15 @@ mod tests {
         assert!(!frame.waiting(start.wrapping_add(50_000)));
         assert!(!frame.waiting(start.wrapping_add(75_000)));
         assert!(!PendingComposition::new(2, 10, 0).waiting(10));
+    }
+
+    #[test]
+    fn a_frame_waits_for_the_one_before_it_only_when_swaps_are_held() {
+        let pending = Some(PendingComposition::new(1, 1_000, 1_000_000));
+        assert!(admits(false, pending, 1_000));
+        assert!(!admits(true, pending, 1_000));
+        assert!(!admits(true, pending, 50_999));
+        assert!(admits(true, pending, 51_000));
+        assert!(admits(true, None, 1_000));
     }
 }

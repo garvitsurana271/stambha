@@ -157,6 +157,11 @@ unsafe extern "C" fn stitch(
     true
 }
 
+std::thread_local! {
+    /// The kind of refusal the service answers compilations with, if any.
+    static REFUSE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
 /// Each compilation's NIR is at its own address.
 unsafe extern "C" fn compile(
     _: *const c_void,
@@ -165,10 +170,18 @@ unsafe extern "C" fn compile(
     _: *const ffi::Target,
     _: *const ffi::Specialization,
     _: *const ffi::Reflection,
-    _: *mut ffi::AirError,
+    error: *mut ffi::AirError,
 ) -> *mut c_void {
     let (reflected, compiled, released) = CALLS.get();
     CALLS.set((reflected, compiled + 1, released));
+    if let Some(kind) = REFUSE.get() {
+        let mut refused = ffi::AirError::NONE;
+        (refused.kind, refused.instruction) = (kind, 17);
+        refused.detail[..3].copy_from_slice(b"PHI");
+        // SAFETY: the compiler passes its error record.
+        unsafe { *error = refused };
+        return ptr::null_mut();
+    }
     ptr::without_provenance_mut(0x1000 * (compiled as usize + 1))
 }
 
@@ -379,6 +392,133 @@ fn a_call_that_goes_on_past_a_deferral_leaves_a_job_for_each_compilation() {
     assert!(compiler.take_job().is_some() && compiler.take_job().is_none());
     compiler.end_call();
     assert_eq!(calls().1, LEFT_PER_CALL as u32);
+}
+
+/// Runs a deferring call that compiles `shape`, and any job it left: what
+/// the call was answered.
+fn deferring_call(
+    compiler: &mut AirCompiler,
+    library: u64,
+    shape: &Specialization,
+) -> Result<CompiledShader> {
+    let lock = compiler.compile_lock(core::hint::spin_loop);
+    compiler.set_deferring(true);
+    let answer = compiler.compile(library, "kernel", shape);
+    let jobs: Vec<_> = core::iter::from_fn(|| compiler.take_job()).collect();
+    compiler.end_call();
+    for job in jobs {
+        let done = job.run(&lock.hold(core::hint::spin_loop));
+        compiler.adopt_job(done);
+    }
+    answer
+}
+
+/// mediaanalysisd's commits: each dispatched a function whose AIR the
+/// compiler does not take, which a job compiled and then the commit's turn
+/// again, holding every other process's calls.
+#[test]
+fn a_refused_compilation_runs_once_in_its_job_and_never_in_a_turn() {
+    let (mut compiler, library) = caching();
+    REFUSE.set(Some(ffi::kind::TYPE));
+    let shape = Specialization::default();
+    let first = deferring_call(&mut compiler, library, &shape);
+    assert_eq!(first, Err(DEFERRED));
+    assert_eq!(calls().1, 1, "the job compiled it");
+    // The call's next run, later calls, and another process's library of
+    // the same bytes are all refused as the service refused the job.
+    let again = compiler.add_library(fixture(false)).unwrap();
+    for library in [library, library, again] {
+        let refused = deferring_call(&mut compiler, library, &shape);
+        assert_eq!(refused, Err(Error::Unsupported("AIR types")));
+        let refusal = compiler.take_refusal().unwrap();
+        assert_eq!(refusal.entry, "kernel");
+        assert_eq!((refusal.instruction, &*refusal.detail), (17, "PHI"));
+    }
+    assert_eq!(calls().1, 1, "nothing compiled again");
+    let report = compiler.report();
+    assert!(report.contains(" refused_again=3 "), "{report}");
+    assert!(report.ends_with("recompiled=0"), "{report}");
+    // Another shape is another compilation.
+    REFUSE.set(None);
+    let other = Specialization {
+        workgroup_size: Some([32, 1, 1]),
+        ..shape
+    };
+    assert_eq!(
+        deferring_call(&mut compiler, library, &other),
+        Err(DEFERRED)
+    );
+    assert!(deferring_call(&mut compiler, library, &other).is_ok());
+}
+
+/// A commit that cannot run again compiles in its turn; its refusal serves
+/// the calls after it as a job's does.
+#[test]
+fn a_compilation_refused_in_a_turn_is_not_run_again() {
+    let (mut compiler, library) = caching();
+    REFUSE.set(Some(ffi::kind::LIMIT));
+    let shape = Specialization::default();
+    let refused = Err(Error::Unsupported("AIR beyond the compiler's limits"));
+    assert_eq!(compiler.compile(library, "kernel", &shape), refused);
+    assert_eq!(compiler.compile(library, "kernel", &shape), refused);
+    assert_eq!(deferring_call(&mut compiler, library, &shape), refused);
+    assert_eq!(calls().1, 1);
+}
+
+/// What may pass later is compiled again: in the call after its job, and
+/// from the start for the next call.
+#[test]
+fn a_compilation_that_found_no_memory_is_tried_again() {
+    for kind in [
+        ffi::kind::ALLOCATION,
+        ffi::kind::BITCODE,
+        ffi::kind::INPUT,
+        ffi::kind::OK,
+    ] {
+        let (mut compiler, library) = caching();
+        let shape = Specialization::default();
+        let before = calls().1;
+        REFUSE.set(Some(kind));
+        assert_eq!(
+            deferring_call(&mut compiler, library, &shape),
+            Err(DEFERRED)
+        );
+        let failed = deferring_call(&mut compiler, library, &shape);
+        assert!(failed.is_err() && failed != Err(DEFERRED), "{failed:?}");
+        assert_eq!(calls().1, before + 2, "the job, then the turn");
+        REFUSE.set(None);
+        assert_eq!(
+            deferring_call(&mut compiler, library, &shape),
+            Err(DEFERRED)
+        );
+        let shader = deferring_call(&mut compiler, library, &shape).unwrap();
+        compiler.release(shader.code);
+        assert_eq!(calls().1, before + 3);
+    }
+}
+
+/// A commit past a deferral runs again whatever it meets: a refusal it
+/// meets there does not end its search for what else it misses.
+#[test]
+fn a_known_refusal_past_a_deferral_leaves_the_call_to_run_again() {
+    let (mut compiler, library) = caching();
+    REFUSE.set(Some(ffi::kind::TYPE));
+    let refused = Specialization::default();
+    assert_eq!(
+        deferring_call(&mut compiler, library, &refused),
+        Err(DEFERRED)
+    );
+    REFUSE.set(None);
+    let shapes = [32, 64].map(|width| Specialization {
+        workgroup_size: Some([width, 1, 1]),
+        ..Specialization::default()
+    });
+    compiler.set_deferring(true);
+    for shape in [&shapes[0], &refused, &shapes[1]] {
+        assert_eq!(compiler.compile(library, "kernel", shape), Err(DEFERRED));
+    }
+    assert!(compiler.take_refusal().is_none());
+    assert_eq!(core::iter::from_fn(|| compiler.take_job()).count(), 2);
 }
 
 #[test]

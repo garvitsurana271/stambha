@@ -19,6 +19,8 @@ const SAMPLED_EXITS: usize = 4096;
 /// moving its interrupt epoch (mail left for its next read, a device's
 /// reset or start) waits at most this many native runs more.
 const DIRECT_RUNS: u32 = 8;
+/// [`Machine::lookup_miss`]'s answer where the ITLB lacked the target's page.
+const LOOKUP_MISS_ITLB: usize = 1;
 
 /// What a step left for the native run it entered: PSTATE, the device
 /// lines and the timer deadline ([`Machine::continues_directly`]).
@@ -637,6 +639,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 let probed = self.lookup_miss(last, next_pc, kind, exhausted);
                 if let Some(miss) = probed {
                     self.statistics.lookup_misses[miss] += 1;
+                    if miss == LOOKUP_MISS_ITLB {
+                        self.prefetch_walk(next_pc);
+                    }
                 }
                 let mut slot = kind as usize;
                 if kind == ExitKind::System as u64 && self.step_timing.is_some() {
@@ -744,7 +749,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         match probed {
             Some(0) => return Some(BranchMiss::Unlinked),
-            Some(1) => return Some(BranchMiss::Itlb),
+            Some(LOOKUP_MISS_ITLB) => return Some(BranchMiss::Itlb),
             Some(2) => return Some(BranchMiss::Table),
             _ => {}
         }
@@ -801,7 +806,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             return Some(0);
         }
         let Some(key) = self.current_key(next_pc) else {
-            return Some(1);
+            return Some(LOOKUP_MISS_ITLB);
         };
         let table = &self.code.table;
         let entry = table.find(table.slot(next_pc, key), next_pc, key);

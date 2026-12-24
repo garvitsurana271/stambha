@@ -166,6 +166,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // recorded: what a TLBI ALL or a process switch leaves.
         if !single && let Some(id) = variant_id {
             let key = self.block_key(physical, id);
+            // Read once the page is taken: its line comes meanwhile.
+            self.code.table.prefetch(pc, key);
             self.numbered_leaf(pc, key, physical, current, &mut numbers);
             let table = &self.code.table;
             let target = table.find(table.slot(pc, key), pc, key);
@@ -1051,23 +1053,57 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// `half` in `context`, by its address space (TTBR0's value in the
     /// lower half): whether it had before, in whatever context.
     fn note_itlb_seen(&mut self, half: usize, page: u64, context: u64) -> bool {
-        let table = self.spaces[half]
-            .live(context)
-            .map_or(0, |space| space.key.ttbr0);
+        let bit = self.itlb_seen_bit(half, page, context);
         // A quarter full, it starts over: false answers stay under 25%.
         if self.itlb_seen.is_empty() || self.itlb_seen_bits >= ITLB_SEEN_BITS / 4 {
             self.itlb_seen.clear();
             self.itlb_seen.resize(ITLB_SEEN_BITS / 64, 0);
             self.itlb_seen_bits = 0;
         }
-        let mixed =
-            ((page / FETCH_PAGE) ^ table.rotate_left(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let bit = (mixed >> (64 - ITLB_SEEN_BITS.trailing_zeros())) as usize;
         let word = &mut self.itlb_seen[bit / 64];
         let seen = *word >> (bit % 64) & 1 != 0;
         *word |= 1 << (bit % 64);
         self.itlb_seen_bits += usize::from(!seen);
         seen
+    }
+
+    /// The bit of [`Self::itlb_seen`] of the page `page` of `half` in the
+    /// address space of `context`.
+    fn itlb_seen_bit(&self, half: usize, page: u64, context: u64) -> usize {
+        let table = self.spaces[half]
+            .live(context)
+            .map_or(0, |space| space.key.ttbr0);
+        let mixed =
+            ((page / FETCH_PAGE) ^ table.rotate_left(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> (64 - ITLB_SEEN_BITS.trailing_zeros())) as usize
+    }
+
+    /// The fetch at `pc` comes next and the ITLB lacks its page
+    /// ([`Self::lookup_miss`]): have the host bring what that fetch reads
+    /// and marks of the page into its caches, while the run loop does what
+    /// comes before it. Each is a line of a table far larger than the first
+    /// caches, which the guest code run since the page's last fetch put
+    /// out, and the fetch would wait for one after another: the fetch
+    /// cache's entry, the marks of the page's leaf, and what the ITLB
+    /// remembers of the page it lacks. A guess at the fetch, in the
+    /// contexts of the run that ended: a wrong one costs the lines alone.
+    pub(super) fn prefetch_walk(&self, pc: u64) {
+        let half = chain::half(pc);
+        let page = pc & !(FETCH_PAGE - 1);
+        let slot = (page / FETCH_PAGE) as usize % FETCH_CACHE;
+        chain::prefetch(&self.fetch[slot]);
+        self.prefetch_fetched(half, pc);
+        let contexts = self.chain.contexts();
+        // A lower-half page may be the upper context's (`itlb_context`).
+        for &context in &contexts[half..] {
+            if let Some(ghost) = self.itlb_ghosts.get(itlb_ghost_slot(page, context)) {
+                chain::prefetch(ghost);
+            }
+            let bit = self.itlb_seen_bit(half, page, context);
+            if let Some(word) = self.itlb_seen.get(bit / 64) {
+                chain::prefetch(word);
+            }
+        }
     }
 
     /// Compile the block at `pc`, unless its first instruction is a

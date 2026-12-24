@@ -895,6 +895,15 @@ impl TableReader {
         lookup_slot(pc, key, self.generation().mask)
     }
 
+    /// Have the host bring the set a [`Self::find`] of `pc` with `key` soon
+    /// reads into its caches: a hint, which changes nothing it finds.
+    #[inline]
+    pub fn prefetch(&self, pc: u64, key: u64) {
+        let generation = self.generation();
+        let slot = lookup_slot(pc, key, generation.mask);
+        prefetch(generation.slots.get(slot));
+    }
+
     /// The entry of `pc` with `key` as a probe would find it
     /// ([`Self::find`] at [`Self::slot`]), in one table.
     #[inline]
@@ -924,6 +933,21 @@ impl TableReader {
         let generation = self.generation();
         (generation.slots.address(), generation.mask)
     }
+}
+
+/// Have the host bring the line of `at` into its caches ahead of its use, so
+/// that several lines a path reads in turn come from memory at once: a hint
+/// with no effect on any value.
+#[inline(always)]
+pub fn prefetch<T>(at: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is x86-64's baseline, and a prefetch faults on no address.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(at).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
 }
 
 /// The entry of `pc` with `key` in the set of `slot`, as a probe would find

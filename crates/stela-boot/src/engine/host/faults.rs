@@ -392,10 +392,10 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     state.pool.half = half;
     // A failed allocation can already have installed intermediate tables.
     state.legacy_translations_dirty = true;
-    state.record_view(half, view);
     // The root's entry, which an upper half's fill that makes it gives
     // every set of the same rights.
     let root_entry = tables::index(virtual_page, layout::top_level());
+    state.record_root(half, view, root_entry);
     let entry_at = State::root_entry(root, root_entry);
     // SAFETY: an entry of the current set's permanent root.
     let mut before = unsafe { entry_at.read() };
@@ -424,7 +424,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
             }
             state.pool.half = half;
             state.legacy_translations_dirty = true;
-            state.record_view(half, view);
+            state.record_root(half, view, root_entry);
             before = 0;
             match tables::map_page_slot(&mut state.pool, root, virtual_page, host, rights) {
                 Ok(slot) => slot,
@@ -438,9 +438,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     if error & 1 != 0 {
         invlpg(virtual_page);
     }
-    if half == LOWER {
-        state.record_lower(root_entry);
-    } else if before == 0 {
+    if half == UPPER && before == 0 {
         // SAFETY: as above.
         let after = unsafe { entry_at.read() };
         if after != 0 {

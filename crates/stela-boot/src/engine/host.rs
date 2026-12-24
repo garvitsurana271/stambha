@@ -1586,25 +1586,26 @@ impl State {
             .filter(move |entry| (first..=last).contains(entry))
     }
 
-    /// Record that `view` may hold shadow tables in `half`.
-    fn record_view(&mut self, half: usize, view: usize) {
-        let bit = 1u8 << view;
+    /// A fill is about to map under entry `entry` of the current set's root
+    /// `view`, of `half`: record both before it writes the entry. A fill that
+    /// runs out of frames below the entry leaves it written, and the reset
+    /// that follows clears only what is recorded: an entry it missed would
+    /// name a frame the pool hands out again as another table.
+    fn record_root(&mut self, half: usize, view: usize, entry: usize) {
+        let view = 1u8 << view;
+        let (word, bit) = (entry / 64, 1 << (entry % 64));
         if half == LOWER {
-            self.lower_views |= bit;
+            self.lower_views |= view;
+            self.lower_used[word] |= bit;
         } else {
-            self.upper_views |= bit;
+            self.upper_views |= view;
+            self.upper_used[word] |= bit;
         }
-    }
-
-    /// The current set's root entry `entry` of the lower half may be in use.
-    fn record_lower(&mut self, entry: usize) {
-        self.lower_used[entry / 64] |= 1 << (entry % 64);
     }
 
     /// A fill made the current set's upper root entry `entry` of root
     /// `view` `value`: every set of the same rights shares the table.
-    fn share_upper(&mut self, view: usize, entry: usize, value: u64) {
-        self.upper_used[entry / 64] |= 1 << (entry % 64);
+    fn share_upper(&self, view: usize, entry: usize, value: u64) {
         let Some((_, rights)) = self.sets[self.set].key else {
             return;
         };

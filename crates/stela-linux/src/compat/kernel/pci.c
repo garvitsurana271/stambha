@@ -7,6 +7,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/kernel.h>
 #include <linux/log2.h>
 #include <linux/pci.h>
 #include <linux/sizes.h>
@@ -763,9 +764,17 @@ const char *stela_linux_pci_driver_name(const struct pci_dev *device)
 	return device->driver ? device->driver->name : NULL;
 }
 
-/* What the kernel's shutdown does of a device: its driver stops the hardware. */
+/* What the kernel's shutdown does of a device: its driver stops the hardware.
+ * Only the end of the run calls this, so the machine is going down first, as
+ * kernel_shutdown_prepare says before device_shutdown. amdgpu otherwise moves
+ * all it holds in video memory to pages, as for a suspend: that took seconds
+ * and most of the heap, and the power-off itself then found no room. A
+ * restart says power-off too, where Linux would name it a restart and let
+ * amdgpu move it all: nothing here reads those pages again, and there is no
+ * swap to take them. */
 void stela_linux_pci_shutdown(struct pci_dev *dev)
 {
+	system_state = SYSTEM_POWER_OFF;
 	if (dev->driver && dev->driver->shutdown)
 		dev->driver->shutdown(dev);
 }

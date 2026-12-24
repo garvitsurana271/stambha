@@ -1574,6 +1574,55 @@ static void test_release_leaves_nothing(void)
 	pci_unregister_driver(&unloaded);
 }
 
+static enum system_states shutdown_state;
+static unsigned int shutdowns;
+
+static int stopped_probe(struct pci_dev *dev, const struct pci_device_id *id)
+{
+	(void)dev;
+	(void)id;
+	return 0;
+}
+
+static void stopped_shutdown(struct pci_dev *dev)
+{
+	(void)dev;
+	shutdown_state = system_state;
+	shutdowns++;
+}
+
+/* A driver that keeps its device's memory across a suspend, as amdgpu does,
+ * tells a power-off from one by system_state. */
+static void test_shutdown_finds_the_machine_powering_off(void)
+{
+	static const struct pci_device_id table[] = {
+		{.vendor = PCI_VENDOR_ID_ATI, .device = 0x7590,
+		 .subvendor = (u32)PCI_ANY_ID, .subdevice = (u32)PCI_ANY_ID}, {}};
+	static struct pci_driver stopped = {.name = "stopped", .id_table = table,
+					    .probe = stopped_probe, .shutdown = stopped_shutdown};
+	enum system_states before = system_state;
+
+	memset(failing_config, 0, sizeof(failing_config));
+	memcpy(&failing_config[PCI_VENDOR_ID], "\x02\x10\x90\x75", 4);
+	memcpy(&failing_config[PCI_CLASS_REVISION], "\xc0\x00\x00\x03", 4);
+	struct stela_linux_pci_function function = {
+		.context = failing_config, .read_config = fallback_read,
+		.write_config = fallback_write, .dma_map = test_map, .dma_unmap = test_unmap,
+		.enable_msi = test_enable_msi, .disable_msi = test_disable_msi,
+		.dma_limit = DMA_BIT_MASK(40), .bus = 1, .devfn = PCI_DEVFN(0, 0), .irq = 16,
+	};
+	assert(before != SYSTEM_POWER_OFF);
+	assert(!pci_register_driver(&stopped));
+	struct pci_dev *dev = stela_linux_pci_attach(&function, NULL);
+
+	assert(dev && stela_linux_pci_bound(dev) && !shutdowns);
+	stela_linux_pci_shutdown(dev);
+	assert(shutdowns == 1 && shutdown_state == SYSTEM_POWER_OFF);
+	system_state = before;
+	stela_linux_pci_remove_device(dev);
+	pci_unregister_driver(&stopped);
+}
+
 static const struct stela_linux_services test_services = {
 	.unsupported = test_unsupported,
 	.map_device = test_map_device,
@@ -1775,6 +1824,7 @@ int main(void)
 #ifdef STELA_LINUX_PCI_HOST_FAILED_PROBE_TEST
 	test_failed_probe_leaves_nothing();
 	test_release_leaves_nothing();
+	test_shutdown_finds_the_machine_powering_off();
 #endif
 	/* An atomic final put cannot destroy the host or callback context. */
 	function.release_context = test_release_context;

@@ -2173,6 +2173,13 @@ impl LookupTable {
 
     /// Put `entry` in `slot` alone, and in every cell of its PC.
     pub fn set(&mut self, slot: usize, entry: LookupEntry) {
+        // Whether the set is in the list of the entry's group already: every
+        // set holding an entry of a group is ([`Granule`]). An ITLB page
+        // taken again after a TLBI of everything mostly takes the place of
+        // its older self, whose context keeps its salt. Pushed each time,
+        // the set would fill the list with copies of itself, which every
+        // TLBI or two sorts out again.
+        let mut listed_already = false;
         if self.grouping == Grouping::Pc {
             // A page of a context that leaves: a drop. Another page put
             // out of the slot is not one; its translation still holds.
@@ -2181,6 +2188,9 @@ impl LookupTable {
                 self.dropped(resident.pc);
             }
             self.note_rekey(slot, &entry);
+            listed_already = resident.key != 0
+                && entry.key != 0
+                && self.grouping.of(&resident) == self.grouping.of(&entry);
         }
         self.put(slot, entry);
         if entry.key == 0 {
@@ -2196,6 +2206,10 @@ impl LookupTable {
                     entry,
                 );
             }
+        }
+        if listed_already {
+            debug_assert!(self.lists_set(slot / 2, &entry));
+            return;
         }
         let set = (slot / 2) as u32;
         let group = self.grouping.of(&entry);
@@ -2243,6 +2257,19 @@ impl LookupTable {
             }
         }
         listed.sets.push(set);
+    }
+
+    /// Whether set `set` is in the list of `entry`'s group, as every set
+    /// holding an entry of the group is.
+    fn lists_set(&self, set: usize, entry: &LookupEntry) -> bool {
+        self.granules
+            .get(&self.grouping.of(entry))
+            .is_some_and(|&place| {
+                self.lists[place as usize]
+                    .sets
+                    .iter()
+                    .any(|&listed| listed as usize == set)
+            })
     }
 
     /// Drop the sets of each group's list that hold none of its entries,
@@ -5072,6 +5099,61 @@ mod tests {
             table.table_bytes(),
             2 * MIN_LOOKUP_ENTRIES * size_of::<LookupEntry>()
         );
+    }
+
+    /// A page taken again over its older self, as after each TLBI of
+    /// everything, lists its set once, and pages that take each other's
+    /// places stay listed: forgetting a granule finds every entry of it.
+    #[test]
+    fn pages_taken_again_in_place_are_listed_once_and_found() {
+        const PAGE: u64 = 0xffff_fe00_0123_4000;
+        // The same pages in contexts of one salt, each forgotten before the
+        // next is made.
+        let again = |made: u64| made * LOOKUP_SALTS as u64 + 3;
+        let mut itlb = LookupTable::itlb();
+        for made in 1..=100 {
+            for page in (0..4).map(|n| PAGE + 0x1000 * n) {
+                let context = again(made);
+                itlb.set(
+                    itlb_slot(page, context),
+                    LookupEntry::page(page, context, 1),
+                );
+            }
+        }
+        let place = itlb.granules[&(PAGE >> GRANULE_SHIFT)] as usize;
+        assert_eq!(itlb.lists[place].sets.len(), 4);
+
+        // Pages of three granules that share sets, in any order.
+        let mut draws = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |below: u64| {
+            draws ^= draws << 13;
+            draws ^= draws >> 7;
+            draws ^= draws << 17;
+            draws % below
+        };
+        let bases = [0u64, 1, 2].map(|n| PAGE ^ (n << (PAGE_SHIFT + ITLB_SET_BITS)));
+        for _ in 0..2000 {
+            for _ in 0..40 {
+                let page = bases[draw(3) as usize] + 0x1000 * draw(4);
+                let context = again(1 + draw(3));
+                let slot = itlb_slot(page, context) ^ draw(2) as usize;
+                match draw(3) {
+                    0 => itlb.set(slot, LookupEntry::page(page, context, 1 + draw(2))),
+                    _ => itlb.insert(slot & !1, LookupEntry::page(page, context, 1)),
+                }
+            }
+            let base = bases[draw(3) as usize];
+            itlb.forget_range(base..=base + 0x3fff, u64::MAX);
+            let left = itlb
+                .sets
+                .iter()
+                .map(|slot| slot.load())
+                .filter(|entry| {
+                    entry.key != 0 && entry.pc >> GRANULE_SHIFT == base >> GRANULE_SHIFT
+                })
+                .count();
+            assert_eq!(left, 0, "an entry no list names");
+        }
     }
 
     /// A span's ITLB entries go in every context its salts reach, wherever

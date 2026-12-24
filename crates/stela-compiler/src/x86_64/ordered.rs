@@ -6,7 +6,7 @@
 //! engine admits only while one PE runs, every access is a plain load or
 //! store and a DMB emits nothing: no other agent observes guest memory, and
 //! one PE observes its own accesses in program order.
-use super::atomic::{address_offset, commit_rax, input_rcx, read_rax, store_rcx};
+use super::atomic::{address_offset, commit_rax, granule_check, input_rcx, read_rax, store_rcx};
 use crate::x86_64::asm::{Alu, Code, Cond, Gpr, Mem, Patch, Rm, ShiftOp, Size};
 use crate::x86_64::isa::SimdOpcode;
 use crate::{
@@ -75,6 +75,16 @@ fn branch_within_granule(code: &mut Code, bytes: u8) -> Patch {
     asm.jcc8(Cond::Be)
 }
 
+/// Jump, by a rel8 the caller binds, when the access at RDX, whose address
+/// [`address_offset`] left in RAX too, is naturally aligned. It then lies
+/// inside its quadword, where every x86-64 host's plain load is single-copy
+/// atomic, and so inside its 16-byte granule. No register changes.
+fn branch_aligned(code: &mut Code, bytes: u8) -> Patch {
+    let mut asm = code.asm();
+    asm.test_accumulator_imm(Size::Byte, i32::from(bytes - 1));
+    asm.jcc8(Cond::E)
+}
+
 fn jump_over(code: &mut Code) -> Patch {
     code.asm().jmp8()
 }
@@ -141,15 +151,21 @@ pub(super) fn emit(
             extension,
             ..
         } => {
-            address_offset(
-                code,
-                base,
-                bytes,
-                displacement,
-                checks,
-                checks.ordered_granule,
-                super::Access::of(kind == Kind::Release, bytes.into()),
-            );
+            let access = super::Access::of(kind == Kind::Release, bytes.into());
+            // The base's residue is unknown and a crossing load needs the
+            // snapshot: a natural alignment test first, as nearly every
+            // load-acquire passes it and then needs neither other check.
+            let test_alignment = requires_atomic_load16(operand, target, checks)
+                && !(base == Register::Sp && checks.stack_alignment);
+            let granule = checks.ordered_granule && !test_alignment;
+            address_offset(code, base, bytes, displacement, checks, granule, access);
+            let aligned = test_alignment.then(|| {
+                let aligned = branch_aligned(code, bytes);
+                if checks.ordered_granule {
+                    granule_check(code, bytes);
+                }
+                aligned
+            });
             // An access that crosses its granule needs no single-copy
             // atomicity: it takes a plain load, or a store and a full fence.
             let crossing = crossing(base, bytes, displacement, checks);
@@ -208,6 +224,12 @@ pub(super) fn emit(
                     }
                 } else {
                     read_extended(code, bytes, extension);
+                }
+                if let Some(aligned) = aligned {
+                    let done = jump_over(code);
+                    patch(code, aligned);
+                    read_extended(code, bytes, extension);
+                    patch(code, done);
                 }
                 if let Some(done) = done {
                     patch(code, done);
@@ -400,6 +422,54 @@ mod tests {
             target.with_line_atomic(),
             MemoryChecks::DEFAULT
         ));
+    }
+
+    #[test]
+    fn only_a_generic_load_that_may_cross_its_quadword_tests_natural_alignment_first() {
+        let emitted = |kind, bytes, base, target, checks| {
+            let mut code = Code::new();
+            let operand = Operand::Transfer {
+                feature: crate::aarch64::ordered::Feature::Base,
+                kind,
+                bytes,
+                data: Register::X(1),
+                base,
+                displacement: 0,
+                extension: LoadExtension::Zero,
+            };
+            emit(&mut code, &operand, target, checks);
+            code
+        };
+        let relaxed = MemoryChecks {
+            ordered_granule: false,
+            ..MemoryChecks::DEFAULT
+        };
+        let amd = TargetCpu::X86_64_V3.with_atomic_load16();
+        let tested = |code: &[u8], bytes: u8| {
+            // test al,bytes-1; jz, then the granule check or test.
+            code.windows(3)
+                .any(|window| window == [0xa8, bytes - 1, 0x74])
+        };
+        for bytes in [HALFWORD_BYTES, DWORD_BYTES, QWORD_BYTES] {
+            for checks in [MemoryChecks::DEFAULT, relaxed] {
+                for kind in [Kind::Acquire, Kind::AcquirePc] {
+                    let code = emitted(kind, bytes, Register::X(2), amd, checks);
+                    assert!(tested(&code, bytes) && code.windows(4).any(|w| w == MOVDQA_XMM0_RDX));
+                    // Neither an SP whose residue is known nor an Intel or
+                    // data-independent-timing load has a snapshot to skip.
+                    assert!(!tested(
+                        &emitted(kind, bytes, Register::Sp, amd, checks),
+                        bytes
+                    ));
+                    for other in [amd.with_line_atomic(), amd.with_data_independent_timing()] {
+                        let code = emitted(kind, bytes, Register::X(2), other, checks);
+                        assert!(!tested(&code, bytes));
+                    }
+                }
+                let release = emitted(Kind::Release, bytes, Register::X(2), amd, checks);
+                assert!(!tested(&release, bytes));
+            }
+        }
     }
 
     #[test]

@@ -132,6 +132,8 @@ static struct stela_linux_task *active;
 static void publish_current(struct stela_linux_task *previous,
 			    struct stela_linux_task *next)
 {
+	if (previous && previous->linux_task)
+		stela_linux_count_leave(previous->linux_task);
 	stela_linux_rq_switch(previous ? previous->linux_task : NULL,
 			      next ? next->linux_task : NULL);
 	__atomic_store_n(&active, next, __ATOMIC_RELEASE);
@@ -257,10 +259,38 @@ static struct stela_linux_task *current_record(void)
 	return task;
 }
 
+/* One check in this many is timed. */
+#define CHECK_SAMPLE 1024UL
+
+/* current_record(), and the owner's check if `owned`, counted in `check` for
+ * --profile. The counting is in the time of whatever step makes the call. */
+static noinline struct stela_linux_task *counted_record(struct stela_linux_check *check,
+							bool owned)
+{
+	unsigned long calls = __atomic_load_n(&check->calls, __ATOMIC_RELAXED) + 1;
+	__atomic_store_n(&check->calls, calls, __ATOMIC_RELAXED);
+	bool timed = !(calls % CHECK_SAMPLE);
+	u64 empty = timed ? __builtin_ia32_rdtsc() : 0;
+	u64 began = timed ? __builtin_ia32_rdtsc() : 0;
+	struct stela_linux_task *task = current_record();
+	if (owned)
+		(void)stela_linux_owner();
+	if (timed) {
+		u64 ended = __builtin_ia32_rdtsc();
+		__atomic_fetch_add(&check->ticks, (unsigned long)(ended - began), __ATOMIC_RELAXED);
+		__atomic_fetch_add(&check->empty_ticks, (unsigned long)(began - empty), __ATOMIC_RELAXED);
+		__atomic_fetch_add(&check->samples, 1, __ATOMIC_RELAXED);
+	}
+	return task;
+}
+
 struct thread_info *stela_linux_thread_info(void)
 {
 	if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE))
 		return &stela_thread_info;
+	if (stela_linux_profiled())
+		return &counted_record(&stela_linux_counts.thread_info_checks, false)
+				->linux_task->thread_info;
 	return &current_record()->linux_task->thread_info;
 }
 
@@ -274,6 +304,8 @@ bool stela_linux_task_is_bare(const struct task_struct *linux_task)
 
 struct task_struct *stela_linux_current(void)
 {
+	if (stela_linux_profiled())
+		return counted_record(&stela_linux_counts.current_checks, true)->linux_task;
 	struct stela_linux_task *task = current_record();
 	/* Even a real continuation outside its entered Linux owner is not an
 	 * admitted current for original Linux services. */

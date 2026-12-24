@@ -6102,29 +6102,118 @@ struct LinuxCounts {
     works: LinuxCountKind,
     sleepers: LinuxCountKind,
     timeouts: AtomicUsize,
+    /// `void (*)(unsigned long, unsigned int)`, null until [`profile_steps`].
+    step_ran: AtomicPtr<()>,
+    current_checks: LinuxCheck,
+    thread_info_checks: LinuxCheck,
+}
+
+/// `compat/stela/counts.h`: `struct stela_linux_check`.
+#[repr(C)]
+struct LinuxCheck {
+    calls: AtomicUsize,
+    samples: AtomicUsize,
+    ticks: AtomicUsize,
+    empty_ticks: AtomicUsize,
+}
+
+impl LinuxCheck {
+    /// `calls/mean_ticks` since `reported`, which moves up: the environment's
+    /// words only grow, as its plain stores could undo a clear.
+    fn line(&self, reported: &[AtomicUsize; 4]) -> String {
+        let words = [&self.calls, &self.samples, &self.ticks, &self.empty_ticks];
+        let [calls, samples, ticks, empty] = core::array::from_fn(|index| {
+            let now = words[index].load(Ordering::Relaxed);
+            now.wrapping_sub(reported[index].swap(now, Ordering::Relaxed))
+        });
+        let mean = ticks
+            .saturating_sub(empty)
+            .checked_div(samples)
+            .unwrap_or(0);
+        format!("{calls}/{mean}")
+    }
+}
+
+/// The environment's counters.
+fn linux_counts() -> &'static LinuxCounts {
+    unsafe extern "C" {
+        /// `compat/kernel/counts.c`, which updates it only atomically.
+        static stela_linux_counts: LinuxCounts;
+    }
+    // SAFETY: a static the environment and this image update only atomically.
+    unsafe { &stela_linux_counts }
+}
+
+/// `step_ran` of `compat/stela/counts.h`: a Linux task did `function` until
+/// now, or leaves its processor doing it.
+extern "C" fn linux_step_ran(function: usize, leaving: u32) {
+    let times = &stela_drivers::platform::work::step_times::STEP_TIMES;
+    if leaving == 0 {
+        times.charge(function as u64, host::rdtsc());
+    } else {
+        times.leave(function as u64);
+    }
+}
+
+/// `--profile`: the Linux steps' time is charged to the tasks and functions
+/// they ran and the checks of the current task are counted, for the report's
+/// `GPU STEPS`.
+pub(super) fn profile_steps() {
+    stela_drivers::platform::work::step_times::STEP_TIMES.turn_on();
+    let ran: extern "C" fn(usize, u32) = linux_step_ran;
+    linux_counts()
+        .step_ran
+        .store(ran as *mut (), Ordering::Relaxed);
+}
+
+/// `\nGPU STEPS tasks_us=… functions_us=… current_checks=N/T
+/// thread_info_checks=N/T`, with `--profile` only: whom `step_us`'s body on
+/// the `GPU LINUX` line went to since the last report
+/// (`step_times::Taken::line`), whose entries add up to it but for a step
+/// under way: work items and Linux's own threads by function, as an offset in
+/// this image, and every other task by what it is for. A worker's time is
+/// charged after each item, with what it took to find it; `worker_thread`
+/// has what follows the last. An interrupt is in the time of the step it
+/// came in. Then the calls of Linux's `current` and `current_thread_info()`
+/// on a task, and the mean time-stamp counter ticks of the checks each makes,
+/// from one call in 1,024. Counting them adds to every step's time.
+fn step_times_report(tsc_hz: u64) -> String {
+    unsafe extern "C" {
+        static __ImageBase: u8;
+    }
+    static REPORTED: [[AtomicUsize; 4]; 2] = [const { [const { AtomicUsize::new(0) }; 4] }; 2];
+    let Some(taken) = stela_drivers::platform::work::step_times::STEP_TIMES.take() else {
+        return String::new();
+    };
+    let counts = linux_counts();
+    format!(
+        "\nGPU STEPS {} current_checks={} thread_info_checks={}",
+        taken.line((&raw const __ImageBase).addr() as u64, tsc_hz),
+        counts.current_checks.line(&REPORTED[0]),
+        counts.thread_info_checks.line(&REPORTED[1]),
+    )
 }
 
 /// `\nGPU LINUX timers=+0x…:N,… works=… sleepers=… timeouts=N steps=N`:
 /// since the last report, the timer callbacks (timer-list and
-/// high-resolution) and work items that ran in the environment, most first,
-/// by function as an offset in this image (`other:N` for the rest), the tasks
-/// a timeout woke by the work item or thread function they ran (`-` for
-/// neither) and in all, and the Linux steps the pumps ran. Then
+/// high-resolution) that ran in the environment and its workers'
+/// `cond_resched` calls by work item (one after each item and any the item
+/// makes, so at least the items that ran), most first, by function as an
+/// offset in this image (`other:N` for the rest), the tasks a timeout woke by
+/// the work item or thread function they ran (`-` for neither) and in all,
+/// and the Linux steps the pumps ran. Then
 /// `step_us=select/body/after empty_us=N empties=N scans=N locks=N clocks=N`:
 /// the work dispatchers' time (all runtimes) in steps that ran a task (entry to the switch, the
 /// task's run, return to exit), its time and count of steps that found
 /// nothing, its job-slot scans for idle tasks, its queue locks, and the
-/// native clock's samples.
+/// native clock's samples. Then [`step_times_report`]'s line.
 fn linux_report(steps: u64, tsc_hz: u64) -> String {
     /// Functions listed per kind.
     const TOP: usize = 4;
     unsafe extern "C" {
-        /// `compat/kernel/counts.c`, which updates it only atomically.
-        static stela_linux_counts: LinuxCounts;
         static __ImageBase: u8;
     }
-    // SAFETY: counters the environment updates only atomically.
-    let counts = unsafe { &stela_linux_counts };
+    let counts = linux_counts();
     let base = &raw const __ImageBase as usize;
     let list = |kind: &LinuxCountKind| {
         let mut taken: Vec<(usize, usize)> = kind
@@ -6168,7 +6257,7 @@ fn linux_report(steps: u64, tsc_hz: u64) -> String {
     let step = step_counts::take();
     format!(
         "\nGPU LINUX timers={} works={} sleepers={} timeouts={} steps={steps} \
-         step_us={}/{}/{} empty_us={} empties={} scans={} locks={} clocks={}",
+         step_us={}/{}/{} empty_us={} empties={} scans={} locks={} clocks={}{}",
         list(&counts.timers),
         list(&counts.works),
         list(&counts.sleepers),
@@ -6181,6 +6270,7 @@ fn linux_report(steps: u64, tsc_hz: u64) -> String {
         step.scans,
         step.locks,
         crate::native_clock::SAMPLES.swap(0, Ordering::Relaxed),
+        step_times_report(tsc_hz),
     )
 }
 

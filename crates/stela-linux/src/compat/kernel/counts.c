@@ -56,11 +56,13 @@ void stela_linux_count_timeout(struct task_struct *task, bool woke)
 void stela_linux_count_work(void)
 {
 	const struct worker *worker = current_wq_worker();
-	if (worker && worker->current_func) {
-		stela_linux_count(&stela_linux_counts.works, (unsigned long)worker->current_func);
-		stela_linux_step_ran((unsigned long)worker->current_work,
-				     (unsigned long)worker->current_func);
-	}
+	if (!worker || !worker->current_func)
+		return;
+	stela_linux_count(&stela_linux_counts.works, (unsigned long)worker->current_func);
+	stela_linux_step_ran((unsigned long)worker->current_work,
+			     (unsigned long)worker->current_func);
+	if (stela_linux_profiled())
+		stela_linux_counts.step_ran((unsigned long)worker->current_func, 0);
 }
 
 void stela_linux_step_leave(struct task_struct *task)
@@ -71,4 +73,15 @@ void stela_linux_step_leave(struct task_struct *task)
 	if (function && (task->flags & PF_WQ_WORKER))
 		item = (unsigned long)((const struct worker *)kthread_data(task))->current_work;
 	stela_linux_step_ran(item, function);
+}
+
+void stela_linux_count_leave(struct task_struct *task)
+{
+	if (!stela_linux_profiled())
+		return;
+	unsigned long function = task_function(task);
+	/* A worker between items: what it does there is worker_thread's. */
+	if (!function && (task->flags & PF_KTHREAD))
+		function = (unsigned long)kthread_func(task);
+	stela_linux_counts.step_ran(function, 1);
 }

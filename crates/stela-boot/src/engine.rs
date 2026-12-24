@@ -1464,6 +1464,7 @@ fn run_machine<H: Host>(
         output::arguments(format_args!(
             "PROFILE on: each heartbeat reports the engine's time by phase and exit kind\n"
         ));
+        gpu::profile_steps();
         #[cfg(feature = "nvk")]
         gpu::gate::profile_passes();
     }

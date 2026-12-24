@@ -281,9 +281,11 @@ pub(super) fn extract(code: &mut Code, operand: &Operand, held: bool, target: Ta
 }
 
 fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: TargetCpu) {
-    let cache = code.vector_cache();
-    if cache.active() && !cache.writes_through() && (bytes == 2 || target >= TargetCpu::Sse41) {
-        // RAX's lane straight into the destination's home: one PINSR.
+    if code.vector_cache().active() && (bytes == 2 || target >= TargetCpu::Sse41) {
+        // RAX's lane straight into the destination's home: one PINSR. Where
+        // commits go to the state, one store of the whole vector: whatever
+        // reads the vector next could not take its data from a store of the
+        // lane alone, and would wait until that store reached the cache.
         let home = super::vector_accumulator(code, destination, 1);
         let lane = byte / bytes;
         let mut asm = code.asm();

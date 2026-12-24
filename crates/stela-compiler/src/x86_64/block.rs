@@ -3152,6 +3152,8 @@ mod host_cost;
 #[cfg(test)]
 mod lazy_flags_tests;
 #[cfg(test)]
+mod store_forward_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vector_cache_tests;

@@ -4010,6 +4010,7 @@ fn start_devices(
             gpu::display::set_hybrid_scanout(options.hybrid_scanout());
             #[cfg(feature = "nvk")]
             gpu::display::set_early_flip(options.early_flip());
+            #[cfg(feature = "nvk")]
             gpu::display::set_vblank_hold(options.vblank_hold());
             #[cfg(feature = "nvk")]
             gpu::display::set_hold_swaps(options.hold_swaps());

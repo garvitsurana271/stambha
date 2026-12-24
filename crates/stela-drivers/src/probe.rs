@@ -531,17 +531,16 @@ impl Adapter {
     /// while its link is up and traffic flows, once a minute and at each
     /// link loss, not only while it is silent: an Intel PCH MAC (I219),
     /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
-    /// so its line never printed; a Realtek chip up to 1 Gbit/s
+    /// so its line never printed; and a Realtek chip up to 1 Gbit/s
     /// ([`Realtek::states_while_up`]), whose line alone tells that the
     /// receive ring ran out (`descriptors_empty`) or the chip's FIFO
     /// overflowed (`fifo_overflow`): a download that loses frames because
-    /// the host read the ring too late looked like a slow network; and any
-    /// Realtek one on trial with `--realtek-link-per-run`, whose misplaced
-    /// and dropped frames and resyncs say whether its ring keeps up.
+    /// the host read the ring too late looked like a slow network.
+    /// `--realtek-link-per-run` acts on those chips alone.
     pub fn states_while_up(&self) -> bool {
         match self {
             Self::Pch(_) => true,
-            Self::Realtek(device) => device.states_while_up() || device.link_per_run(),
+            Self::Realtek(device) => device.states_while_up(),
             _ => false,
         }
     }

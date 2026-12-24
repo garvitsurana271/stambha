@@ -677,9 +677,9 @@ impl Realtek {
     }
 
     /// Whether this adapter reads its link once per run of received frames
-    /// ([`LINK_PER_RUN`]), for the state line's log: its counts are what the
-    /// option is judged by on a chip.
-    pub fn link_per_run(&self) -> bool {
+    /// ([`LINK_PER_RUN`]).
+    #[cfg(test)]
+    fn link_per_run(&self) -> bool {
         self.link_per_run
     }
 

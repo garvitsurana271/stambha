@@ -512,7 +512,7 @@ fn a_matched_return_takes_no_indirect_jump() {
     let mut code = Code::pinned();
     paired_return(&mut code.asm(), RAN).unwrap();
     let bytes = code.into_bytes();
-    // The hit path is everything up to `ret 40`: conditional branches, ALU
+    // The hit path is everything up to the frame's `ret`: conditional branches, ALU
     // and moves; no FF /2 or FF /4 (indirect call or jump) in it.
     let ret = bytes
         .windows(3)

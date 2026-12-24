@@ -3446,7 +3446,7 @@ fn link_body(
 /// target, RDX its word), before its exit: unless the frames already below
 /// the entry's stack fill the control's room, a paired frame
 /// ([`FRAME_BYTES`]) and a host `call` of the exit that follows, whose
-/// return comes back to a jump to the call's continuation. The frame holds
+/// return comes back to the call's continuation, right behind it. The frame holds
 /// `return_address`, the calling block's word and its key (the board's
 /// retire epoch plus the context moves), under the call's own return
 /// address, so a guest return to `return_address` in this native run, with

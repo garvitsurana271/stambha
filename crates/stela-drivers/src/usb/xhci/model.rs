@@ -357,6 +357,8 @@ pub(crate) struct CancelModel {
     pub(crate) output: u64,
     pub(crate) rings: [u64; 32],
     pub(crate) indices: [usize; 32],
+    /// Each transfer ring's consumer cycle state.
+    pub(crate) cycles: [bool; 32],
     pub(crate) active: [Option<(u64, u64, usize)>; 32],
     pub(crate) connected: bool,
     pub(crate) fail: Option<(u32, u32)>,
@@ -502,6 +504,9 @@ impl CancelModel {
         }
     }
     pub(crate) fn receive(&mut self, dci: usize) {
+        if self.active[dci].is_none() || self.state(dci) == ENDPOINT_HALTED {
+            return;
+        }
         let queue = if let Some(queue) = self.incoming_bulk.get_mut(&dci) {
             assert!((3..32).contains(&dci) && !dci.is_multiple_of(2));
             queue
@@ -517,11 +522,17 @@ impl CancelModel {
                 _ => return,
             }
         };
-        if self.active[dci].is_none() || queue.is_empty() {
+        let Some(bytes) = queue.pop_front() else {
             return;
-        }
-        let bytes = queue.pop_front().unwrap();
-        let (trb, buffer, length) = self.active[dci].take().unwrap();
+        };
+        self.complete(dci, &bytes);
+        // The next queued TD takes the next waiting data.
+        self.receive(dci);
+    }
+    /// The device answers the waiting IN TD with `bytes`, and the endpoint
+    /// goes on to the next TD on its ring.
+    pub(crate) fn complete(&mut self, dci: usize, bytes: &[u8]) {
+        let (trb, buffer, length) = self.active[dci].take().expect("an IN TD waits");
         assert!(bytes.len() <= length);
         // SAFETY: submitted TD names exactly this live DMA allocation;
         // only the model owns it until the completion it posts below.
@@ -535,6 +546,32 @@ impl CancelModel {
             dci as u8,
             length - bytes.len(),
         );
+        if self.published(dci) {
+            self.transfer(dci);
+        }
+    }
+    /// Whether software published the TRB at the ring's dequeue pointer.
+    fn published(&mut self, dci: usize) -> bool {
+        self.wrap(dci);
+        let at = self.rings[dci] + (self.indices[dci] * TRB) as u64;
+        // SAFETY: the dequeue pointer lies in the live transfer ring.
+        let control = unsafe { ((at + 12) as *const u32).read_volatile() };
+        (control & CYCLE != 0) == self.cycles[dci]
+    }
+    /// Follow the toggling Link TRB at the end of the ring.
+    fn wrap(&mut self, dci: usize) {
+        if self.indices[dci] >= RING_TRBS - 1 {
+            self.indices[dci] -= RING_TRBS - 1;
+            self.cycles[dci] = !self.cycles[dci];
+        }
+    }
+    /// The waiting interrupt-IN TD fails when the device answers it.
+    pub(crate) fn fail_waiting(&mut self, dci: usize, code: u32) {
+        let (trb, _, length) = self.active[dci].expect("an IN TD waits");
+        // The halted endpoint's dequeue pointer names the failed TD.
+        self.indices[dci] -= 1;
+        self.set_state(dci, ENDPOINT_HALTED);
+        self.event(trb, code, TRANSFER_EVENT, dci as u8, length);
     }
     pub(crate) fn command(&mut self) {
         let at = self.commands + (self.command_index * TRB) as u64;
@@ -578,6 +615,14 @@ impl CancelModel {
                                     & !0xf
                             };
                             self.indices[index] = 0;
+                            // SAFETY: the same live input context.
+                            self.cycles[index] = unsafe {
+                                ((parameter + (index as u64 + 1) * self.context_bytes as u64 + 8)
+                                    as *const u64)
+                                    .read_volatile()
+                                    & 1
+                                    != 0
+                            };
                             self.set_state(index, 1);
                         }
                     }
@@ -624,6 +669,7 @@ impl CancelModel {
                     } else {
                         self.dequeues.push(parameter);
                         self.indices[dci] = ((parameter & !0xf) - self.rings[dci]) as usize / TRB;
+                        self.cycles[dci] = parameter & 1 != 0;
                         if let Some(stale) = self.stale.take() {
                             self.event(stale, 26, TRANSFER_EVENT, dci as u8, 0);
                         }
@@ -693,7 +739,12 @@ impl CancelModel {
         legacy.request(request, output).unwrap()
     }
     pub(crate) fn transfer(&mut self, dci: usize) {
-        self.indices[dci] %= RING_TRBS - 1;
+        // A doorbell while a TD waits or the endpoint is halted fetches
+        // nothing: the new TD stays on the ring behind that one.
+        if dci > 1 && !dci.is_multiple_of(2) && self.active[dci].is_some() {
+            return;
+        }
+        self.wrap(dci);
         let at = self.rings[dci] + (self.indices[dci] * TRB) as u64;
         // SAFETY: a doorbell publishes a live transfer ring entry and any
         // data buffer encoded by that entry.
@@ -1036,6 +1087,7 @@ fn cancellation_controller_with_context(
         output: state._output.physical(),
         rings,
         indices: [0; 32],
+        cycles: [true; 32],
         active: [None; 32],
         connected: true,
         fail: None,

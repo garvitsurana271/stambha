@@ -50,6 +50,7 @@ fn unpublished_profile(
         outputs: BTreeMap::new(),
         cursors: BTreeMap::new(),
         pending: BTreeMap::new(),
+        backlog: Vec::new(),
         deferred: Vec::new(),
         enabled: vec![false; max_slots + 1],
         enables: Vec::new(),

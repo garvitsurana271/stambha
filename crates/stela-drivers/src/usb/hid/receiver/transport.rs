@@ -217,7 +217,7 @@ impl UsbInput {
         }
     }
     pub(in crate::usb::hid) fn receiver_progress(&mut self) {
-        if self.state != State::Running || self.retry.is_some() || self.queued.is_none() {
+        if self.state != State::Running || self.retry.is_some() || self.queued.is_empty() {
             return;
         }
         let Ok(Some(link)) = self.admitted_receiver() else {

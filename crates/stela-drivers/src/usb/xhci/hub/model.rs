@@ -1,6 +1,6 @@
 //! Native controller fixture: consumes command/context/EP0/normal TRBs.
 use super::*;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque, btree_map::Entry};
 
 mod bot;
 
@@ -458,6 +458,9 @@ pub(in super::super) struct Hardware {
     root_reset_done: Option<(u32, u64)>,
     pub notification_override: Option<u32>,
     pending_interrupts: BTreeMap<(u8, u8), (u64, u64, usize)>,
+    /// A HID endpoint's TDs behind the pending one, oldest first.
+    #[allow(clippy::type_complexity)]
+    queued_interrupts: Vec<((u8, u8), (u64, u64, usize))>,
     /// Bulk TDs a wedged BOT peer never completes; a Stop Endpoint ends them.
     withheld: BTreeMap<(u8, u8), u64>,
     pub mmio_reads: usize,
@@ -505,6 +508,7 @@ impl Hardware {
             root_reset_done: None,
             notification_override: None,
             pending_interrupts: BTreeMap::new(),
+            queued_interrupts: Vec::new(),
             withheld: BTreeMap::new(),
             mmio_reads: 0,
             mmio_writes: 0,
@@ -735,6 +739,8 @@ impl Hardware {
                     self.endpoints.retain(|(s, _), _| *s != slot);
                 }
                 STOP_ENDPOINT | RESET_ENDPOINT => {
+                    self.queued_interrupts
+                        .retain(|(key, _)| *key != (slot, dci));
                     if let Some((trb, _, _)) = self.pending_interrupts.remove(&(slot, dci)) {
                         // Stopped transfer event precedes Stop ACK.
                         self.event(trb, 26, TRANSFER_EVENT, slot, dci, 0);
@@ -1163,11 +1169,13 @@ impl Hardware {
             assert_eq!(control >> 10 & 0x3f, NORMAL);
             if self.nodes[&self.routes[&slot]].hid.is_some() {
                 assert_eq!(dci, 3);
-                assert!(
-                    self.pending_interrupts
-                        .insert((slot, dci), (trb, buffer, length as usize))
-                        .is_none()
-                );
+                let td = (trb, buffer, length as usize);
+                match self.pending_interrupts.entry((slot, dci)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(td);
+                    }
+                    Entry::Occupied(_) => self.queued_interrupts.push(((slot, dci), td)),
+                }
                 self.complete_interrupts();
                 return;
             }
@@ -1283,6 +1291,14 @@ impl Hardware {
             // SAFETY: only the published interrupt TD owns this device write.
             unsafe { core::ptr::copy_nonoverlapping(report.as_ptr(), buffer as *mut u8, n) };
             self.pending_interrupts.remove(&(slot, dci));
+            if let Some(next) = self
+                .queued_interrupts
+                .iter()
+                .position(|(key, _)| *key == (slot, dci))
+            {
+                let (key, td) = self.queued_interrupts.remove(next);
+                self.pending_interrupts.insert(key, td);
+            }
             self.event(
                 trb,
                 if n < length { SHORT_PACKET } else { SUCCESS },

@@ -1439,16 +1439,20 @@ fn a_host_call_ends_a_run_and_wakes_a_sleeping_pe() {
 fn host_work_for_an_idle_core_calls_a_pe_that_sleeps_waiting_for_an_interrupt() {
     let (hub, kicks) = hub(3);
     // Nobody sleeps.
+    assert!(!hub.server_sleeps(0));
     assert!(!hub.call_sleeping_server(0));
     // PE 0 sleeps serving, but is skipped; PE 2 sleeps in WFE.
     hub.inboxes[0].sleeping.store(true, Ordering::SeqCst);
     hub.inboxes[0].serves.store(true, Ordering::SeqCst);
     hub.inboxes[2].sleeping.store(true, Ordering::SeqCst);
+    assert!(!hub.server_sleeps(0));
     assert!(!hub.call_sleeping_server(0));
     assert_eq!(kicks.load(Ordering::Relaxed), 0);
     assert!(!hub.take_host_call(0) && !hub.take_host_call(2));
     // PE 2 now waits for an interrupt: it is called and woken.
     hub.inboxes[2].serves.store(true, Ordering::SeqCst);
+    assert!(hub.server_sleeps(0));
+    assert_eq!(kicks.load(Ordering::Relaxed), 0, "a look calls nobody");
     assert!(hub.call_sleeping_server(0));
     assert_eq!(kicks.load(Ordering::Relaxed), 1);
     assert!(!hub.take_host_call(0));

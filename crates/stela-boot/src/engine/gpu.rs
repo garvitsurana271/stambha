@@ -543,6 +543,15 @@ fn call_idle_core() -> bool {
     called
 }
 
+/// Whether [`call_idle_core`] would find a PE to call: one other than the
+/// boot PE whose guest sleeps waiting for an interrupt. It calls none.
+#[cfg(feature = "nvk")]
+fn idle_core_sleeps() -> bool {
+    // SAFETY: a published hub is leaked, so it lives for the boot.
+    unsafe { HUB.load(Ordering::Acquire).as_ref() }
+        .is_some_and(|hub| hub.server_sleeps(BOOT_PE.load(Ordering::Relaxed)))
+}
+
 /// Calls a core for raised work: a PE whose guest waits for an interrupt
 /// takes it; with none asleep, the boot PE's slice ends, and it pumps by
 /// [`pump_due`]. A woken PE that found guest work first leaves it to the

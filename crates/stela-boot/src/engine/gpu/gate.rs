@@ -33,7 +33,8 @@ pub(in crate::engine) use stela_drivers::gpu::metal::deferred::Taker;
 use stela_drivers::gpu::metal::{
     compiler::{self, AirCompiler},
     deferred::{
-        ASIDE_AFTER_MILLIS, BACKGROUND_AFTER_MILLIS, busy_pause_after_slice, busy_pause_millis,
+        ASIDE_AFTER_MILLIS, BACKGROUND_AFTER_MILLIS, busy_after_millis, busy_pause_after_slice,
+        busy_pause_millis,
     },
     device::{lifecycle::QuiesceStatus, pass_times},
     error::Error,
@@ -175,6 +176,15 @@ impl core::fmt::Display for Unheld {
 /// ([`busy_pause_millis`]).
 static NEXT_BUSY_JOB: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a busy processor starts a job soon while no other sleeps
+/// (`--prompt-jobs on`, [`busy_after_millis`]).
+static PROMPT_JOBS: AtomicBool = AtomicBool::new(false);
+
+/// `--prompt-jobs`, chosen before any job is queued.
+pub(in crate::engine) fn set_prompt_jobs(on: bool) {
+    PROMPT_JOBS.store(on, Ordering::Relaxed);
+}
+
 /// How long a frontend call waits for the turn before it is answered
 /// `Pending` and made again (`SharedService::set_wait_bound`): its PE takes
 /// no guest interrupt while it waits, and XNU panics when a thread cannot be
@@ -243,13 +253,21 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     if taker == Taker::Busy && now < NEXT_BUSY_JOB.load(Ordering::Relaxed) {
         return false;
     }
-    let older = millis * taker.after_millis();
     let resume_after = millis * taker.resume_after_millis();
     let mut ran = None;
     for service in shared().iter() {
         if !service.jobs_waiting() {
             continue;
         }
+        // Looked up only with a job waiting, so that a look that finds none
+        // stays one load, and each time, as processors fall asleep and wake.
+        let after = match taker {
+            Taker::Busy => {
+                busy_after_millis(PROMPT_JOBS.load(Ordering::Relaxed), super::idle_core_sleeps)
+            }
+            _ => taker.after_millis(),
+        };
+        let older = millis * after;
         let run = || {
             if taker == Taker::Boot {
                 service.run_job(older, resume_after)
@@ -665,7 +683,8 @@ fn report_peaks() {
 /// sleeps waiting for an interrupt is called to start it now. A sleeping PE
 /// wakes only for its guest or the host's service, so a queued job waited
 /// for the next PE that stopped to wait, or 20 ms for a busy one
-/// (`Taker::Busy`), while the guest's call slept and asked again.
+/// (`Taker::Busy`; 1 ms with none asleep and `--prompt-jobs on`), while the
+/// guest's call slept and asked again.
 fn job_waiting() {
     super::call_idle_core();
 }

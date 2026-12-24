@@ -4023,6 +4023,8 @@ fn start_devices(
             gpu::display::set_hold_swaps(options.hold_swaps());
             #[cfg(feature = "nvk")]
             gpu::display::set_pace_flips(options.pace_flips());
+            #[cfg(feature = "nvk")]
+            gpu::gate::set_prompt_jobs(options.prompt_jobs());
             gpu::link::choose(
                 options,
                 host_firmware

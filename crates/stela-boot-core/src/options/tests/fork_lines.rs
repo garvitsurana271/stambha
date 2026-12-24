@@ -99,8 +99,17 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 36] {
+fn forks() -> [Fork; 37] {
     [
+        Fork {
+            valid: &["--prompt-jobs on", "--prompt-jobs off"],
+            set: |o, t| o.prompt_jobs = Some(on(t)),
+            bad: &[
+                ("--prompt-jobs", Error::PromptJobs),
+                ("--prompt-jobs 1", Error::PromptJobs),
+            ],
+            duplicate: Some(Error::DuplicatePromptJobs),
+        },
         Fork {
             valid: &["--acpi-hardware"],
             set: |o, _| o.acpi_hardware = true,

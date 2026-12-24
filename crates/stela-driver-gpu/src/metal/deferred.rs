@@ -222,6 +222,24 @@ impl Taker {
     }
 }
 
+/// How long a queued job waits before [`Taker::Busy`] starts it, in
+/// milliseconds. The 20 ms of [`Taker::after_millis`] leave it to a waiting
+/// processor; with `prompt` (`--prompt-jobs on`) and none asleep
+/// (`idle_asleep`) nobody else would take it, so it waits 1 ms: long enough
+/// for a processor just called awake to come first.
+///
+/// On a Ryzen 5 5600G with every guest CPU busy, 520 jobs waited 29 ms in the
+/// queue on average, 21-45 ms by 10 s interval; in the best interval with
+/// some asleep, 0.24 ms. Part of the longer waits is behind other jobs, which
+/// an earlier start of this one does not remove.
+pub fn busy_after_millis(prompt: bool, idle_asleep: impl FnOnce() -> bool) -> u64 {
+    if prompt && !idle_asleep() {
+        1
+    } else {
+        Taker::Busy.after_millis()
+    }
+}
+
 /// How long a guest call may wait for its job (`SharedService::
 /// longest_parked_wait`) before busy processors give the job about one
 /// processor rather than half of one, in milliseconds.
@@ -423,8 +441,8 @@ pub const fn runs_again(tried: Option<u64>, now: u64, after: u64) -> bool {
 mod tests {
     use super::{
         ASIDE_EVERY, BACKGROUND_AFTER_MILLIS, Lanes, Owner, Pick, Taker, URGENT_WAIT_MILLIS,
-        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, memory_wait_millis,
-        pick, sets_aside,
+        Waited, busy_after_millis, busy_pause_after_slice, busy_pause_millis, busy_wait_millis,
+        memory_wait_millis, pick, sets_aside,
     };
 
     /// A compile that finds no memory outlasts the longest one set aside,
@@ -574,6 +592,22 @@ mod tests {
         // now a frame and a look.
         assert_eq!(busy_wait_millis(), 21);
         assert!(busy_pause_millis(false) < busy_pause_millis(true));
+    }
+
+    #[test]
+    fn a_busy_processor_starts_a_fresh_job_when_no_other_sleeps() {
+        assert_eq!(busy_after_millis(true, || false), 1);
+    }
+
+    #[test]
+    fn a_busy_processor_leaves_a_fresh_job_to_a_sleeping_one() {
+        assert_eq!(busy_after_millis(true, || true), Taker::Busy.after_millis());
+    }
+
+    #[test]
+    fn a_busy_processor_waits_as_before_and_looks_for_no_sleeper_without_prompt_jobs() {
+        let after = busy_after_millis(false, || panic!("looked for a sleeper"));
+        assert_eq!(after, Taker::Busy.after_millis());
     }
 
     #[test]

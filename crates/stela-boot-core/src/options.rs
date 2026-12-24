@@ -369,6 +369,14 @@ pub const VBLANK_HOLD: &str = "--vblank-hold";
 /// setup never writes, so the options revision stays 13.
 pub const HOLD_SWAPS: &str = "--hold-swaps";
 
+/// Lets a busy guest CPU start a waiting shader compilation after a
+/// millisecond while no other sleeps (`--prompt-jobs on|off`). Off, it waits
+/// 20 ms, which leaves the job to a CPU whose guest sleeps, also when there
+/// is none. Off by default until a boot shows what the earlier slices do to
+/// the threads they interrupt. A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const PROMPT_JOBS: &str = "--prompt-jobs";
+
 /// Spaces out the repeats of a flip the display engine was too busy to take
 /// (`--pace-flips on|off`). It takes none until the flip before shows, and
 /// each access of macOS to the display controller asked again, on the boot
@@ -1192,6 +1200,9 @@ pub struct System {
     /// Whether a ready swap waits for the composition before it
     /// ([`HOLD_SWAPS`]); off unless given ([`Self::hold_swaps`]).
     pub hold_swaps: Option<bool>,
+    /// Whether a busy guest CPU starts a shader compilation no sleeping one
+    /// can take ([`PROMPT_JOBS`]); off unless given ([`Self::prompt_jobs`]).
+    pub prompt_jobs: Option<bool>,
     /// Whether repeats of a busy flip are spaced out ([`PACE_FLIPS`]); off
     /// unless given ([`Self::pace_flips`]).
     pub pace_flips: Option<bool>,
@@ -1409,6 +1420,7 @@ impl Default for System {
             early_flip: None,
             vblank_hold: None,
             hold_swaps: None,
+            prompt_jobs: None,
             pace_flips: None,
             asus_mode: None,
             gpu_aspm: None,
@@ -1639,6 +1651,12 @@ impl System {
     /// `--hold-swaps`, else off.
     pub fn hold_swaps(&self) -> bool {
         self.hold_swaps.unwrap_or(false)
+    }
+
+    /// Whether a busy guest CPU starts a shader compilation no sleeping one
+    /// can take: `--prompt-jobs`, else off.
+    pub fn prompt_jobs(&self) -> bool {
+        self.prompt_jobs.unwrap_or(false)
     }
 
     /// Whether repeats of a busy flip are spaced out: `--pace-flips`, else
@@ -2215,6 +2233,10 @@ impl fmt::Display for System {
         line.value(
             HOLD_SWAPS,
             self.hold_swaps.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            PROMPT_JOBS,
+            self.prompt_jobs.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(
             PACE_FLIPS,

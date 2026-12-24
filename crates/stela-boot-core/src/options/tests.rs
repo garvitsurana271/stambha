@@ -248,6 +248,32 @@ fn a_ready_swap_waits_for_no_composition_unless_hold_swaps_is_on() {
 }
 
 #[test]
+fn a_busy_cpu_leaves_a_waiting_job_unless_prompt_jobs_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.prompt_jobs());
+    assert_eq!(plain.prompt_jobs, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --prompt-jobs on", true),
+        ("--system --prompt-jobs off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.prompt_jobs(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --prompt-jobs", Error::PromptJobs),
+        ("--system --prompt-jobs yes", Error::PromptJobs),
+        (
+            "--system --prompt-jobs on --prompt-jobs off",
+            Error::DuplicatePromptJobs,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn a_busy_flip_is_asked_for_at_every_access_unless_pace_flips_is_on() {
     let plain = System::parse("--system").unwrap();
     assert!(!plain.pace_flips());

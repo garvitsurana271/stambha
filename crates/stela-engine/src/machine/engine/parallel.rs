@@ -1352,6 +1352,12 @@ impl Hub {
         true
     }
 
+    /// Whether a PE other than `skip` sleeps that
+    /// [`Self::call_sleeping_server`] would call. It calls none.
+    pub fn server_sleeps(&self, skip: usize) -> bool {
+        self.sleeping_server(skip).is_some()
+    }
+
     /// Whether the host needs PE `pe`'s core; once for each call.
     pub(super) fn take_host_call(&self, pe: usize) -> bool {
         let call = &self.inboxes[pe].host_call;

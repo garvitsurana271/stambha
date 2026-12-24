@@ -203,6 +203,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateVblankHold);
                 }
             }
+            PROMPT_JOBS => {
+                let on = match value().ok_or(Error::PromptJobs)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::PromptJobs),
+                };
+                if options.prompt_jobs.replace(on).is_some() {
+                    return Err(Error::DuplicatePromptJobs);
+                }
+            }
             HOLD_SWAPS => {
                 let on = match value().ok_or(Error::HoldSwaps)? {
                     "on" => true,

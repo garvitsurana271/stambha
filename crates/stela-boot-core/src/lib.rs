@@ -107,6 +107,8 @@ pub mod log_budget;
 pub mod log_sinks;
 pub mod machine_check;
 pub mod madt;
+#[cfg(target_arch = "x86_64")]
+pub mod mem;
 pub mod memory_budget;
 pub mod memory_types;
 pub mod menu_page;

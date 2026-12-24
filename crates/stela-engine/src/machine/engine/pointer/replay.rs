@@ -16,7 +16,7 @@
 //! entries on each thread's own kernel stack.
 
 use super::*;
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 
 /// One run of the model.
 #[derive(Clone, Copy, Debug)]

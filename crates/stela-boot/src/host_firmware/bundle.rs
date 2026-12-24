@@ -9,7 +9,7 @@
 //! (`bundle::Selection::take_late`). A bundle that cannot be read leaves
 //! the boot without it, as the log says; the devices that needed its files
 //! stay off and their drivers say so.
-use super::{open, read_file};
+use super::{Listed, open, read_file};
 use crate::{firmware, handoff::Region, output, paging::PAGE, pci_io};
 use alloc::{format, string::String, vec::Vec};
 use stela_boot_core::host_resources::first_bundle;
@@ -184,6 +184,8 @@ fn load_from(
     // Named by the manifest, and no such file on the volume: the USB lacks
     // it, which `stela repair` puts right, rather than a read that failed.
     let mut absent: Vec<&str> = Vec::new();
+    // Every object lies in this one directory (`bundle::object_path`).
+    let mut listed = Listed::open(root, bundle::DIRECTORY);
     for (artifact, why) in &selection.wanted {
         let Some(index) = bundled
             .bundle
@@ -199,8 +201,12 @@ fn load_from(
             continue;
         };
         let object = &bundled.bundle.objects[index];
-        let path = format!("{}/{}", bundle::DIRECTORY, object.path);
-        let read = match open(root, &path) {
+        let file = match &mut listed {
+            Ok(Some(directory)) => directory.file(object.path),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.clone()),
+        };
+        let read = match file {
             Ok(Some(file)) => read_file(file, Some(object.length), MAX_IMAGE_BYTES),
             Ok(None) => {
                 lacking += 1;

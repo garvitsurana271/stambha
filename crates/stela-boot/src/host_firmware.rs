@@ -3,16 +3,23 @@
 //! relocation. Only immutable bytes in reserved LOADER_DATA pages cross it.
 use crate::Result;
 use crate::{file_kind, firmware, handoff::Region, layout, output, paging::PAGE};
-use alloc::{format, string::ToString, sync::Arc};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub use stela_boot_core::host_resources::Resources;
-use stela_boot_core::host_resources::report;
+use stela_boot_core::host_resources::{find_name, report};
 use stela_contracts::refuse;
 use stela_drivers::firmware::Catalog;
 use stela_loader::host_firmware::{self as manifest, MAX_MANIFEST_BYTES, Manifest, bundle::Held};
 use uefi::{
     CString16,
-    proto::media::file::{Directory, File as _, FileAttribute, FileInfo, FileMode, RegularFile},
+    proto::media::file::{
+        Directory, File as _, FileAttribute, FileHandle, FileInfo, FileMode, RegularFile,
+    },
 };
 mod bundle;
 mod smbios;
@@ -95,63 +102,97 @@ pub unsafe fn after_ebs(resources: &Resources) -> Result<Option<Arc<Catalog>>> {
     Ok(catalog)
 }
 
+/// The names in `directory`, from where its handle stands: a fresh one's
+/// are all of them.
+fn names(directory: &mut Directory) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut buffer = InfoBuffer([0; 1024]);
+    while let Some(info) = directory.read_entry(&mut buffer.0).map_err(|error| {
+        refuse!(
+            "cannot enumerate bounded host firmware path",
+            status = ?error.status()
+        )
+    })? {
+        if names.len() == MAX_DIRECTORY_ENTRIES {
+            return Err(refuse!("host firmware directory has too many entries"));
+        }
+        names.push(info.file_name().to_string());
+    }
+    Ok(names)
+}
+
+/// `part` in `directory`, whose `names` were listed: a name is matched
+/// without case, and only when exactly one matches (`find_name`).
+fn open_listed(
+    directory: &mut Directory,
+    names: &[String],
+    part: &str,
+) -> Result<Option<FileHandle>> {
+    let Some(name) = find_name(names, part)? else {
+        return Ok(None);
+    };
+    let name = CString16::try_from(name).map_err(|_| refuse!("host firmware path is not UCS-2"))?;
+    directory
+        .open(&name, FileMode::Read, FileAttribute::empty())
+        .map(Some)
+        .map_err(|_| refuse!("cannot open present host firmware path"))
+}
+
+fn regular(handle: FileHandle) -> Result<RegularFile> {
+    file_kind::regular(handle)
+        .map_err(|answers| refuse!("host firmware file is a directory", %answers))
+}
+
+/// A directory listed once for the many files opened in it: listing it
+/// again for each of the bundle's files walked its 500 entries each time.
+struct Listed {
+    directory: Directory,
+    names: Vec<String>,
+}
+
+impl Listed {
+    /// The directory at `relative`, `root` itself for none, each component
+    /// resolved as [`open`] resolves it; `None` without it.
+    fn open(root: &mut Directory, relative: &str) -> Result<Option<Self>> {
+        let path = CString16::try_from("\\").map_err(|_| refuse!("invalid firmware root"))?;
+        let mut handle = root
+            .open(&path, FileMode::Read, FileAttribute::empty())
+            .map_err(|error| refuse!("cannot open host firmware root", status = ?error.status()))?;
+        let parts = (!relative.is_empty()).then(|| relative.split('/'));
+        for part in parts.into_iter().flatten() {
+            let mut parent = Self::list(handle)?;
+            let Some(child) = open_listed(&mut parent.directory, &parent.names, part)? else {
+                return Ok(None);
+            };
+            handle = child;
+        }
+        Self::list(handle).map(Some)
+    }
+
+    fn list(handle: FileHandle) -> Result<Self> {
+        let mut directory = file_kind::directory(handle)
+            .map_err(|answers| refuse!("host firmware parent is not a directory", %answers))?;
+        let names = names(&mut directory)?;
+        Ok(Self { directory, names })
+    }
+
+    /// The regular file `name` in it, `None` without one.
+    fn file(&mut self, name: &str) -> Result<Option<RegularFile>> {
+        open_listed(&mut self.directory, &self.names, name)?
+            .map(regular)
+            .transpose()
+    }
+}
+
 /// Resolve each component by enumerating its directory once. UEFI/FAT
 /// case-insensitive matching is accepted only when exactly one entry matches;
 /// a second case alias is refused even on firmware with a case-sensitive driver.
 fn open(root: &mut Directory, relative: &str) -> Result<Option<RegularFile>> {
-    let path = CString16::try_from("\\").map_err(|_| refuse!("invalid firmware root"))?;
-    let directory = root
-        .open(&path, FileMode::Read, FileAttribute::empty())
-        .map_err(|error| refuse!("cannot open host firmware root", status = ?error.status()))?;
-    let mut directory = file_kind::directory(directory)
-        .map_err(|answers| refuse!("host firmware root is not a directory", %answers))?;
-    let mut parts = relative.split('/').peekable();
-    while let Some(part) = parts.next() {
-        let mut found = None;
-        let mut buffer = InfoBuffer([0; 1024]);
-        let mut end = false;
-        for index in 0..=MAX_DIRECTORY_ENTRIES {
-            let Some(info) = directory.read_entry(&mut buffer.0).map_err(|error| {
-                refuse!(
-                    "cannot enumerate bounded host firmware path",
-                    status = ?error.status()
-                )
-            })?
-            else {
-                end = true;
-                break;
-            };
-            if index == MAX_DIRECTORY_ENTRIES {
-                return Err(refuse!("host firmware directory has too many entries"));
-            }
-            let name = info.file_name().to_string();
-            if name.eq_ignore_ascii_case(part) {
-                if found.is_some() {
-                    return Err(refuse!("ambiguous host firmware path case aliases"));
-                }
-                found = Some(name);
-            }
-        }
-        if !end {
-            return Err(refuse!("host firmware directory has too many entries"));
-        }
-        let Some(name) = found else {
-            return Ok(None);
-        };
-        let name = CString16::try_from(name.as_str())
-            .map_err(|_| refuse!("host firmware path is not UCS-2"))?;
-        let handle = directory
-            .open(&name, FileMode::Read, FileAttribute::empty())
-            .map_err(|_| refuse!("cannot open present host firmware path"))?;
-        if parts.peek().is_none() {
-            return file_kind::regular(handle)
-                .map(Some)
-                .map_err(|answers| refuse!("host firmware file is a directory", %answers));
-        }
-        directory = file_kind::directory(handle)
-            .map_err(|answers| refuse!("host firmware parent is not a directory", %answers))?;
+    let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    match Listed::open(root, parent)? {
+        Some(mut parent) => parent.file(name),
+        None => Ok(None),
     }
-    Err(refuse!("empty host firmware path"))
 }
 
 fn read_file(mut file: RegularFile, expected: Option<usize>, limit: usize) -> Result<Region> {

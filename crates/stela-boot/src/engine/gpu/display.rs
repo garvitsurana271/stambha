@@ -71,6 +71,22 @@ pub(in crate::engine) fn set_vblank_hold(on: bool) {
     }
 }
 
+/// Whether a flip the display engine was too busy to take is asked for
+/// again a millisecond later at the soonest, or at the display's own next
+/// look, and not at every access to the display controller
+/// (`--pace-flips on`).
+static PACE_FLIPS: AtomicBool = AtomicBool::new(false);
+
+/// `--pace-flips`, chosen before any display is taken.
+pub(in crate::engine) fn set_pace_flips(on: bool) {
+    PACE_FLIPS.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY repeats of a busy flip are spaced out (--pace-flips on)\n"
+        ));
+    }
+}
+
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
 
@@ -296,17 +312,24 @@ impl Scanout for KmsScanout {
         self.composition.accepts_present()
     }
 
+    fn busy_flips(&self) -> Option<u64> {
+        let (_, display) = self.display.as_ref()?;
+        PACE_FLIPS
+            .load(Ordering::Relaxed)
+            .then(|| display.busy_flips())
+    }
+
     fn flush(&mut self) -> Result<()> {
-        if let Some((name, display)) = &mut self.display {
-            self.composition.flush(name, display, self.tsc_hz);
-            let flushed = display.flush();
-            finish_present(display, flushed)?;
-        }
-        self.date_vblank();
-        self.follow_lid();
-        self.follow_brightness();
-        self.look();
-        Ok(())
+        self.flush_by(|display| display.flush())
+    }
+
+    fn flush_held(&mut self) -> Result<bool> {
+        let mut held = false;
+        self.flush_by(|display| {
+            held = display.flush_held()?;
+            Ok(())
+        })?;
+        Ok(held)
     }
 
     /// Display sleep turns the outputs off, and a wake lights them again;
@@ -341,6 +364,23 @@ fn panels_only(display: &Display<Node>) -> bool {
 }
 
 impl KmsScanout {
+    /// What a flush does, the display's own part of it by `flush`.
+    fn flush_by(
+        &mut self,
+        flush: impl FnOnce(&mut Display<Node>) -> Result<(), DisplayError>,
+    ) -> Result<()> {
+        if let Some((name, display)) = &mut self.display {
+            self.composition.flush(name, display, self.tsc_hz);
+            let flushed = flush(display);
+            finish_present(display, flushed)?;
+        }
+        self.date_vblank();
+        self.follow_lid();
+        self.follow_brightness();
+        self.look();
+        Ok(())
+    }
+
     /// Follow a move of the lid's request ([`crate::engine::lid`],
     /// `--lid method`) on the display taken, as the guest's display
     /// sleep's power is applied ([`stela_boot_core::lid_panel::PanelPower`]):

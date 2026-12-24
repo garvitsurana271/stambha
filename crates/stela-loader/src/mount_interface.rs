@@ -64,6 +64,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--hold-swaps on|off`, a hand-written opt-in that
 /// keeps a ready swap queued while the GPU composes the frame before it: no
 /// line setup writes holds it.
+/// So does the fork's `--pace-flips on|off`, a hand-written opt-in that
+/// spaces out repeats of a flip the display engine was too busy to take: no
+/// line setup writes holds it.
 /// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
 /// hand-written options that turn the host's ACPI hardware mode on or off
 /// where a laptop runs it by default: no line setup writes holds them.

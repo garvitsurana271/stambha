@@ -248,6 +248,32 @@ fn a_ready_swap_waits_for_no_composition_unless_hold_swaps_is_on() {
 }
 
 #[test]
+fn a_busy_flip_is_asked_for_at_every_access_unless_pace_flips_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.pace_flips());
+    assert_eq!(plain.pace_flips, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --pace-flips on", true),
+        ("--system --pace-flips off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.pace_flips(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --pace-flips", Error::PaceFlips),
+        ("--system --pace-flips yes", Error::PaceFlips),
+        (
+            "--system --pace-flips on --pace-flips off",
+            Error::DuplicatePaceFlips,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();

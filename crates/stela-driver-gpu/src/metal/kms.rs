@@ -497,6 +497,11 @@ pub struct Display<D> {
     stale: [Range<usize>; 3],
     /// The hidden buffer holds a frame whose flip is not requested yet.
     queued: bool,
+    /// The controller that was too busy for that frame's flip when it was
+    /// last requested, and is asked again only for that.
+    busy: Option<u32>,
+    /// How often a queued frame's flip was answered as busy.
+    busy_flips: u64,
     /// The row a producer fills before it is copied to video memory.
     row: Vec<u8>,
     /// The outputs showing the picture; the first paces the flips and
@@ -1911,6 +1916,8 @@ impl<D: Drm> Display<D> {
             // Each buffer holds black, and the front the console's text.
             stale: [0..height as usize, 0..height as usize, 0..height as usize],
             queued: false,
+            busy: None,
+            busy_flips: 0,
             row: Vec::new(),
             heads,
             crtcs,
@@ -1977,6 +1984,8 @@ impl<D: Drm> Display<D> {
     /// Run head `index`'s controller in its mode on its connector, showing
     /// the buffer on screen.
     fn set_mode(&mut self, index: usize) -> Result<(), Error> {
+        // A controller set again may take the flip it was busy for.
+        self.busy = None;
         let head = &self.heads[index];
         let mut connectors = head.connector;
         let mut set = Crtc {
@@ -2618,6 +2627,7 @@ impl<D: Drm> Display<D> {
     /// GPU draws the newer frame over it, the rows it showed included.
     pub fn draw_rows(&mut self, damage: Option<Range<usize>>) -> (u32, Range<usize>) {
         self.queued = false;
+        self.busy = None;
         let height = self.height as usize;
         let damage = damage.map_or(0..height, |rows| {
             rows.start.min(height)..rows.end.min(height)
@@ -2653,6 +2663,7 @@ impl<D: Drm> Display<D> {
     pub fn queue_drawn(&mut self) {
         self.stale[2] = 0..0;
         self.queued = true;
+        self.busy = None;
     }
 
     /// Whether a frame waits in the hidden buffer for its flip to be
@@ -2716,6 +2727,36 @@ impl<D: Drm> Display<D> {
     /// pacing output the frame stays in the hidden buffer and shows with
     /// the next one; another output keeps its picture until the next frame.
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.flush_flips(false)
+    }
+
+    /// As [`Self::flush`], without asking again for a flip the engine
+    /// answered as busy: whether one was held back. Only that request is
+    /// left out. Power, a refresh rate and the outputs that follow the first
+    /// are served, and a frame not asked for yet, or whose controller may
+    /// answer otherwise since its power, its mode or the output that paces
+    /// changed, is asked for. Where a request must wait nothing is asked,
+    /// so nothing is held back.
+    pub fn flush_held(&mut self) -> Result<bool, Error> {
+        let pacer = self.heads.iter().find(|head| !head.off);
+        let held = self.queued
+            && !self.dark
+            && self.power.is_none()
+            && self.retime.is_none()
+            && self.busy.is_some()
+            && self.busy == pacer.map(|head| head.crtc)
+            && self.drm.immediate();
+        self.flush_flips(held).map(|()| held)
+    }
+
+    /// How often a queued frame's flip was answered as busy so far.
+    pub fn busy_flips(&self) -> u64 {
+        self.busy_flips
+    }
+
+    /// [`Self::flush`], or [`Self::flush_held`] with the queued frame's flip
+    /// `held` back.
+    fn flush_flips(&mut self, held: bool) -> Result<(), Error> {
         if !self.queued() || !self.drm.immediate() {
             return Ok(());
         }
@@ -2734,7 +2775,8 @@ impl<D: Drm> Display<D> {
         // output that is on paces until a look sets the first again; with
         // none on the frame stays queued.
         let pacer = self.heads.iter().position(|head| !head.off);
-        if let (true, Some(pacer)) = (self.queued, pacer) {
+        if let (true, Some(pacer)) = (self.queued && !held, pacer) {
+            self.busy = None;
             match self.flip(pacer, self.buffers[2].framebuffer) {
                 0 => {
                     self.queued = false;
@@ -2745,7 +2787,10 @@ impl<D: Drm> Display<D> {
                         head.behind = index != pacer && !head.off;
                     }
                 }
-                BUSY => {}
+                BUSY => {
+                    self.busy = Some(self.heads[pacer].crtc);
+                    self.busy_flips = self.busy_flips.wrapping_add(1);
+                }
                 error => {
                     self.queued = false;
                     flushed = Err(Error::Request(error));

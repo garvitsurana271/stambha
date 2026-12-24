@@ -210,6 +210,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateHoldSwaps);
                 }
             }
+            PACE_FLIPS => {
+                let on = match value().ok_or(Error::PaceFlips)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::PaceFlips),
+                };
+                if options.pace_flips.replace(on).is_some() {
+                    return Err(Error::DuplicatePaceFlips);
+                }
+            }
             ASUS_MODE => {
                 let mode = AsusMode::parse(value().ok_or(Error::AsusMode)?)?;
                 if options.asus_mode.replace(mode).is_some() {

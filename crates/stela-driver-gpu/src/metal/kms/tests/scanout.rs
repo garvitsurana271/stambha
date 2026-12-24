@@ -351,3 +351,74 @@ fn a_composed_frames_refused_flip_is_reported_by_the_flush_that_asked() {
     assert!(!display.queued());
     assert_eq!(display.drm.flip_requests, 1);
 }
+
+#[test]
+fn a_held_flush_leaves_a_busy_flip_be_and_asks_for_a_new_frames() {
+    let mut card = Card::new(vec![mode(2, 2, PREFERRED)]);
+    card.busy = 2;
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    display.draw_rows(None);
+    display.queue_drawn();
+    // Not asked for yet: a held flush asks.
+    assert_eq!(display.flush_held(), Ok(false));
+    assert_eq!((display.drm.flip_requests, display.busy_flips()), (1, 1));
+    // Asked and busy: held back, and still queued.
+    for _ in 0..3 {
+        assert_eq!(display.flush_held(), Ok(true));
+        assert!(display.queued());
+    }
+    assert_eq!(display.drm.flip_requests, 1);
+    // Where a request must wait nothing is asked, so nothing is held back.
+    display.drm.immediate = false;
+    assert_eq!(display.flush_held(), Ok(false));
+    display.drm.immediate = true;
+    display.flush().unwrap();
+    assert_eq!((display.drm.flip_requests, display.busy_flips()), (2, 2));
+    assert_eq!(display.flush_held(), Ok(true));
+    // A frame drawn over it is another flip.
+    display.draw_rows(None);
+    display.queue_drawn();
+    assert_eq!(display.flush_held(), Ok(false));
+    assert!(!display.queued());
+    assert_eq!((display.drm.flip_requests, display.busy_flips()), (3, 2));
+    assert_eq!(display.flush_held(), Ok(false));
+}
+
+#[test]
+fn a_held_flush_still_applies_power_and_a_refresh_rate_and_then_asks() {
+    use super::outputs::at;
+    let mut card = Card::new(vec![at(2, 2, PREFERRED, 60), at(2, 2, 0, 120)]);
+    card.busy = 1;
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    display.present(&[1; 16]).unwrap();
+    assert_eq!(display.flush_held(), Ok(true));
+    // Both are asked for off the boot processor and wait for a flush.
+    let now = display.refresh_millihertz();
+    let rates = display.refresh_rates();
+    let rate = rates.into_iter().find(|&rate| rate != now).unwrap();
+    display.drm.immediate = false;
+    display.set_refresh(rate).unwrap();
+    display.drm.immediate = true;
+    assert_eq!(display.flush_held(), Ok(false));
+    assert_eq!(display.refresh_millihertz(), rate);
+    assert_eq!(
+        display.drm.flip_requests, 2,
+        "the mode set may have freed it"
+    );
+    assert!(!display.queued());
+
+    display.drm.busy = 1;
+    display.present(&[2; 16]).unwrap();
+    display.drm.immediate = false;
+    display.set_power(false).unwrap();
+    display.drm.immediate = true;
+    assert_eq!(display.flush_held(), Ok(false));
+    assert!(display.dark && display.power.is_none());
+    // Asleep, no flip is asked for, so none is held back.
+    assert_eq!(display.flush_held(), Ok(false));
+    display.drm.immediate = false;
+    display.set_power(true).unwrap();
+    display.drm.immediate = true;
+    assert_eq!(display.flush_held(), Ok(false));
+    assert!(!display.dark && !display.queued());
+}

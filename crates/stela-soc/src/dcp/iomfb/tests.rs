@@ -3853,6 +3853,21 @@ struct FlipBench {
     /// Whether the sink takes no frame while one is composed
     /// (`--hold-swaps on`).
     hold: bool,
+    /// Whether the sink wants repeats of a busy flip spaced out
+    /// (`--pace-flips on`).
+    pace: bool,
+    /// How far apart macOS accesses the display controller, each access
+    /// bringing a flush; 0 for never.
+    traffic: u64,
+    /// The flips asked for while the last had yet to show, and the counter
+    /// at each.
+    busy: Vec<u64>,
+    /// The queued flip was answered as busy.
+    refused: bool,
+    /// Flushes that left a busy flip be, and those that did the rest of a
+    /// flush's work.
+    held: u32,
+    flushes: u32,
     /// The frame being composed, by its commit, and when it completes.
     composing: Option<(u64, u64)>,
     /// The composed frame whose flip the driver has not taken.
@@ -3873,20 +3888,30 @@ impl FlipBench {
     /// it: 0.2 ms, this simulation's assumption.
     const ARM: u64 = 4_800;
 
-    fn flush(&mut self) {
+    /// A flush; `held`, without asking again for a busy flip, and whether
+    /// one was left be.
+    fn flush(&mut self, held: bool) -> bool {
+        self.flushes += 1;
         if let Some((commit, completes)) = self.composing
             && self.now >= completes
         {
             self.composing = None;
             self.queued = Some(commit);
+            self.refused = false;
         }
-        if self.now >= self.shows
-            && let Some(commit) = self.queued.take()
-        {
+        if held && self.queued.is_some() && self.refused {
+            self.held += 1;
+            return true;
+        }
+        if self.queued.is_some() && self.now < self.shows {
+            self.busy.push(self.now);
+            self.refused = true;
+        } else if let Some(commit) = self.queued.take() {
             let ready = self.now + Self::ARM;
             self.shows = Self::BLANK + (ready - Self::BLANK).div_ceil(Self::PERIOD) * Self::PERIOD;
             self.shown.push((commit, self.shows));
         }
+        false
     }
 }
 
@@ -3910,7 +3935,7 @@ impl Scanout for FlipScreen {
         _: &dyn Fn(u64) -> Option<u64>,
     ) -> Result<scanout::GpuPresent> {
         let mut bench = self.0.lock().unwrap();
-        bench.flush();
+        bench.flush(false);
         let replaced = bench.composing.is_some() || bench.queued.take().is_some();
         bench.replaced += u32::from(replaced);
         let composes = bench.composes[bench.commits % bench.composes.len()];
@@ -3929,8 +3954,15 @@ impl Scanout for FlipScreen {
         let bench = self.0.lock().unwrap();
         !bench.hold || bench.composing.is_none()
     }
+    fn busy_flips(&self) -> Option<u64> {
+        let bench = self.0.lock().unwrap();
+        bench.pace.then_some(bench.busy.len() as u64)
+    }
+    fn flush_held(&mut self) -> Result<bool> {
+        Ok(self.0.lock().unwrap().flush(true))
+    }
     fn flush(&mut self) -> Result<()> {
-        self.0.lock().unwrap().flush();
+        self.0.lock().unwrap().flush(false);
         Ok(())
     }
 }
@@ -3939,8 +3971,8 @@ impl Scanout for FlipScreen {
 /// second and later monitor blanks after their commit, the frames
 /// replaced, the average ticks from commit to blank, the display's looks
 /// for each frame, the frames whose blank did not follow the last frame's by
-/// as many periods as they were presented apart, and each frame's commit and
-/// blank.
+/// as many periods as they were presented apart, the flips asked for while
+/// busy, and each frame's commit and blank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Flips {
     first: usize,
@@ -3950,6 +3982,7 @@ struct Flips {
     latency: u64,
     looks: u32,
     uneven: usize,
+    busy: usize,
     shown: Vec<(u64, u64)>,
 }
 
@@ -3980,8 +4013,14 @@ fn run_flips(bench: FlipBench, every: u32) -> Flips {
     let mut vblank = methods.last_vblank;
     let mut vblanks = 0u32;
     while frames < FRAMES || methods.scanout.as_ref().unwrap().queued() {
-        let now = methods.refresh_deadline().expect("vblanks are wanted") + WAKE;
-        bench.lock().unwrap().now = now;
+        let mut now = methods.refresh_deadline().expect("vblanks are wanted") + WAKE;
+        {
+            let mut bench = bench.lock().unwrap();
+            if bench.traffic != 0 {
+                now = now.min(bench.now + bench.traffic);
+            }
+            bench.now = now;
+        }
         if methods.next_refresh <= now && frames < FRAMES {
             vblanks += 1;
             if vblanks.is_multiple_of(every) {
@@ -4034,6 +4073,7 @@ fn run_flips(bench: FlipBench, every: u32) -> Flips {
             .windows(2)
             .filter(|pair| pair[1].1 - pair[0].1 != u64::from(every) * FlipBench::PERIOD)
             .count(),
+        busy: bench.busy.len(),
         shown: bench.shown.clone(),
     }
 }
@@ -4173,4 +4213,198 @@ fn a_gpu_late_frame_after_frame_shows_its_frames_only_when_swaps_are_held() {
         assert_eq!((off.shown.len(), off.replaced), (1, 59), "{early}");
         assert_eq!((on.shown.len(), on.replaced), (60, 0), "{early}");
     }
+}
+
+/// Every access of macOS to the display controller asks for a flip the
+/// engine cannot take before the last one shows; spaced out, a few do, and
+/// each frame shows at the same blank. Run with `--nocapture` for the table.
+#[test]
+fn spaced_out_repeats_of_a_busy_flip_show_every_frame_at_the_same_blank() {
+    let ms = COUNTER_HZ / 1000;
+    std::println!("traffic_us every early busy_before busy_after");
+    for traffic in [0, ms / 20, ms / 4, 3 * ms] {
+        for composes in [
+            std::vec![3 * ms, 12 * ms, 5 * ms, 14 * ms],
+            std::vec![10 * ms],
+        ] {
+            for (every, early) in [(1, false), (1, true), (2, true), (3, false)] {
+                let [off, on] = [false, true].map(|pace| {
+                    let bench = FlipBench {
+                        composes: composes.clone(),
+                        early,
+                        pace,
+                        traffic,
+                        ..FlipBench::default()
+                    };
+                    run_flips(bench, every)
+                });
+                std::println!(
+                    "{} {every} {early} {} {}",
+                    traffic * 1000 / ms,
+                    off.busy,
+                    on.busy
+                );
+                let shown = |flips: &Flips| {
+                    let blanks = flips.shown.iter().map(|&(_, blank)| blank);
+                    blanks.collect::<Vec<_>>()
+                };
+                assert_eq!(shown(&on), shown(&off), "{traffic} {every} {early}");
+                assert_eq!(on.replaced, off.replaced);
+                assert!(on.busy <= off.busy, "{on:?} {off:?}");
+                // At 50 us apart, a refusal a millisecond where 20 were.
+                if traffic == ms / 20 && off.busy > 200 {
+                    assert!(on.busy * 5 < off.busy, "{} {}", on.busy, off.busy);
+                }
+            }
+        }
+    }
+}
+
+/// A display on `bench` that has presented one frame at its first vblank,
+/// which it returns, and is told of no other: only the scanout wakes it.
+fn presented_once(bench: &alloc::sync::Arc<std::sync::Mutex<FlipBench>>) -> (Methods, u64) {
+    let mut methods = Methods::new(Box::new(FlipScreen(bench.clone())), interface());
+    let mut ram = guest_ram();
+    bench.lock().unwrap().now = 1000;
+    methods.refresh(1000);
+    let id = start_swap(&mut methods);
+    returned(methods.call(*b"A407", &submission(id, &[(0, 4, 2, 0x1000)]), 0xc));
+    let vblank = methods.refresh_deadline().unwrap();
+    bench.lock().unwrap().now = vblank;
+    let compose = methods.compose(vblank, DART_PAGE, resolve).unwrap();
+    compose.run(&mut ram);
+    assert!(methods.finish_compose(0).unwrap());
+    while let Some(callback) = methods.take_callback() {
+        (callback.then)(&mut methods, &[]).unwrap();
+    }
+    (methods, vblank)
+}
+
+/// A look at `now`, and how many flips it asked for in vain.
+fn look(
+    methods: &mut Methods,
+    bench: &alloc::sync::Arc<std::sync::Mutex<FlipBench>>,
+    now: u64,
+) -> usize {
+    let before = {
+        let mut bench = bench.lock().unwrap();
+        bench.now = now;
+        bench.busy.len()
+    };
+    methods.refresh(now);
+    bench.lock().unwrap().busy.len() - before
+}
+
+#[test]
+fn the_last_flip_of_an_idle_screen_is_asked_for_at_the_next_vblank_while_its_repeats_wait() {
+    // The flip before shows only after two more vblanks.
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        composes: std::vec![1],
+        pace: true,
+        shows: 3 * FlipBench::PERIOD,
+        ..FlipBench::default()
+    }));
+    let (mut methods, vblank) = presented_once(&bench);
+    let mut now = vblank;
+    let mut vblanks = 0;
+    while bench.lock().unwrap().shown.is_empty() {
+        // Nothing but the display's own wake-ups, each a vblank: a flip
+        // that waits is always asked for at the next one.
+        assert!(methods.scanout.as_ref().unwrap().queued());
+        let next = methods.refresh_deadline().expect("a flip still waits");
+        assert_eq!(next, methods.next_refresh);
+        assert!(next > now);
+        now = next;
+        look(&mut methods, &bench, now);
+        vblanks += 1;
+        assert!(vblanks < 5, "the flip was never asked for");
+    }
+    assert!(!bench.lock().unwrap().busy.is_empty());
+    assert_eq!(methods.refresh_deadline(), None);
+}
+
+#[test]
+fn a_flush_that_leaves_a_busy_flip_be_never_moves_the_time_it_is_asked_for_again() {
+    let ms = COUNTER_HZ / 1000;
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        composes: std::vec![1],
+        pace: true,
+        shows: u64::MAX,
+        ..FlipBench::default()
+    }));
+    let (mut methods, vblank) = presented_once(&bench);
+    let start = vblank + ms;
+    assert_eq!(look(&mut methods, &bench, start), 1);
+    // No access was held back yet: the next vblank is soon enough.
+    assert_eq!(methods.refresh_deadline(), Some(methods.next_refresh));
+    let flushes = bench.lock().unwrap().flushes;
+    for tenth in 1..10 {
+        assert_eq!(look(&mut methods, &bench, start + tenth * ms / 10), 0);
+        // One held back wakes the display when the time ends, with no
+        // other access needed.
+        assert_eq!(methods.refresh_deadline(), Some(start + ms));
+    }
+    {
+        // The rest of each flush was done.
+        let bench = bench.lock().unwrap();
+        assert_eq!((bench.held, bench.flushes - flushes), (9, 9));
+    }
+    assert_eq!(look(&mut methods, &bench, start + ms), 1);
+    assert_eq!(methods.refresh_deadline(), Some(methods.next_refresh));
+    // The next vblank asks, however soon it follows a busy answer.
+    let next = methods.next_refresh;
+    assert_eq!(look(&mut methods, &bench, next - ms / 2), 1);
+    assert_eq!(look(&mut methods, &bench, next - ms / 4), 0);
+    assert_eq!(look(&mut methods, &bench, next), 1);
+}
+
+#[test]
+fn a_busy_flips_wait_takes_none_of_the_looks_an_early_flip_adds() {
+    let ms = COUNTER_HZ / 1000;
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        composes: std::vec![1],
+        early: true,
+        pace: true,
+        shows: u64::MAX,
+        ..FlipBench::default()
+    }));
+    let (mut methods, vblank) = presented_once(&bench);
+    let mut asked = Vec::new();
+    // An access every 50 us beside the display's own looks.
+    let mut now = vblank;
+    while now < vblank + 8 * ms {
+        now = (now + ms / 20).min(methods.refresh_deadline().unwrap());
+        if look(&mut methods, &bench, now) == 1 {
+            asked.push(now - vblank);
+        }
+    }
+    let last = methods.next_refresh - vblank - FlipBench::PERIOD / 2 - ms;
+    for early in [ms / 2, ms, 2 * ms, 4 * ms, last] {
+        assert!(asked.contains(&early), "{early} not in {asked:?}");
+    }
+    assert!(asked.len() < 16, "{asked:?}");
+}
+
+#[test]
+fn a_new_frame_is_asked_for_at_once_while_the_repeats_of_the_last_wait() {
+    let ms = COUNTER_HZ / 1000;
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
+        composes: std::vec![1],
+        pace: true,
+        shows: u64::MAX,
+        ..FlipBench::default()
+    }));
+    let (mut methods, vblank) = presented_once(&bench);
+    let start = vblank + ms;
+    assert_eq!(look(&mut methods, &bench, start), 1);
+    assert_eq!(look(&mut methods, &bench, start + ms / 10), 0);
+    {
+        // The frame drawn over it completes, and the engine is free again.
+        let mut bench = bench.lock().unwrap();
+        bench.queued = None;
+        bench.composing = Some((start, start));
+        bench.shows = 0;
+    }
+    look(&mut methods, &bench, start + ms / 5);
+    assert_eq!(bench.lock().unwrap().shown.len(), 1);
 }

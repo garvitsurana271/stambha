@@ -369,6 +369,17 @@ pub const VBLANK_HOLD: &str = "--vblank-hold";
 /// revision stays 13.
 pub const HOLD_SWAPS: &str = "--hold-swaps";
 
+/// Spaces out the repeats of a flip the display engine was too busy to take
+/// (`--pace-flips on|off`). It takes none until the flip before shows, and
+/// each access of macOS to the display controller asked again, on the boot
+/// CPU under the devices' lock. On, an access within 1 ms of a busy answer
+/// does not ask, and the flip is asked for when that time ends, at the next
+/// vblank or at a look `--early-flip` adds, whichever is first. Off by
+/// default: a flip can be asked for up to a millisecond after the engine
+/// could take it, and no boot has shown what the requests cost. A
+/// hand-written opt-in setup never writes, so the options revision stays 13.
+pub const PACE_FLIPS: &str = "--pace-flips";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -1134,6 +1145,9 @@ pub struct System {
     /// Whether a ready swap waits for the composition before it
     /// ([`HOLD_SWAPS`]); off unless given ([`Self::hold_swaps`]).
     pub hold_swaps: Option<bool>,
+    /// Whether repeats of a busy flip are spaced out ([`PACE_FLIPS`]); off
+    /// unless given ([`Self::pace_flips`]).
+    pub pace_flips: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -1345,6 +1359,7 @@ impl Default for System {
             early_flip: None,
             vblank_hold: None,
             hold_swaps: None,
+            pace_flips: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1574,6 +1589,12 @@ impl System {
     /// `--hold-swaps`, else off.
     pub fn hold_swaps(&self) -> bool {
         self.hold_swaps.unwrap_or(false)
+    }
+
+    /// Whether repeats of a busy flip are spaced out: `--pace-flips`, else
+    /// off.
+    pub fn pace_flips(&self) -> bool {
+        self.pace_flips.unwrap_or(false)
     }
 
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
@@ -2141,6 +2162,10 @@ impl fmt::Display for System {
         line.value(
             HOLD_SWAPS,
             self.hold_swaps.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            PACE_FLIPS,
+            self.pace_flips.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;

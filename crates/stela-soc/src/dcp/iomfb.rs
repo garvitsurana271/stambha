@@ -680,6 +680,13 @@ const FLIP_LOOKS: [u64; 4] = [
 /// would have put it.
 const FLIP_MARGIN: u64 = COUNTER_HZ / 1000;
 
+/// How long after a flip was answered as busy the display's other accesses
+/// leave it be ([`Scanout::busy_flips`]): 1 ms. The engine takes the next
+/// flip once the last one shows, at a blank, so the requests between are
+/// refused alike; one held back a millisecond past that blank still has the
+/// rest of the refresh to reach the next.
+const FLIP_RETRY: u64 = COUNTER_HZ / 1000;
+
 /// The refresh period of `refresh` millihertz in counter ticks, rounded.
 fn refresh_ticks(refresh: u32) -> u64 {
     let refresh = u64::from(refresh.max(1));
@@ -913,6 +920,12 @@ pub struct Methods {
     next_refresh: u64,
     /// The counter at the last look ([`Self::refresh`]).
     looked: u64,
+    /// The scanout's count of busy flips as last read
+    /// ([`Scanout::busy_flips`]), until when a flush asks for none again,
+    /// and whether one was held back since.
+    busy_flips: u64,
+    flip_retry: u64,
+    flip_owed: bool,
     /// The monitor's refresh period, in counter ticks.
     refresh_ticks: u64,
     /// The last vblank the display passed whose latch is still open: a
@@ -1099,6 +1112,9 @@ impl Methods {
             swap_info_sent: 0,
             next_refresh: 0,
             looked: 0,
+            busy_flips: 0,
+            flip_retry: 0,
+            flip_owed: false,
             refresh_ticks: refresh_ticks(refresh),
             latched: None,
             refresh: None,
@@ -1417,8 +1433,21 @@ impl Methods {
     /// vblank, while the AP's notification clients listen for it on a lit
     /// display ([`Self::vsyncs`]), a swap waits for one or the scanout
     /// holds work for a later flush. A flip still to be asked for brings
-    /// the look forward ([`Self::flip_look`]).
+    /// the look forward ([`Self::flip_look`]), and so does one an access
+    /// was held back from asking for again ([`Self::flush_scanout`]).
     pub fn refresh_deadline(&self) -> Option<u64> {
+        let look = self.next_look()?;
+        let owed = self.flip_owed && self.scanout.is_some();
+        Some(if owed {
+            look.min(self.flip_retry)
+        } else {
+            look
+        })
+    }
+
+    /// The display's next look of its own: its next vblank or a look ahead
+    /// of it ([`Self::refresh_deadline`]).
+    fn next_look(&self) -> Option<u64> {
         let wanted = self.vsyncs()
             || (!self.frames.is_empty() && self.display.borrow().active())
             || self.display.borrow().active() != self.sink_powered
@@ -1474,17 +1503,14 @@ impl Methods {
     /// told of them. The first look starts the grid.
     pub fn refresh(&mut self, now: u64) {
         self.observe(now);
+        // Read before this look is counted as taken.
+        let due = now >= self.flip_retry || self.next_look().is_some_and(|look| look <= now);
         self.looked = self.looked.max(now);
         if self.shut_down {
             return;
         }
         self.apply_power();
-        if let Some(scanout) = self.scanout.as_mut()
-            && scanout.queued()
-            && let Err(reason) = scanout.flush()
-        {
-            self.refusal(format!("DCP scanout refused a queued frame: {reason}"));
-        }
+        self.flush_scanout(now, due);
         if self.next_refresh != 0 && now < self.next_refresh {
             return;
         }
@@ -1512,6 +1538,46 @@ impl Methods {
             self.refresh = Some(due);
         }
         self.close_window(due);
+    }
+
+    /// Flush what the scanout queued: `due` at a look of the display's own
+    /// and once [`FLIP_RETRY`] is over, or at another access. A flip is
+    /// refused as busy until the one before it shows, and each access of
+    /// macOS to the display controller brings a flush. For a sink that
+    /// counts those refusals ([`Scanout::busy_flips`]) the accesses within
+    /// [`FLIP_RETRY`] of one leave the flip be, and nothing else
+    /// ([`Scanout::flush_held`]).
+    ///
+    /// The display's own looks, at each vblank and ahead of it
+    /// ([`Self::flip_look`]), always ask, so a flip waits for no later one
+    /// than it did. One an access was held back from asking for is asked for
+    /// when that time ends, whether another access comes or not
+    /// ([`Self::refresh_deadline`]). Only an answer moves that time, not a
+    /// flush that was held back. An answer a present got is counted from the
+    /// next flush, which still asks.
+    fn flush_scanout(&mut self, now: u64, due: bool) {
+        let Some(scanout) = self.scanout.as_mut().filter(|scanout| scanout.queued()) else {
+            self.flip_owed = false;
+            return;
+        };
+        let hold = !due && scanout.busy_flips() == Some(self.busy_flips);
+        let flushed = match hold {
+            true => scanout.flush_held(),
+            false => scanout.flush().map(|()| false),
+        };
+        if let Some(busy) = scanout.busy_flips()
+            && busy != self.busy_flips
+        {
+            self.busy_flips = busy;
+            self.flip_retry = now + FLIP_RETRY;
+        }
+        match flushed {
+            Ok(held) => self.flip_owed = held || hold && self.flip_owed,
+            Err(reason) => {
+                self.flip_owed = false;
+                self.refusal(format!("DCP scanout refused a queued frame: {reason}"));
+            }
+        }
     }
 
     /// Whether a vblank sends its vsync (`D588`): while the AP has a

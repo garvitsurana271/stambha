@@ -329,6 +329,22 @@ pub trait Scanout {
         true
     }
 
+    /// For a sink that wants repeats of a flip its display engine was too
+    /// busy to take spaced out (`--pace-flips on`), how often one was
+    /// answered so: the model then brings [`Self::flush_held`], not
+    /// [`Self::flush`], to the display's other accesses for a while after
+    /// each. `None`, the default, asks again at every flush.
+    fn busy_flips(&self) -> Option<u64> {
+        None
+    }
+
+    /// As [`Self::flush`], without asking again for a flip that was answered
+    /// as busy, and whether one was held back. Everything else a flush does
+    /// is done, and a frame not asked for yet is asked for.
+    fn flush_held(&mut self) -> Result<bool> {
+        self.flush().map(|()| false)
+    }
+
     /// Finish what an earlier present queued, as far as this processor may:
     /// what must wait for another processor stays queued for a later flush.
     fn flush(&mut self) -> Result<()> {

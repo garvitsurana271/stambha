@@ -3,8 +3,9 @@
 //! A load takes its data from the youngest store that wrote any of it, if
 //! that store wrote all of it. If not, it waits until the stores have
 //! reached the cache, over ten cycles on a Zen 3. So an emitter that
-//! changes one lane of a guest vector still ends with one store of the whole
-//! vector, which is what the next instruction loads.
+//! changes one lane of a guest vector, or makes its halves one by one,
+//! still ends with one store of the whole vector, which is what the next
+//! instruction loads.
 use super::host_cost::options;
 use crate::{GuestAddress, GuestState, TargetCpu, block::CompilationPlan, x86_64::NativeSystem};
 use alloc::vec::Vec;
@@ -16,6 +17,7 @@ struct Case {
 }
 
 const FADD_V2_V0_V3: u32 = 0x4e23_d402;
+const ADD_V2_V2_V0: u32 = 0x4ee0_8442;
 
 /// Each ends with a reader of V0 from the state block.
 const CASES: &[Case] = &[
@@ -52,6 +54,18 @@ const CASES: &[Case] = &[
             0x4d40_90c0, // ld1 {v0.s}[3],[x6]
             FADD_V2_V0_V3,
         ],
+    },
+    Case {
+        name: "ushl 8h, add",
+        words: &[0x6e64_4420, ADD_V2_V2_V0], // ushl v0.8h,v1.8h,v4.8h
+    },
+    Case {
+        name: "ushl 2d, add",
+        words: &[0x6ee4_4420, ADD_V2_V2_V0], // ushl v0.2d,v1.2d,v4.2d
+    },
+    Case {
+        name: "sshl d, add",
+        words: &[0x5ee4_4420, ADD_V2_V2_V0], // sshl d0,d1,d4
     },
 ];
 

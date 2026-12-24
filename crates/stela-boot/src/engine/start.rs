@@ -4053,6 +4053,8 @@ fn start_devices(
                     stela_boot_core::options::intel_ccs_line(options.intel_ccs)
                 ));
             }
+            #[cfg(feature = "nvk")]
+            gpu::client::RADV_DCC.ask(options.radv_dcc);
             if options.boots_macos()
                 && let Ok(work) = work
                 && let Some(mut fallback) = open_gpus(

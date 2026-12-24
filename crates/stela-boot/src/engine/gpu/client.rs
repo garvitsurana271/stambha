@@ -2302,6 +2302,16 @@ extern "C" fn stela_libc_intel_ccs() -> c_int {
     c_int::from(INTEL_CCS.load(Ordering::Relaxed))
 }
 
+/// Whether RADV keeps its color compression on (`--radv-dcc`); off by
+/// default, as `compat/libc/libc.c`'s RADV_DEBUG says.
+pub(in crate::engine) static RADV_DCC: stela_boot_core::radv_dcc::Choice =
+    stela_boot_core::radv_dcc::Choice::new();
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_radv_dcc() -> c_int {
+    c_int::from(RADV_DCC.on())
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_core() -> c_uint {
     match installed().and_then(current_thread) {

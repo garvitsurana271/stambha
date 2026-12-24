@@ -1586,6 +1586,17 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
     let Some(chip) = client::query(index as u32, bound.stack.kernel.chip) else {
         return refuse("no chipset reported");
     };
+    if bound.stack.kernel.driver == "amdgpu" {
+        // Before RADV makes its instance, which reads the choice.
+        let every = &gpu.start.bound;
+        let decision = client::RADV_DCC.decide(
+            (index, chip),
+            (0..every.len()).filter(|&index| every[index].stack.kernel.driver == "amdgpu"),
+            file_kept,
+            |index| client::query(index as u32, every[index].stack.kernel.chip),
+        );
+        output::arguments(format_args!("{}\n", decision.line()));
+    }
     let Some(stack) = Stack::map(gpu.window, STACK_BYTES) else {
         return refuse("no memory for its service");
     };

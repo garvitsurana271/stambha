@@ -689,6 +689,16 @@ fn intel_ccs_round_trips_and_is_off_unless_written() {
 }
 
 #[test]
+fn radv_dcc_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.radv_dcc);
+    assert!(!plain.to_string().contains(RADV_DCC));
+    let kept = round_trip(&format!("--system {RADV_DCC}"));
+    assert!(kept.radv_dcc);
+    assert!(kept.to_string().contains(RADV_DCC));
+}
+
+#[test]
 fn maintenance_writes_require_an_explicit_preboot_selection() {
     let ordinary = round_trip(&format!("--system --preboot {DISK}"));
     assert!(!ordinary.maintenance_write);

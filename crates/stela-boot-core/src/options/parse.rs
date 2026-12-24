@@ -203,6 +203,7 @@ impl ParseState<'_> {
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            RADV_DCC => options.radv_dcc = true,
             NVME_APST_OFF => options.nvme_apst_off = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,

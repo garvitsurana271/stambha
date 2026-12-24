@@ -138,6 +138,7 @@ pub mod power_button;
 pub mod prediction_lines;
 pub mod process_fault;
 pub mod psf;
+pub mod radv_dcc;
 pub mod ram;
 pub mod random;
 pub mod record;

@@ -422,6 +422,12 @@ pub const GPU_STRICT_FAMILIES: &str = "--gpu-strict-families";
 /// the options revision stays 13.
 pub const INTEL_CCS: &str = "--intel-ccs";
 
+/// Keeps RADV's color compression (DCC) on where every AMD GPU is GFX12
+/// (`--radv-dcc`, [`crate::radv_dcc`]). Without it RADV runs with
+/// `RADV_DEBUG=nodcc`, which an RX 6800 XT needs. A hand-written opt-in
+/// setup never writes, so the options revision stays 13.
+pub const RADV_DCC: &str = "--radv-dcc";
+
 /// Keeps APST, the NVMe disks' autonomous power saving states, off on every
 /// start (`--nvme-apst-off`), as Linux's
 /// `nvme_core.default_ps_max_latency_us=0`, for a drive that falls off PCIe
@@ -836,6 +842,8 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Keep RADV's color compression on for GFX12 ([`RADV_DCC`]).
+    pub radv_dcc: bool,
     /// Keep the NVMe disks' APST off ([`NVME_APST_OFF`]).
     pub nvme_apst_off: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
@@ -1194,6 +1202,7 @@ impl Default for System {
             scanout_mirror: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            radv_dcc: false,
             nvme_apst_off: false,
             boot_command: None,
             upgrade: false,
@@ -1888,6 +1897,7 @@ impl fmt::Display for System {
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(RADV_DCC, self.radv_dcc)?;
         line.flag(NVME_APST_OFF, self.nvme_apst_off)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(

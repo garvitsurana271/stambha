@@ -448,8 +448,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         state.fill_ticks += rdtsc().wrapping_sub(entered);
         return Filled::Done;
     }
-    const { assert!(FILL_WINDOW.is_power_of_two() && FILL_WINDOW <= tables::LARGE) };
-    let (first, last) = shadow::window(address, translation.size, FILL_WINDOW);
+    let (first, last) = shadow::window(address, translation.size, state.fill_window);
     if last - first >= PAGE {
         let physical = translation
             .physical
@@ -493,7 +492,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     // fill already mapped.
     let mapped_at = rdtsc();
     if error & 1 == 0 {
-        let besides = shadow::around(address, translation.size, FILL_WINDOW);
+        let besides = shadow::around(address, translation.size, state.fill_window);
         state.around += map_around(state, slot, half, around, besides);
         // The first fill of a region since its half was lost maps again
         // the granules of it the lost incarnation's faults filled, from walks
@@ -562,7 +561,7 @@ fn map_around(
         devices: &state.tlb,
         guarded,
         lower: half == LOWER,
-        window: FILL_WINDOW,
+        window: state.fill_window,
         walked,
     };
     let mut memory = GuestTables::new(&state.ram, state.registered_ram.as_deref());

@@ -400,8 +400,18 @@ const PML4_ENTRY_BITS: u32 = 39;
 /// paging (47 bits).
 const FIVE_LEVEL_LOWER_END: u64 = (1 << 48) - 1;
 const FOUR_LEVEL_LOWER_END: u64 = (1 << 47) - 1;
-/// The aligned bytes of a guest leaf one fault maps.
-const FILL_WINDOW: u64 = 64 * 1024;
+/// The aligned bytes around a fault that one fault maps, for the hosts
+/// installed from now on ([`set_fill_window`]): a power of two within one
+/// shadow table's 2 MiB.
+static FILL_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(64 * 1024);
+
+/// Have one shadow fault map the aligned `bytes` around it (`--shadow-window`),
+/// before any host is installed.
+pub fn set_fill_window(bytes: u64) {
+    assert!(bytes.is_power_of_two() && (PAGE..=tables::LARGE).contains(&bytes));
+    FILL_WINDOW.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// log2 of the 2 MiB regions each core's fill history remembers: 4096,
 /// 128 KiB, more than the regions of the kept halves and the kernel.
 const HISTORY_BITS: u32 = 12;
@@ -656,6 +666,8 @@ pub struct State {
     /// The fills by [`shadow_fills::Cause`], from [`State::history`].
     pub fill_causes: [u64; shadow_fills::Cause::COUNT],
     history: shadow_fills::History,
+    /// The aligned bytes one fault maps around it ([`FILL_WINDOW`]).
+    fill_window: u64,
     /// Guest walks made for fills and fault-around, and of those the ones
     /// that started at the table the fault's own walk read its leaf from.
     pub walks: u64,
@@ -912,6 +924,7 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
             fault_ticks: 0,
             fill_causes: [0; shadow_fills::Cause::COUNT],
             history: shadow_fills::History::new(HISTORY_BITS),
+            fill_window: FILL_WINDOW.load(core::sync::atomic::Ordering::Relaxed),
             walks: 0,
             table_walks: 0,
             gate_fills: 0,

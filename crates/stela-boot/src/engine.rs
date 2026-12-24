@@ -1407,6 +1407,12 @@ fn run_machine<H: Host>(
             "TLBI KEEP off: --tlbi-verify-check does nothing without --tlbi-keep on\n"
         ));
     }
+    if let Some(window) = options.shadow_window {
+        output::arguments(format_args!(
+            "SHADOW WINDOW {window} KiB (--shadow-window): one shadow fault maps the leaves of \
+             the aligned {window} KiB around it\n"
+        ));
+    }
     machine.set_share_aliases(options.share_aliases());
     if options.share_aliases() {
         output::arguments(format_args!(

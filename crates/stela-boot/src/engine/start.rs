@@ -554,7 +554,11 @@ fn open_host(
         owner: mut host_owner,
         apic_hz,
         tsc_base: native_tsc_base,
-    } = install_host(handoff, options, &ram);
+    } = {
+        // Every processor's host maps this much around a shadow fault.
+        host::set_fill_window(options.shadow_window());
+        install_host(handoff, options, &ram)
+    };
     let Platform {
         acpi: host_acpi,
         mmio: native_mmio,

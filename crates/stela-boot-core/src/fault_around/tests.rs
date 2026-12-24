@@ -1,19 +1,23 @@
 use super::*;
+use crate::options::SHADOW_WINDOWS;
 use stela_engine::machine::Regime;
 use stela_engine::machine::mmu::{Controls, Regime as Translated, Requester, SPRR_CONFIG_EN, Sprr};
 
-const WINDOW: u64 = 1 << 16;
 /// Guest RAM, and the table pages' guest addresses at its start.
 const RAM: u64 = 0x8_0000_0000;
 const ROOT: u64 = RAM;
 const MIDDLE: u64 = RAM + 0x4000;
 const LEAVES: u64 = RAM + 0x10_0000;
-/// The region the leaf tables map: each table 32 MiB of it.
+/// The region the leaf tables map: each table 32 MiB of it, which is what
+/// one block maps too.
 const UPPER: u64 = 0xffff_fe00_0000_0000;
 const LOWER: u64 = 0x1_0000_0000;
 const DEVICE: u64 = 0x2_0000_0000;
 /// A page descriptor's valid and table bits and Access flag.
 const LEAF: u64 = 0b11 | 1 << 10 | 0b11 << 8;
+/// The bytes a level 2 block maps, and [`LEAF`] as its descriptor.
+const BLOCK: u64 = 1 << 25;
+const BLOCK_LEAF: u64 = LEAF & !0b10;
 const NOT_GLOBAL: u64 = 1 << 11;
 const OUTPUT: u64 = 0x0000_ffff_ffff_c000;
 
@@ -108,6 +112,15 @@ impl Guest {
     fn leaf(&mut self, page: u64) -> &mut u64 {
         &mut self.words[((LEAVES - RAM) / 8 + page) as usize]
     }
+
+    /// Map the 32 MiB after the `tables` leaf tables' as one block, in both
+    /// regions.
+    fn set_block(&mut self, tables: u64, descriptor: u64) {
+        for region in [LOWER, UPPER] {
+            let index = (MIDDLE - RAM) / 8 + (region >> 25 & 0x7ff) + tables;
+            self.words[index as usize] = descriptor;
+        }
+    }
 }
 
 fn regime() -> Regime {
@@ -153,6 +166,7 @@ fn walked(
     walk_table: Option<WalkTable>,
     entries: *mut u64,
     extents: &mut Extents,
+    window: u64,
     address: u64,
 ) -> Option<u64> {
     if devices
@@ -195,7 +209,7 @@ fn walked(
         return None;
     }
     let rights = rights(&translation, guarded);
-    let (first, last) = shadow::window(address, translation.size, WINDOW);
+    let (first, last) = shadow::window(address, translation.size, window);
     if (first ^ address) >> 21 != 0 || (last ^ address) >> 21 != 0 {
         return None;
     }
@@ -234,14 +248,18 @@ fn walked(
 /// the fault's leaf but for the address, other permissions, types and
 /// Access flags, devices, holes in RAM and pages across two ranges, with
 /// watchpoints, Tag Checks, cached device translations, entries present
-/// already, CTRR, PAN and either half.
+/// already, CTRR, PAN and either half, in every window `--shadow-window`
+/// takes. A block is wider than any of them, so there the window alone
+/// bounds what a granule filled again maps.
 #[test]
 fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
     const TABLES: u64 = 2;
     let mut random = Random(0x0a5e_11ed_5eed);
     let mut guest = Guest::new(TABLES);
     let end = guest.ranges.last().map(|r| r.guest + r.bytes).unwrap() - RAM;
-    let (mut none, mut some, mut pages, mut beside) = (0u64, 0u64, 0u64, 0u64);
+    let (mut none, mut some, mut beside) = (0u64, 0u64, 0u64);
+    // The pages mapped from page leaves and from blocks, by window.
+    let mut pages = [[0u64; SHADOW_WINDOWS.len()]; 2];
     for round in 0..4000 {
         // Runs of leaves alike but for their address, broken here and there.
         let mut page = 0;
@@ -271,8 +289,17 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
                 page += 1;
             }
         }
+        let block = BLOCK_LEAF
+            | random.below(4) << 2
+            | random.below(4) << 6
+            | random.below(4) << 53
+            | if random.chance(50) { NOT_GLOBAL } else { 0 };
+        guest.set_block(TABLES, block | (RAM + random.below(end)) & !(BLOCK - 1));
+        let size = random.below(SHADOW_WINDOWS.len() as u64) as usize;
+        let window = SHADOW_WINDOWS[size] << 10;
         let lower = random.chance(40);
-        let region = if lower { LOWER } else { UPPER };
+        let in_block = random.chance(25);
+        let region = if lower { LOWER } else { UPPER } + if in_block { TABLES * BLOCK } else { 0 };
         let mut regime = regime();
         regime.requester.pan = random.chance(30);
         if lower && random.chance(60) {
@@ -329,7 +356,7 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
                 devices: &devices,
                 guarded,
                 lower,
-                window: WINDOW,
+                window,
                 walked: Walked { table, leaf },
             };
             let mut old_extents = Extents::new();
@@ -337,7 +364,7 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
             let mut memory = guest.reader();
             let restored =
                 (0..4).map(|_| crate::shadow_fills::granule(fault, random.below(128) as u32));
-            let targets: Vec<u64> = shadow::around(fault, translation.size, WINDOW)
+            let targets: Vec<u64> = shadow::around(fault, translation.size, window)
                 .chain(restored)
                 .collect();
             for target in targets {
@@ -350,6 +377,7 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
                     table,
                     before.as_mut_ptr(),
                     &mut old_extents,
+                    window,
                     target,
                 );
                 // SAFETY: 512 entries of this test's.
@@ -360,7 +388,10 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
                 assert_eq!(before, after, "round {round} {target:#x} {regime:#x?}");
                 assert_eq!(old_extents, new_extents);
                 match new {
-                    Some(mapped) => (some, pages) = (some + 1, pages + mapped),
+                    Some(mapped) => {
+                        some += 1;
+                        pages[usize::from(in_block)][size] += mapped;
+                    }
                     None => none += 1,
                 }
                 beside += u64::from(leaf.is_some_and(|leaf| {
@@ -377,8 +408,12 @@ fn every_leaf_around_a_fault_is_mapped_as_its_own_walk_maps_it() {
         }
     }
     assert!(
-        none > 10_000 && some > 10_000 && pages > 10_000 && beside > 10_000,
-        "{none} {some} {pages} {beside}"
+        none > 10_000 && some > 10_000 && beside > 10_000,
+        "{none} {some} {beside}"
+    );
+    assert!(
+        pages.as_flattened().iter().all(|&pages| pages > 10_000),
+        "{pages:?}"
     );
 }
 
@@ -455,6 +490,7 @@ fn fault_around_cost() {
                         table,
                         entries,
                         &mut extents,
+                        window,
                         target,
                     )
                     .unwrap_or(0);
@@ -464,9 +500,10 @@ fn fault_around_cost() {
         }
         (nanoseconds as f64 / FAULTS as f64, pages)
     };
+    let [narrow, wider @ ..] = SHADOW_WINDOWS.map(|window| window << 10);
     for _ in 0..7 {
-        let [warm_old, warm_new] = [false, true].map(|new| run(new, false, WINDOW));
-        let [cold_old, cold_new] = [false, true].map(|new| run(new, true, WINDOW));
+        let [warm_old, warm_new] = [false, true].map(|new| run(new, false, narrow));
+        let [cold_old, cold_new] = [false, true].map(|new| run(new, true, narrow));
         assert_eq!((warm_old.1, cold_old.1), (warm_new.1, cold_new.1));
         std::println!(
             "ns_per_fault warm walked={:.1} beside={:.1} cold walked={:.1} beside={:.1}",
@@ -476,7 +513,7 @@ fn fault_around_cost() {
             cold_new.0
         );
         // `--shadow-window`'s wider ones: what the leaves they add cost.
-        for window in [2 * WINDOW, 4 * WINDOW] {
+        for window in wider {
             let [warm, cold] = [false, true].map(|cold| run(true, cold, window));
             std::println!(
                 "ns_per_fault window={}K warm beside={:.1} cold beside={:.1} pages={:.1}",

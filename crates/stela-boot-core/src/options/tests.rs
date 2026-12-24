@@ -367,6 +367,38 @@ fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
 }
 
 #[test]
+fn a_shadow_fault_maps_64_kib_unless_a_wider_window_is_asked_for() {
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.shadow_window(), 64 << 10);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, window) in [
+        ("--system --shadow-window 64", 64 << 10),
+        ("--system --shadow-window 128", 128 << 10),
+        ("--system --shadow-window 256", 256 << 10),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.shadow_window(), window, "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+    // The host maps a window through one 2 MiB shadow table.
+    for window in SHADOW_WINDOWS {
+        assert!(window.is_power_of_two() && window << 10 <= 2 << 20);
+    }
+    for (text, error) in [
+        ("--system --shadow-window", Error::ShadowWindow),
+        ("--system --shadow-window 32", Error::ShadowWindow),
+        ("--system --shadow-window 0128", Error::ShadowWindow),
+        ("--system --shadow-window 4096", Error::ShadowWindow),
+        (
+            "--system --shadow-window 64 --shadow-window 128",
+            Error::DuplicateShadowWindow,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
     let plain = System::parse("--system").unwrap();
     assert_eq!(plain.gpu_aspm(None), GpuAspm::Firmware);

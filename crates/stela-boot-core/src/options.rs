@@ -539,6 +539,18 @@ pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
 /// 13; it stays off by default until a boot has proven it.
 pub const TLBI_KEEP: &str = "--tlbi-keep";
 
+/// The KiB of guest memory around a shadow page fault one fault maps
+/// (`--shadow-window 64|128|256`, 64 unless given): every leaf there whose
+/// own descriptor lets a read through ([`crate::fault_around`]). A wider
+/// window costs each fault more descriptors and saves the faults of the
+/// pages the guest goes on to touch; which wins depends on the guest's
+/// accesses, so the boot log's `SHADOW fills= fill_ns_each= around=` lines
+/// of two boots decide it. A hand-written opt-in setup never writes, so the
+/// options revision stays 13.
+pub const SHADOW_WINDOW: &str = "--shadow-window";
+/// The windows [`SHADOW_WINDOW`] takes, in KiB, the default first.
+pub const SHADOW_WINDOWS: [u64; 3] = [64, 128, 256];
+
 /// Whether i915 starts an Intel GPU with its GuC (`--i915-guc auto|off|on`,
 /// auto unless given): `off` starts i915 with `i915.enable_guc=0`
 /// (execlists); `on` runs GuC submission unless the earlier boot recorded
@@ -1030,6 +1042,9 @@ pub struct System {
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
+    /// [`SHADOW_WINDOW`]'s value in KiB, unset where the line has none
+    /// ([`Self::shadow_window`]).
+    pub shadow_window: Option<u64>,
     /// [`I915_GUC`]'s value, unset where the line has none
     /// ([`Self::i915_guc`]).
     pub i915_guc: Option<crate::intel_guc::Setting>,
@@ -1270,6 +1285,7 @@ impl Default for System {
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
+            shadow_window: None,
             i915_guc: None,
             intel_gpu_driver: None,
             tlbi_verify_check: false,
@@ -1525,6 +1541,12 @@ impl System {
     pub fn tlbi_keep(&self) -> (bool, bool) {
         let keep = self.tlbi_keep.unwrap_or(false);
         (keep, keep && self.tlbi_verify_check)
+    }
+
+    /// The bytes of guest memory one shadow page fault maps
+    /// ([`SHADOW_WINDOW`]).
+    pub fn shadow_window(&self) -> u64 {
+        self.shadow_window.unwrap_or(SHADOW_WINDOWS[0]) << 10
     }
 
     /// Whether one translation serves every virtual alias of its physical
@@ -2019,6 +2041,7 @@ impl fmt::Display for System {
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),
         )?;
         line.flag(TLBI_VERIFY_CHECK, self.tlbi_verify_check)?;
+        line.value(SHADOW_WINDOW, self.shadow_window)?;
         line.value(
             SHARE_ALIASES,
             self.share_aliases.map(|on| if on { "on" } else { "off" }),

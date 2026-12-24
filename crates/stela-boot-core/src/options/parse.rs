@@ -51,6 +51,18 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            SHADOW_WINDOW => {
+                let window = value()
+                    .and_then(|text| {
+                        SHADOW_WINDOWS
+                            .into_iter()
+                            .find(|window| alloc::format!("{window}") == text)
+                    })
+                    .ok_or(Error::ShadowWindow)?;
+                if options.shadow_window.replace(window).is_some() {
+                    return Err(Error::DuplicateShadowWindow);
+                }
+            }
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,

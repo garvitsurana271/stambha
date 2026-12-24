@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 33] {
+fn forks() -> [Fork; 34] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -375,6 +375,12 @@ fn forks() -> [Fork; 33] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--disk-look-any-pe"],
+            set: |o, _| o.disk_look_any_pe = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -441,6 +447,7 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.io_cstates);
         assert!(!options.realtek_link_per_run);
         assert!(!options.network_retarget);
+        assert!(!options.disk_look_any_pe);
     }
 }
 

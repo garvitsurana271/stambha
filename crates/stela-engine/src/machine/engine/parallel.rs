@@ -112,6 +112,19 @@ pub trait Kick: Send + Sync {
     fn signal_step(&self) -> bool {
         false
     }
+    /// Runs on a processor outside its run loop that just released the
+    /// devices' lock and found no other host work: whether a look at the
+    /// host's devices, which waits for no lock, found work no signal told
+    /// of yet. The release then hands it to a sleeping PE or takes it with
+    /// [`Self::look_step`], as a signal's.
+    fn look_due(&self) -> bool {
+        false
+    }
+    /// One bounded step of the work [`Self::look_due`] found, as
+    /// [`Self::signal_step`].
+    fn look_step(&self) -> bool {
+        false
+    }
 }
 
 /// The halt-poll after a wait that took `blocked` counts, from `poll`, at

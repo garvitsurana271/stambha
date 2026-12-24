@@ -417,6 +417,12 @@ fn start(handoff: u64) -> Started {
         stela_drivers::net::realtek::LINK_PER_RUN
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // The guest's disk is looked at from any PE, and by its own time, only
+    // when asked; no disk is open yet.
+    if options.disk_look_any_pe {
+        super::storage::LOOK_ANY_PE.store(true, core::sync::atomic::Ordering::Relaxed);
+        stela_soc::ans::TIME_BY_LOOKS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {

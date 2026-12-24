@@ -693,6 +693,15 @@ pub const REALTEK_LINK_PER_RUN: &str = "--realtek-link-per-run";
 /// never writes, so the options revision stays 13.
 pub const NETWORK_RETARGET: &str = "--network-retarget";
 
+/// Looks for finished disk commands from whichever PE releases the devices'
+/// lock, and times the storage model's own looks by what the disk took
+/// rather than by when it was looked at (`--disk-look-any-pe`, off by
+/// default): with every PE busy a completion otherwise waits for the boot
+/// PE's next slice or a poll the last late one put off. Off until the gain
+/// is measured on hardware. A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const DISK_LOOK_ANY_PE: &str = "--disk-look-any-pe";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -1129,6 +1138,9 @@ pub struct System {
     /// Let a Realtek adapter's receive signal move to the last PE's
     /// processor ([`NETWORK_RETARGET`]); off by default.
     pub network_retarget: bool,
+    /// Any PE's release of the devices' lock may look for finished disk
+    /// commands ([`DISK_LOOK_ANY_PE`]); off by default.
+    pub disk_look_any_pe: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1354,6 +1366,7 @@ impl Default for System {
             io_cstates: false,
             realtek_link_per_run: false,
             network_retarget: false,
+            disk_look_any_pe: false,
             laptop: None,
             hybrid_scanout: None,
             early_flip: None,
@@ -2146,6 +2159,7 @@ impl fmt::Display for System {
         line.flag(IO_CSTATES, self.io_cstates)?;
         line.flag(REALTEK_LINK_PER_RUN, self.realtek_link_per_run)?;
         line.flag(NETWORK_RETARGET, self.network_retarget)?;
+        line.flag(DISK_LOOK_ANY_PE, self.disk_look_any_pe)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

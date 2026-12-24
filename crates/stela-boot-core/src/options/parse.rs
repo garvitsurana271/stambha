@@ -158,6 +158,7 @@ impl ParseState<'_> {
             IO_CSTATES => options.io_cstates = true,
             REALTEK_LINK_PER_RUN => options.realtek_link_per_run = true,
             NETWORK_RETARGET => options.network_retarget = true,
+            DISK_LOOK_ANY_PE => options.disk_look_any_pe = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

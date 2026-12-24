@@ -47,6 +47,7 @@
 //! write; and a flush waits for all of them where the guest was told
 //! deallocated blocks stay zeros, as a controller's cache holds them.
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_drivers::block::{
     BlockDevice, BlockError, Extent, Finished, Identity, Request, Submission,
 };
@@ -57,6 +58,14 @@ use stela_soc_data::ans::BLOCK_BYTES;
 const FIRST_LATENCY: u64 = 2_400;
 /// The shortest wait between two looks: 10 us.
 const SHORTEST_POLL: u64 = 240;
+/// The shortest time a disk that does not signal is taken to need
+/// ([`HostDisk::disk_time`]): below it the looks are [`SHORTEST_POLL`]
+/// apart whatever the time.
+const SHORTEST_TIME: u64 = SHORTEST_POLL * 8;
+/// Whether disks opened from now on are looked at after the time they took
+/// rather than the time until they were found ([`HostDisk::disk_time`]).
+/// Off unless the boot asks for it (`--disk-look-any-pe`).
+pub static TIME_BY_LOOKS: AtomicBool = AtomicBool::new(false);
 /// How long a signalling disk's transfer may go unsignalled before a look
 /// finds a lost completion: 1 ms.
 const LOST_SIGNAL: u64 = 24_000;
@@ -338,6 +347,15 @@ pub(super) struct HostDisk {
     writing: Vec<(u32, u64, u64)>,
     /// What a transfer took, a moving average in counter ticks.
     latency: u64,
+    /// With [`TIME_BY_LOOKS`], what the disk itself took: the same average
+    /// without the time each completion lay unseen because its look came
+    /// late. `latency` holds that time too, so a look that came late put
+    /// off the first look at the next transfer, which then came later still.
+    disk_time: Option<u64>,
+    /// When the next look is due, `u64::MAX` once it was taken, and how
+    /// late the last one taken came.
+    due: u64,
+    late: u64,
     discards: Discards,
 }
 
@@ -348,6 +366,11 @@ impl HostDisk {
             running: Vec::new(),
             writing: Vec::new(),
             latency: FIRST_LATENCY,
+            disk_time: TIME_BY_LOOKS
+                .load(Ordering::Relaxed)
+                .then_some(FIRST_LATENCY),
+            due: u64::MAX,
+            late: 0,
             discards: Discards::default(),
         }
     }
@@ -476,6 +499,10 @@ impl HostDisk {
         if let Some(done) = submission.poll(&mut *self.device) {
             return Some(done);
         }
+        if self.running.is_empty() {
+            // An earlier transfer's late look says nothing of this one.
+            self.late = 0;
+        }
         self.running.push((key, now, submission));
         if let Some((start, end)) = written {
             self.writing.push((key, start, end));
@@ -486,6 +513,10 @@ impl HostDisk {
     /// The transfers the disk has completed by counter `now`, by key; never
     /// waits.
     pub(super) fn poll(&mut self, now: u64) -> Vec<(u32, Finished)> {
+        if now >= self.due {
+            self.late = now - self.due;
+            self.due = u64::MAX;
+        }
         let mut done = Vec::new();
         let mut index = 0;
         while index < self.running.len() {
@@ -497,6 +528,13 @@ impl HostDisk {
             self.writing.retain(|&(writer, _, _)| writer != key);
             let took = now.saturating_sub(started);
             self.latency = (self.latency * 7 + took) / 8;
+            if let Some(time) = &mut self.disk_time {
+                // The completion may have come at any time since the look was
+                // due: a staged disk's shows only after the look that asked
+                // for it, so a look's lateness counts until the next one.
+                let own = took.saturating_sub(self.late);
+                *time = ((*time * 7 + own) / 8).max(SHORTEST_TIME);
+            }
             self.discards.active = Some(now);
             done.push((key, finished));
         }
@@ -670,10 +708,12 @@ impl HostDisk {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "running={} oldest=[{oldest}] latency={} room={} posted={} signals={} \
+            "running={} oldest=[{oldest}] latency={}{} room={} posted={} signals={} \
              discards={}+{} held={} abandoned={} refused={:?} piece={}KiB last={} shed={}",
             self.running.len(),
             self.latency,
+            self.disk_time
+                .map_or_else(String::new, |time| format!(" disk_time={time}")),
             self.device.room(),
             self.device.posted(),
             self.device.signals(),
@@ -694,8 +734,15 @@ impl HostDisk {
 
     /// When to look for the running transfers' completions next, at counter
     /// `now`: half the latency after the oldest began, then more often; for
-    /// a disk that signals them, only once a signal is overdue.
-    pub(super) fn next_look(&self, now: u64) -> u64 {
+    /// a disk that signals them, only once a signal is overdue. The looks
+    /// at a transfer that takes far longer than the disk's time spread out
+    /// with its age under [`TIME_BY_LOOKS`], as each takes the devices' lock.
+    pub(super) fn next_look(&mut self, now: u64) -> u64 {
+        self.due = self.look_after(now);
+        self.due
+    }
+
+    fn look_after(&self, now: u64) -> u64 {
         // Only discards wait for the pause that sends them.
         if self.running.is_empty() && self.discards.running.is_empty() {
             let due = self.discards.due(now);
@@ -713,12 +760,18 @@ impl HostDisk {
                 now.saturating_add(LOST_SIGNAL)
             };
         }
-        let half = oldest.unwrap_or(now).saturating_add(self.latency / 2);
+        let time = self.disk_time.unwrap_or(self.latency);
+        let half = oldest.unwrap_or(now).saturating_add(time / 2);
         if now < half {
-            half
-        } else {
-            now.saturating_add((self.latency / 8).max(SHORTEST_POLL))
+            return half;
         }
+        let mut wait = (time / 8).max(SHORTEST_POLL);
+        if self.disk_time.is_some() {
+            // The youngest, so an old transfer puts off no newer one's look.
+            let youngest = self.running.iter().map(|(_, started, _)| *started).max();
+            wait = wait.max(now.saturating_sub(youngest.unwrap_or(now)) / 8);
+        }
+        now.saturating_add(wait)
     }
 }
 

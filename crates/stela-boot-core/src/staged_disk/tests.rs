@@ -963,3 +963,80 @@ fn a_disk_that_fails_again_later_gets_a_line_past_the_first_sixteen() {
     assert_eq!(lines.failed(FAILURE_LINE_MICROS + 5), Some(302));
     assert_eq!(lines.failed(FAILURE_LINE_MICROS + 6), None);
 }
+
+#[test]
+fn releases_on_every_core_share_one_look_a_window() {
+    let look = SharedLook::new();
+    // Eight cores release one after another, each every 8 ticks.
+    let looks = (0..WINDOW * 10)
+        .filter(|tick| {
+            let now = 1_000_000 + tick;
+            let due = look.due(now, WINDOW);
+            let claimed = look.claim(now, WINDOW);
+            assert_eq!(due, claimed, "alone, a due look is taken");
+            claimed
+        })
+        .count();
+    assert_eq!(looks, 10);
+    // A core whose counter is behind the last look's takes none.
+    assert!(!look.claim(1_000_000, WINDOW));
+}
+
+#[test]
+fn cores_that_find_the_same_look_due_take_it_once() {
+    let look = SharedLook::new();
+    for round in 1..200u64 {
+        let taken: usize = std::thread::scope(|scope| {
+            let cores: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| usize::from(look.claim(round * WINDOW, WINDOW))))
+                .collect();
+            cores.into_iter().map(|core| core.join().unwrap()).sum()
+        });
+        assert_eq!(taken, 1, "round {round}");
+    }
+}
+
+#[test]
+fn a_look_finds_a_posted_completion_and_takes_nothing() {
+    let (mut model, worker, disk) = staged(4);
+    assert!(!worker.look(), "nothing runs");
+    let tag = model.start(write(9, 3)).unwrap();
+    assert!(!worker.look(), "a queued command is a step's to start");
+    stepped(&worker);
+    assert!(!worker.look());
+    disk.borrow_mut().complete_all();
+    let calls = disk.borrow().calls;
+    assert!(worker.look());
+    assert_eq!(disk.borrow().calls, calls, "the look only read memory");
+    assert!(!model.posted());
+    assert_eq!(stepped(&worker).finished, 1);
+    assert_eq!(model.finish(tag), Some(Ok(None)));
+    assert!(!worker.look());
+}
+
+#[test]
+fn a_step_given_up_to_a_look_is_taken_after_it() {
+    let (mut model, worker, disk) = staged(4);
+    model.start(write(1, 1)).unwrap();
+    // Another core looks: it holds the host disk as the step comes.
+    let held = worker.staging.host.try_lock().unwrap();
+    assert!(stepped(&worker).held);
+    assert!(disk.borrow().taken.is_empty());
+    drop(held);
+    // The look then answers for the step, whose command nobody started.
+    assert!(worker.look());
+    assert_eq!(stepped(&worker).started, 1);
+    assert!(!worker.look(), "settled");
+}
+
+#[test]
+fn a_step_says_how_long_the_commands_it_finished_ran() {
+    let (mut model, worker, disk) = staged(4);
+    model.start(write(1, 1)).unwrap();
+    assert_eq!(worker.step(1000, u64::MAX).started, 1);
+    model.start(write(2, 1)).unwrap();
+    assert_eq!(worker.step(1500, u64::MAX).took, 0);
+    disk.borrow_mut().complete_all();
+    let step = worker.step(4000, u64::MAX);
+    assert_eq!((step.finished, step.took), (2, 3000 + 2500));
+}

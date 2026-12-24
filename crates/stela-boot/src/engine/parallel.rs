@@ -90,6 +90,14 @@ impl Kick for Doorbells {
     fn signal_step(&self) -> bool {
         super::storage::signal_step()
     }
+
+    fn look_due(&self) -> bool {
+        super::storage::look_due()
+    }
+
+    fn look_step(&self) -> bool {
+        super::storage::look_step()
+    }
 }
 
 /// What every PE's machine shares with the home machine's settings.

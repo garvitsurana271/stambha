@@ -880,3 +880,88 @@ fn urgent_discards_go_in_large_commands_that_measure_nothing() {
     assert!(disk.poll(100 * DISCARD_TARGET).is_empty());
     assert!(disk.diagnostic(0).contains("piece=65536KiB last=none"));
 }
+
+/// What commands of a disk that needs `disk` ticks take until the model has
+/// their results, one after another, when each look comes up to twice
+/// `late` ticks after it is due (`late` on average), and the looks a command
+/// took: the averages of the last half of 400. The disk is staged: a
+/// look only asks for the step that finds the completion, which the model
+/// sees 20 us later.
+fn seen(by_looks: bool, disk: u64, late: u64) -> (u64, u64) {
+    const STEP: u64 = 480;
+    let (mut host, log) = queued(1, false);
+    host.disk_time = by_looks.then_some(FIRST_LATENCY);
+    let (mut now, mut total, mut looks) = (0, 0, 0);
+    let mut random = 1u64;
+    for command in 0..400u32 {
+        let start = now;
+        assert!(host.submit(command, write(0), start).is_none());
+        let mut due = host.next_look(start);
+        loop {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            now = due.max(now) + (random >> 33) % (2 * late + 1);
+            looks += u64::from(command >= 200);
+            assert!(host.poll(now).is_empty());
+            due = host.next_look(now);
+            if now >= start + disk {
+                break;
+            }
+        }
+        release(&log, command);
+        now += STEP;
+        assert_eq!(host.poll(now).len(), 1);
+        if command >= 200 {
+            total += now - start;
+        }
+    }
+    (total / 200, looks / 200)
+}
+
+#[test]
+fn a_late_look_puts_off_no_later_commands_look() {
+    // 240 us, a SATA disk's read of a few pages.
+    let disk = 5_760;
+    for late in [4_800, 9_600, 19_200] {
+        let (before, _) = seen(false, disk, late);
+        let (after, looks) = seen(true, disk, late);
+        std::println!(
+            "late {} us: {} us before, {} us after, {looks} looks",
+            late / 24,
+            before / 24,
+            after / 24
+        );
+        // The least any poller this late can do, and one late look more.
+        assert!(after < disk.max(late) + late + 480, "{after} {late}");
+        assert!(after < before, "{after} {before}");
+    }
+}
+
+#[test]
+fn a_look_on_time_waits_for_the_disk_as_before() {
+    for disk in [1_440, 5_760, 24_000, 240_000] {
+        let (before, polls) = seen(false, disk, 0);
+        let (after, looks) = seen(true, disk, 0);
+        assert!(after <= before + before / 16, "{disk}: {after} {before}");
+        assert!(looks <= polls + 4, "{disk}: {looks} {polls}");
+    }
+}
+
+#[test]
+fn looks_at_a_command_far_slower_than_the_disk_spread_out() {
+    let (mut disk, _log) = queued(1, false);
+    disk.disk_time = Some(SHORTEST_TIME);
+    assert!(disk.submit(1, Request::Flush, 0).is_none());
+    let (mut now, mut looks) = (0, 0);
+    // A flush of 100 ms.
+    while now < 2_400_000 {
+        now = disk.next_look(now);
+        assert!(disk.poll(now).is_empty());
+        looks += 1;
+    }
+    assert!(looks < 80, "{looks}");
+    // A write beside it is looked for at its own pace.
+    assert!(disk.submit(2, write(0), now).is_none());
+    assert_eq!(disk.next_look(now), now + SHORTEST_POLL);
+}

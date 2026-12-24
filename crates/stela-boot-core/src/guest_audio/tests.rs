@@ -82,7 +82,11 @@ fn frames_reach_the_output_in_order_in_its_format() {
         .iter()
         .flat_map(|s| s.to_le_bytes())
         .collect();
-    assert_eq!(seen.borrow().bytes, expected);
+    // Behind the silence a stream starts on.
+    let bytes = &seen.borrow().bytes;
+    let (silence, sound) = bytes.split_at((REFILL_FRAMES - 3) * 4);
+    assert!(silence.iter().all(|b| *b == 0));
+    assert_eq!(sound, expected);
     assert_eq!(
         router.counters(),
         Counters {
@@ -209,7 +213,7 @@ fn without_an_output_frames_are_dropped_and_why_said_once() {
     };
     assert_eq!(
         router.report(&guest),
-        "AUDIO frames played=0 dropped=1200 underruns=0 guest_received=1300 \
+        "AUDIO frames played=0 dropped=1200 underruns=0 silence=0 guest_received=1300 \
          guest_overflowed=100 guest_split_bytes=2\n"
     );
 }
@@ -244,23 +248,179 @@ fn a_starved_output_is_topped_up_with_silence_and_counted() {
     let counters = router.counters();
     assert_eq!(
         (counters.underruns, counters.silence),
-        (1, REFILL_FRAMES as u64)
+        (1, REFILL_FRAMES as u64 - 48)
+    );
+    let guest = GuestCounters::default();
+    assert!(
+        router
+            .report(&guest)
+            .contains(" underruns=1 silence=2832 guest_received=0 ")
     );
     let seen = seen.borrow();
-    assert_eq!(seen.queued, REFILL_FRAMES + 48);
+    assert_eq!(seen.queued, REFILL_FRAMES);
     // The silence goes before the frames.
-    assert!(seen.bytes[..REFILL_FRAMES * 4].iter().all(|b| *b == 0));
-    assert_eq!(&seen.bytes[REFILL_FRAMES * 4..][..4], &[1, 0, 0xff, 0xff]);
+    let (silence, sound) = seen.bytes.split_at((REFILL_FRAMES - 48) * 4);
+    assert!(silence.iter().all(|b| *b == 0));
+    assert_eq!(&sound[..4], &[1, 0, 0xff, 0xff]);
+}
+
+/// The device plays `n` frames, or all it holds.
+fn drain(seen: &Rc<RefCell<Seen>>, n: usize) {
+    let mut seen = seen.borrow_mut();
+    seen.queued = seen.queued.saturating_sub(n);
+}
+
+/// The guest's own frames among `bytes`, each as its left sample, and the
+/// silent frames between the first and the last of them.
+fn sound(bytes: &[u8]) -> (Vec<i16>, usize) {
+    let left: Vec<i16> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[low, high, ..]| i16::from_le_bytes([low, high]))
+        .collect();
+    let first = left.iter().position(|s| *s != 0).unwrap_or(0);
+    let last = left.iter().rposition(|s| *s != 0).map_or(0, |i| i + 1);
+    let inside = left[first..last].iter().filter(|s| **s == 0).count();
+    (left.into_iter().filter(|s| *s != 0).collect(), inside)
+}
+
+/// `n` frames of a sound whose samples count on from `next`.
+fn sound_on(next: &mut i32, n: usize) -> Vec<[i32; 2]> {
+    let from = *next;
+    *next += n as i32;
+    (from..*next)
+        .map(|i| [(i + 1) << 16, -((i + 1) << 16)])
+        .collect()
+}
+
+#[test]
+fn a_streams_first_frames_follow_the_silence_and_nothing_cuts_the_sound_after_them() {
+    let (mut router, seen) = routed(STEREO16);
+    let mut next = 0;
+    for _ in 0..100 {
+        router.play(&sound_on(&mut next, 5 * MS));
+        drain(&seen, 5 * MS);
+    }
+    let seen = seen.borrow();
+    let (heard, inside) = sound(&seen.bytes);
+    assert_eq!(inside, 0, "silent frames inside the sound");
+    assert!(heard.iter().copied().eq(1..=next as i16));
+    assert_eq!(seen.bytes.len() / 4, REFILL_FRAMES - 5 * MS + next as usize);
+    assert_eq!(
+        router.counters(),
+        Counters {
+            played: next as u64,
+            ..Counters::default()
+        }
+    );
+}
+
+#[test]
+fn a_late_turn_whose_frames_fill_the_gap_adds_no_silence() {
+    let (mut router, seen) = routed(STEREO16);
+    let mut next = 0;
+    // One turn comes `late` milliseconds after the one before it.
+    for late in [5, 5, 5, 25, 5, 50, 5, 5] {
+        drain(&seen, late * MS);
+        router.play(&sound_on(&mut next, late * MS));
+    }
+    let (heard, inside) = sound(&seen.borrow().bytes);
+    assert_eq!(inside, 0, "silent frames inside the sound");
+    assert!(heard.iter().copied().eq(1..=next as i16));
+    assert_eq!(router.counters().underruns, 0);
+}
+
+/// The output ran dry, which the listener heard, so the underrun is
+/// counted; the guest's late frames are more than the refill, so no
+/// silence goes before them and all of them are kept.
+#[test]
+fn a_turn_100_ms_late_counts_an_underrun_and_drops_no_frame() {
+    let (mut router, seen) = routed(STEREO16);
+    let mut next = 0;
+    for late in [5, 5, 5, 100, 5, 5] {
+        drain(&seen, late * MS);
+        router.play(&sound_on(&mut next, late * MS));
+    }
+    let (heard, inside) = sound(&seen.borrow().bytes);
+    assert_eq!(inside, 0, "silent frames inside the sound");
+    assert!(heard.iter().copied().eq(1..=next as i16));
+    assert_eq!(
+        router.counters(),
+        Counters {
+            played: next as u64,
+            underruns: 1,
+            ..Counters::default()
+        }
+    );
+}
+
+/// A USB output holds silence of its own and never reads empty, and a
+/// slower guest clock drains any output slowly: the low mark finds both.
+#[test]
+fn an_output_below_the_low_mark_with_the_frames_in_hand_is_topped_up_before_it_is_dry() {
+    let (mut router, seen) = routed(STEREO16);
+    router.play(&frames(5 * MS));
+    // Exactly the low mark with the frames in hand: nothing is added.
+    seen.borrow_mut().queued = LOW_FRAMES - 5 * MS;
+    router.play(&frames(5 * MS));
+    assert_eq!(router.counters().underruns, 0);
+    assert_eq!(seen.borrow().queued, LOW_FRAMES);
+    seen.borrow_mut().queued = 24 * MS;
+    router.play(&frames(5 * MS));
+    let counters = router.counters();
+    assert_eq!(
+        (counters.underruns, counters.silence),
+        (1, (REFILL_FRAMES - 29 * MS) as u64)
+    );
+    assert_eq!(seen.borrow().queued, REFILL_FRAMES);
 }
 
 #[test]
 fn a_guest_stream_that_stopped_starts_again_without_an_underrun() {
     let (mut router, seen) = routed(STEREO16);
     router.play(&frames(48));
-    router.idle();
+    router.finish(&[]);
     seen.borrow_mut().queued = 0;
+    seen.borrow_mut().bytes.clear();
     router.play(&frames(48));
     assert_eq!(router.counters().underruns, 0);
+    assert_eq!(router.counters().silence, 0);
+    // It starts on silence of its own again.
+    let seen = seen.borrow();
+    assert_eq!(seen.queued, REFILL_FRAMES);
+    assert!(
+        seen.bytes[..(REFILL_FRAMES - 48) * 4]
+            .iter()
+            .all(|b| *b == 0)
+    );
+}
+
+/// The stream stopped after a late turn, with little left in the output:
+/// silence before the last frames would cut the sound for a reserve that
+/// nothing after them needs.
+#[test]
+fn a_streams_last_frames_follow_its_sound_without_silence_between() {
+    let (mut router, seen) = routed(STEREO16);
+    let mut next = 0;
+    router.play(&sound_on(&mut next, 5 * MS));
+    seen.borrow_mut().queued = 20 * MS;
+    router.finish(&sound_on(&mut next, 5 * MS));
+    assert_eq!(seen.borrow().queued, 25 * MS);
+    let (heard, inside) = sound(&seen.borrow().bytes);
+    assert_eq!(inside, 0, "silent frames inside the sound");
+    assert_eq!(heard.len(), 10 * MS);
+    assert_eq!(router.counters().underruns, 0);
+    // Turns without a stream add nothing.
+    router.finish(&[]);
+    assert_eq!(seen.borrow().queued, 25 * MS);
+    // One that ran dry before the last frames is still an underrun.
+    router.play(&frames(5 * MS));
+    seen.borrow_mut().queued = 0;
+    router.finish(&frames(5 * MS));
+    assert_eq!(seen.borrow().queued, 5 * MS);
+    let counters = router.counters();
+    assert_eq!((counters.underruns, counters.silence), (1, 0));
 }
 
 #[test]

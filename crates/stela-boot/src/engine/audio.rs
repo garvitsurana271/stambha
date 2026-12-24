@@ -372,10 +372,13 @@ impl GuestAudio {
         if let Some(line) = self.stream.observe(status.bits) {
             output::arguments(format_args!("{line}"));
         }
+        let frames = &self.frames[..taken];
         if status.bits == 0 {
-            self.router.idle();
+            // The stream's last frames, sent before it stopped.
+            self.router.finish(frames);
+        } else {
+            self.router.play(frames);
         }
-        self.router.play(&self.frames[..taken]);
         // What the output played is cleared behind it, frames or not.
         self.router.service();
         self.log();

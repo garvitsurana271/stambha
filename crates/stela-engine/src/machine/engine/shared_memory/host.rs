@@ -232,6 +232,13 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
         // exclusion. No identity/raw-RAM fallback is admitted by this adapter.
         unsafe { self.ram.read_physical(physical, buffer).is_ok() }
     }
+    fn read_ram_descriptor(&mut self, physical: u64) -> Option<u64> {
+        // The canonical owner's one aligned load, as every other PE's host
+        // reads descriptors, in place of a byte copy of any length. The walk
+        // reads a table only where the entry above it allowed that.
+        self.local.speculation_barrier();
+        self.ram.read_descriptor(physical).ok()
+    }
     fn write_ram(&mut self, physical: u64, data: &[u8]) -> bool {
         // SAFETY: every source/host/alias writer uses this same physical domain.
         unsafe { self.ram.publish_physical(physical, data).is_ok() }
@@ -668,6 +675,60 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         assert_eq!(host.local.speculation_barriers.get(), 1);
         assert!(host.read_ram_descriptor(start).is_some());
         assert_eq!(host.local.speculation_barriers.get(), 2);
+    }
+
+    /// Every aligned doubleword of RAM reads as the byte copy reads it, and
+    /// none is read outside RAM or across a doubleword.
+    #[test]
+    fn a_descriptor_reads_as_the_canonical_copy_does() {
+        let (.., ram) = super::super::policy::tests::fixture();
+        let extents: Vec<_> = ram.placements().collect();
+        let mut host = ServiceHost::new(Local, OneWorker(None), ram);
+        let mut set = 0;
+        for (start, _, bytes) in extents {
+            let end = start + bytes as u64;
+            for physical in (start..end).step_by(8) {
+                let mut copied = [0; 8];
+                assert!(host.read_ram(physical, &mut copied));
+                let copied = u64::from_le_bytes(copied);
+                assert_eq!(host.read_ram_descriptor(physical), Some(copied));
+                set += usize::from(copied != 0);
+            }
+            assert!(!host.read_ram(end, &mut [0; 8]));
+            assert_eq!(host.read_ram_descriptor(end), None);
+            assert_eq!(host.read_ram_descriptor(start + 4), None);
+        }
+        assert!(set >= 4, "the fixture's tables are among them");
+    }
+
+    /// What a descriptor read costs through the byte copy, as the wrapper
+    /// read them before, and through the one load, in turns. Run with
+    /// `--release --lib descriptor_read_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual: opt-in"]
+    #[cfg(feature = "std")]
+    fn descriptor_read_benchmark() {
+        use core::hint::black_box;
+        const READS: u64 = 20_000_000;
+        let (.., ram) = super::super::policy::tests::fixture();
+        let (start, ..) = ram.placements().next().unwrap();
+        let mut host = ServiceHost::new(Local, OneWorker(None), ram);
+        let mut time = |read: &mut dyn FnMut(&mut ServiceHost<Local, OneWorker>, u64) -> u64| {
+            let started = std::time::Instant::now();
+            for turn in 0..READS {
+                black_box(read(&mut host, black_box(start + turn % 512 * 8)));
+            }
+            started.elapsed().as_nanos() as f64 / READS as f64
+        };
+        for _ in 0..7 {
+            let copy = time(&mut |host, physical| {
+                let mut bytes = [0; 8];
+                assert!(host.read_ram(physical, &mut bytes));
+                u64::from_le_bytes(bytes)
+            });
+            let load = time(&mut |host, physical| host.read_ram_descriptor(physical).unwrap());
+            println!("a descriptor read: copy {copy:.2} ns, one load {load:.2} ns");
+        }
     }
 
     /// Native code runs on the local host alone, so what it needs of that

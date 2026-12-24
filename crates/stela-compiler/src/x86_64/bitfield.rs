@@ -1,15 +1,20 @@
 //! Bitfield moves using shifts and masks. Guest NZCV is untouched.
+//!
+//! An extraction (SBFM, UBFM) is computed in the destination's host register
+//! when it has one, from wherever the source lives. Under data independent
+//! timing every move keeps the recipe audited for it, staged in RAX
+//! ([`emit_staged`]).
 use super::{Register, Shift, Width, load, right_operand, store};
 use crate::aarch64::bitfield::{Kind, Operand};
 use crate::x86_64::asm::{
-    Alu, Code,
+    Alu, Asm, Code, Gpr,
     Gpr::{Rax, Rcx, Rdx},
     Rm, ShiftOp, Size,
 };
 
 /// SXTB, UXTH, SXTW and the other extensions of a field at bit zero as one
 /// MOVSX, MOVZX or MOV of (e/r)ax; false for any other field width.
-fn extend(code: &mut Code, width: Width, signed: bool, field_width: u8) -> bool {
+fn extend_staged(code: &mut Code, width: Width, signed: bool, field_width: u8) -> bool {
     let wide = width == Width::X64;
     let narrow = if field_width == 8 {
         Size::Byte
@@ -76,26 +81,165 @@ fn insert_low_dword(code: &mut Code, destination: Register, source: Register) {
     }
 }
 
+/// Where the field lies: `width` bits from bit `low` of the source, which go
+/// to bit `left` of the destination. One of `low` and `left` is zero.
+#[derive(Clone, Copy)]
+struct Field {
+    bits: u8,
+    low: u8,
+    left: u8,
+    width: u8,
+}
+
+impl Field {
+    fn of(operand: &Operand) -> Self {
+        let bits = match operand.width {
+            Width::W32 => 32,
+            Width::X64 => 64,
+        };
+        debug_assert!(operand.rotation < bits && operand.mask_end < bits);
+        if operand.rotation <= operand.mask_end {
+            Self {
+                bits,
+                low: operand.rotation,
+                left: 0,
+                width: operand.mask_end - operand.rotation + 1,
+            }
+        } else {
+            Self {
+                bits,
+                low: 0,
+                left: bits - operand.rotation,
+                width: operand.mask_end + 1,
+            }
+        }
+    }
+}
+
 pub(super) fn emit(code: &mut Code, operand: &Operand) {
+    emit_after(code, operand, false);
+}
+
+/// [`emit`] after an emission that left the source's value in RAX too
+/// (`held`), which spares reading its frame slot.
+pub(super) fn emit_after(code: &mut Code, operand: &Operand, held: bool) {
     if operand.destination == Register::Zero {
         // Discarding a result must still own a nonempty source-map interval.
         code.asm().nop();
-        return;
-    }
-    if is_low_dword_insert(operand) {
+    } else if is_low_dword_insert(operand) {
         insert_low_dword(code, operand.destination, operand.source);
-        return;
-    }
-    let bits = match operand.width {
-        Width::W32 => 32,
-        Width::X64 => 64,
-    };
-    debug_assert!(operand.rotation < bits && operand.mask_end < bits);
-    let (source_shift, destination_shift, field_width) = if operand.rotation <= operand.mask_end {
-        (operand.rotation, 0, operand.mask_end - operand.rotation + 1)
+    } else if code.constant_time() || operand.kind == Kind::Insert {
+        emit_staged(code, operand);
     } else {
-        (0, bits - operand.rotation, operand.mask_end + 1)
+        extract(code, operand, held);
+    }
+}
+
+/// SBFM or UBFM in the destination's host register, or in RAX for a
+/// destination in the frame, whose store then ends the emission as
+/// [`super::rax_after`] says. Each recipe reads the source only in its first
+/// instruction, so it may live in the register the result is computed in.
+fn extract(code: &mut Code, operand: &Operand, held: bool) {
+    let mut asm = code.asm();
+    let destination = asm.guest(operand.destination);
+    let result = match destination {
+        Some(Rm::Reg(host)) => host,
+        _ => Rax,
     };
+    match asm.guest(operand.source) {
+        Some(Rm::Mem(_)) if held => {
+            extract_field(&mut asm, operand, result, Rax.into());
+        }
+        Some(source) => extract_field(&mut asm, operand, result, source),
+        None => asm.alu(Alu::Xor, Size::Dword, result, result),
+    }
+    if let Some(Rm::Mem(slot)) = destination {
+        asm.mov_store(Size::Qword, slot, result);
+    }
+}
+
+/// `result` = the field of `source` that `operand` names. Every emitted
+/// shift amount is 1 through bits-1, as x86 masks a shift by bits to zero,
+/// and the last instruction of a W form is a 32-bit one, which clears the
+/// upper half.
+fn extract_field(asm: &mut Asm, operand: &Operand, result: Gpr, source: Rm) {
+    let Field {
+        bits,
+        low,
+        left,
+        width,
+    } = Field::of(operand);
+    let signed = operand.kind == Kind::Signed;
+    let size = Size::of(operand.width == Width::X64);
+    let right = if signed { ShiftOp::Sar } else { ShiftOp::Shr };
+    let copy = |asm: &mut Asm, size: Size| {
+        if source != Rm::Reg(result) {
+            asm.mov_load(size, result, source);
+        }
+    };
+    if low + left + width == bits && width != bits {
+        // LSR, ASR, LSL and the widest SBFIZ and UBFIZ: the bits beside the
+        // field leave with the shift.
+        copy(asm, size);
+        if low != 0 {
+            asm.shift_imm(right, size, result, low);
+        } else {
+            asm.shift_imm(ShiftOp::Shl, size, result, left);
+        }
+    } else if low == 0 && extend(asm, size, signed, width, result, source) {
+        if left != 0 {
+            asm.shift_imm(ShiftOp::Shl, size, result, left);
+        }
+    } else {
+        // Move the field to the operand's top, then down to its place.
+        // The arithmetic shift replicates its sign, and what the first
+        // shift left below it is zero.
+        copy(asm, size);
+        asm.shift_imm(ShiftOp::Shl, size, result, bits - low - width);
+        asm.shift_imm(right, size, result, bits - width - left);
+    }
+}
+
+/// `result` = the low `width` bits of `source`, extended: SXTB, UXTH, SXTW
+/// and the other extensions a MOVSX, MOVZX or MOV makes, and a mask for an
+/// unsigned field of up to 31 bits. False, with nothing emitted, for any other.
+fn extend(
+    asm: &mut Asm,
+    size: Size,
+    signed: bool,
+    width: u8,
+    result: Gpr,
+    source: impl Into<Rm>,
+) -> bool {
+    let source = source.into();
+    let narrow = if width == 8 { Size::Byte } else { Size::Word };
+    match (width, signed) {
+        (8 | 16, false) => asm.movzx(Size::Dword, result, narrow, source),
+        (8 | 16, true) => asm.movsx(size, result, narrow, source),
+        (32, true) if size == Size::Qword => asm.movsxd(result, source),
+        // The 32-bit move is needed in place too, for the upper half.
+        (32, _) => asm.mov_load(Size::Dword, result, source),
+        (64, _) => asm.mov_load(Size::Qword, result, source),
+        (..32, false) => {
+            if source != Rm::Reg(result) {
+                asm.mov_load(Size::Dword, result, source);
+            }
+            // At most 31 ones, which the sign extension keeps as they are.
+            asm.alu_imm(Alu::And, Size::Dword, result, i32::MAX >> (31 - width));
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Any bitfield move staged in RAX.
+fn emit_staged(code: &mut Code, operand: &Operand) {
+    let Field {
+        bits,
+        low: source_shift,
+        left: destination_shift,
+        width: field_width,
+    } = Field::of(operand);
 
     load(code, operand.source);
     // A field from bit zero is either extended in place or, when it reaches
@@ -104,7 +248,7 @@ pub(super) fn emit(code: &mut Code, operand: &Operand) {
     let from_bit_zero = operand.kind != Kind::Insert && source_shift == 0;
     if from_bit_zero
         && destination_shift == 0
-        && extend(
+        && extend_staged(
             code,
             operand.width,
             operand.kind == Kind::Signed,
@@ -177,7 +321,17 @@ mod tests {
     use alloc::vec::Vec;
 
     fn code(width: Width, kind: Kind, rotation: u8, mask_end: u8) -> Vec<u8> {
+        emitted(width, kind, rotation, mask_end, false)
+    }
+
+    /// The recipe audited for data independent timing.
+    fn staged(width: Width, kind: Kind, rotation: u8, mask_end: u8) -> Vec<u8> {
+        emitted(width, kind, rotation, mask_end, true)
+    }
+
+    fn emitted(width: Width, kind: Kind, rotation: u8, mask_end: u8, dit: bool) -> Vec<u8> {
         let mut result = Code::new();
+        result.set_constant_time(dit);
         emit(
             &mut result,
             &Operand {
@@ -266,14 +420,14 @@ mod tests {
     }
 
     #[test]
-    fn full_width_extract_avoids_masked_x86_shifts_and_clears_w_upper_bits() {
+    fn staged_full_width_extract_avoids_masked_x86_shifts_and_clears_w_upper_bits() {
         for kind in [Kind::Signed, Kind::Unsigned] {
             assert_eq!(
-                code(Width::X64, kind, 0, 63),
+                staged(Width::X64, kind, 0, 63),
                 [0x48, 0x8b, 0x87, 8, 0, 0, 0, 0x48, 0x89, 0x87, 16, 0, 0, 0]
             );
             assert_eq!(
-                code(Width::W32, kind, 0, 31),
+                staged(Width::W32, kind, 0, 31),
                 [
                     0x48, 0x8b, 0x87, 8, 0, 0, 0, 0x89, 0xc0, 0x48, 0x89, 0x87, 16, 0, 0, 0,
                 ]
@@ -282,20 +436,20 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_signed_field_extends_before_placing_the_low_zero_bits() {
-        let signed = code(Width::X64, Kind::Signed, 63, 0);
+    fn staged_wrapping_signed_field_extends_before_placing_the_low_zero_bits() {
+        let signed = staged(Width::X64, Kind::Signed, 63, 0);
         assert_eq!(
             &signed[7..signed.len() - 7],
             [
                 0x48, 0xc1, 0xe0, 63, 0x48, 0xc1, 0xf8, 63, 0x48, 0xc1, 0xe0, 1
             ]
         );
-        let unsigned = code(Width::W32, Kind::Unsigned, 31, 0);
+        let unsigned = staged(Width::W32, Kind::Unsigned, 31, 0);
         assert_eq!(
             &unsigned[7..unsigned.len() - 7],
             [0xc1, 0xe0, 31, 0xc1, 0xe8, 31, 0xc1, 0xe0, 1]
         );
-        let extraction = code(Width::X64, Kind::Unsigned, 8, 15);
+        let extraction = staged(Width::X64, Kind::Unsigned, 8, 15);
         assert_eq!(
             &extraction[7..extraction.len() - 7],
             [0x48, 0xc1, 0xe0, 48, 0x48, 0xc1, 0xe8, 56]
@@ -303,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn extensions_and_top_reaching_fields_take_one_instruction() {
+    fn staged_extensions_and_top_reaching_fields_take_one_instruction() {
         // GNU as: MOVZX EAX, AL; MOVSX RAX, AX; MOVSXD RAX, EAX; MOV EAX,
         // EAX; MOVSX EAX, AL; SHL RAX, 3; SHL EAX, 5.
         for (width, kind, rotation, mask_end, expected) in [
@@ -315,8 +469,111 @@ mod tests {
             (Width::X64, Kind::Unsigned, 61, 60, &[0x48, 0xc1, 0xe0, 3]),
             (Width::W32, Kind::Signed, 27, 26, &[0xc1, 0xe0, 5]),
         ] {
-            let emitted = code(width, kind, rotation, mask_end);
+            let emitted = staged(width, kind, rotation, mask_end);
             assert_eq!(&emitted[7..emitted.len() - 7], expected);
+        }
+    }
+
+    /// [`emit`] for pinned code, and the instructions it takes.
+    fn pinned(operand: Operand) -> (Vec<u8>, usize) {
+        let mut result = Code::pinned();
+        emit(&mut result, &operand);
+        let instructions = result.instructions();
+        (result.into_bytes(), instructions)
+    }
+
+    #[test]
+    fn an_extraction_is_computed_in_the_pinned_destination() {
+        let (x0, x1, x2) = (Register::X(0), Register::X(1), Register::X(2));
+        // X0 is R15, X1 RBP and X2 in the frame. GNU as encodings.
+        for (width, kind, destination, source, rotation, mask_end, expected, count) in [
+            // lsr x0, x1, #9: mov r15,rbp; shr r15,9
+            (
+                Width::X64,
+                Kind::Unsigned,
+                x0,
+                x1,
+                9,
+                63,
+                &[0x4c, 0x8b, 0xfd, 0x49, 0xc1, 0xef, 9][..],
+                2,
+            ),
+            // lsl x0, x0, #3: shl r15,3
+            (
+                Width::X64,
+                Kind::Unsigned,
+                x0,
+                x0,
+                61,
+                60,
+                &[0x49, 0xc1, 0xe7, 3],
+                1,
+            ),
+            // uxtb w0, w1: movzx r15d,bpl
+            (
+                Width::W32,
+                Kind::Unsigned,
+                x0,
+                x1,
+                0,
+                7,
+                &[0x44, 0x0f, 0xb6, 0xfd],
+                1,
+            ),
+            // sxtw x0, w2: movsxd r15,[rdi+16]
+            (
+                Width::X64,
+                Kind::Signed,
+                x0,
+                x2,
+                0,
+                31,
+                &[0x4c, 0x63, 0x7f, 16],
+                1,
+            ),
+            // mov w0, w0 (ubfx w0, w0, #0, #32): mov r15d,r15d
+            (
+                Width::W32,
+                Kind::Unsigned,
+                x0,
+                x0,
+                0,
+                31,
+                &[0x45, 0x8b, 0xff],
+                1,
+            ),
+            // ubfx x0, x1, #0, #12: mov r15d,ebp; and r15d,0xfff
+            (
+                Width::X64,
+                Kind::Unsigned,
+                x0,
+                x1,
+                0,
+                11,
+                &[0x44, 0x8b, 0xfd, 0x41, 0x81, 0xe7, 0xff, 0x0f, 0, 0],
+                2,
+            ),
+            // sbfiz x0, x1, #2, #32: movsxd r15,ebp; shl r15,2
+            (
+                Width::X64,
+                Kind::Signed,
+                x0,
+                x1,
+                62,
+                31,
+                &[0x4c, 0x63, 0xfd, 0x49, 0xc1, 0xe7, 2],
+                2,
+            ),
+        ] {
+            let operand = Operand {
+                width,
+                kind,
+                destination,
+                source,
+                rotation,
+                mask_end,
+            };
+            assert_eq!(pinned(operand), (expected.to_vec(), count), "{operand:?}");
         }
     }
 

@@ -46,8 +46,9 @@ fn arm(operand: &Operand, source: u64, old: u64) -> u64 {
 const LOCALS: [(u8, Gpr); 2] = [(9, Gpr::R8), (10, Gpr::R9)];
 
 /// Append a function that runs `operand`'s emission as a block does. The
-/// pinned registers and locals are loaded before and stored after it.
-fn append(blob: &mut Code, operand: &Operand, target: TargetCpu, pinned: bool) {
+/// pinned registers and locals are loaded before and stored after it, and
+/// `held` has the source in RAX, as the instruction before may leave it.
+fn append(blob: &mut Code, operand: &Operand, target: TargetCpu, pinned: bool, held: bool) {
     const SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
     // The frame is reached around the emission, as a block does it.
     blob.set_pinned(false);
@@ -69,8 +70,11 @@ fn append(blob: &mut Code, operand: &Operand, target: TargetCpu, pinned: bool) {
             None,
         ]));
     }
+    if held {
+        load(blob, operand.source);
+    }
     let start = blob.len();
-    emit(blob, operand);
+    emit_after(blob, operand, held);
     assert!(blob.len() > start, "a source map row needs bytes");
     if pinned {
         blob.set_local_registers(None);
@@ -124,14 +128,19 @@ fn check(target: TargetCpu) {
                                     rotation,
                                     mask_end,
                                 };
-                                functions.push((operand, blob.len()));
-                                append(&mut blob, &operand, target, pinned);
+                                for held in [false, true] {
+                                    if held && source == Register::Zero {
+                                        continue;
+                                    }
+                                    functions.push((operand, held, blob.len()));
+                                    append(&mut blob, &operand, target, pinned, held);
+                                }
                             }
                         }
                     }
                 }
                 let native = Native::new(&blob);
-                for (operand, offset) in functions {
+                for (operand, held, offset) in functions {
                     // Random registers, then a source and an old
                     // destination that differ in every bit, each way.
                     for pattern in 0..3 {
@@ -158,12 +167,25 @@ fn check(target: TargetCpu) {
                             expected[usize::from(index)] =
                                 arm(&operand, read(source, &state), read(destination, &state));
                         }
-                        native.run_at(offset, &mut state);
+                        let rax = native.run_at(offset, &mut state);
                         assert_eq!(
                             (state.x, state.sp, state.nzcv),
                             (expected, sp, nzcv),
-                            "{operand:?}, pinned {pinned}, {target:?}, from {x:x?}"
+                            "{operand:?}, pinned {pinned}, held {held}, {target:?}, from {x:x?}"
                         );
+                        // The next instruction may take from RAX what
+                        // `rax_after` says it holds.
+                        let mut claimed = Code::new();
+                        claimed.set_constant_time(target.data_independent_timing());
+                        let claim = crate::x86_64::rax_after(
+                            &crate::aarch64::Operation::Bitfield(operand),
+                            &claimed,
+                            crate::x86_64::MemoryChecks::DEFAULT,
+                        );
+                        if !pinned && let crate::x86_64::Rax::Guest(register) = claim {
+                            assert_eq!(register, destination);
+                            assert_eq!(rax, read(register, &state), "{operand:?}, held {held}");
+                        }
                     }
                 }
             }

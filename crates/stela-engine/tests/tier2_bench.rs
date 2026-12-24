@@ -203,6 +203,15 @@ fn programs() -> Vec<Program> {
                 0x54ff_ff81, //    b.ne 1b
                 0xd503_201f, // 2: nop
             ],
+            name: "store, full barrier and load",
+            words: vec![
+                0xf900_0001, // 1: str x1,[x0]
+                0xd503_3bbf, //    dmb ish
+                0xf940_2003, //    ldr x3,[x0,#64]
+                0x8b03_0084, //    add x4,x4,x3
+                0xf100_0673, //    subs x19,x19,#1
+                0x54ff_ff61, //    b.ne 1b
+            ],
             setup: |base, state| {
                 state.x[0] = base;
                 state.x[19] = 100_000;

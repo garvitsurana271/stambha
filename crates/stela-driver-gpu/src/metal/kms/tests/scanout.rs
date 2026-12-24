@@ -422,3 +422,38 @@ fn a_held_flush_still_applies_power_and_a_refresh_rate_and_then_asks() {
     assert_eq!(display.flush_held(), Ok(false));
     assert!(!display.dark && !display.queued());
 }
+
+/// A composed frame whose flip only another processor could ask for, or
+/// that the engine is too busy for, waits and is lost to the next frame:
+/// only a flip the driver took counts as taken.
+#[test]
+fn only_a_flip_the_driver_took_counts_as_taken() {
+    let mut card = Card::new(vec![mode(2, 2, PREFERRED)]);
+    card.busy = 1;
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    display.draw_rows(None);
+    assert!(!display.frame_queued(), "nothing is composed yet");
+    // Seen complete where no request may be made, then drawn over.
+    display.drm.immediate = false;
+    display.queue_drawn();
+    display.flush().unwrap();
+    assert!(display.frame_queued());
+    display.draw_rows(None);
+    assert!(!display.frame_queued());
+    display.drm.immediate = true;
+    display.flush().unwrap();
+    assert_eq!(display.drm.flip_requests, 0);
+    assert_eq!(display.take_flips(), Flips::default());
+    // Busy once, then taken.
+    display.queue_drawn();
+    display.flush().unwrap();
+    assert!(display.frame_queued());
+    display.flush().unwrap();
+    assert!(!display.frame_queued());
+    assert_eq!(display.take_flips(), Flips { taken: 1, busy: 1 });
+    assert_eq!(display.take_flips(), Flips::default());
+    // Power still to be applied is work for a flush, not a frame.
+    display.drm.immediate = false;
+    display.set_power(false).unwrap();
+    assert!(display.queued() && !display.frame_queued());
+}

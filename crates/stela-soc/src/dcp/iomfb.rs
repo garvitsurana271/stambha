@@ -597,7 +597,8 @@ impl core::fmt::Display for Pacing {
         write!(
             f,
             " scanout_blocked={} composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
-             gpu_copied_layers={} gpu_overdrawn={} gpu_late={}",
+             gpu_copied_layers={} gpu_overdrawn={} gpu_late={} \
+             gpu_unflipped={} flips=taken:{}/busy:{}",
             self.scanout_blocked,
             self.gpu_composed,
             self.cpu_composed,
@@ -608,6 +609,9 @@ impl core::fmt::Display for Pacing {
             gpu.copied,
             gpu.overdrawn,
             gpu.late,
+            gpu.unflipped,
+            gpu.flips_taken,
+            gpu.flips_busy,
         )?;
         let Some(first) = self.swaps.first() else {
             return Ok(());

@@ -248,7 +248,13 @@ impl Scanout for KmsScanout {
     }
 
     fn take_gpu_stats(&mut self) -> GpuStats {
-        self.composition.take_stats()
+        let mut stats = self.composition.take_stats();
+        if let Some((_, display)) = &mut self.display {
+            let flips = display.take_flips();
+            stats.flips_taken = flips.taken;
+            stats.flips_busy = flips.busy;
+        }
+        stats
     }
 
     fn refresh_rates(&self) -> Vec<u32> {

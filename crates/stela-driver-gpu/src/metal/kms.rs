@@ -474,6 +474,15 @@ pub struct Scaled {
     pub picture: (u32, u32),
 }
 
+/// The flips of frames asked of the output that paces
+/// ([`Display::take_flips`]): those the driver took, each of which shows at
+/// a blank, and those answered as busy, asked for again later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flips {
+    pub taken: u32,
+    pub busy: u32,
+}
+
 /// The outputs a [`Display`] runs.
 #[derive(Debug)]
 pub struct Display<D> {
@@ -502,6 +511,8 @@ pub struct Display<D> {
     busy: Option<u32>,
     /// How often a queued frame's flip was answered as busy.
     busy_flips: u64,
+    /// What became of those requests since [`Self::take_flips`].
+    recent_flips: Flips,
     /// The row a producer fills before it is copied to video memory.
     row: Vec<u8>,
     /// The outputs showing the picture; the first paces the flips and
@@ -1918,6 +1929,7 @@ impl<D: Drm> Display<D> {
             queued: false,
             busy: None,
             busy_flips: 0,
+            recent_flips: Flips::default(),
             row: Vec::new(),
             heads,
             crtcs,
@@ -2676,6 +2688,13 @@ impl<D: Drm> Display<D> {
             || self.heads.iter().any(|head| head.behind)
     }
 
+    /// Whether a frame waits in the hidden buffer for its flip to be taken,
+    /// not asked for yet or answered as busy: the next frame drawn replaces
+    /// it unseen. Unlike [`Self::queued`], other work is not counted.
+    pub fn frame_queued(&self) -> bool {
+        self.queued
+    }
+
     /// The refresh rates in millihertz the display runs its size at, fastest
     /// first; the current one among them.
     pub fn refresh_rates(&self) -> Vec<u32> {
@@ -2754,6 +2773,12 @@ impl<D: Drm> Display<D> {
         self.busy_flips
     }
 
+    /// The flips of frames asked of the output that paces since the last
+    /// call.
+    pub fn take_flips(&mut self) -> Flips {
+        core::mem::take(&mut self.recent_flips)
+    }
+
     /// [`Self::flush`], or [`Self::flush_held`] with the queued frame's flip
     /// `held` back.
     fn flush_flips(&mut self, held: bool) -> Result<(), Error> {
@@ -2781,6 +2806,7 @@ impl<D: Drm> Display<D> {
                 0 => {
                     self.queued = false;
                     self.flips += 1;
+                    self.recent_flips.taken = self.recent_flips.taken.saturating_add(1);
                     self.buffers.rotate_right(1);
                     self.stale.rotate_right(1);
                     for (index, head) in self.heads.iter_mut().enumerate() {
@@ -2790,6 +2816,7 @@ impl<D: Drm> Display<D> {
                 BUSY => {
                     self.busy = Some(self.heads[pacer].crtc);
                     self.busy_flips = self.busy_flips.wrapping_add(1);
+                    self.recent_flips.busy = self.recent_flips.busy.saturating_add(1);
                 }
                 error => {
                     self.queued = false;

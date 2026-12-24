@@ -87,6 +87,9 @@ pub(super) struct Composition {
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
     pending: Option<PendingComposition>,
+    /// The last frame seen complete. The display tells whether its flip
+    /// still waits to be taken ([`Self::unflipped`]).
+    composed: Option<PendingComposition>,
     /// The serial of the last composition the CPU drew over while it ran
     /// ([`Self::settle`]), until it ends and the buffers are drawn whole.
     overdrawn: Option<u64>,
@@ -152,6 +155,7 @@ impl Composition {
             }
         };
         self.redraw_overdrawn(display);
+        self.drop_unflipped(display);
         let Some(shared) = &self.shared else {
             return GpuPresent::Declined("the display's buffers are not shared");
         };
@@ -243,6 +247,7 @@ impl Composition {
     /// it ends, every buffer is drawn whole again ([`Self::redraw_overdrawn`]).
     pub(super) fn settle(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
         self.redraw_overdrawn(display);
+        self.drop_unflipped(display);
         let Some(frame) = self.pending else {
             return;
         };
@@ -283,6 +288,21 @@ impl Composition {
         }
     }
 
+    /// The composed frame whose flip the driver has not taken: still busy
+    /// with the flip before, or not asked, as another processor than the
+    /// boot CPU saw the composition complete.
+    fn unflipped(&self, display: &Display<Node>) -> Option<PendingComposition> {
+        self.composed.filter(|_| display.frame_queued())
+    }
+
+    /// Before another frame is drawn into the hidden buffer: a composed one
+    /// still waiting there for its flip is counted, as it is never shown.
+    fn drop_unflipped(&mut self, display: &Display<Node>) {
+        let dropped = self.unflipped(display).is_some();
+        self.stats.unflipped = self.stats.unflipped.saturating_add(dropped.into());
+        self.composed = None;
+    }
+
     pub(super) fn take_stats(&mut self) -> GpuStats {
         core::mem::take(&mut self.stats)
     }
@@ -306,6 +326,7 @@ impl Composition {
             return false;
         };
         self.note(frame.committed, tsc_hz, display.refresh_millihertz(), false);
+        self.composed = Some(frame);
         true
     }
 

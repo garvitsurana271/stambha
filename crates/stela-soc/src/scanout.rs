@@ -440,9 +440,10 @@ pub enum GpuPresent {
 }
 
 /// What became of frames the GPU composed ([`Scanout::take_gpu_stats`]):
-/// those flipped, those a newer frame replaced before their composition
-/// completed, and the total and longest nanoseconds from a composition's
-/// commit until it was seen complete.
+/// those seen complete, whose flip is then to be asked for (`flipped`),
+/// those a newer frame replaced before that, and the total and longest
+/// nanoseconds from a composition's commit until it was seen complete.
+/// Which frames reached the screen, `unflipped` and `flips_taken` tell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuStats {
     pub flipped: u32,
@@ -465,6 +466,16 @@ pub struct GpuStats {
     /// than the boot CPU, which alone asks for flips, may have missed it
     /// too and is not counted.
     pub late: u32,
+    /// Those of `flipped` a newer frame was drawn over before the driver
+    /// took their flip, which was busy or could not be asked for on the
+    /// processor that saw them complete: never shown.
+    pub unflipped: u32,
+    /// Flips of frames the driver took, the CPU's frames, repaints and the
+    /// host's pointer included: each showed at a blank, so this is how many
+    /// frames reached the screen, whatever the options. And the requests it
+    /// refused as busy.
+    pub flips_taken: u32,
+    pub flips_busy: u32,
 }
 
 impl GpuStats {

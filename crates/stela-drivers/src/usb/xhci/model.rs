@@ -320,6 +320,7 @@ fn address_controller_with_capabilities(
         outstanding: None,
         finished: Vec::new(),
         location: String::from("test xhci"),
+        function: None,
     };
     model.borrow_mut().dcbaa = controller.dcbaa.physical();
     (controller, model)

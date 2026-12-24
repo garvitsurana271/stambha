@@ -954,6 +954,7 @@ fn fixture_profile_peer(
         outstanding: None,
         finished: Vec::new(),
         location: "reset model".into(),
+        function: None,
     };
     let mut device = controller
         .identify(

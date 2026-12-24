@@ -2170,6 +2170,28 @@ pub unsafe fn open(
         .chain(fdr.map(Named::Host))
         .chain(journal.map(Named::Unique))
         .collect();
+    // The boot goes on without these: one that cannot be opened is reported
+    // and left out. Both are named only when the loader read their volume in
+    // this boot (its files, its log), so their disk was there before the
+    // drivers started.
+    let mut optional: Vec<(Named, Optional)> = store
+        // By default `Optional::Store` uses `Named::Unique` so an internal ESP
+        // shared with another OS is not written unasked; `--store-esp` opts
+        // into `Named::Host`, like `log` and `fdr`.
+        .map(|guid| (Named::store(guid, store_esp), Optional::Store))
+        .into_iter()
+        .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
+        .collect();
+    // Whether the disk Stela started from is on a USB host the waits below
+    // look at. The log is on that disk, and so is the store unless another
+    // volume has one: a PC started from an internal disk is not made to
+    // start later for a store on a USB disk that went away.
+    let started_from_usb = observer.first.is_some_and(|first| {
+        devices
+            .usb_hosts
+            .iter()
+            .any(|host| host.function() == Some(first))
+    });
     let service = |partition: PartitionDevice<Window>, role: &str| -> Box<dyn BlockDevice> {
         output::arguments(format_args!(
             "HOST PARTITION serial={} partition={} blocks={} block_size={} rotation={}{role}\n",
@@ -2201,19 +2223,18 @@ pub unsafe fn open(
             .and_then(|mut opened| opened.pop())
             .map(|partition| service(partition, " (boot log)"))
     };
+    let mut late_optional = None;
     let waited = {
         let clock = handoff.clock;
         let mut late = Vec::new();
         let usb_hosts = &mut devices.usb_hosts;
         let dma = &mut dma;
-        let mut announced = false;
+        // What the wait under way is for, until its first look says so.
+        let waiting_for = Cell::new(Some("a disk or partition this boot needs"));
         let mut now_us = || clock.now_us();
         let mut look = || {
-            if !announced {
-                announced = true;
-                output::arguments(format_args!(
-                    "HOST DISKS waiting for a disk or partition this boot needs\n"
-                ));
+            if let Some(what) = waiting_for.take() {
+                output::arguments(format_args!("HOST DISKS waiting for {what}\n"));
                 crate::status::progress("waiting for the USB devices");
             }
             let mut arrival = storage::Arrival::default();
@@ -2278,6 +2299,28 @@ pub unsafe fn open(
                 observer.store();
                 STARTING_GS.store(0, Ordering::Release);
             }
+            // The store and the log last, and not for a boot about to stop:
+            // their stick can leave its port as its controller starts and
+            // come back at another, such as its connector's USB 3 one, and
+            // once macOS runs a disk that arrives is not started.
+            if waited.missing.is_none() && started_from_usb {
+                waiting_for.set(Some(
+                    "the translation store or boot log, which this boot can go on without",
+                ));
+                // Each wait has the step watchdog's whole time: together
+                // they can pass it.
+                super::step_watchdog::progress();
+                let names: Vec<Named> = optional.iter().map(|(named, _)| named.clone()).collect();
+                late_optional = Some(storage::wait_for_optional(
+                    &mut devices.disks,
+                    &required,
+                    usb_disks,
+                    &names,
+                    &mut now_us,
+                    &mut look,
+                    &mut pause,
+                ));
+            }
             waited
         });
         for found in late {
@@ -2320,6 +2363,43 @@ pub unsafe fn open(
                 "still missing"
             }
         ));
+    }
+    if let Some(late) = &late_optional
+        && late.waited.looks != 0
+    {
+        output::arguments(format_args!(
+            "HOST DISKS waited {} ms for the translation store or boot log, {} looks, {} disks \
+             arrived\n",
+            late.waited.waited_us / 1000,
+            late.waited.looks,
+            late.waited.arrived
+        ));
+        for (at, (_, which)) in optional.iter().enumerate() {
+            let role = which.role();
+            match late.refused.iter().find(|(refused, _)| *refused == at) {
+                None => {
+                    output::arguments(format_args!("HOST DISKS after the wait: {role} found\n"))
+                }
+                Some((_, why)) => output::arguments(format_args!(
+                    "HOST DISKS after the wait: {role} not usable: {why}\n"
+                )),
+            }
+        }
+        let unrelated = late.unrelated.iter().map(|disk| {
+            let why = "it arrived late, without the translation store or boot log waited for";
+            (disk, why)
+        });
+        let copies = late.copies.iter().map(|disk| {
+            let why = "it arrived late, and with it a disk or partition this boot had already \
+                       found would no longer be the only one of its name";
+            (disk, why)
+        });
+        for (disk, why) in unrelated.chain(copies) {
+            output::arguments(format_args!(
+                "HOST DISK serial={} kept unused: {why}\n",
+                stela_contracts::masked::Tail(&disk.identity().serial)
+            ));
+        }
     }
     // The log only: the serials stay off the screen.
     for (named, reported) in storage::serial_fallbacks(&mut devices.disks, &required) {
@@ -2487,9 +2567,7 @@ pub unsafe fn open(
     );
     // One disk may hold several of them: the stick holds the Mac's internal
     // SSD, the install medium, the translation store and the boot log, and
-    // the internal SSD the installed system the Preboot volume names. The
-    // store and the log are optional: one that cannot be opened is reported
-    // and left out.
+    // the internal SSD the installed system the Preboot volume names.
     let mut named: Vec<Named> = targets
         .iter()
         .map(|target| Named::Disk((*target).clone()))
@@ -2499,14 +2577,6 @@ pub unsafe fn open(
         .chain(journal.map(Named::Unique))
         .collect();
     let required = named.len();
-    let mut optional: Vec<(Named, Optional)> = store
-        // By default `Optional::Store` uses `Named::Unique` so an internal ESP
-        // shared with another OS is not written unasked; `--store-esp` opts
-        // into `Named::Host`, like `log` and `fdr`.
-        .map(|guid| (Named::store(guid, store_esp), Optional::Store))
-        .into_iter()
-        .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
-        .collect();
     // The controllers that could hold a missing disk and were not driven.
     let not_driven = devices
         .unsupported

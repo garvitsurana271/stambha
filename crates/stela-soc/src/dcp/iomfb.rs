@@ -1298,10 +1298,14 @@ impl Methods {
         self.sink_accepts_present() && (self.swap_ready(now) || self.repaint_wanted())
     }
 
+    /// Whether the scanout has room for another frame
+    /// ([`Scanout::accepts_present`]). A compose that has the scanout is
+    /// waited for where its frame is taken ([`Self::batch`]), so it leaves
+    /// what [`Self::frame_ready`] answers as it is.
     fn sink_accepts_present(&self) -> bool {
         self.scanout
             .as_ref()
-            .is_some_and(|scanout| scanout.accepts_present())
+            .is_none_or(|scanout| scanout.accepts_present())
     }
 
     /// Whether the scanout wants the frame on screen presented again, whole,

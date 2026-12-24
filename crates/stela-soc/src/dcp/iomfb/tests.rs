@@ -2894,6 +2894,8 @@ fn a_compose_outside_the_lock_presents_as_in_place() {
                     "not complete before the compose"
                 );
                 assert!(!methods.finish_compose(0).unwrap(), "not run yet");
+                // The compose has the scanout, which refuses no frame.
+                assert!(methods.frame_ready(now));
                 compose.run(&mut ram);
                 assert!(methods.finish_compose(0).unwrap());
                 assert!(!methods.composing());
@@ -3848,6 +3850,9 @@ struct FlipBench {
     commits: usize,
     /// Whether the sink wants its flips early (`--early-flip on`).
     early: bool,
+    /// Whether the sink takes no frame while one is composed
+    /// (`--hold-swaps on`).
+    hold: bool,
     /// The frame being composed, by its commit, and when it completes.
     composing: Option<(u64, u64)>,
     /// The composed frame whose flip the driver has not taken.
@@ -3920,6 +3925,10 @@ impl Scanout for FlipScreen {
     fn flip_pending(&self) -> bool {
         self.0.lock().unwrap().early && self.queued()
     }
+    fn accepts_present(&self) -> bool {
+        let bench = self.0.lock().unwrap();
+        !bench.hold || bench.composing.is_none()
+    }
     fn flush(&mut self) -> Result<()> {
         self.0.lock().unwrap().flush();
         Ok(())
@@ -3948,14 +3957,19 @@ struct Flips {
 /// `composes` ticks in turn, looking at the display only when its deadline asks,
 /// 50 us late, as the home machine wakes for it.
 fn flips(composes: &[u64], every: u32, early: bool) -> Flips {
-    const FRAMES: u32 = 60;
-    const WAKE: u64 = COUNTER_HZ / 20_000;
-    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench {
-        now: 1000,
+    let bench = FlipBench {
         composes: composes.to_vec(),
         early,
         ..FlipBench::default()
-    }));
+    };
+    run_flips(bench, every)
+}
+
+/// [`flips`] on `bench` as it is set up.
+fn run_flips(bench: FlipBench, every: u32) -> Flips {
+    const FRAMES: u32 = 60;
+    const WAKE: u64 = COUNTER_HZ / 20_000;
+    let bench = alloc::sync::Arc::new(std::sync::Mutex::new(FlipBench { now: 1000, ..bench }));
     let mut methods = Methods::new(Box::new(FlipScreen(bench.clone())), interface());
     methods.set_swap_tracing(false);
     // A notification client keeps every vblank wanted.
@@ -4139,4 +4153,24 @@ fn the_looks_for_an_early_flip_back_off_and_stop_before_the_monitors_blank() {
     // A sleeping display takes no flip, and is looked at once a vblank.
     methods.display_state().borrow_mut().asleep = true;
     assert_eq!(methods.flip_look(), None);
+}
+
+/// A GPU that needs 20 ms for every frame of a 60 Hz display: each frame
+/// composed over the unfinished one before it is never complete when it is
+/// looked at, so nothing new shows until macOS stops drawing.
+#[test]
+fn a_gpu_late_frame_after_frame_shows_its_frames_only_when_swaps_are_held() {
+    for early in [false, true] {
+        let [off, on] = [false, true].map(|hold| {
+            let bench = FlipBench {
+                composes: std::vec![COUNTER_HZ / 50],
+                early,
+                hold,
+                ..FlipBench::default()
+            };
+            run_flips(bench, 1)
+        });
+        assert_eq!((off.shown.len(), off.replaced), (1, 59), "{early}");
+        assert_eq!((on.shown.len(), on.replaced), (60, 0), "{early}");
+    }
 }

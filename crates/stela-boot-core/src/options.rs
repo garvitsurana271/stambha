@@ -358,13 +358,15 @@ pub const EARLY_FLIP: &str = "--early-flip";
 pub const VBLANK_HOLD: &str = "--vblank-hold";
 
 /// Keeps a ready swap queued while the GPU still composes the frame before
-/// it (`--hold-swaps on|off`), for 50 ms at most: each composed frame is
-/// then shown, and the newest swap follows it. Off, the newer frame is
-/// composed over the unfinished one, which is never shown. Off by default,
-/// as it trades one for the other: a single late composition then shows the
-/// newer frame a refresh later, while a GPU that is late frame after frame
-/// no longer replaces each frame before it is seen. A hand-written opt-in
-/// setup never writes, so the options revision stays 13.
+/// it (`--hold-swaps on|off`), for 50 ms at most: that frame's flip is then
+/// asked for, and the newest swap follows it. Off, the newer frame is
+/// composed over the unfinished one, which is never shown. A composed frame
+/// whose flip the display engine is still too busy to take is replaced by a
+/// newer one either way. Off by default, as it trades one for the other: a
+/// single late composition then shows the newer frame a refresh later, while
+/// a GPU that is late frame after frame no longer replaces each frame before
+/// it is seen. A hand-written opt-in setup never writes, so the options
+/// revision stays 13.
 pub const HOLD_SWAPS: &str = "--hold-swaps";
 
 /// The thermal policy an ASUS laptop's firmware is set to before macOS

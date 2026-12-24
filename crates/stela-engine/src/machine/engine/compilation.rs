@@ -315,7 +315,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     #[cold]
     fn refill_hit(&mut self, page: u64, context: u64) {
-        if self.refill_marks.remove(&(context, page)).is_some() {
+        if self.refill_marks.remove(context, page) {
             self.statistics.itlb_sources[ItlbSource::RefillHits as usize] += 1;
             self.log_fill(page, context);
         }
@@ -340,7 +340,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             *word |= 1 << (set % 64);
         }
         let unhit = u8::try_from(unhit + 1).unwrap_or(u8::MAX);
-        self.refill_marks.insert((context, page), unhit);
+        self.refill_marks.insert(context, page, unhit);
     }
 
     /// After a TLBI of everything, walk again at most `pages` pages of each
@@ -843,12 +843,17 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // The refilled entries no fetch reached: of a context that goes now
         // or went before, unhit; of the other half's live ones, kept.
         let mut unhit = 0;
-        for ((context, page), refilled) in core::mem::take(&mut self.refill_marks) {
+        // By context and page where a key's list may run out of room, which
+        // decides the pages it leaves out; else in any order, as each list
+        // is sorted below.
+        let longest = lists.iter().map(|(_, pages)| pages.len()).max();
+        let ordered = longest.unwrap_or(0) + self.refill_marks.len() > limits.pages;
+        let mut end = |context: u64, page: u64, refilled: u8| {
             match spaces.live(context) {
                 Some(space) => {
                     unhit += 1;
                     if refilled >= limits.unhit {
-                        continue;
+                        return false;
                     }
                     let list = match lists.iter().position(|(key, _)| *key == space.key) {
                         Some(list) => list,
@@ -862,16 +867,21 @@ impl<H: Host, D: Devices> Machine<H, D> {
                         pages.push(page | u64::from(refilled));
                     }
                 }
-                None if other.live(context).is_some() => {
-                    self.refill_marks.insert((context, page), refilled);
-                }
+                None if other.live(context).is_some() => return true,
                 None => unhit += 1,
+            }
+            false
+        };
+        if !self.refill_marks.is_empty() {
+            match ordered {
+                true => self.refill_marks.sort_and_retain(&mut end),
+                false => self.refill_marks.retain(&mut end),
             }
         }
         self.statistics.itlb_sources[ItlbSource::RefillUnhit as usize] += unhit;
         if !self.refill_mark_sets.is_empty() {
             self.refill_mark_sets.fill(0);
-            for &(context, page) in self.refill_marks.keys() {
+            for (context, page) in self.refill_marks.iter() {
                 let set = self.itlb.page_slot(page, context) / 2;
                 if let Some(word) = self.refill_mark_sets.get_mut(set / 64) {
                     *word |= 1 << (set % 64);

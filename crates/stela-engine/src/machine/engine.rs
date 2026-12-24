@@ -98,6 +98,7 @@ mod page_sets;
 mod processors;
 mod recovery;
 pub mod refill;
+mod refill_marks;
 mod scalable;
 mod shared_memory;
 pub mod step_timing;
@@ -1069,7 +1070,7 @@ pub struct Machine<H: Host, D: Devices> {
     /// The ITLB entries refills took that no fetch has reached since, by
     /// context and page, with the refills in a row that none reached
     /// (`Machine::note_refill_hit`), and a bit per ITLB set holding one.
-    refill_marks: BTreeMap<(u64, u64), u8>,
+    refill_marks: refill_marks::RefillMarks,
     refill_mark_sets: Vec<u64>,
     /// What a TLBI of everything leaves to walk again
     /// ([`Self::set_refill_limits`]).
@@ -1592,7 +1593,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             share: share_aliases::Share::default(),
             pending_refills: BTreeMap::new(),
             refills: Vec::new(),
-            refill_marks: BTreeMap::new(),
+            refill_marks: Default::default(),
             refill_mark_sets: Vec::new(),
             refill_limits: RefillLimits::default(),
             dropped_refills: BTreeMap::new(),

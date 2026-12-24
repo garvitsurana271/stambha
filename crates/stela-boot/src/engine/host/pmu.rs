@@ -39,7 +39,8 @@
 //! 07h ops dispatched and PMCx0C1 ops retired, the top-down split of Zen 4
 //! and 5: 6 or 8 slots per cycle, and dispatched less retired ops is bad
 //! speculation). Zen 3 takes stall-cycle events in place of the slots,
-//! which stay 0 on it ([`stela_boot_core::pmu_events`]). Other AMD families
+//! which stay 0 on it, and mispredicts by kind
+//! ([`stela_boot_core::pmu_events`]). Other AMD families
 //! count cycles, instructions and mispredicts. Intel counts the
 //! architectural events CPUID leaf 0Ah reports (cycles, instructions,
 //! mispredicted branches, LLC misses); the rest are unsupported there, said once.
@@ -53,7 +54,7 @@ use core::arch::{
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
 use stela_boot_core::host_samples::SAMPLED;
-use stela_boot_core::pmu_events::{self, Event, event};
+use stela_boot_core::pmu_events::{self, Event, MAX_SETS, event};
 use stela_engine::machine::engine::step_timing::Phase;
 
 /// Counters this module uses at most.
@@ -64,7 +65,6 @@ const FILL: usize = Phase::COUNT;
 const BUCKET_NAMES: [&str; BUCKETS] = ["sch", "dev", "fetch", "nat", "exit", "fill"];
 /// Report order: the phases that matter most first.
 const REPORT_ORDER: [usize; BUCKETS] = [3, 5, 2, 4, 0, 1];
-const MAX_SETS: usize = 4;
 const MAX_CORES: usize = 256;
 /// Reading the counters may take at most 1/READ_SHARE of a PE's time
 /// (0.2%), measured: a core reads the set only while its reads and
@@ -497,6 +497,7 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Counters whose event select some core refused, bit `set * MAX_COUNTERS +
 /// counter`: their fields are left out of the line.
 static REFUSED: AtomicU32 = AtomicU32::new(0);
+const _: () = assert!(MAX_SETS * MAX_COUNTERS <= u32::BITS as usize);
 static LAYOUT: AtomicPtr<Layout> = AtomicPtr::new(core::ptr::null_mut());
 
 fn shared_layout() -> Option<&'static Layout> {

@@ -21,6 +21,10 @@ pub const fn event(name: &'static str, code: u16, umask: u8) -> Event {
     Event { name, code, umask }
 }
 
+/// Sets of events that take turns at most: `stela-boot` keeps this many per
+/// core, and shows none of a list's events past them.
+pub const MAX_SETS: usize = 5;
+
 /// The events every generation from Zen 3 on counts, checked on a Ryzen 5
 /// 5600G against loads that miss in one structure each.
 const COMMON: [Event; 8] = [
@@ -59,7 +63,17 @@ const ZEN4: [Event; 4] = [
 /// data fills from the L3 or another core's cache (`ccx`), and the page walks
 /// that ended in a coalesced 16 KiB entry (`walk16`, the rest of `dtlbw`
 /// being mostly lone 4 KiB pages).
-const ZEN3: [Event; 8] = [
+///
+/// Last, what `brmisp` is made of, each kind asking for its own remedy:
+/// conditional branches (`dirmis`), indirect jumps and calls (`indmis`) and
+/// returns (`retmis`), all retired, and beside them the front end's restarts
+/// from the decoder (`deredir`), a branch the predictor did not know was
+/// there, which is no retired mispredict. The kinds run a beat apart from
+/// `brmisp`, so compare them per instruction, not as counts. Their numbers
+/// are Zen 3's in Linux (`tools/perf/pmu-events/arch/x86/amdzen3`:
+/// `ex_ret_msprd_brnch_instr_dir_msmtch`, `ex_ret_brn_ind_misp`,
+/// `ex_ret_near_ret_mispred`, `bp_de_redirect`).
+const ZEN3: [Event; 12] = [
     event("fecyc", 0x0a9, 0),
     event("becyc1", 0x0ae, 0xff),
     event("becyc2", 0x0af, 0x0f),
@@ -68,6 +82,10 @@ const ZEN3: [Event; 8] = [
     event("l2code", 0x064, 0x01),
     event("ccx", 0x044, 0x02),
     event("walk16", 0x045, 0x20),
+    event("dirmis", 0x1c7, 0),
+    event("indmis", 0x0ca, 0),
+    event("retmis", 0x0c9, 0),
+    event("deredir", 0x091, 0),
 ];
 
 /// Whether the display family and model are Zen 3's, as Linux tells the
@@ -127,8 +145,29 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event.code, 0x1a0 | 0x0aa))
         );
-        // Four sets of the four counters that cycles and instructions leave.
-        assert_eq!(events.len(), 16);
+        // Five sets of the four counters that cycles and instructions leave.
+        assert_eq!(events.len(), 20);
+    }
+
+    /// A list longer than the sets loses its last events from the line
+    /// without a word.
+    #[test]
+    fn every_processors_events_fit_the_sets_the_line_shows() {
+        // Six counters since Zen, two of them for cycles and instructions.
+        const PER_SET: usize = 6 - 2;
+        for family in 0x17..=0x1a {
+            for model in 0..=0xff {
+                let sets = rotating(family, model).len().div_ceil(PER_SET);
+                assert!(sets <= MAX_SETS, "{family:#x} {model:#x}: {sets} sets");
+            }
+        }
+    }
+
+    /// The three kinds share one set, so a beat shows them side by side.
+    #[test]
+    fn a_zen_3_processor_counts_mispredicts_by_kind_in_one_beat() {
+        let names = names(0x19, 0x50);
+        assert_eq!(names[16..], ["dirmis", "indmis", "retmis", "deredir"]);
     }
 
     /// PMCx0AF counts both, so one event of all its bits read a DRAM miss

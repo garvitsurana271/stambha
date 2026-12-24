@@ -2643,8 +2643,16 @@ impl<D: Drm> Display<D> {
     /// The GPU composed the rows [`Self::draw_rows`] named: queue the
     /// hidden buffer's flip for the next vertical blank.
     pub fn present_drawn(&mut self) -> Result<(), Error> {
+        self.queue_drawn();
+        self.flush()
+    }
+
+    /// As [`Self::present_drawn`], leaving the flip's request to a
+    /// [`Self::flush`] the caller makes next: a request the engine is too
+    /// busy for is then made once, not twice in a row.
+    pub fn queue_drawn(&mut self) {
         self.stale[2] = 0..0;
-        self.queue()
+        self.queued = true;
     }
 
     /// Whether a frame waits in the hidden buffer for its flip to be

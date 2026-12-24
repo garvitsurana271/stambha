@@ -316,3 +316,38 @@ fn flips_and_mode_sets_are_counted_as_the_first_output_takes_them() {
     assert!(display.set_power(true).is_err());
     assert_eq!(display.mode_sets(), 2);
 }
+
+/// The flush that finds a composition complete queued its flip, which asked
+/// for it, and then flushed the display, which asked again: with the last
+/// flip yet to show, both requests were busy.
+#[test]
+fn a_flush_asks_once_for_the_flip_of_a_frame_it_finds_composed() {
+    let mut card = Card::new(vec![mode(2, 4, PREFERRED)]);
+    card.busy = 1;
+    let mut display = Display::take(&mut card, (2, 4)).unwrap();
+    let (hidden, _) = display.draw_rows(None);
+    display.queue_drawn();
+    assert!(display.queued());
+    assert_eq!(display.drm.flip_requests, 0);
+    display.flush().unwrap();
+    assert!(display.queued());
+    assert_eq!(display.drm.flip_requests, 1);
+    display.flush().unwrap();
+    assert!(!display.queued());
+    assert_eq!(display.drm.flip_requests, 2);
+    assert_eq!(display.buffers[0].framebuffer, hidden);
+}
+
+/// The flip the flush after [`Display::queue_drawn`] asks for is refused:
+/// the flush says so.
+#[test]
+fn a_composed_frames_refused_flip_is_reported_by_the_flush_that_asked() {
+    let mut card = Card::new(vec![mode(2, 2, PREFERRED)]);
+    card.flip_error = Some(-5);
+    let mut display = Display::take(&mut card, (2, 2)).unwrap();
+    display.draw_rows(None);
+    display.queue_drawn();
+    assert_eq!(display.flush(), Err(Error::Request(-5)));
+    assert!(!display.queued());
+    assert_eq!(display.drm.flip_requests, 1);
+}

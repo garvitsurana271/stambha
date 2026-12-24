@@ -56,6 +56,21 @@ pub(in crate::engine) fn set_early_flip(on: bool) {
     }
 }
 
+/// Whether the vblank interrupt stays on across short pauses between frames
+/// (`--vblank-hold on`, [`stela_boot_core::vblank_dating::Hold`]).
+static VBLANK_HOLD: AtomicBool = AtomicBool::new(false);
+
+/// `--vblank-hold`, chosen before any display is taken.
+pub(in crate::engine) fn set_vblank_hold(on: bool) {
+    VBLANK_HOLD.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY the vblank interrupt stays on for {} ms after each frame (--vblank-hold on)\n",
+            stela_boot_core::vblank_dating::HOLD_MILLIS
+        ));
+    }
+}
+
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
 
@@ -127,6 +142,8 @@ struct KmsScanout {
     /// When it is read again, and the display's mode sets at the last read.
     dating: stela_boot_core::vblank_dating::Dating,
     dated_sets: u64,
+    /// The reads that keep the interrupt on after a flip ([`VBLANK_HOLD`]).
+    hold: stela_boot_core::vblank_dating::Hold,
     /// The display's frames its GPU composes.
     composition: composition::Composition,
     /// The outputs' power as the guest's display sleep and the lid's
@@ -262,6 +279,7 @@ impl Scanout for KmsScanout {
                 .as_ref()
                 .is_some_and(|(_, display)| display.queued())
             || self.composition.pending()
+            || self.holds_vblank()
     }
 
     /// The lid's dark display takes no flip until it is lit again.
@@ -426,10 +444,21 @@ impl KmsScanout {
             vblank_tsc: None,
             dating: stela_boot_core::vblank_dating::Dating::default(),
             dated_sets: 0,
+            hold: stela_boot_core::vblank_dating::Hold::default(),
             composition: composition::Composition::default(),
             panel: stela_boot_core::lid_panel::PanelPower::new(),
             last_backlight: None,
         }
+    }
+
+    /// Whether a frame that flipped lately keeps the display flushed at each
+    /// vblank, so that its interrupt stays on ([`VBLANK_HOLD`]).
+    fn holds_vblank(&self) -> bool {
+        VBLANK_HOLD.load(Ordering::Relaxed)
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|(_, display)| self.hold.waits(host::rdtsc(), display.flips()))
     }
 
     /// Read the display's last vertical blank when it is due, on the boot
@@ -448,11 +477,15 @@ impl KmsScanout {
         if core::mem::replace(&mut self.dated_sets, display.mode_sets()) != display.mode_sets() {
             self.vblank_tsc = None;
         }
+        let (now, flips) = (host::rdtsc(), display.flips());
         let dated = self.vblank_tsc.is_some();
-        if !self
-            .dating
-            .due(host::rdtsc(), self.tsc_hz, display.flips(), dated)
-        {
+        let due = self.dating.due(now, self.tsc_hz, flips, dated);
+        let held = VBLANK_HOLD.load(Ordering::Relaxed) && {
+            let refresh = u64::from(self.refresh_millihertz.max(1));
+            let period = self.tsc_hz.saturating_mul(1000) / refresh;
+            self.hold.due(now, self.tsc_hz, period, flips)
+        };
+        if !due && !held {
             return;
         }
         // Linux's clock and the counter read together date the blank on the

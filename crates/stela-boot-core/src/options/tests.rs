@@ -196,6 +196,32 @@ fn a_composed_frames_flip_waits_for_the_next_vblank_unless_early_flip_is_on() {
 }
 
 #[test]
+fn the_vblank_interrupt_goes_off_between_frames_unless_vblank_hold_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.vblank_hold());
+    assert_eq!(plain.vblank_hold, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --vblank-hold on", true),
+        ("--system --vblank-hold off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.vblank_hold(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --vblank-hold", Error::VblankHold),
+        ("--system --vblank-hold yes", Error::VblankHold),
+        (
+            "--system --vblank-hold on --vblank-hold off",
+            Error::DuplicateVblankHold,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();

@@ -4000,6 +4000,7 @@ fn start_devices(
             gpu::display::set_hybrid_scanout(options.hybrid_scanout());
             #[cfg(feature = "nvk")]
             gpu::display::set_early_flip(options.early_flip());
+            gpu::display::set_vblank_hold(options.vblank_hold());
             gpu::link::choose(
                 options,
                 host_firmware

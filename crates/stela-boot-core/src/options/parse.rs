@@ -167,6 +167,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateEarlyFlip);
                 }
             }
+            VBLANK_HOLD => {
+                let on = match value().ok_or(Error::VblankHold)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::VblankHold),
+                };
+                if options.vblank_hold.replace(on).is_some() {
+                    return Err(Error::DuplicateVblankHold);
+                }
+            }
             ASUS_MODE => {
                 let mode = AsusMode::parse(value().ok_or(Error::AsusMode)?)?;
                 if options.asus_mode.replace(mode).is_some() {

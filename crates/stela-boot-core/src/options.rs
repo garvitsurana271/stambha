@@ -347,6 +347,15 @@ pub const HYBRID_SCANOUT: &str = "--hybrid-scanout";
 /// hardware: a hand-written opt-in setup never writes, so the options
 /// revision stays 13.
 pub const EARLY_FLIP: &str = "--early-flip";
+/// Keeps the vblank interrupt of the monitor on for a second after each
+/// frame (`--vblank-hold on|off`). Linux turns it off a few frames after
+/// the last, and amdgpu then lets the display engine idle, which the next
+/// frame has to end first: work of the boot PE's core, several times a
+/// second as macOS draws in bursts. On, short pauses leave the display
+/// engine running, for 60 cheap interrupts a second at 60 Hz and a little
+/// more power. Off by default until proven on hardware: a hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const VBLANK_HOLD: &str = "--vblank-hold";
 
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
@@ -1067,6 +1076,10 @@ pub struct System {
     /// Whether a composed frame's flip is asked for before the monitor's
     /// next blank ([`EARLY_FLIP`]); off unless given ([`Self::early_flip`]).
     pub early_flip: Option<bool>,
+    /// Whether the monitor's vblank interrupt stays on for a second after
+    /// each frame ([`VBLANK_HOLD`]); off unless given
+    /// ([`Self::vblank_hold`]).
+    pub vblank_hold: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -1273,6 +1286,7 @@ impl Default for System {
             laptop: None,
             hybrid_scanout: None,
             early_flip: None,
+            vblank_hold: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1490,6 +1504,12 @@ impl System {
     /// next blank: `--early-flip`, else off.
     pub fn early_flip(&self) -> bool {
         self.early_flip.unwrap_or(false)
+    }
+
+    /// Whether the monitor's vblank interrupt stays on for a second after
+    /// each frame: `--vblank-hold`, else off.
+    pub fn vblank_hold(&self) -> bool {
+        self.vblank_hold.unwrap_or(false)
     }
 
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
@@ -2031,6 +2051,10 @@ impl fmt::Display for System {
         line.value(
             EARLY_FLIP,
             self.early_flip.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            VBLANK_HOLD,
+            self.vblank_hold.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;

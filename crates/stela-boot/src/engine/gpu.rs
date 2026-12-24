@@ -156,6 +156,9 @@ const MOVED_LOCK_WAIT_MICROS: u64 = 50;
 static TURN: Turn = Turn::new();
 /// One wake of a sleeping PE for each episode of held-back work.
 static WAKES: Wakes = Wakes::new();
+/// One wake for each episode of raised work that a pump could not take, as
+/// the host drivers' lock was taken ([`pump_as`]).
+static UNTAKEN_WAKES: Wakes = Wakes::new();
 
 /// The firmware's ACPI VFCT table, copied while the loader root mapped it:
 /// the video BIOS images firmware publishes for GPUs without an option ROM
@@ -5483,16 +5486,21 @@ fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
     }
 }
 
-/// Since when the environment has had work ready, as a TSC value: events
-/// raised or its deadline passed.
-fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
-    let raised = gpu.events.pending.load(Ordering::Acquire).then(|| {
+/// Since when the environment has had events raised, as a TSC value.
+fn raised_since(gpu: &Installed, now: u64) -> Option<u64> {
+    gpu.events.pending.load(Ordering::Acquire).then(|| {
         // An event raised as a pump cleared its time ages from here.
         match PENDING_SINCE.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => now,
             Err(since) => since.min(now),
         }
-    });
+    })
+}
+
+/// Since when the environment has had work ready, as a TSC value: events
+/// raised or its deadline passed.
+fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
+    let raised = raised_since(gpu, now);
     let next = gpu.next.load(Ordering::Relaxed);
     let due = (now >= next).then_some(next);
     match (raised, due) {
@@ -5782,8 +5790,13 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
         }
         None => {
             // The host drivers' lock was taken: whoever holds it runs Linux
-            // or a driver, and the work stays pending for the next pump.
+            // or a driver, and the work stays pending for the next pump. An
+            // event raised while this processor held the turn called no core
+            // ([`call_for_work`]), so one is called now, once an episode.
             PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
+            if turn.release_untaken(&UNTAKEN_WAKES, || raised_since(gpu, host::rdtsc())) {
+                call_for_work();
+            }
             return;
         }
     }

@@ -74,7 +74,7 @@ fn append(blob: &mut Code, operand: &Operand, target: TargetCpu, pinned: bool, h
         load(blob, operand.source);
     }
     let start = blob.len();
-    emit_after(blob, operand, held);
+    emit_after(blob, operand, target, held);
     assert!(blob.len() > start, "a source map row needs bytes");
     if pinned {
         blob.set_local_registers(None);

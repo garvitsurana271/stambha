@@ -5,6 +5,7 @@
 //! timing every move keeps the recipe audited for it, staged in RAX
 //! ([`emit_staged`]).
 use super::{Register, Shift, Width, load, right_operand, store};
+use crate::TargetCpu;
 use crate::aarch64::bitfield::{Kind, Operand};
 use crate::x86_64::asm::{
     Alu, Asm, Code, Gpr,
@@ -116,13 +117,13 @@ impl Field {
     }
 }
 
-pub(super) fn emit(code: &mut Code, operand: &Operand) {
-    emit_after(code, operand, false);
+pub(super) fn emit(code: &mut Code, operand: &Operand, target: TargetCpu) {
+    emit_after(code, operand, target, false);
 }
 
 /// [`emit`] after an emission that left the source's value in RAX too
 /// (`held`), which spares reading its frame slot.
-pub(super) fn emit_after(code: &mut Code, operand: &Operand, held: bool) {
+pub(super) fn emit_after(code: &mut Code, operand: &Operand, target: TargetCpu, held: bool) {
     if operand.destination == Register::Zero {
         // Discarding a result must still own a nonempty source-map interval.
         code.asm().nop();
@@ -131,7 +132,7 @@ pub(super) fn emit_after(code: &mut Code, operand: &Operand, held: bool) {
     } else if code.constant_time() || operand.kind == Kind::Insert {
         emit_staged(code, operand);
     } else {
-        extract(code, operand, held);
+        extract(code, operand, target, held);
     }
 }
 
@@ -139,7 +140,7 @@ pub(super) fn emit_after(code: &mut Code, operand: &Operand, held: bool) {
 /// destination in the frame, whose store then ends the emission as
 /// [`super::rax_after`] says. Each recipe reads the source only in its first
 /// instruction, so it may live in the register the result is computed in.
-fn extract(code: &mut Code, operand: &Operand, held: bool) {
+fn extract(code: &mut Code, operand: &Operand, target: TargetCpu, held: bool) {
     let mut asm = code.asm();
     let destination = asm.guest(operand.destination);
     let result = match destination {
@@ -148,9 +149,9 @@ fn extract(code: &mut Code, operand: &Operand, held: bool) {
     };
     match asm.guest(operand.source) {
         Some(Rm::Mem(_)) if held => {
-            extract_field(&mut asm, operand, result, Rax.into());
+            extract_field(&mut asm, operand, target, result, Rax.into());
         }
-        Some(source) => extract_field(&mut asm, operand, result, source),
+        Some(source) => extract_field(&mut asm, operand, target, result, source),
         None => asm.alu(Alu::Xor, Size::Dword, result, result),
     }
     if let Some(Rm::Mem(slot)) = destination {
@@ -162,7 +163,7 @@ fn extract(code: &mut Code, operand: &Operand, held: bool) {
 /// shift amount is 1 through bits-1, as x86 masks a shift by bits to zero,
 /// and the last instruction of a W form is a 32-bit one, which clears the
 /// upper half.
-fn extract_field(asm: &mut Asm, operand: &Operand, result: Gpr, source: Rm) {
+fn extract_field(asm: &mut Asm, operand: &Operand, target: TargetCpu, result: Gpr, source: Rm) {
     let Field {
         bits,
         low,
@@ -190,6 +191,15 @@ fn extract_field(asm: &mut Asm, operand: &Operand, result: Gpr, source: Rm) {
         if left != 0 {
             asm.shift_imm(ShiftOp::Shl, size, result, left);
         }
+    } else if low != 0
+        && source != Rm::Reg(result)
+        && target.supports(TargetCpu::Bmi2)
+        && extends(size, signed, width)
+    {
+        // The rotation brings the field to bit zero in the instruction that
+        // reads the source, where the shifts take a copy and two more.
+        asm.rorx(size, result, source, low);
+        extend(asm, size, signed, width, result, result);
     } else {
         // Move the field to the operand's top, then down to its place.
         // The arithmetic shift replicates its sign, and what the first
@@ -198,6 +208,11 @@ fn extract_field(asm: &mut Asm, operand: &Operand, result: Gpr, source: Rm) {
         asm.shift_imm(ShiftOp::Shl, size, result, bits - low - width);
         asm.shift_imm(right, size, result, bits - width - left);
     }
+}
+
+/// Whether [`extend`] has an instruction for a field of `width` bits.
+fn extends(size: Size, signed: bool, width: u8) -> bool {
+    matches!(width, 8 | 16 | 32) || !signed && width < 32 || width == 64 && size == Size::Qword
 }
 
 /// `result` = the low `width` bits of `source`, extended: SXTB, UXTH, SXTW
@@ -211,6 +226,9 @@ fn extend(
     result: Gpr,
     source: impl Into<Rm>,
 ) -> bool {
+    if !extends(size, signed, width) {
+        return false;
+    }
     let source = source.into();
     let narrow = if width == 8 { Size::Byte } else { Size::Word };
     match (width, signed) {
@@ -220,14 +238,13 @@ fn extend(
         // The 32-bit move is needed in place too, for the upper half.
         (32, _) => asm.mov_load(Size::Dword, result, source),
         (64, _) => asm.mov_load(Size::Qword, result, source),
-        (..32, false) => {
+        _ => {
             if source != Rm::Reg(result) {
                 asm.mov_load(Size::Dword, result, source);
             }
             // At most 31 ones, which the sign extension keeps as they are.
             asm.alu_imm(Alu::And, Size::Dword, result, i32::MAX >> (31 - width));
         }
-        _ => return false,
     }
     true
 }
@@ -342,6 +359,7 @@ mod tests {
                 rotation,
                 mask_end,
             },
+            TargetCpu::Baseline,
         );
         result.into_bytes()
     }
@@ -358,7 +376,7 @@ mod tests {
                 let mut code = Code::new();
                 code.set_pinned(pinned);
                 code.set_constant_time(dit);
-                emit(&mut code, &operand);
+                emit(&mut code, &operand, TargetCpu::Baseline);
                 if pinned {
                     // X17's slot takes X1's low half: mov [rdi + 136], ebp.
                     assert_eq!(code, [0x89, 0xaf, 136, 0, 0, 0]);
@@ -382,6 +400,7 @@ mod tests {
                             source,
                             ..operand
                         },
+                        TargetCpu::Baseline,
                     );
                     assert_eq!(code, [0x90]);
                 }
@@ -393,6 +412,7 @@ mod tests {
                         source: Register::Zero,
                         ..operand
                     },
+                    TargetCpu::Baseline,
                 );
                 // X17's slot, pinned code or not: mov dword [rdi + 136], 0.
                 assert_eq!(code, [0xc7, 0x87, 136, 0, 0, 0, 0, 0, 0, 0]);
@@ -475,9 +495,9 @@ mod tests {
     }
 
     /// [`emit`] for pinned code, and the instructions it takes.
-    fn pinned(operand: Operand) -> (Vec<u8>, usize) {
+    fn pinned(operand: Operand, target: TargetCpu) -> (Vec<u8>, usize) {
         let mut result = Code::pinned();
-        emit(&mut result, &operand);
+        emit(&mut result, &operand, target);
         let instructions = result.instructions();
         (result.into_bytes(), instructions)
     }
@@ -573,8 +593,48 @@ mod tests {
                 rotation,
                 mask_end,
             };
-            assert_eq!(pinned(operand), (expected.to_vec(), count), "{operand:?}");
+            assert_eq!(
+                pinned(operand, TargetCpu::Baseline),
+                (expected.to_vec(), count),
+                "{operand:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_field_above_bit_zero_is_rotated_down_where_bmi2_can_and_shifted_elsewhere() {
+        let ubfx = |destination, source| Operand {
+            width: Width::X64,
+            kind: Kind::Unsigned,
+            destination,
+            source,
+            rotation: 3,
+            mask_end: 11,
+        };
+        let (x0, x1, x2) = (Register::X(0), Register::X(1), Register::X(2));
+        // ubfx x0, x1, #3, #9. GNU as: rorx r15,rbp,3; and r15d,0x1ff.
+        assert_eq!(
+            pinned(ubfx(x0, x1), TargetCpu::Bmi2),
+            (
+                [
+                    &[0xc4, 0x63, 0xfb, 0xf0, 0xfd, 3][..],
+                    &[0x41, 0x81, 0xe7, 0xff, 1, 0, 0]
+                ]
+                .concat(),
+                2
+            )
+        );
+        // The rotation reads a frame slot itself: rorx r15,[rdi+16],3.
+        let (from_frame, instructions) = pinned(ubfx(x0, x2), TargetCpu::Bmi2);
+        assert_eq!(from_frame[..7], [0xc4, 0x63, 0xfb, 0xf0, 0x7f, 16, 3]);
+        assert_eq!(instructions, 2);
+        // Without BMI2, and in place, where the shifts need no copy:
+        // mov r15,rbp; shl r15,52; shr r15,55.
+        let shifts = [0x49, 0xc1, 0xe7, 52, 0x49, 0xc1, 0xef, 55];
+        let (copied, instructions) = pinned(ubfx(x0, x1), TargetCpu::Baseline);
+        assert_eq!(copied, [&[0x4c, 0x8b, 0xfd][..], &shifts].concat());
+        assert_eq!(instructions, 3);
+        assert_eq!(pinned(ubfx(x0, x0), TargetCpu::Bmi2), (shifts.to_vec(), 2));
     }
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
@@ -677,6 +737,7 @@ mod tests {
                 rotation: 60,
                 mask_end: 7,
             },
+            TargetCpu::Baseline,
         );
         assert_eq!(&emitted[..7], [0x48, 0x8b, 0x87, 240, 0, 0, 0]);
         let destination_load = [0x48, 0x8b, 0x8f, 240, 0, 0, 0];
@@ -706,11 +767,11 @@ mod tests {
                 mask_end: 63,
             };
             let mut emitted = Code::new();
-            emit(&mut emitted, &operand);
+            emit(&mut emitted, &operand, TargetCpu::Baseline);
             assert_eq!(&emitted[..2], [0x31, 0xc0]);
             operand.destination = Register::Zero;
             emitted.clear();
-            emit(&mut emitted, &operand);
+            emit(&mut emitted, &operand, TargetCpu::Baseline);
             assert_eq!(emitted, [0x90]);
         }
         let source: Vec<_> = [0xd340001fu32, 0xd65f03c0]

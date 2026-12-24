@@ -1399,7 +1399,7 @@ pub(crate) fn emit_instruction(
         }
         Operation::FloatingPointRegister(operand) => fp_register::emit(code, &operand),
         Operation::Simd(operand) => simd::emit_for_target(code, &operand, target, checks),
-        Operation::Bitfield(operand) => bitfield::emit(code, &operand),
+        Operation::Bitfield(operand) => bitfield::emit(code, &operand, target),
         Operation::PcRelative(operand) => pc_relative::emit(code, &operand),
         Operation::ConditionalSelect(operand) => conditional_select::emit(code, &operand, false),
         Operation::ConditionalCompare(operand) => {

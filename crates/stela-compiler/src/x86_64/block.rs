@@ -2457,7 +2457,7 @@ fn emit_single(
         && !code.constant_time()
         && held.rax == super::Rax::Guest(operand.source)
     {
-        super::bitfield::emit_after(code, operand, true);
+        super::bitfield::emit_after(code, operand, target, true);
     } else if let Operation::MemoryRegisterOffset(operand) = &instruction.operation {
         super::register_offset::emit_after(code, operand, checks, held.rax);
     } else if live_nzcv {

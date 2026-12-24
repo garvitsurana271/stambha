@@ -11,24 +11,14 @@ impl Disk {
     #[cfg(test)]
     pub(super) fn start(
         port: Mmio,
-        capabilities: u32,
-        capabilities_2: u32,
+        controller: Controller,
         clock: Clock,
         dma: &mut dyn DmaAllocator,
         minimum: Rc<Control>,
     ) -> Result<Option<Self>, PortRefusal> {
-        let link = Self::link_ports(&[&port], capabilities, clock, &minimum).remove(0);
+        let link = Self::link_ports(&[&port], controller.capabilities, clock, &minimum).remove(0);
         match link {
-            Ok(Some(link)) => Self::configure_port(
-                port,
-                link,
-                0,
-                capabilities,
-                capabilities_2,
-                clock,
-                dma,
-                minimum,
-            ),
+            Ok(Some(link)) => Self::configure_port(port, link, controller, clock, dma, minimum),
             Ok(None) => Ok(None),
             Err(error) => Err(PortRefusal::unstarted(error, minimum, port)),
         }
@@ -131,13 +121,16 @@ impl Disk {
     pub(super) fn configure_port(
         port: Mmio,
         link: Link,
-        vendor: u16,
-        capabilities: u32,
-        capabilities_2: u32,
+        controller: Controller,
         clock: Clock,
         dma: &mut dyn DmaAllocator,
         minimum: Rc<Control>,
     ) -> Result<Option<Self>, PortRefusal> {
+        let Controller {
+            vendor,
+            capabilities,
+            capabilities_2,
+        } = controller;
         let mut kept = crate::Retained::new(alloc::boxed::Box::new(minimum::PortBuild {
             owner: minimum,
             port,
@@ -150,10 +143,7 @@ impl Disk {
             let port = kept.port;
             let minimum = kept.owner.clone();
             minimum.ready()?;
-            let lpm = Lpm {
-                vendor,
-                ..Lpm::new(capabilities, capabilities_2, link.command)
-            };
+            let lpm = Lpm::new(capabilities, capabilities_2, link.command);
             let speed_limit = link.speed_limit;
             port.write32(PORT_SATA_ERROR, u32::MAX);
             kept.get_mut().commands =
@@ -251,6 +241,7 @@ impl Disk {
                 log_dma: false,
                 no_dma_log: false,
                 quirks: 0,
+                vendor,
                 devslp: false,
                 slots: DmaResource::new(Vec::new(), minimum.clone(), retain.clone()),
                 pool: DmaResource::new(Pool::default(), minimum.clone(), retain.clone()),
@@ -421,8 +412,7 @@ impl Disk {
             }
         }
         // WD_BROKEN_LPM covers 1.5 Gbps-only disks. ata_dev_config_lpm checks
-        // NO_LPM_ON_ATI_AND_AMD against the controller's vendor; NO_NCQ_ON_ATI
-        // is ATI's alone, so an AMD host keeps NCQ.
+        // NO_LPM_ON_ATI_AND_AMD against the controller's vendor.
         if self.quirks & quirks::NOLPM != 0
             || self.quirks & quirks::WD_BROKEN_LPM != 0 && found.sata_speeds == 0x2
             || self.broken_on_host()
@@ -461,7 +451,7 @@ impl Disk {
     /// and AMD.
     pub(super) fn broken_on_host(&self) -> bool {
         self.quirks & quirks::NO_LPM_ON_ATI_AND_AMD != 0
-            && matches!(self.lpm.vendor, VENDOR_ATI | VENDOR_AMD)
+            && matches!(self.vendor, VENDOR_ATI | VENDOR_AMD)
     }
 
     /// Whether that quirk alone keeps the link at full power: an external or

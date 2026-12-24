@@ -573,6 +573,8 @@ pub struct Disk {
     no_dma_log: bool,
     /// `dev->quirks`: the table's, which configuration accumulates.
     quirks: u32,
+    /// The controller's PCI vendor, on which some quirks depend.
+    vendor: u16,
     /// `ATA_DFLAG_DEVSLP`: the disk has DevSleep and its SATA Settings page.
     devslp: bool,
     /// Slots 1 and up's command tables and pool pages, for queued commands;
@@ -734,8 +736,6 @@ impl Ncq {
 /// Linux link power management for one port.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Lpm {
-    /// The controller's PCI vendor, on which a disk's quirk may depend.
-    vendor: u16,
     capabilities: u32,
     capabilities_2: u32,
     /// Not `ATA_LFLAG_NO_LPM`: an internal, LPM-capable port whose
@@ -1352,6 +1352,15 @@ pub(super) struct Link {
     control: u32,
 }
 
+/// What a port's configuration takes from its controller: the PCI vendor, on
+/// which some disk quirks depend, and CAP and CAP2.
+#[derive(Clone, Copy)]
+struct Controller {
+    vendor: u16,
+    capabilities: u32,
+    capabilities_2: u32,
+}
+
 /// One port's SStatus.DET once [`debounce_ports`] stopped watching it, and
 /// whether it held still rather than changing past the limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1523,6 +1532,11 @@ pub fn attach(
             clock,
             &control,
         );
+        let controller = Controller {
+            vendor: function.vendor,
+            capabilities,
+            capabilities_2,
+        };
         for ((index, port), link) in ports.into_iter().zip(links) {
             // A prior minimum failure forbids even starting the next port.
             control.ready()?;
@@ -1532,16 +1546,7 @@ pub fn attach(
                     // or dying took every later disk with it.
                     stela_driver_base::working(&alloc::format!("{address} port {index}"));
                     stela_driver_base::budget::renew();
-                    Disk::configure_port(
-                        port,
-                        link,
-                        function.vendor,
-                        capabilities,
-                        capabilities_2,
-                        clock,
-                        dma,
-                        control.clone(),
-                    )
+                    Disk::configure_port(port, link, controller, clock, dma, control.clone())
                 }
                 Ok(None) => Ok(None),
                 Err(error) => Err(PortRefusal::unstarted(error, control.clone(), port)),

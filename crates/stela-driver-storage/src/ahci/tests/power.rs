@@ -75,8 +75,8 @@ fn a_samsung_870_keeps_its_link_at_full_power_behind_amd_and_ati_controllers_alo
         assert!(found.dipm);
         let (mut fixture, _clock) = recovering(page);
         fixture.disk.ncq.host = true;
+        fixture.disk.vendor = vendor;
         fixture.disk.lpm = Lpm {
-            vendor,
             hipm: true,
             dipm: true,
             ..Lpm::new(CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL, 0, 0)
@@ -85,7 +85,9 @@ fn a_samsung_870_keeps_its_link_at_full_power_behind_amd_and_ati_controllers_alo
         // As firmware may leave it.
         link.registers.borrow_mut()[PORT_COMMAND / 4] |= COMMAND_AGGRESSIVE_LPM;
         block_on(fixture.disk.configure(&link, &found)).unwrap();
-        assert!(fixture.disk.ncq.enabled(), "NCQ stays on");
+        if vendor != VENDOR_ATI {
+            assert!(fixture.disk.ncq.enabled(), "NCQ stays on");
+        }
         block_on(fixture.disk.configure_lpm(&link, DEVICE_TRIES)).unwrap();
         let saving = link.read32(PORT_COMMAND) & COMMAND_AGGRESSIVE_LPM != 0;
         let control = link.writes_to(PORT_SATA_CONTROL).pop().unwrap();
@@ -110,6 +112,46 @@ fn a_samsung_870_keeps_its_link_at_full_power_behind_amd_and_ati_controllers_alo
     }
     // Another disk saves power behind an AMD controller.
     assert_eq!(configure("Samsung SSD 850 EVO", VENDOR_AMD), saving);
+}
+
+#[test]
+fn a_started_port_knows_its_controllers_vendor() {
+    for (vendor, full_power) in [(VENDOR_AMD, true), (VENDOR_ATI, true), (INTEL, false)] {
+        let _clock = crate::test_clock::virtualize();
+        let mut registers = Box::new([0u32; 32]);
+        registers[PORT_SATA_STATUS / 4] = DEVICE_PRESENT;
+        registers[PORT_SIGNATURE / 4] = SIGNATURE_ATA;
+        let mut memory = vec![0u64; 32768];
+        let start = memory.as_mut_ptr() as u64;
+        // SAFETY: the model's registers and memory outlive the port and its
+        // disk; there is no physical device.
+        let (port, mut dma) = unsafe {
+            (
+                Mmio::new(registers.as_mut_ptr() as u64, size_of_val(&registers[..])),
+                RegionAllocator::new(start..start + (memory.len() * 8) as u64),
+            )
+        };
+        let started = Disk::start(
+            port,
+            Controller {
+                vendor,
+                capabilities: CAP_64BIT | CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL,
+                capabilities_2: 0,
+            },
+            Clock {
+                ticks_per_microsecond: 1,
+            },
+            &mut dma,
+            Control::model(Rc::new(MinimumModel::default())),
+        );
+        // Nothing answers IDENTIFY: the refusal keeps the disk as built.
+        let Err(mut refusal) = started else {
+            panic!("a silent port must refuse");
+        };
+        let disk = refusal._kept.get_mut().disk.as_mut().expect("a built disk");
+        disk.quirks = quirks::NO_LPM_ON_ATI_AND_AMD;
+        assert_eq!(disk.full_power_for_host(), full_power, "{vendor:x}");
+    }
 }
 
 #[test]

@@ -226,7 +226,7 @@ pub(super) struct PortBuild {
 }
 pub(super) struct PortRefusal {
     pub(super) error: BlockError,
-    _kept: crate::Retained<Box<PortBuild>>,
+    pub(super) _kept: crate::Retained<Box<PortBuild>>,
 }
 impl PortRefusal {
     pub(super) fn new(error: BlockError, kept: crate::Retained<Box<PortBuild>>) -> Self {

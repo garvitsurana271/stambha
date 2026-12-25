@@ -19,8 +19,8 @@
 //! runs guest code, and another processor can hold the lock for longer than
 //! one exit may take. An LED change or a stopped device's removal that
 //! finds the lock busy stays due for the next turn. A device holds its
-//! input meanwhile as far as its hardware does: a USB device one report in
-//! its queued transfer and what it keeps itself behind the endpoint's NAKs,
+//! input meanwhile as far as its hardware does: a USB device a report in each
+//! of its queued transfers and what it keeps behind the endpoint's NAKs,
 //! a PS/2 device its own buffer behind the controller's, an I2C device its
 //! report behind its asserted interrupt pin.
 //!
@@ -90,6 +90,8 @@ struct Reported {
     /// For an i8042: its bytes read and dropped at the last report, and
     /// the standing status and configuration byte last logged.
     ps2: Option<Ps2Seen>,
+    /// For a USB interface: its reports received at the last report.
+    usb_reports: u64,
 }
 
 /// What [`Reported`] keeps of an i8042 between lines.
@@ -207,6 +209,11 @@ impl HostInput {
             pointer: host_cursor::Pointer::default(),
             settings: host_cursor::Settings::default(),
         }
+    }
+
+    /// Whether there is a host keyboard or pointer to read.
+    pub fn any(&self) -> bool {
+        !self.inputs.devices.is_empty()
     }
 
     /// With `--host-cursor on`, turn the pointer inputs [`Self::read`] read
@@ -564,6 +571,14 @@ impl HostInput {
                 );
                 seen.read = counters.read;
                 seen.dropped = counters.dropped;
+            }
+            // `delivered` counts the inputs the reports came to.
+            if let Some(received) = device.usb_reports() {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut line,
+                    format_args!("/reports={}", received.saturating_sub(reported.usb_reports)),
+                );
+                reported.usb_reports = received;
             }
         }
         output::arguments(format_args!("{line}\n"));

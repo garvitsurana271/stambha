@@ -122,6 +122,9 @@ struct Staging {
     called: AtomicBool,
     /// Whether processors step the host side; until then the model does.
     staged: AtomicBool,
+    /// A step found another processor holding the host disk, and none has
+    /// run since ([`DiskWorker::look`]).
+    missed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -139,8 +142,9 @@ struct Queue {
 
 struct Host {
     device: Box<dyn BlockDevice>,
-    /// Commands the host disk runs: its tag and the model's.
-    running: Vec<(u32, u32)>,
+    /// Commands the host disk runs: its tag, the model's and the counter at
+    /// the step that started it.
+    running: Vec<(u32, u32, u64)>,
     /// When a step last looked for completions the disk had not posted.
     looked: u64,
 }
@@ -151,6 +155,9 @@ pub struct Step {
     /// Commands it gave the host disk and results it took from it.
     pub started: usize,
     pub finished: usize,
+    /// The counter ticks from the step that started each finished command
+    /// to this one, in all.
+    pub took: u64,
     /// Whether commands still wait for the host disk or run on it.
     pub work: bool,
     /// Whether another processor held the host disk, so the step did nothing.
@@ -191,6 +198,7 @@ pub fn stage(device: Box<dyn BlockDevice>, wake: fn()) -> (StagedDisk, DiskWorke
         wake,
         called: AtomicBool::new(false),
         staged: AtomicBool::new(false),
+        missed: AtomicBool::new(false),
     });
     (
         StagedDisk {
@@ -207,26 +215,28 @@ impl Staging {
     /// A disk whose one finish collects every completion is reached once a
     /// reap; the other results come from what it collected.
     fn advance(&self, host: &mut Host, most: usize, reap: bool) -> Step {
-        self.advance_within(host, most, reap, &mut || false)
+        self.advance_within(host, most, reap, 0, &mut || false)
     }
 
     /// [`Self::advance`], ending once `over` says the step's time is spent,
     /// after at least one call of the host disk: what is left keeps for the
     /// next step, so no step holds its processor for long whatever one
-    /// call of the disk takes.
+    /// call of the disk takes. `now` only times the commands ([`Step::took`]).
     fn advance_within(
         &self,
         host: &mut Host,
         most: usize,
         reap: bool,
+        now: u64,
         over: &mut dyn FnMut() -> bool,
     ) -> Step {
+        let mut took = 0;
         let mut done = Vec::new();
         let together = reap && host.device.reaps_together();
         let mut looked = false;
         let mut index = 0;
         let mut calls = 0usize;
-        while reap && let Some(&(tag, ours)) = host.running.get(index) {
+        while reap && let Some(&(tag, ours, begun)) = host.running.get(index) {
             if calls != 0 && over() {
                 // The next step looks again at once: a disk that collects
                 // its completions together may hold the rest unposted.
@@ -243,6 +253,7 @@ impl Staging {
             match result {
                 Some(result) => {
                     host.running.swap_remove(index);
+                    took += now.saturating_sub(begun);
                     done.push((ours, result));
                 }
                 None => index += 1,
@@ -266,7 +277,7 @@ impl Staging {
             }
             // The disk is told of the step's commands once, after the last.
             match host.device.start_more(command) {
-                Ok(tag) => host.running.push((tag, ours)),
+                Ok(tag) => host.running.push((tag, ours, now)),
                 Err(error) => done.push((ours, Err(error))),
             }
         }
@@ -284,6 +295,7 @@ impl Staging {
         Step {
             started,
             finished,
+            took,
             work,
             held: false,
         }
@@ -349,6 +361,19 @@ impl DiskWorker {
             .is_some_and(|host| !host.running.is_empty() && host.device.posted())
     }
 
+    /// [`Self::posted`] for a processor that looks unasked, while others
+    /// step: whether a step now has something to do. A step that found this
+    /// look holding the host disk gave up, and its caller was told another
+    /// processor had it; so the look answers for that step too.
+    pub fn look(&self) -> bool {
+        // The guard ends with the statement, before `missed` is read.
+        let posted = self.posted();
+        // Ordered against `step_within`, which sets `missed` and then tries
+        // the lock again: one of the two sees the other.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        posted || self.staging.missed.load(Ordering::SeqCst)
+    }
+
     /// One bounded step at time `now`: take the host disk's completions and
     /// give it the next commands. Another processor's step leaves this one
     /// nothing. Completions are looked for once the disk has posted one (a
@@ -362,13 +387,21 @@ impl DiskWorker {
     /// at least one call of the host disk; what is left keeps for the next
     /// step, which `work` still shows.
     pub fn step_within(&self, now: u64, lost: u64, over: &mut dyn FnMut() -> bool) -> Step {
-        let Some(mut host) = self.staging.host.try_lock() else {
+        let held = self.staging.host.try_lock().or_else(|| {
+            // Once more after saying so: a look that let go meanwhile did
+            // not see it ([`Self::look`]).
+            self.staging.missed.store(true, Ordering::SeqCst);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            self.staging.host.try_lock()
+        });
+        let Some(mut host) = held else {
             return Step {
                 work: self.work(),
                 held: true,
                 ..Step::default()
             };
         };
+        self.staging.missed.store(false, Ordering::SeqCst);
         // A look after this asks for the next step.
         self.staging.called.store(false, Ordering::Release);
         let reap = !host.running.is_empty()
@@ -376,7 +409,8 @@ impl DiskWorker {
         if reap {
             host.looked = now;
         }
-        self.staging.advance_within(&mut host, STARTS, reap, over)
+        self.staging
+            .advance_within(&mut host, STARTS, reap, now, over)
     }
 }
 
@@ -415,6 +449,80 @@ impl LookGate {
     /// A start or a finish changed what the disk may post.
     pub fn reset(&mut self) {
         self.fruitless = None;
+    }
+}
+
+/// The looks at the staged disks that releases of the devices' lock take
+/// unasked, over all processors: one a `window`, whoever comes first.
+///
+/// With every processor busy none waits to see a completion, and the disk's
+/// signal waits at the one processor it targets until that one next opens
+/// interrupts. Any processor's release can look instead, but releases come
+/// thousands of times a second and a look takes the host drivers' lock, so
+/// they share one budget.
+#[derive(Debug, Default)]
+pub struct SharedLook {
+    /// The counter at the last look.
+    last: AtomicU64,
+}
+
+impl SharedLook {
+    pub const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a look is due at counter `now`. A counter behind the last
+    /// look's, another processor's, finds none due.
+    pub fn due(&self, now: u64, window: u64) -> bool {
+        now.saturating_sub(self.last.load(Ordering::Relaxed)) >= window
+    }
+
+    /// Take the look due at `now`: at most one processor gets each.
+    pub fn claim(&self, now: u64, window: u64) -> bool {
+        let last = self.last.load(Ordering::Relaxed);
+        now.saturating_sub(last) >= window
+            && self
+                .last
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+}
+
+/// What brought a processor to the step that took a completion, for the
+/// report of who finds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finder {
+    /// A device call left the disk a step.
+    Call,
+    /// The disk's completion signal, taken at a release.
+    Signal,
+    /// A release's own look ([`SharedLook`]).
+    Look,
+    /// A processor between two slices of its guest.
+    Slice,
+    /// A processor that waits for an interrupt.
+    Idle,
+}
+
+impl Finder {
+    pub const ALL: [Self; 5] = [
+        Self::Call,
+        Self::Signal,
+        Self::Look,
+        Self::Slice,
+        Self::Idle,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Signal => "signal",
+            Self::Look => "look",
+            Self::Slice => "slice",
+            Self::Idle => "idle",
+        }
     }
 }
 

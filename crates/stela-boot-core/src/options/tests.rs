@@ -170,6 +170,136 @@ fn a_hybrid_laptops_panel_is_copied_by_the_cpu_unless_hybrid_scanout_is_on() {
 }
 
 #[test]
+fn a_composed_frames_flip_waits_for_the_next_vblank_unless_early_flip_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.early_flip());
+    assert_eq!(plain.early_flip, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --early-flip on", true),
+        ("--system --early-flip off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.early_flip(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --early-flip", Error::EarlyFlip),
+        ("--system --early-flip yes", Error::EarlyFlip),
+        (
+            "--system --early-flip on --early-flip off",
+            Error::DuplicateEarlyFlip,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn the_vblank_interrupt_goes_off_between_frames_unless_vblank_hold_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.vblank_hold());
+    assert_eq!(plain.vblank_hold, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --vblank-hold on", true),
+        ("--system --vblank-hold off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.vblank_hold(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --vblank-hold", Error::VblankHold),
+        ("--system --vblank-hold yes", Error::VblankHold),
+        (
+            "--system --vblank-hold on --vblank-hold off",
+            Error::DuplicateVblankHold,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_ready_swap_waits_for_no_composition_unless_hold_swaps_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.hold_swaps());
+    assert_eq!(plain.hold_swaps, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --hold-swaps on", true),
+        ("--system --hold-swaps off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.hold_swaps(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --hold-swaps", Error::HoldSwaps),
+        ("--system --hold-swaps yes", Error::HoldSwaps),
+        (
+            "--system --hold-swaps on --hold-swaps off",
+            Error::DuplicateHoldSwaps,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_busy_cpu_leaves_a_waiting_job_unless_prompt_jobs_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.prompt_jobs());
+    assert_eq!(plain.prompt_jobs, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --prompt-jobs on", true),
+        ("--system --prompt-jobs off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.prompt_jobs(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --prompt-jobs", Error::PromptJobs),
+        ("--system --prompt-jobs yes", Error::PromptJobs),
+        (
+            "--system --prompt-jobs on --prompt-jobs off",
+            Error::DuplicatePromptJobs,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_busy_flip_is_asked_for_at_every_access_unless_pace_flips_is_on() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.pace_flips());
+    assert_eq!(plain.pace_flips, None);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, on) in [
+        ("--system --pace-flips on", true),
+        ("--system --pace-flips off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.pace_flips(), on);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --pace-flips", Error::PaceFlips),
+        ("--system --pace-flips yes", Error::PaceFlips),
+        (
+            "--system --pace-flips on --pace-flips off",
+            Error::DuplicatePaceFlips,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     // The default is performance, and writes nothing.
     let plain = System::parse("--system").unwrap();
@@ -280,6 +410,19 @@ fn sharing_aliases_is_off_unless_asked_for() {
 }
 
 #[test]
+fn the_refill_learns_only_when_asked_to() {
+    for (text, on) in [
+        ("--system", false),
+        ("--system --refill-learn off", false),
+        ("--system --refill-learn on", true),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.refill_learn(), on, "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+}
+
+#[test]
 fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
     let plain = System::parse("--system").unwrap();
     assert_eq!(plain.tlbi_keep(), (false, false));
@@ -308,6 +451,38 @@ fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
         (
             "--system --tlbi-verify-check --tlbi-verify-check",
             Error::DuplicateTlbiVerifyCheck,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_shadow_fault_maps_64_kib_unless_a_wider_window_is_asked_for() {
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.shadow_window(), 64 << 10);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, window) in [
+        ("--system --shadow-window 64", 64 << 10),
+        ("--system --shadow-window 128", 128 << 10),
+        ("--system --shadow-window 256", 256 << 10),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.shadow_window(), window, "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+    // The host maps a window through one 2 MiB shadow table.
+    for window in SHADOW_WINDOWS {
+        assert!(window.is_power_of_two() && window << 10 <= 2 << 20);
+    }
+    for (text, error) in [
+        ("--system --shadow-window", Error::ShadowWindow),
+        ("--system --shadow-window 32", Error::ShadowWindow),
+        ("--system --shadow-window 0128", Error::ShadowWindow),
+        ("--system --shadow-window 4096", Error::ShadowWindow),
+        (
+            "--system --shadow-window 64 --shadow-window 128",
+            Error::DuplicateShadowWindow,
         ),
     ] {
         assert_eq!(System::parse(text).err(), Some(error), "{text}");
@@ -670,6 +845,16 @@ fn intel_ccs_round_trips_and_is_off_unless_written() {
     assert!(intel_ccs_line(false).contains("INTEL_DEBUG=noccs"));
     assert!(intel_ccs_line(false).contains(INTEL_CCS));
     assert!(intel_ccs_line(true).contains(INTEL_CCS));
+}
+
+#[test]
+fn radv_dcc_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.radv_dcc);
+    assert!(!plain.to_string().contains(RADV_DCC));
+    let kept = round_trip(&format!("--system {RADV_DCC}"));
+    assert!(kept.radv_dcc);
+    assert!(kept.to_string().contains(RADV_DCC));
 }
 
 #[test]

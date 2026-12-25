@@ -218,9 +218,12 @@ static void run_queue(const struct stela_linux_timer_delivery *delivery,
             stela_linux_atomic_callback_begin_soft(&scope);
         else
             stela_linux_atomic_callback_begin(&scope);
-        stela_linux_count(&stela_linux_counts.timers,
-                          (unsigned long)ACCESS_PRIVATE(timer, function));
-        enum hrtimer_restart restart = ACCESS_PRIVATE(timer, function)(timer);
+        /* Read once: a callback may free its timer or set another function. */
+        enum hrtimer_restart (*function)(struct hrtimer *) = ACCESS_PRIVATE(timer, function);
+        stela_linux_count(&stela_linux_counts.timers, (unsigned long)function);
+        u64 began = stela_linux_step_timer_begin();
+        enum hrtimer_restart restart = function(timer);
+        stela_linux_step_timer_ran((unsigned long)function, began);
         stela_linux_atomic_callback_end(&scope);
         running = NULL;
         if (restart == HRTIMER_RESTART && !timer->is_queued)

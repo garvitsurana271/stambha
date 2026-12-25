@@ -311,6 +311,40 @@ pub trait Scanout {
         false
     }
 
+    /// Whether a presented frame's flip is still to be asked for, on a lit
+    /// monitor whose sink wants it asked for before the monitor's next
+    /// blank (`--early-flip on`): its GPU composition runs, or the request
+    /// waits for another processor. The model then looks, and flushes, a
+    /// few times ahead of its next vblank. Unlike [`Self::queued`], work no
+    /// frame waits for, such as a connector look, is not counted. `false`
+    /// leaves the flip to whichever flush comes, the next vblank's at the
+    /// latest.
+    fn flip_pending(&self) -> bool {
+        false
+    }
+
+    /// Whether this sink has room for another frame. While it is busy,
+    /// the display keeps newer swaps queued and continues to flush the sink.
+    fn accepts_present(&self) -> bool {
+        true
+    }
+
+    /// For a sink that wants repeats of a flip its display engine was too
+    /// busy to take spaced out (`--pace-flips on`), how often one was
+    /// answered so: the model then brings [`Self::flush_held`], not
+    /// [`Self::flush`], to the display's other accesses for a while after
+    /// each. `None`, the default, asks again at every flush.
+    fn busy_flips(&self) -> Option<u64> {
+        None
+    }
+
+    /// As [`Self::flush`], without asking again for a flip that was answered
+    /// as busy, and whether one was held back. Everything else a flush does
+    /// is done, and a frame not asked for yet is asked for.
+    fn flush_held(&mut self) -> Result<bool> {
+        self.flush().map(|()| false)
+    }
+
     /// Finish what an earlier present queued, as far as this processor may:
     /// what must wait for another processor stays queued for a later flush.
     fn flush(&mut self) -> Result<()> {
@@ -406,9 +440,10 @@ pub enum GpuPresent {
 }
 
 /// What became of frames the GPU composed ([`Scanout::take_gpu_stats`]):
-/// those flipped, those a newer frame replaced before their composition
-/// completed, and the total and longest nanoseconds from a composition's
-/// commit until it was seen complete.
+/// those seen complete, whose flip is then to be asked for (`flipped`),
+/// those a newer frame replaced before that, and the total and longest
+/// nanoseconds from a composition's commit until it was seen complete.
+/// Which frames reached the screen, `unflipped` and `flips_taken` tell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuStats {
     pub flipped: u32,
@@ -423,6 +458,41 @@ pub struct GpuStats {
     /// are older than the CPU's, so the sink draws each buffer whole again
     /// once they end.
     pub overdrawn: u32,
+    /// Those of `flipped` seen complete more than half a refresh period
+    /// after their commit. A commit follows the model's vblank, half a
+    /// period before the monitor's blank, so each of these missed that
+    /// blank and showed a whole period later, however short its
+    /// composition was. One seen complete in time but on another processor
+    /// than the boot CPU, which alone asks for flips, may have missed it
+    /// too and is not counted.
+    pub late: u32,
+    /// Those of `flipped` a newer frame was drawn over before the driver
+    /// took their flip, which was busy or could not be asked for on the
+    /// processor that saw them complete: never shown.
+    pub unflipped: u32,
+    /// Flips of frames the driver took, the CPU's frames, repaints and the
+    /// host's pointer included: each showed at a blank, so this is how many
+    /// frames reached the screen, whatever the options. And the requests it
+    /// refused as busy.
+    pub flips_taken: u32,
+    pub flips_busy: u32,
+}
+
+impl GpuStats {
+    /// Count a composition `ns` after its commit, on a display of
+    /// `millihertz`: seen complete, its frame going to the screen, or
+    /// `replaced` by a newer one first.
+    pub fn ended(&mut self, ns: u64, replaced: bool, millihertz: u32) {
+        if replaced {
+            self.replaced += 1;
+        } else {
+            self.flipped += 1;
+            let half_period = 500_000_000_000 / u64::from(millihertz.max(1));
+            self.late += u32::from(ns > half_period);
+        }
+        self.total_ns = self.total_ns.saturating_add(ns);
+        self.longest_ns = self.longest_ns.max(ns);
+    }
 }
 
 /// One surface plane the model reads pixels from: its format, size and the
@@ -2941,5 +3011,23 @@ mod tests {
         );
         let unresolved = |iova: u64| (iova != 0x1_2000).then_some(0x50_0000);
         assert_eq!(layer.planes(&unresolved), None);
+    }
+
+    #[test]
+    fn a_composition_seen_complete_past_half_a_refresh_counts_as_late() {
+        let mut stats = GpuStats::default();
+        // 60 Hz: the monitor's blank is 8.333 ms after the commit.
+        stats.ended(8_333_333, false, 60_000);
+        assert_eq!((stats.flipped, stats.late), (1, 0));
+        stats.ended(8_333_334, false, 60_000);
+        assert_eq!((stats.flipped, stats.late), (2, 1));
+        // A replaced frame never shows, so it misses no blank.
+        stats.ended(16_000_000, true, 60_000);
+        assert_eq!((stats.flipped, stats.replaced, stats.late), (2, 1, 1));
+        // 240 Hz: 2.083 ms.
+        stats.ended(2_100_000, false, 240_000);
+        assert_eq!(stats.late, 2);
+        assert_eq!(stats.longest_ns, 16_000_000);
+        assert_eq!(stats.total_ns, 34_766_667);
     }
 }

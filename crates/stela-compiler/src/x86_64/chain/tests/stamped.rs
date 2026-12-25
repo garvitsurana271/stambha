@@ -142,7 +142,9 @@ fn tail(
         )
         .unwrap()
         .to_vec(),
-        None => cell_tail(at, cell, pc, kind, ran, probe).unwrap().to_vec(),
+        None => cell_tail(at, cell, pc, kind, ran, probe, None)
+            .unwrap()
+            .to_vec(),
     };
     put(region, TAIL, &code);
 }
@@ -342,6 +344,75 @@ fn stamped_tails_transfer_as_their_cell_tails() {
         hit > 500 && entered > 10_000 && exited > 10_000,
         "{hit} {entered} {exited} {refilled}"
     );
+}
+
+/// A cell tail and a stamped tail's miss enter the block they were linked
+/// with by the tail's direct jump, and one that replaced it through R9.
+#[test]
+fn a_tail_jumps_straight_to_the_block_it_was_linked_with() {
+    let pc = 0xffff_fe00_1234_0010_u64;
+    let blocks = blocks();
+    let region = region();
+    let context = CONTEXTS[1];
+    for hot in [false, true] {
+        let mut table = LookupTable::with_entries(MIN_LOOKUP_ENTRIES);
+        let mut itlb = LookupTable::itlb();
+        itlb.insert(
+            itlb.page_slot(pc, context),
+            LookupEntry::page(pc & !0xfff, context, KEYS[0]),
+        );
+        let held = entry_of(&blocks, 3, pc, KEYS[0]);
+        table.insert(table.slot(pc, KEYS[0]), held);
+        table.link_hot_cell(0x1000, pc, Some(held)).unwrap();
+        let mut code = match hot {
+            true => {
+                tail(&region, &table, 0x1000, pc, Some(held), 4);
+                // SAFETY: the tail just put there, inside the region.
+                unsafe { core::slice::from_raw_parts(region.0.add(TAIL), STAMPED_TAIL_BYTES) }
+                    .to_vec()
+            }
+            false => {
+                let number = table.site_cell_number(0x1000).unwrap();
+                let cell = LookupTable::cell_slot(&table.cells, number) as *const Slot as u64;
+                let (at, probe) = (
+                    region.0 as u64 + TAIL as u64,
+                    region.0 as u64 + PROBES as u64,
+                );
+                let word = ExitKind::Direct;
+                cell_tail(at, cell, pc, word, 4, probe, Some(held.entry))
+                    .unwrap()
+                    .to_vec()
+            }
+        };
+        // `ret` for the tail's `jmp r9`: a transfer that takes it returns
+        // the target instead of the block's marker.
+        let end = code.iter().rposition(|byte| *byte != 0xcc).unwrap() + 1;
+        assert_eq!(&code[end - 3..end], &[0x41, 0xff, 0xe1]);
+        code[end - 3] = 0xc3;
+        put(&region, TAIL, &code);
+        let mut control = Controlled {
+            control: ChainControl {
+                contexts: [CONTEXTS[0], context],
+                table: table.address(),
+                itlb: itlb.address(),
+                masks: [table.mask(), itlb.mask()],
+                salts: [CONTEXTS[0], context].map(|context| itlb.salt(context)),
+                stamps: table.new_stamps(),
+                cells: table.stamped_cells(),
+                ..ChainControl::default()
+            },
+            account: Account::new(100),
+        };
+        assert_eq!(run(&region, &mut control, pc), (0x7703, 99), "hot {hot}");
+        // The block made again elsewhere: the cell takes it, the tail stays.
+        let again = entry_of(&blocks, 5, pc, KEYS[0]);
+        table.insert(table.slot(pc, KEYS[0]), again);
+        assert_eq!(table.site_cell(0x1000), Some(again));
+        assert_eq!(run(&region, &mut control, pc).0, pc, "hot {hot}");
+        code[end - 3] = 0x41;
+        put(&region, TAIL, &code);
+        assert_eq!(run(&region, &mut control, pc), (0x7705, 99), "hot {hot}");
+    }
 }
 
 /// A stamped tail's stamp, its drops and its promotion.

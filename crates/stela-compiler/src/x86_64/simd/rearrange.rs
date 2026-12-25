@@ -21,6 +21,7 @@ const SWAP_WORDS_IN_DWORDS: u8 = 0xb1;
 const REVERSE_MASK: u8 = 2;
 const TABLE_INDEX_VECTOR: u8 = 1;
 const TABLE_BIAS_VECTOR: u8 = 2;
+const TABLE_STEP_VECTOR: u8 = 3;
 
 /// REV32 Vd.16B is a one-source permutation. First swap bytes within
 /// words, then swap the two words of each dword with SSE2 shuffles.
@@ -279,10 +280,26 @@ pub(super) fn extract(code: &mut Code, operand: &Operand, held: bool, target: Ta
     super::super::store(code, destination);
 }
 
-fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: TargetCpu) {
-    let cache = code.vector_cache();
-    if cache.active() && !cache.writes_through() && (bytes == 2 || target >= TargetCpu::Sse41) {
-        // RAX's lane straight into the destination's home: one PINSR.
+/// Whether [`insert_lane`] keeps to the vector cache's operand layer.
+pub(super) fn inserts_in_registers(bytes: u8, target: TargetCpu) -> bool {
+    bytes == 2 || target >= TargetCpu::Sse41
+}
+
+/// `source`'s low `bytes` into the lane at `byte` of guest vector
+/// `destination`, whose other lanes stay. RAX, RCX and RDX survive.
+pub(super) fn insert_lane(
+    code: &mut Code,
+    source: Gpr,
+    destination: u8,
+    byte: u8,
+    bytes: u8,
+    target: TargetCpu,
+) {
+    if code.vector_cache().active() && inserts_in_registers(bytes, target) {
+        // The lane straight into the destination's home: one PINSR. Where
+        // commits go to the state, one store of the whole vector: whatever
+        // reads the vector next could not take its data from a store of the
+        // lane alone, and would wait until that store reached the cache.
         let home = super::vector_accumulator(code, destination, 1);
         let lane = byte / bytes;
         let mut asm = code.asm();
@@ -291,11 +308,11 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
                 Some(0x66),
                 &[0x0f, 0x3a, 0x20],
                 home.xmm,
-                Rm::Reg(Rax),
+                Rm::Reg(source),
                 lane,
             ),
-            2 => asm.pinsrw(home.xmm, Rm::Reg(Rax), lane),
-            4 => asm.pinsrd(home.xmm, Rm::Reg(Rax), lane),
+            2 => asm.pinsrw(home.xmm, Rm::Reg(source), lane),
+            4 => asm.pinsrd(home.xmm, Rm::Reg(source), lane),
             _ => {
                 asm.legacy(
                     Size::Qword,
@@ -303,7 +320,7 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
                     &[0x0f, 0x3a, 0x22],
                     home.xmm,
                     false,
-                    Rm::Reg(Rax),
+                    Rm::Reg(source),
                 );
                 asm.data(&[lane]);
             }
@@ -324,7 +341,7 @@ fn insert_lane(code: &mut Code, destination: u8, byte: u8, bytes: u8, target: Ta
     code.asm().mov_store(
         size,
         guest(vector_offset(destination) + u32::from(byte)),
-        Rax,
+        source,
     );
 }
 
@@ -459,12 +476,17 @@ fn commit_halves(code: &mut Code, destination: u8) {
     asm.mov_store(Size::Qword, guest(vector_offset(destination) + 8), Rdx);
 }
 
+/// Every byte of `xmm` = `byte` (clobbers RAX).
+fn repeated_byte(code: &mut Code, xmm: u8, byte: u8) {
+    let mut asm = code.asm();
+    asm.mov_imm32(Rax, u32::from_le_bytes([byte; 4]));
+    asm.movd_to_xmm(xmm, Rax);
+    super::shuffle(code, xmm, xmm, 0);
+}
+
 fn prepare_single_table_indices(code: &mut Code, indices: u8) {
     read_vector(code, indices, TABLE_INDEX_VECTOR);
-    let mut asm = code.asm();
-    asm.mov_imm32(Rax, u32::from_le_bytes([0x70; 4]));
-    asm.movd_to_xmm(TABLE_BIAS_VECTOR, Rax);
-    super::shuffle(code, TABLE_BIAS_VECTOR, TABLE_BIAS_VECTOR, 0);
+    repeated_byte(code, TABLE_BIAS_VECTOR, 0x70);
     // Saturating addition leaves the low nibble of 0..15 unchanged and
     // sets bit 7 for every index >=16. PSHUFB then zeroes those lanes.
     packed(
@@ -482,6 +504,42 @@ fn single_table(code: &mut Code, destination: u8, first: u8, bytes: u8, target: 
         packed(code, Host::MoveQword, 0, 0);
     }
     commit(code, destination, 0);
+}
+
+/// XMM0 = TBL of two to four registers: one PSHUFB per register, ORed.
+///
+/// Register `k` looks up `index - 16k` (mod 256) after the saturating
+/// addition of [`prepare_single_table_indices`]. An index below its
+/// sixteen bytes wraps to 208 or more (k <= 3), and one above them leaves
+/// at least 16, so both get bit 7 and give zero: each byte comes from the
+/// one register that holds it, or from none, without a compare or a mask.
+/// Changes XMM1 to XMM5.
+fn multiple_tables(code: &mut Code, first: u8, registers: u8, indices: u8, target: TargetCpu) {
+    const BIASED: u8 = 4;
+    const TABLE: u8 = 5;
+    debug_assert!((2..=4).contains(&registers));
+    read_vector(code, indices, TABLE_INDEX_VECTOR);
+    repeated_byte(code, TABLE_BIAS_VECTOR, 0x70);
+    repeated_byte(code, TABLE_STEP_VECTOR, 16);
+    for index in 0..registers {
+        if index != 0 {
+            packed(code, Host::SubByte, TABLE_INDEX_VECTOR, TABLE_STEP_VECTOR);
+        }
+        super::three::three(
+            code,
+            Host::AddUnsignedSaturatingByte,
+            BIASED,
+            TABLE_INDEX_VECTOR,
+            TABLE_BIAS_VECTOR,
+            target,
+        );
+        let table = if index == 0 { 0 } else { TABLE };
+        read_vector(code, (first + index) % 32, table);
+        Host::ByteShuffle.register(code, table, BIASED, target);
+        if index != 0 {
+            packed(code, Host::Or, 0, TABLE);
+        }
+    }
 }
 
 struct SingleTable {
@@ -588,9 +646,17 @@ fn table(code: &mut Code, operand: &Operand, target: TargetCpu) {
             single_table(code, destination, first, bytes, target);
             return;
         }
+        if !preserve {
+            multiple_tables(code, first, registers, indices, target);
+            if bytes == 8 {
+                packed(code, Host::MoveQword, 0, 0);
+            }
+            commit(code, destination, 0);
+            return;
+        }
         read_vector(code, indices, 1);
         packed(code, Host::Xor, 0, 0); // result
-        packed(code, Host::Xor, 6, 6); // valid-index mask for TBX
+        packed(code, Host::Xor, 6, 6); // valid-index mask
         constant(code, 4, [0xf0; 16]);
         packed(code, Host::MoveAligned, 3, 1);
         packed(code, Host::And, 3, 4); // high nibble identifies table register, including unsigned OOB
@@ -603,11 +669,9 @@ fn table(code: &mut Code, operand: &Operand, target: TargetCpu) {
             packed(code, Host::And, 2, 5);
             packed(code, Host::Or, 0, 2);
         }
-        if preserve {
-            read_vector(code, destination, 2);
-            packed(code, Host::AndNot, 6, 2);
-            packed(code, Host::Or, 0, 6);
-        }
+        read_vector(code, destination, 2);
+        packed(code, Host::AndNot, 6, 2);
+        packed(code, Host::Or, 0, 6);
         if bytes == 8 {
             packed(code, Host::MoveQword, 0, 0);
         }
@@ -880,7 +944,7 @@ pub(super) fn emit(code: &mut Code, operand: &Operand, target: TargetCpu, held: 
             lane_bytes,
         } => {
             load_lane(code, source, lane_bytes, target);
-            insert_lane(code, destination, byte, lane_bytes, target);
+            insert_lane(code, Rax, destination, byte, lane_bytes, target);
         }
         Operand::Extract { .. } => extract(code, operand, false, target),
         Operand::ByteExtract(operand) => byte_extract(code, operand, target, held),

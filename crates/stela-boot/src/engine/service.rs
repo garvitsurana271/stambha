@@ -10,7 +10,8 @@
 //! such lock, and a device that leaves bytes for the host wakes one that
 //! sleeps (`Hub::request_service`). The boot PE serves whole only while it
 //! waits for an interrupt itself, or always when the PEs run serialized.
-//! Once no PE has served for [`STARVED_MILLIS`] it takes one bounded step
+//! Once no PE has served for `service_watch::unserved_millis` (8 ms with a
+//! host keyboard or pointer, 50 ms without) it takes one bounded step
 //! between its slices ([`step`]): the parts in turn, until one ends past
 //! [`STEP_MICROS`], the next step going on from the part after it. The
 //! shared count stops at what its guest code earned while it serves
@@ -41,7 +42,7 @@ use core::{
 };
 use stela_boot_core::{
     host_core::Taker,
-    service_watch::{Budget, Late, LongSteps, SlowParts, Split, Turn, blame},
+    service_watch::{Budget, Late, LongSteps, SlowParts, Split, Turn, blame, unserved_millis},
     shutdown::{Mode as Shutdown, Requests as ShutdownRequests},
 };
 use stela_engine::machine::engine::{GuestWatch, Pending};
@@ -68,13 +69,9 @@ pub(super) fn shutdown_pending() -> bool {
     SHUTDOWN.pending()
 }
 
-/// How long the host may go unserved before the boot PE serves it: a PE's
-/// wait returns to its run loop at least this often
-/// (`WAIT_POLLS_PER_SECOND`), so with any PE idle it is served first. A
-/// device's request with no PE asleep to take it (bytes for the host while
-/// every PE runs) waits [`REQUESTED_MILLIS`] at most.
-const STARVED_MILLIS: u64 = 50;
-const REQUESTED_MILLIS: u64 = 2;
+/// Whether the service holds a host keyboard or pointer, for [`starved`],
+/// which must not take the service to find out.
+static HAS_INPUTS: AtomicBool = AtomicBool::new(false);
 
 /// How long a step a PE that runs guest code takes ([`step`]) may go on:
 /// about what a slice that ran no blocks takes from its guest code. A part
@@ -374,6 +371,8 @@ impl Service {
                 input_turn.read_done = host::rdtsc();
                 input_turn.reports = inputs.len();
             }
+            // Devices arrived above, and `read` dropped those that stopped.
+            HAS_INPUTS.store(input.any(), Ordering::Relaxed);
             input.host_cursor(&mut inputs, host::rdtsc(), *tsc_hz);
             super::cursor::inputs(&inputs, host::rdtsc());
             if !inputs.is_empty() {
@@ -940,6 +939,8 @@ fn lid_request(devices: &mut stela_soc::machine::AppleDevices, request: super::l
 
 /// Give the service its interfaces for the run.
 pub(super) fn install(service: Service) {
+    let inputs = service.input.as_ref().is_some_and(input::HostInput::any);
+    HAS_INPUTS.store(inputs, Ordering::Relaxed);
     let mut service = Some(service);
     while hold(|slot| *slot = service.take()).is_none() {
         core::hint::spin_loop();
@@ -987,17 +988,14 @@ pub(super) fn serve(boot: bool, step: bool, watch: &GuestWatch) {
     }
 }
 
-/// Whether no PE has served the host for [`STARVED_MILLIS`], or for
-/// [`REQUESTED_MILLIS`] with a device's request `requested`.
+/// Whether no PE has served the host for as long as it may wait
+/// ([`unserved_millis`]), with a device's request when `requested`.
 pub(super) fn starved(requested: bool) -> bool {
-    if SHUTDOWN.pending() {
-        return true;
-    }
-    let millis = if requested {
-        REQUESTED_MILLIS
-    } else {
-        STARVED_MILLIS
-    };
+    let millis = unserved_millis(
+        SHUTDOWN.pending(),
+        requested,
+        HAS_INPUTS.load(Ordering::Relaxed),
+    );
     // Stored by whichever core served last: the corrected count, which
     // every core reads alike.
     host::fresh_counter().wrapping_sub(SERVED.load(Ordering::Acquire))

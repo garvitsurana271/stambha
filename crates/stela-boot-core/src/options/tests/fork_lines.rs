@@ -99,8 +99,17 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 32] {
+fn forks() -> [Fork; 39] {
     [
+        Fork {
+            valid: &["--prompt-jobs on", "--prompt-jobs off"],
+            set: |o, t| o.prompt_jobs = Some(on(t)),
+            bad: &[
+                ("--prompt-jobs", Error::PromptJobs),
+                ("--prompt-jobs 1", Error::PromptJobs),
+            ],
+            duplicate: Some(Error::DuplicatePromptJobs),
+        },
         Fork {
             valid: &["--acpi-hardware"],
             set: |o, _| o.acpi_hardware = true,
@@ -208,6 +217,17 @@ fn forks() -> [Fork; 32] {
                 ("--refill-cap 0x10", Error::RefillCap),
             ],
             duplicate: Some(Error::DuplicateRefillCap),
+        },
+        Fork {
+            valid: &["--refill-learn on", "--refill-learn off"],
+            set: |o, t| o.refill_learn = Some(on(t)),
+            bad: &[
+                ("--refill-learn", Error::RefillLearn),
+                ("--refill-learn yes", Error::RefillLearn),
+                ("--refill-learn ON", Error::RefillLearn),
+                ("--refill-learn 1", Error::RefillLearn),
+            ],
+            duplicate: Some(Error::DuplicateRefillLearn),
         },
         Fork {
             valid: &["--tlbi-verify-check"],
@@ -364,6 +384,36 @@ fn forks() -> [Fork; 32] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--realtek-link-per-run"],
+            set: |o, _| o.realtek_link_per_run = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--network-retarget"],
+            set: |o, _| o.network_retarget = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--disk-look-any-pe"],
+            set: |o, _| o.disk_look_any_pe = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--profile-loops"],
+            set: |o, _| o.profile_loops = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--skip-late-nvidia"],
+            set: |o, _| o.skip_late_nvidia = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -428,6 +478,28 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
         assert!(!options.store_esp);
         assert!(!options.io_cstates);
+        assert!(!options.realtek_link_per_run);
+        assert!(!options.network_retarget);
+        assert!(!options.disk_look_any_pe);
+        // `--profile` alone does not count self-loops.
+        assert!(!options.profile_loops);
+        assert!(!options.skip_late_nvidia);
+    }
+}
+
+#[test]
+fn the_firmware_read_finds_its_option_in_a_line_that_does_not_parse_yet() {
+    assert!(skips_late_nvidia(
+        b"--system --storage @disk --skip-late-nvidia\n"
+    ));
+    for line in [
+        &b"--system --storage @disk"[..],
+        b"",
+        b"--skip-late-nvidia",
+        b"--system --skip-late-nvidia-x",
+        b"--system --skip-late-nvidia \xff",
+    ] {
+        assert!(!skips_late_nvidia(line));
     }
 }
 

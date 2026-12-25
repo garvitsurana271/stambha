@@ -104,7 +104,7 @@ pub(crate) use bind::AFTER_BOOT;
 pub use bind::Plan;
 use bind::bind_with_provider;
 pub use descriptor::Device;
-pub use enumerate::PortProbe;
+pub use enumerate::{LeftAtReset, PortProbe};
 pub use identity::{DeviceAccess, DeviceRef, SlotId};
 pub use iso::{IsoCompletion, IsoSchedule, IsoStatus, IsoTransfer};
 pub use lifecycle::{Changes, Host};
@@ -533,6 +533,8 @@ pub struct Controller {
     /// Commands another owner's command settled, for their starter.
     finished: Vec<(u64, Result<Event, BlockError>)>,
     pub location: String,
+    /// The PCI function it is, unset where it is no PCI device.
+    function: Option<crate::bus::pci::Address>,
 }
 
 /// A TT hub and the CLEAR_TT_BUFFER requests it takes, in order.
@@ -830,6 +832,7 @@ impl Controller {
             outstanding: None,
             finished: Vec::new(),
             location,
+            function: None,
         })
     }
 
@@ -1488,6 +1491,7 @@ pub fn begin_with_firmware_diagnostics(
         || quirks::after_reset(function, handoff.clock),
         minimum,
     )?;
+    controller.function = Some(address);
     if signalled {
         controller.signal();
     }

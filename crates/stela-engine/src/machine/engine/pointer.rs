@@ -15,11 +15,13 @@
 //! Native code reads a memo whatever the tag words: an empty one shared by
 //! every service until a service needs its own.
 use crate::pauth;
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec};
 use core::mem::offset_of;
 use stela_compiler::{Anchor, Place, block::PointerAuthenticationKey, x86_64::pointer};
 
 pub(super) mod census;
+mod recent;
+use recent::Recent;
 
 /// The memo native code reads while its service has none: no entry's tag
 /// matches a tag word, so every lookup misses ([`pointer::DISABLED`]).
@@ -29,9 +31,11 @@ static EMPTY_MEMO: [core::sync::atomic::AtomicU64; pointer::MEMO_ENTRIES * 4] =
 
 /// The distinct keys (each with the version and TCR) whose memo
 /// generations are kept: two per process (its IB and DB keys) for over a
-/// hundred processes. The lists are kept most recent first, so the keys in
-/// use are found in the first few entries.
+/// hundred processes.
 pub(super) const POINTER_INPUTS_SEEN: usize = 256;
+// A key's slot stays its own from one opening to the next: each uses at most
+// one slot for each key.
+const _: () = assert!(POINTER_INPUTS_SEEN >= 2 * pointer::TAG_WORDS);
 
 /// What a PAC result depends on besides its operands: the five keys, the
 /// chip's PAC version and the regime's TCR (Arm `AddPAC`, `Auth`).
@@ -52,6 +56,15 @@ struct KeyInputs {
     key: Option<[u64; 2]>,
     version: pauth::Version,
     tcr: u64,
+}
+
+impl KeyInputs {
+    /// What [`Recent`] finds them by.
+    fn mark(&self) -> u64 {
+        let [high, low] = self.key.unwrap_or_default();
+        let kind = u64::from(self.index) | (self.version as u64) << 8;
+        recent::mark(&[high, low, self.tcr, kind])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +115,27 @@ fn key_of(key: PointerAuthenticationKey) -> stela_contracts::pauth::Key {
     }
 }
 
+/// The generations of the inputs most recently seen. In a box of its own,
+/// as native code reads none of it and addresses what it does read in
+/// [`PointerService`] by offset.
+struct Seen {
+    /// Of the whole inputs, each with its key generations.
+    whole: Recent<(PointerInputs, [u64; pointer::TAG_WORDS])>,
+    /// Of the distinct key inputs, so entries stay valid across a return to
+    /// an earlier key (EL0 and EL1 keys, guarded levels, PE switches) and
+    /// across changes of the other keys.
+    keys: Recent<KeyInputs>,
+    /// Where `keys` holds each key of the service's `inputs`.
+    slots: [usize; pointer::TAG_WORDS],
+}
+
+impl Seen {
+    /// Use the key input at `index` of the service's inputs again.
+    fn touch(&mut self, index: usize) {
+        self.keys.touch(self.slots[index]);
+    }
+}
+
 /// The engine's PAC context, memo and tag words, which native code reads.
 pub(super) struct PointerService {
     /// The keys, version and layout, while open.
@@ -119,14 +153,8 @@ pub(super) struct PointerService {
     /// compare (`transition::check_pointer`): equal exactly when the key
     /// generations, and so the tag words the engine reopens, are equal.
     pub(super) generation: u64,
-    /// The whole inputs most recently seen, each with its key generations
-    /// and its generation, most recent first.
-    seen_inputs: Vec<(PointerInputs, [u64; pointer::TAG_WORDS], u64)>,
-    /// The generations of the most recent distinct key inputs, most recent
-    /// first, so entries stay valid across a return to an earlier key (EL0
-    /// and EL1 keys, guarded levels, PE switches) and across changes of the
-    /// other keys.
-    seen: Vec<(KeyInputs, u64)>,
+    /// The inputs most recently seen.
+    seen: Box<Seen>,
     /// The last generation handed out; an evicted one is never reused.
     generations: u64,
     /// Each key's tag word for native code: zero until a PAC exit finds the
@@ -202,8 +230,11 @@ impl PointerService {
             inputs: None,
             key_generations: [0; pointer::TAG_WORDS],
             generation: 0,
-            seen_inputs: Vec::new(),
-            seen: Vec::new(),
+            seen: Box::new(Seen {
+                whole: Recent::new(),
+                keys: Recent::new(),
+                slots: [0; pointer::TAG_WORDS],
+            }),
             generations: 0,
             tags: [0; pointer::TAG_WORDS],
             strips: [pointer::strip::Cell::default(); 2],
@@ -322,28 +353,35 @@ impl PointerService {
     /// Open the service with the current `inputs`.
     pub(super) fn open(&mut self, inputs: PointerInputs) {
         if self.inputs != Some(inputs) {
+            // A key that stays keeps its generation, but its use counts: the
+            // kernel's keys stay through every process's.
+            let kept = self.inputs.map_or([false; pointer::TAG_WORDS], |last| {
+                let regime = last.version == inputs.version && last.tcr == inputs.tcr;
+                core::array::from_fn(|index| regime && last.keys[index] == inputs.keys[index])
+            });
             for (index, key) in inputs.keys.into_iter().enumerate() {
-                self.key_generations[index] = self.generation_of(KeyInputs {
-                    index: index as u8,
-                    key,
-                    version: inputs.version,
-                    tcr: inputs.tcr,
-                });
+                if kept[index] {
+                    self.seen.touch(index);
+                    continue;
+                }
+                (self.seen.slots[index], self.key_generations[index]) =
+                    self.generation_of(KeyInputs {
+                        index: index as u8,
+                        key,
+                        version: inputs.version,
+                        tcr: inputs.tcr,
+                    });
             }
-            let keys = self.key_generations;
-            self.generation = match self
-                .seen_inputs
-                .iter()
-                .position(|&(known, generations, _)| known == inputs && generations == keys)
-            {
-                Some(index) => self.seen_inputs.remove(index).2,
+            let whole = (inputs, self.key_generations);
+            let mark = recent::mark(&self.key_generations);
+            self.generation = match self.seen.whole.find(mark, &whole) {
+                Some((_, generation)) => generation,
                 None => {
                     self.generations += 1;
+                    self.seen.whole.insert(mark, whole, self.generations);
                     self.generations
                 }
             };
-            self.seen_inputs.insert(0, (inputs, keys, self.generation));
-            self.seen_inputs.truncate(POINTER_INPUTS_SEEN);
             self.inputs = Some(inputs);
         }
         let [ia, ib, da, db, generic] = inputs.keys;
@@ -559,24 +597,22 @@ impl PointerService {
         Some(code)
     }
 
-    /// The memo generation of a key's `inputs`: the one they had if they
-    /// are among the [`POINTER_INPUTS_SEEN`] most recent distinct key
-    /// inputs, else a new one. A result depends only on its key's inputs
-    /// and its operands, so an entry of a reused generation is still exact.
-    fn generation_of(&mut self, inputs: KeyInputs) -> u64 {
-        let generation = match self.seen.iter().position(|&(known, _)| known == inputs) {
-            Some(index) => self.seen.remove(index).1,
-            None => {
-                self.generations += 1;
-                if let Some(census) = &mut self.census {
-                    census.generations += 1;
-                }
-                self.generations
-            }
-        };
-        self.seen.insert(0, (inputs, generation));
-        self.seen.truncate(POINTER_INPUTS_SEEN);
-        generation
+    /// Where [`Seen::keys`] holds a key's `inputs`, and their memo
+    /// generation: the one they had if they are among the
+    /// [`POINTER_INPUTS_SEEN`] most recent distinct key inputs, else a new
+    /// one. A result depends only on its key's inputs and its operands, so
+    /// an entry of a reused generation is still exact.
+    fn generation_of(&mut self, inputs: KeyInputs) -> (usize, u64) {
+        let mark = inputs.mark();
+        if let Some(known) = self.seen.keys.find(mark, &inputs) {
+            return known;
+        }
+        self.generations += 1;
+        if let Some(census) = &mut self.census {
+            census.generations += 1;
+        }
+        let generation = self.generations;
+        (self.seen.keys.insert(mark, inputs, generation), generation)
     }
 
     /// The current memo's result of `operation` with `key` on these
@@ -700,6 +736,7 @@ mod replay;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn a_memo_is_needed_only_for_a_usable_native_tag() {
@@ -1327,6 +1364,136 @@ mod tests {
         service.close();
         service.open(input);
         assert_ne!(service.key_generations[1], ib);
+    }
+
+    /// The generations the lists shifted at every use gave: what the service
+    /// held before its lists stayed in place.
+    #[derive(Default)]
+    struct ShiftedLists {
+        seen: Vec<(KeyInputs, u64)>,
+        seen_inputs: Vec<(PointerInputs, [u64; pointer::TAG_WORDS], u64)>,
+        generations: u64,
+    }
+
+    impl ShiftedLists {
+        fn open(&mut self, inputs: PointerInputs) -> ([u64; pointer::TAG_WORDS], u64) {
+            let mut index = 0;
+            let keys = inputs.keys.map(|key| {
+                let inputs = KeyInputs {
+                    index,
+                    key,
+                    version: inputs.version,
+                    tcr: inputs.tcr,
+                };
+                index += 1;
+                let known = self.seen.iter().position(|&(known, _)| known == inputs);
+                let generation = match known {
+                    Some(index) => self.seen.remove(index).1,
+                    None => {
+                        self.generations += 1;
+                        self.generations
+                    }
+                };
+                self.seen.insert(0, (inputs, generation));
+                self.seen.truncate(POINTER_INPUTS_SEEN);
+                generation
+            });
+            let known = self
+                .seen_inputs
+                .iter()
+                .position(|&(known, generations, _)| known == inputs && generations == keys);
+            let generation = match known {
+                Some(index) => self.seen_inputs.remove(index).2,
+                None => {
+                    self.generations += 1;
+                    self.generations
+                }
+            };
+            self.seen_inputs.insert(0, (inputs, keys, generation));
+            self.seen_inputs.truncate(POINTER_INPUTS_SEEN);
+            (keys, generation)
+        }
+    }
+
+    /// Random switches between processes, regimes and versions, with keys
+    /// that stay, change alone, go absent or are equal to another key, over
+    /// fewer and over more inputs than are kept: every generation, found or
+    /// new, is the one the shifted lists gave, and a whole generation never
+    /// stands for two sets of key generations.
+    #[test]
+    fn generations_are_those_of_lists_shifted_at_every_use() {
+        use alloc::collections::BTreeMap;
+
+        for processes in [2, 40, 130, 400] {
+            let mut service = PointerService::new();
+            service.census = Some(Box::new(census::Census::new(0)));
+            let mut shifted = ShiftedLists::default();
+            let mut input = inputs(pauth::Version::Faulting, 25 | 25 << 16);
+            let mut keys_of = BTreeMap::new();
+            let mut random = 0x9abc_def1_1234_5678u64;
+            let mut last = None;
+            for _ in 0..6000 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let process = (random >> 32) % processes;
+                match random % 64 {
+                    0 => input.tcr ^= 1 << 37,
+                    1 => {
+                        input.version = match input.version {
+                            pauth::Version::Faulting => pauth::Version::Classic,
+                            _ => pauth::Version::Faulting,
+                        }
+                    }
+                    2 => input.keys[(random >> 8) as usize % 5] = None,
+                    3 => input.keys = [Some([process, 1]); 5],
+                    4..12 => input.keys[(random >> 8) as usize % 5] = Some([process, 2]),
+                    12..16 => {}
+                    _ => {
+                        input.keys[1] = Some([process, 3]);
+                        input.keys[3] = Some([process, 4]);
+                    }
+                }
+                service.close();
+                service.open(input);
+                // Inputs that did not change are not looked up.
+                if last != Some(input) {
+                    let expected = shifted.open(input);
+                    assert_eq!((service.key_generations, service.generation), expected);
+                    last = Some(input);
+                }
+                let keys = service.key_generations;
+                let whole = service.generation;
+                assert_eq!(*keys_of.entry(whole).or_insert(keys), keys);
+                assert_eq!(service.generations, shifted.generations);
+            }
+            // Each generation is a key's, which the census counts, or a
+            // whole's.
+            let counted = service.census.as_ref().unwrap().generations;
+            assert_eq!(counted + keys_of.len() as u64, service.generations);
+        }
+    }
+
+    /// Another TCR or version gives every key another generation, though no
+    /// key changed, and a return to the first gives each its own back.
+    #[test]
+    fn a_change_of_layout_or_version_looks_every_key_up() {
+        let mut service = PointerService::new();
+        let first = inputs(pauth::Version::Faulting, 25 | 25 << 16);
+        service.open(first);
+        let (keys, whole) = (service.key_generations, service.generation);
+        for other in [
+            inputs(pauth::Version::Classic, first.tcr),
+            inputs(first.version, first.tcr | 1 << 37),
+        ] {
+            service.open(other);
+            for (key, first) in service.key_generations.iter().zip(keys) {
+                assert_ne!(*key, first);
+            }
+            assert_ne!(service.generation, whole);
+            service.open(first);
+            assert_eq!((service.key_generations, service.generation), (keys, whole));
+        }
     }
 
     /// A return to earlier inputs finds their generation again; other inputs

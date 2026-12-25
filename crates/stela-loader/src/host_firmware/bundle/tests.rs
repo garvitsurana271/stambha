@@ -854,6 +854,95 @@ fn a_visible_gpu_or_no_empty_port_reads_no_late_files() {
     assert!(full.late.is_empty());
 }
 
+/// A Ryzen desktop: its integrated GPU behind the processor's bridge, two
+/// empty PCIe ports, and an RX 9060 XT behind its card's own switch.
+fn desktop_with_an_amd_card() -> Vec<Pci> {
+    let bridge = |vendor, bus, secondary, subordinate| Pci {
+        bus,
+        vendor,
+        bridge: Some((secondary, subordinate)),
+        ..port(secondary)
+    };
+    vec![
+        bridge(0x1022, 0, 1, 3),
+        bridge(0x1002, 1, 2, 3),
+        bridge(0x1002, 2, 3, 3),
+        Pci {
+            bus: 3,
+            ..pci(0x1002, 0x7590, 0x03)
+        },
+        port(4),
+        port(5),
+        bridge(0x1022, 0, 6, 6),
+        Pci {
+            bus: 6,
+            ..pci(0x1002, 0x1638, 0x03)
+        },
+    ]
+}
+
+fn late_families(selection: &Selection) -> Vec<&'static str> {
+    selection.late.iter().map(|late| late.family).collect()
+}
+
+#[cfg(feature = "amdgpu-port")]
+#[test]
+fn a_desktop_with_an_amd_card_leaves_nvidia_s_files_out_when_asked() {
+    let functions = desktop_with_an_amd_card();
+    let mut selection = select_for(&functions, Ports::ALL);
+    let wanted = selection.wanted.len();
+    assert_eq!(late_families(&selection), ["NVIDIA GSP-RM"]);
+    let left = selection
+        .leave_out_late_nvidia(&functions, true, |_| true)
+        .unwrap();
+    assert_eq!((left.files.len(), left.bytes()), (26, 157_944_212));
+    assert!(selection.late.is_empty());
+    // What the PC's own devices need is untouched.
+    assert_eq!(selection.wanted.len(), wanted);
+}
+
+#[test]
+fn nvidia_s_files_stay_unless_a_whole_amd_card_answers_on_a_desktop() {
+    let functions = desktop_with_an_amd_card();
+    let kept = |functions: &[Pci], ports, desktop, held: &dyn Fn(&Artifact) -> bool| {
+        let mut selection = select_for(functions, ports);
+        let before = late_families(&selection);
+        assert!(before.contains(&"NVIDIA GSP-RM"));
+        assert!(
+            selection
+                .leave_out_late_nvidia(functions, desktop, held)
+                .is_none()
+        );
+        assert_eq!(late_families(&selection), before);
+    };
+    // A laptop, or a PC whose firmware does not say what it is.
+    kept(&functions, Ports::ALL, false, &|_| true);
+    // A file of the card's is not on the USB.
+    kept(&functions, Ports::ALL, true, &|file| {
+        !file.member.starts_with("amdgpu/")
+    });
+    // A build without the AMD port.
+    kept(&functions, Ports::NONE, true, &|_| true);
+    // The integrated GPU alone, as a hybrid laptop shows it.
+    let integrated: Vec<Pci> = functions
+        .iter()
+        .copied()
+        .filter(|function| function.vendor != 0x1002 || function.device == 0x1638)
+        .collect();
+    kept(&integrated, Ports::ALL, true, &|_| true);
+    // An NVIDIA GPU no recipe covers answers beside the card.
+    let mut pascal = functions.clone();
+    pascal.push(pci(0x10de, 0x1b80, 0x03));
+    kept(&pascal, Ports::ALL, true, &|_| true);
+    // An Intel GPU is not the card this asks for.
+    kept(
+        &[pci(0x8086, 0x46a6, 0x03), port(1)],
+        Ports::ALL,
+        true,
+        &|_| true,
+    );
+}
+
 #[test]
 fn the_nvidia_notice_claims_no_more_than_the_census_shows() {
     let below = |bus: u8| Pci {

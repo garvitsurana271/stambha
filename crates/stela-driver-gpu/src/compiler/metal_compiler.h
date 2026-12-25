@@ -365,6 +365,11 @@ void stela_metal_release(nir_shader *shader);
 nir_shader *stela_metal_deserialize(const void *data, size_t size,
                                     const struct stela_metal_target *target);
 
+/* About the bytes nir_serialize writes of shader, which a pipeline lookup
+ * serializes and hashes: from the counts the shader keeps, with no walk of
+ * its instructions. High for a shader whose passes left numbers unused. */
+size_t stela_metal_serialized_estimate(const nir_shader *shader);
+
 /* The buffer slots a compiled function accesses through its stage's table,
  * one bit each: the arguments it references, which Metal requires bound. */
 uint32_t stela_metal_buffer_reads(const nir_shader *shader);

@@ -339,6 +339,61 @@ impl Laptop {
 /// 13.
 pub const HYBRID_SCANOUT: &str = "--hybrid-scanout";
 
+/// Asks for the flip of a frame the display's GPU composed soon after its
+/// composition completes (`--early-flip on|off`). A frame is latched half a
+/// refresh before the monitor's next blank, but its flip was asked for at
+/// the next vblank unless macOS happened to touch the display controller,
+/// so a composition of a few milliseconds missed that blank and showed a
+/// whole refresh later. On, the display looks up to five times before the
+/// blank while a flip is still to be asked for. Compositions that outlast
+/// half a refresh gain nothing: mixed with shorter ones they space the
+/// frames less evenly, and with a frame every refresh one of them leaves
+/// those after it waiting for its flip, as late as without the option until
+/// a refresh passes without a frame. Off by default until proven on
+/// hardware: a hand-written opt-in setup never writes, so the options
+/// revision stays 13.
+pub const EARLY_FLIP: &str = "--early-flip";
+/// Keeps the vblank interrupt of the monitor on for a second after each
+/// frame (`--vblank-hold on|off`). Linux turns it off a few frames after
+/// the last, and amdgpu then lets the display engine idle, which the next
+/// frame has to end first: work of the boot PE's core, several times a
+/// second as macOS draws in bursts. On, short pauses leave the display
+/// engine running, for 60 cheap interrupts a second at 60 Hz and a little
+/// more power. Off by default until proven on hardware: a hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const VBLANK_HOLD: &str = "--vblank-hold";
+
+/// Keeps a ready swap queued until the display engine took the flip of the
+/// frame the GPU composed before it (`--hold-swaps on|off`), for 50 ms from
+/// that frame's commit at most: the newest swap then follows it. Off, the
+/// newer frame is composed over one still being composed, or whose flip was
+/// busy or not asked for yet, as only the boot CPU asks; that one is never
+/// shown. Off by default, as it trades one for the other: after a single
+/// late composition, or a flip that waits for the boot CPU, the newer frame
+/// shows a refresh later or more, while a GPU that is late frame after frame
+/// no longer replaces each frame before it is seen. A hand-written opt-in
+/// setup never writes, so the options revision stays 13.
+pub const HOLD_SWAPS: &str = "--hold-swaps";
+
+/// Lets a busy guest CPU start a waiting shader compilation after a
+/// millisecond while no other sleeps (`--prompt-jobs on|off`). Off, it waits
+/// 20 ms, which leaves the job to a CPU whose guest sleeps, also when there
+/// is none. Off by default until a boot shows what the earlier slices do to
+/// the threads they interrupt. A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const PROMPT_JOBS: &str = "--prompt-jobs";
+
+/// Spaces out the repeats of a flip the display engine was too busy to take
+/// (`--pace-flips on|off`). It takes none until the flip before shows, and
+/// each access of macOS to the display controller asked again, on the boot
+/// CPU under the devices' lock. On, an access within 1 ms of a busy answer
+/// does not ask, and the flip is asked for when that time ends, at the next
+/// vblank or at a look `--early-flip` adds, whichever is first. Off by
+/// default: a flip can be asked for up to a millisecond after the engine
+/// could take it, and no boot has shown what the requests cost. A
+/// hand-written opt-in setup never writes, so the options revision stays 13.
+pub const PACE_FLIPS: &str = "--pace-flips";
+
 /// The thermal policy an ASUS laptop's firmware is set to before macOS
 /// starts (`--asus-mode performance|turbo|silent|off`), as Linux's
 /// asus-wmi sets `throttle_thermal_policy`: a hand-written option setup
@@ -419,6 +474,12 @@ pub const GPU_STRICT_FAMILIES: &str = "--gpu-strict-families";
 /// rqffael, stambha issue #35). A hand-written opt-in setup never writes, so
 /// the options revision stays 13.
 pub const INTEL_CCS: &str = "--intel-ccs";
+
+/// Keeps RADV's color compression (DCC) on where every AMD GPU is GFX12
+/// (`--radv-dcc`, [`crate::radv_dcc`]). Without it RADV runs with
+/// `RADV_DEBUG=nodcc`, which an RX 6800 XT needs. A hand-written opt-in
+/// setup never writes, so the options revision stays 13.
+pub const RADV_DCC: &str = "--radv-dcc";
 
 /// Keeps APST, the NVMe disks' autonomous power saving states, off on every
 /// start (`--nvme-apst-off`), as Linux's
@@ -522,6 +583,18 @@ pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
 /// 13; it stays off by default until a boot has proven it.
 pub const TLBI_KEEP: &str = "--tlbi-keep";
 
+/// The KiB of guest memory around a shadow page fault one fault maps
+/// (`--shadow-window 64|128|256`, 64 unless given): every leaf there whose
+/// own descriptor lets a read through ([`crate::fault_around`]). A wider
+/// window costs each fault more descriptors and saves the faults of the
+/// pages the guest goes on to touch; which wins depends on the guest's
+/// accesses, so the boot log's `SHADOW fills= fill_ns_each= around=` lines
+/// of two boots decide it. A hand-written opt-in setup never writes, so the
+/// options revision stays 13.
+pub const SHADOW_WINDOW: &str = "--shadow-window";
+/// The windows [`SHADOW_WINDOW`] takes, in KiB, the default first.
+pub const SHADOW_WINDOWS: [u64; 3] = [64, 128, 256];
+
 /// Whether i915 starts an Intel GPU with its GuC (`--i915-guc auto|off|on`,
 /// auto unless given): `off` starts i915 with `i915.enable_guc=0`
 /// (execlists); `on` runs GuC submission unless the earlier boot recorded
@@ -561,6 +634,15 @@ pub const REFILL_CAP: &str = "--refill-cap";
 /// [`REFILL_CAP`]'s bound: the engine's fill log.
 pub const REFILL_CAP_PAGES: usize = 8192;
 
+/// Let each page's own misses set how often the refill after a TLBI of
+/// everything walks it again while no engine fetch reaches it, up to 15
+/// times in a row, where every page is left out after one
+/// (`--refill-learn on|off`, off unless given): a page native code runs in
+/// every context then misses once in 16 of them instead of in every other
+/// one. A hand-written opt-in setup never writes, so the options revision
+/// stays 13; it stays off by default until a boot has proven it.
+pub const REFILL_LEARN: &str = "--refill-learn";
+
 /// A read-only bring-up boot (`--core-trial`): runs a prepared `--bundle`
 /// from the USB on an explicit `--native-cores` count, its disks backed by
 /// engine memory (`--storage-ram`), so nothing it does persists. It is for
@@ -581,6 +663,14 @@ pub const TIER2: &str = "--tier2";
 /// start, and a block whose end differs goes for good, tier 1's end
 /// standing. A debug mode, hand-written as [`TIER2`] is.
 pub const TIER2_CHECK: &str = "--tier2-check";
+
+/// Counts the entries and iterations of self-loops, for the heartbeat's
+/// `loops=` (`--profile-loops`, off by default): every block then has the
+/// counters' translation context, so none of the saved translations a boot
+/// without it wrote is found, and those it saves are of no use to one.
+/// `--profile` alone therefore leaves it off. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
+pub const PROFILE_LOOPS: &str = "--profile-loops";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -615,6 +705,53 @@ pub const STORE_ESP: &str = "--store-esp";
 /// them. A hand-written opt-in setup never writes, so the options revision
 /// stays 13.
 pub const IO_CSTATES: &str = "--io-cstates";
+
+/// Reads a Realtek wired adapter's link register once per run of received
+/// frames instead of once per frame (`--realtek-link-per-run`, off by
+/// default; `stela_driver_net`'s `realtek::LINK_PER_RUN`), and logs that
+/// adapter's state line once a minute. A hand-written opt-in setup never
+/// writes, so the options revision stays 13.
+pub const REALTEK_LINK_PER_RUN: &str = "--realtek-link-per-run";
+
+/// Lets a Realtek Ethernet adapter that signals by MSI-X move its receive
+/// signal to the last PE's processor once the guest's link is up
+/// (`--network-retarget`, off by default), as a virtio one does: that PE
+/// mostly waits and serves the frames at once, where the boot PE takes the
+/// signal only between its slices. Off until the rewrite of a running
+/// chip's MSI-X entry is proven on hardware. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
+pub const NETWORK_RETARGET: &str = "--network-retarget";
+
+/// Looks for finished disk commands from whichever PE releases the devices'
+/// lock, and times the storage model's own looks by what the disk took
+/// rather than by when it was looked at (`--disk-look-any-pe`, off by
+/// default): with every PE busy a completion otherwise waits for the boot
+/// PE's next slice or a poll the last late one put off. Off until the gain
+/// is measured on hardware. A hand-written opt-in setup never writes, so
+/// the options revision stays 13.
+pub const DISK_LOOK_ANY_PE: &str = "--disk-look-any-pe";
+
+/// Reads no NVIDIA firmware into memory on a desktop whose AMD graphics
+/// card answers and that shows no NVIDIA GPU (`--skip-late-nvidia`, off by
+/// default): its empty PCIe slots are otherwise taken for a GPU that may
+/// answer later, and 158 MB are read for it before the startup menu. Only
+/// `stela.cfg`'s own line counts ([`skips_late_nvidia`]): the files are read
+/// before the menu, so an option only a startup choice names comes too late.
+/// A hand-written opt-in setup never writes, so the options revision stays
+/// 13.
+pub const SKIP_LATE_NVIDIA: &str = "--skip-late-nvidia";
+
+/// Whether `stela.cfg`'s `line` gives [`SKIP_LATE_NVIDIA`]. The line may
+/// still hold a disk to be chosen, or an error the boot reports later, so
+/// its words are looked at and nothing is parsed.
+pub fn skips_late_nvidia(line: &[u8]) -> bool {
+    core::str::from_utf8(line).is_ok_and(|text| {
+        System::is_system(text)
+            && text
+                .split_ascii_whitespace()
+                .any(|word| word == SKIP_LATE_NVIDIA)
+    })
+}
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
@@ -830,6 +967,8 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Keep RADV's color compression on for GFX12 ([`RADV_DCC`]).
+    pub radv_dcc: bool,
     /// Keep the NVMe disks' APST off ([`NVME_APST_OFF`]).
     pub nvme_apst_off: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
@@ -980,6 +1119,8 @@ pub struct System {
     /// Time the engine's phases and report them with each heartbeat
     /// (`--profile`).
     pub profile: bool,
+    /// Count what self-loops do ([`PROFILE_LOOPS`]); off by default.
+    pub profile_loops: bool,
     /// What the host does with its lid (`--lid`); [`Lid::Ignore`] unless
     /// given ([`Self::lid`]).
     pub lid: Option<Lid>,
@@ -1007,6 +1148,9 @@ pub struct System {
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
+    /// [`SHADOW_WINDOW`]'s value in KiB, unset where the line has none
+    /// ([`Self::shadow_window`]).
+    pub shadow_window: Option<u64>,
     /// [`I915_GUC`]'s value, unset where the line has none
     /// ([`Self::i915_guc`]).
     pub i915_guc: Option<crate::intel_guc::Setting>,
@@ -1022,6 +1166,9 @@ pub struct System {
     /// [`REFILL_CAP`]'s pages, unset where the line has none
     /// ([`Self::refill_cap`]).
     pub refill_cap: Option<usize>,
+    /// [`REFILL_LEARN`]'s value, unset where the line has none
+    /// ([`Self::refill_learn`]).
+    pub refill_learn: Option<bool>,
     /// A read-only bring-up boot ([`CORE_TRIAL`]).
     pub core_trial: bool,
     /// Run tier 2 ([`TIER2`]): `Some(true)` for `on`, `Some(false)` for
@@ -1041,12 +1188,40 @@ pub struct System {
     /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
     /// default until tested across more firmware.
     pub io_cstates: bool,
+    /// Read a Realtek wired adapter's link once per run of received frames
+    /// ([`REALTEK_LINK_PER_RUN`]); off by default until tested on more chips.
+    pub realtek_link_per_run: bool,
+    /// Let a Realtek adapter's receive signal move to the last PE's
+    /// processor ([`NETWORK_RETARGET`]); off by default.
+    pub network_retarget: bool,
+    /// Any PE's release of the devices' lock may look for finished disk
+    /// commands ([`DISK_LOOK_ANY_PE`]); off by default.
+    pub disk_look_any_pe: bool,
+    /// Read no NVIDIA firmware for an empty slot of a desktop with an AMD
+    /// graphics card ([`SKIP_LATE_NVIDIA`]); off by default.
+    pub skip_late_nvidia: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
     /// Whether the discrete GPU composes an integrated GPU's panel
     /// ([`HYBRID_SCANOUT`]); off unless given ([`Self::hybrid_scanout`]).
     pub hybrid_scanout: Option<bool>,
+    /// Whether a composed frame's flip is asked for before the monitor's
+    /// next blank ([`EARLY_FLIP`]); off unless given ([`Self::early_flip`]).
+    pub early_flip: Option<bool>,
+    /// Whether the monitor's vblank interrupt stays on for a second after
+    /// each frame ([`VBLANK_HOLD`]); off unless given
+    /// ([`Self::vblank_hold`]).
+    pub vblank_hold: Option<bool>,
+    /// Whether a ready swap waits for the composition before it
+    /// ([`HOLD_SWAPS`]); off unless given ([`Self::hold_swaps`]).
+    pub hold_swaps: Option<bool>,
+    /// Whether a busy guest CPU starts a shader compilation no sleeping one
+    /// can take ([`PROMPT_JOBS`]); off unless given ([`Self::prompt_jobs`]).
+    pub prompt_jobs: Option<bool>,
+    /// Whether repeats of a busy flip are spaced out ([`PACE_FLIPS`]); off
+    /// unless given ([`Self::pace_flips`]).
+    pub pace_flips: Option<bool>,
     /// The ASUS thermal policy set before macOS starts ([`ASUS_MODE`]);
     /// [`AsusMode::Performance`] unless given ([`Self::asus_mode`]).
     pub asus_mode: Option<AsusMode>,
@@ -1190,6 +1365,7 @@ impl Default for System {
             gpu_order_blends: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            radv_dcc: false,
             nvme_apst_off: false,
             boot_command: None,
             upgrade: false,
@@ -1236,6 +1412,7 @@ impl Default for System {
             native_rounds: false,
             parallel: true,
             profile: false,
+            profile_loops: false,
             lid: None,
             lid_sleep: false,
             brightness_keys: false,
@@ -1244,11 +1421,13 @@ impl Default for System {
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
+            shadow_window: None,
             i915_guc: None,
             intel_gpu_driver: None,
             tlbi_verify_check: false,
             share_aliases: None,
             refill_cap: None,
+            refill_learn: None,
             core_trial: false,
             tier2: None,
             tier2_check: false,
@@ -1256,8 +1435,17 @@ impl Default for System {
             host_cursor: None,
             store_esp: false,
             io_cstates: false,
+            realtek_link_per_run: false,
+            network_retarget: false,
+            disk_look_any_pe: false,
+            skip_late_nvidia: false,
             laptop: None,
             hybrid_scanout: None,
+            early_flip: None,
+            vblank_hold: None,
+            hold_swaps: None,
+            prompt_jobs: None,
+            pace_flips: None,
             asus_mode: None,
             gpu_aspm: None,
             amx_native: None,
@@ -1473,6 +1661,36 @@ impl System {
         self.hybrid_scanout.unwrap_or(false)
     }
 
+    /// Whether a composed frame's flip is asked for before the monitor's
+    /// next blank: `--early-flip`, else off.
+    pub fn early_flip(&self) -> bool {
+        self.early_flip.unwrap_or(false)
+    }
+
+    /// Whether the monitor's vblank interrupt stays on for a second after
+    /// each frame: `--vblank-hold`, else off.
+    pub fn vblank_hold(&self) -> bool {
+        self.vblank_hold.unwrap_or(false)
+    }
+
+    /// Whether a ready swap waits for the composition before it:
+    /// `--hold-swaps`, else off.
+    pub fn hold_swaps(&self) -> bool {
+        self.hold_swaps.unwrap_or(false)
+    }
+
+    /// Whether a busy guest CPU starts a shader compilation no sleeping one
+    /// can take: `--prompt-jobs`, else off.
+    pub fn prompt_jobs(&self) -> bool {
+        self.prompt_jobs.unwrap_or(false)
+    }
+
+    /// Whether repeats of a busy flip are spaced out: `--pace-flips`, else
+    /// off.
+    pub fn pace_flips(&self) -> bool {
+        self.pace_flips.unwrap_or(false)
+    }
+
     /// The ASUS thermal policy set before macOS starts: `--asus-mode`,
     /// else [`AsusMode::Performance`].
     pub fn asus_mode(&self) -> AsusMode {
@@ -1488,6 +1706,12 @@ impl System {
         (keep, keep && self.tlbi_verify_check)
     }
 
+    /// The bytes of guest memory one shadow page fault maps
+    /// ([`SHADOW_WINDOW`]).
+    pub fn shadow_window(&self) -> u64 {
+        self.shadow_window.unwrap_or(SHADOW_WINDOWS[0]) << 10
+    }
+
     /// Whether one translation serves every virtual alias of its physical
     /// code ([`SHARE_ALIASES`]): off unless `--share-aliases on`.
     pub fn share_aliases(&self) -> bool {
@@ -1498,6 +1722,12 @@ impl System {
     /// ([`REFILL_CAP`]), where the line sets them.
     pub fn refill_cap(&self) -> Option<usize> {
         self.refill_cap
+    }
+
+    /// Whether each page's misses set how often a refill walks it again
+    /// ([`REFILL_LEARN`]): off unless `--refill-learn on`.
+    pub fn refill_learn(&self) -> bool {
+        self.refill_learn.unwrap_or(false)
     }
 
     /// The GPU links' power management: `--gpu-aspm`, else off on a PC
@@ -1879,6 +2109,7 @@ impl fmt::Display for System {
         line.flag(GPU_ORDER_BLENDS, self.gpu_order_blends)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(RADV_DCC, self.radv_dcc)?;
         line.flag(NVME_APST_OFF, self.nvme_apst_off)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
@@ -1965,6 +2196,7 @@ impl fmt::Display for System {
             self.native_rounds || self.native_shared_check || self.native_bootstrap_check;
         line.flag("--serialized", !self.parallel && !implied_serial)?;
         line.flag("--profile", self.profile)?;
+        line.flag(PROFILE_LOOPS, self.profile_loops)?;
         line.value("--lid", self.lid.map(Lid::name))?;
         line.flag("--lid-sleep", self.lid_sleep)?;
         line.flag("--brightness-keys", self.brightness_keys)?;
@@ -1980,6 +2212,7 @@ impl fmt::Display for System {
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),
         )?;
         line.flag(TLBI_VERIFY_CHECK, self.tlbi_verify_check)?;
+        line.value(SHADOW_WINDOW, self.shadow_window)?;
         line.value(
             SHARE_ALIASES,
             self.share_aliases.map(|on| if on { "on" } else { "off" }),
@@ -1990,6 +2223,10 @@ impl fmt::Display for System {
             self.intel_gpu_driver.map(crate::intel_driver::Choice::name),
         )?;
         line.value(REFILL_CAP, self.refill_cap)?;
+        line.value(
+            REFILL_LEARN,
+            self.refill_learn.map(|on| if on { "on" } else { "off" }),
+        )?;
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
@@ -2003,10 +2240,34 @@ impl fmt::Display for System {
         )?;
         line.flag(STORE_ESP, self.store_esp)?;
         line.flag(IO_CSTATES, self.io_cstates)?;
+        line.flag(REALTEK_LINK_PER_RUN, self.realtek_link_per_run)?;
+        line.flag(NETWORK_RETARGET, self.network_retarget)?;
+        line.flag(DISK_LOOK_ANY_PE, self.disk_look_any_pe)?;
+        line.flag(SKIP_LATE_NVIDIA, self.skip_late_nvidia)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,
             self.hybrid_scanout.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            EARLY_FLIP,
+            self.early_flip.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            VBLANK_HOLD,
+            self.vblank_hold.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            HOLD_SWAPS,
+            self.hold_swaps.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            PROMPT_JOBS,
+            self.prompt_jobs.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            PACE_FLIPS,
+            self.pace_flips.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(ASUS_MODE, self.asus_mode.map(AsusMode::name))?;
         line.value(GPU_ASPM, self.gpu_aspm.map(GpuAspm::name))?;

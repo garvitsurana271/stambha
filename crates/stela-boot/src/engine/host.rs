@@ -270,15 +270,27 @@ struct Set {
     key: Option<(LowerKey, Rights)>,
     /// Its lower half's leaves and the root entries its views may hold of
     /// it, while it is not the current set: the current set's are
-    /// [`State::extents`]`[LOWER]` and [`State::lower_used`].
+    /// [`State::extents`]`[LOWER]`, [`State::lower_used`] and
+    /// [`State::lower_views`].
     extents: Extents,
     lower_used: [u64; ROOT_ENTRIES / 64],
+    lower_views: u8,
     /// When it was last the current set, for replacement.
     used: u64,
 }
 const ROOTS: usize = 2 * VIEWS;
 const _: () = assert!(ROOTS == table_switch::SET_ROOTS);
+const _: () = assert!(ROOTS <= u8::BITS as usize);
 const SETS: usize = table_switch::SETS;
+
+/// View indices whose bit is set in `mask`.
+fn views_in(mut mask: u8) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        let bit = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
+        mask &= mask - 1;
+        Some(bit)
+    })
+}
 
 /// Root `view`'s TLB context while PCIDE is set.
 /// Set in a [`State::native_view`] word, with the view in bits 7:0 and the
@@ -388,8 +400,18 @@ const PML4_ENTRY_BITS: u32 = 39;
 /// paging (47 bits).
 const FIVE_LEVEL_LOWER_END: u64 = (1 << 48) - 1;
 const FOUR_LEVEL_LOWER_END: u64 = (1 << 47) - 1;
-/// The aligned bytes of a guest leaf one fault maps.
-const FILL_WINDOW: u64 = 64 * 1024;
+/// The aligned bytes around a fault that one fault maps, for the hosts
+/// installed from now on ([`set_fill_window`]): a power of two within one
+/// shadow table's 2 MiB.
+static FILL_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(64 * 1024);
+
+/// Have one shadow fault map the aligned `bytes` around it (`--shadow-window`),
+/// before any host is installed.
+pub fn set_fill_window(bytes: u64) {
+    assert!(bytes.is_power_of_two() && (PAGE..=tables::LARGE).contains(&bytes));
+    FILL_WINDOW.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// log2 of the 2 MiB regions each core's fill history remembers: 4096,
 /// 128 KiB, more than the regions of the kept halves and the kernel.
 const HISTORY_BITS: u32 = 12;
@@ -602,6 +624,13 @@ pub struct State {
     lower_used: [u64; ROOT_ENTRIES / 64],
     /// The upper half's root entries any set's roots may hold.
     upper_used: [u64; ROOT_ENTRIES / 64],
+    /// Views (`0..ROOTS`) that may hold shadow mappings in the current set's
+    /// lower half (`lower_views`, saved in [`Set::lower_views`] when inactive)
+    /// or in any set's upper half (`upper_views`). Lets scoped TLBIs, drops
+    /// and resets skip views that were never populated (e.g. tag-checked views
+    /// when MTE tags are off, and `PAN_VIEW` under SMAP).
+    lower_views: u8,
+    upper_views: u8,
     /// The roots' contexts that may hold the translated helper's window
     /// since its pages last changed, by root index.
     window_contexts: [u64; (SETS * ROOTS).div_ceil(64)],
@@ -637,6 +666,8 @@ pub struct State {
     /// The fills by [`shadow_fills::Cause`], from [`State::history`].
     pub fill_causes: [u64; shadow_fills::Cause::COUNT],
     history: shadow_fills::History,
+    /// The aligned bytes one fault maps around it ([`FILL_WINDOW`]).
+    fill_window: u64,
     /// Guest walks made for fills and fault-around, and of those the ones
     /// that started at the table the fault's own walk read its leaf from.
     pub walks: u64,
@@ -788,6 +819,7 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
         key: None,
         extents: Extents::new(),
         lower_used: [0; ROOT_ENTRIES / 64],
+        lower_views: 0,
         used: 0,
     }));
     let native_sets = table_switch::Sets {
@@ -869,10 +901,13 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
             reset_causes: [0; CAUSES],
             control_fields: [0; FIELDS],
             last_controls: None,
-            extents: [Extents::new(), Extents::new()],
+            // A TLBI of another ASID visits lower halves alone.
+            extents: [Extents::new(), Extents::without_global()],
             lower_globals: None,
             lower_used: [0; ROOT_ENTRIES / 64],
             upper_used: [0; ROOT_ENTRIES / 64],
+            lower_views: 0,
+            upper_views: 0,
             window_contexts: [0; (SETS * ROOTS).div_ceil(64)],
             lower_switches: 0,
             lower_found: 0,
@@ -889,6 +924,7 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
             fault_ticks: 0,
             fill_causes: [0; shadow_fills::Cause::COUNT],
             history: shadow_fills::History::new(HISTORY_BITS),
+            fill_window: FILL_WINDOW.load(core::sync::atomic::Ordering::Relaxed),
             walks: 0,
             table_walks: 0,
             gate_fills: 0,
@@ -1326,8 +1362,10 @@ impl State {
         let current = self.set;
         self.sets[current].extents = core::mem::take(&mut self.extents[LOWER]);
         self.sets[current].lower_used = self.lower_used;
+        self.sets[current].lower_views = self.lower_views;
         self.extents[LOWER] = core::mem::take(&mut self.sets[target].extents);
         self.lower_used = self.sets[target].lower_used;
+        self.lower_views = self.sets[target].lower_views;
         self.set = target;
         self.set_uses += 1;
         self.sets[target].used = self.set_uses;
@@ -1352,7 +1390,7 @@ impl State {
             set != target && self.sets[set].key.is_some_and(|(_, held)| held == rights)
         });
         let upper = self.upper_used;
-        for view in 0..ROOTS {
+        for view in views_in(self.upper_views) {
             let root = self.root(target, view);
             let from = source.map(|set| self.root(set, view));
             for entry in self.used_entries(upper, UPPER) {
@@ -1429,15 +1467,21 @@ impl State {
     /// The current set's view must load again before native code runs.
     fn drop_lower(&mut self, set: usize) {
         let current = set == self.set;
-        let used = if current {
+        let (used, views) = if current {
             self.extents[LOWER].clear();
-            core::mem::take(&mut self.lower_used)
+            (
+                core::mem::take(&mut self.lower_used),
+                core::mem::take(&mut self.lower_views),
+            )
         } else {
             self.sets[set].extents.clear();
-            core::mem::take(&mut self.sets[set].lower_used)
+            (
+                core::mem::take(&mut self.sets[set].lower_used),
+                core::mem::take(&mut self.sets[set].lower_views),
+            )
         };
         let mut free = core::mem::take(&mut self.pool.free[LOWER]);
-        for view in 0..ROOTS {
+        for view in views_in(views) {
             let root = self.root(set, view);
             for entry in self.used_entries(used, LOWER) {
                 let slot = Self::root_entry(root, entry);
@@ -1486,8 +1530,11 @@ impl State {
             Everywhere::AsidAddresses(reach, asid) => (reach, Some(asid)),
             Everywhere::NonGlobal(_) | Everywhere::All => (Reach::All, None),
         };
+        let mut ranges = Vec::new();
         for set in 0..SETS {
-            if set == self.set || self.sets[set].lower_used == [0; ROOT_ENTRIES / 64] {
+            let views = self.sets[set].lower_views;
+            if set == self.set || views == 0 || self.sets[set].lower_used == [0; ROOT_ENTRIES / 64]
+            {
                 continue;
             }
             let Some(((ttbr0, _), _)) = self.sets[set].key else {
@@ -1501,7 +1548,7 @@ impl State {
                     let other = asid.is_some_and(|asid| {
                         self.sets[set].extents.private() && !shadow::same_asid(ttbr0, tcr, asid)
                     });
-                    let mut ranges = Vec::new();
+                    ranges.clear();
                     let extents = &mut self.sets[set].extents;
                     let kept = if other {
                         extents.visit_global_ranges(reach, bounds, |first, last| {
@@ -1513,8 +1560,8 @@ impl State {
                         })
                     };
                     let mut removed = false;
-                    for (first, last) in ranges {
-                        for view in 0..ROOTS {
+                    for &(first, last) in &ranges {
+                        for view in views_in(views) {
                             self.unmap_walks += 1;
                             tables::unmap(&self.pool, self.root(set, view), first, last, |_| {
                                 removed = true
@@ -1553,20 +1600,26 @@ impl State {
             .filter(move |entry| (first..=last).contains(entry))
     }
 
-    /// The current set's root entry `entry` of the lower half may be in use.
-    fn record_lower(&mut self, entry: usize) {
-        self.lower_used[entry / 64] |= 1 << (entry % 64);
-    }
-
-    /// Root entry `entry` of the upper half may be in use.
-    fn record_upper(&mut self, entry: usize) {
-        self.upper_used[entry / 64] |= 1 << (entry % 64);
+    /// A fill is about to map under entry `entry` of the current set's root
+    /// `view`, of `half`: record both before it writes the entry. A fill that
+    /// runs out of frames below the entry leaves it written, and the reset
+    /// that follows clears only what is recorded: an entry it missed would
+    /// name a frame the pool hands out again as another table.
+    fn record_root(&mut self, half: usize, view: usize, entry: usize) {
+        let view = 1u8 << view;
+        let (word, bit) = (entry / 64, 1 << (entry % 64));
+        if half == LOWER {
+            self.lower_views |= view;
+            self.lower_used[word] |= bit;
+        } else {
+            self.upper_views |= view;
+            self.upper_used[word] |= bit;
+        }
     }
 
     /// A fill made the current set's upper root entry `entry` of root
     /// `view` `value`: every set of the same rights shares the table.
-    fn share_upper(&mut self, view: usize, entry: usize, value: u64) {
-        self.record_upper(entry);
+    fn share_upper(&self, view: usize, entry: usize, value: u64) {
         let Some((_, rights)) = self.sets[self.set].key else {
             return;
         };
@@ -1591,26 +1644,33 @@ impl State {
         self.history.emptied(half);
         if half == LOWER {
             for set in 0..SETS {
-                let used = if set == self.set {
-                    core::mem::take(&mut self.lower_used)
+                let (used, views) = if set == self.set {
+                    (
+                        core::mem::take(&mut self.lower_used),
+                        core::mem::take(&mut self.lower_views),
+                    )
                 } else {
                     self.sets[set].extents.clear();
-                    core::mem::take(&mut self.sets[set].lower_used)
+                    (
+                        core::mem::take(&mut self.sets[set].lower_used),
+                        core::mem::take(&mut self.sets[set].lower_views),
+                    )
                 };
-                self.detach(set, used, LOWER);
+                self.detach(set, used, views, LOWER);
             }
         } else {
             let used = core::mem::take(&mut self.upper_used);
+            let views = core::mem::take(&mut self.upper_views);
             for set in (0..SETS).filter(|&set| self.sets[set].key.is_some() || set == self.set) {
-                self.detach(set, used, UPPER);
+                self.detach(set, used, views, UPPER);
             }
         }
     }
 
-    /// Unmap the entries `used` names of `half` from set `set`'s roots,
-    /// leaving their tables' frames taken.
-    fn detach(&self, set: usize, used: [u64; ROOT_ENTRIES / 64], half: usize) {
-        for view in 0..ROOTS {
+    /// Unmap the entries `used` names of `half` from set `set`'s roots in
+    /// `views`, leaving their tables' frames taken.
+    fn detach(&self, set: usize, used: [u64; ROOT_ENTRIES / 64], views: u8, half: usize) {
+        for view in views_in(views) {
             let root = self.root(set, view);
             for entry in self.used_entries(used, half) {
                 // SAFETY: an entry of a permanent root.
@@ -1824,18 +1884,18 @@ impl State {
 
 /// Guest page tables read through the RAM map.
 struct GuestTables<'a> {
-    state: &'a State,
+    ram: &'a [RamRange],
     descriptors: Option<stela_engine::memory::system_ram::DescriptorReader<'a>>,
 }
 
 impl<'a> GuestTables<'a> {
-    fn new(state: &'a State) -> Self {
+    fn new(
+        ram: &'a [RamRange],
+        registered: Option<&'a stela_engine::memory::RegisteredSystemRam>,
+    ) -> Self {
         Self {
-            state,
-            descriptors: state
-                .registered_ram
-                .as_ref()
-                .map(|ram| ram.descriptor_reader()),
+            ram,
+            descriptors: registered.map(|ram| ram.descriptor_reader()),
         }
     }
 }
@@ -1845,7 +1905,7 @@ impl mmu::TableMemory for GuestTables<'_> {
         if let Some(descriptors) = &mut self.descriptors {
             return descriptors.read_descriptor(physical).ok();
         }
-        let host = self.state.host_physical(physical)?;
+        let (host, _) = ram::run(self.ram, physical)?;
         // SAFETY: guest RAM through the physmap.
         Some(unsafe { (layout::physical(host) as *const u64).read_volatile() })
     }
@@ -1853,7 +1913,7 @@ impl mmu::TableMemory for GuestTables<'_> {
         if let Some(descriptors) = &self.descriptors {
             return descriptors.update_descriptor(physical, old, new).ok();
         }
-        let host = self.state.host_physical(physical)?;
+        let (host, _) = ram::run(self.ram, physical)?;
         let slot = layout::physical(host) as *mut u64;
         // SAFETY: guest RAM through the physmap; one PE, no concurrent walker.
         unsafe {

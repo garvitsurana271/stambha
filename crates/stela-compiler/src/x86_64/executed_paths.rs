@@ -31,8 +31,9 @@ mod census;
 const SIGTRAP: i32 = 5;
 const SA_SIGINFO: i32 = 4;
 const TRAP_FLAG: u64 = 0x100;
-/// `uc_mcontext.gregs` in `ucontext_t`, and REG_RIP / REG_EFL in it.
+/// `uc_mcontext.gregs` in `ucontext_t`, and REG_RSP / REG_RIP / REG_EFL in it.
 const GREGS: usize = 40;
+const RSP: usize = 15;
 const RIP: usize = 16;
 const EFLAGS: usize = 17;
 const STEPS: usize = 1 << 20;
@@ -75,6 +76,20 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static mut TRACE: [u32; STEPS] = [0; STEPS];
+/// The low half of RSP at each step of [`TRACE`].
+static mut STACK: [u32; STEPS] = [0; STEPS];
+
+/// What a run under the trap flag did.
+struct Run {
+    exit: u64,
+    word: u64,
+    retired: u64,
+    /// The offset in the block of every host instruction executed, or
+    /// [`OUTSIDE`].
+    trace: Vec<u32>,
+    /// The low half of RSP before each.
+    stack: Vec<u32>,
+}
 
 unsafe extern "C" fn step(_: i32, _: *mut c_void, context: *mut c_void) {
     // SAFETY: Linux passes a ucontext_t; gregs holds the interrupted RIP and
@@ -97,6 +112,10 @@ unsafe extern "C" fn step(_: i32, _: *mut c_void, context: *mut c_void) {
             .cast::<u32>()
             .add(count)
             .write(offset);
+        core::ptr::addr_of_mut!(STACK)
+            .cast::<u32>()
+            .add(count)
+            .write(*gregs.add(RSP) as u32);
         COUNT.store(count + 1, Ordering::Relaxed);
     }
 }
@@ -109,7 +128,7 @@ extern "sysv64" fn authenticated(_: *mut u8, _: u32, value: u64, _: u64) -> Pair
     Pair(1, value)
 }
 
-fn options() -> Options {
+pub(super) fn options() -> Options {
     // As the engine's blocks; `REGIONS=0` compiles blocks alone.
     options_with(std::env::var("REGIONS").map_or(true, |regions| regions != "0"))
 }
@@ -149,7 +168,7 @@ fn map(bytes: usize) -> *mut u8 {
 
 /// Run `entry` (the pinned entry wrapper and the block) in a child under
 /// the trap flag; the parent gets the trace and the exit.
-fn traced(entry: &[u8], body_offset: usize) -> Option<(u64, u64, u64, Vec<u32>)> {
+fn traced(entry: &[u8], body_offset: usize) -> Option<Run> {
     let mut fds = [0i32; 2];
     // SAFETY: plain POSIX calls; the child only runs the block and writes.
     unsafe {
@@ -189,17 +208,21 @@ fn traced(entry: &[u8], body_offset: usize) -> Option<(u64, u64, u64, Vec<u32>)>
             let retired = account.retired().wrapping_add(state.loop_retired);
             write(fds[1], (&raw const retired).cast(), 8);
             write(fds[1], (&raw const count).cast(), 8);
-            let mut sent = 0;
-            while sent < count * 4 {
-                let n = write(
-                    fds[1],
-                    trace.as_ptr().cast::<u8>().add(sent).cast(),
-                    count * 4 - sent,
-                );
-                if n <= 0 {
-                    break;
+            let stack =
+                core::slice::from_raw_parts(core::ptr::addr_of!(STACK).cast::<u32>(), count);
+            for words in [trace, stack] {
+                let mut sent = 0;
+                while sent < count * 4 {
+                    let n = write(
+                        fds[1],
+                        words.as_ptr().cast::<u8>().add(sent).cast(),
+                        count * 4 - sent,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    sent += n as usize;
                 }
-                sent += n as usize;
             }
             _exit(0);
         }
@@ -223,13 +246,21 @@ fn traced(entry: &[u8], body_offset: usize) -> Option<(u64, u64, u64, Vec<u32>)>
         header[0] = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         header[1] = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
         header[2] = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let trace = bytes[32..]
+        let mut trace: Vec<u32> = bytes[32..]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
-        Some((header[0], header[1], header[2], trace))
+        let stack = trace.split_off(trace.len() / 2);
+        let [exit, word, retired] = header;
+        Some(Run {
+            exit,
+            word,
+            retired,
+            trace,
+            stack,
+        })
     }
 }
 
@@ -334,7 +365,14 @@ fn executed_paths_of_real_blocks() {
         // Inline: to the last instruction's first unconditional jump or ret.
         let last = map[map.len() - 1].1;
         let inline_end = inline_end(body, last);
-        let Some((exit, word, looped, trace)) = traced(&entry, body_offset) else {
+        let Some(Run {
+            exit,
+            word,
+            retired: looped,
+            trace,
+            ..
+        }) = traced(&entry, body_offset)
+        else {
             writeln!(out, "X {pc:x} {weight}").unwrap();
             continue;
         };
@@ -542,4 +580,27 @@ fn allocator_bound_census() {
             .unwrap();
         }
     }
+}
+
+/// RSP at each execution of `instruction` in the system-mode block of
+/// `words`, as an offset from RSP at the block's entry: `None` when the
+/// block does not compile or its run dies.
+pub(super) fn stack_offsets_at(words: &[u32], instruction: &[u8]) -> Option<Vec<i32>> {
+    let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let compiled = crate::compile(&source, GuestAddress(0x1_0000), &options()).ok()?;
+    let body = &compiled.native.x86_64_code;
+    let entry = crate::x86_64::pinned::entered(body);
+    let run = traced(&entry, entry.len() - body.len())?;
+    let first = run.trace.iter().position(|&offset| offset != OUTSIDE)?;
+    let entered = run.stack[first];
+    Some(
+        run.trace
+            .iter()
+            .zip(&run.stack)
+            .filter(|&(&offset, _)| {
+                offset != OUTSIDE && body[offset as usize..].starts_with(instruction)
+            })
+            .map(|(_, &stack)| stack.wrapping_sub(entered) as i32)
+            .collect(),
+    )
 }

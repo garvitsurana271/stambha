@@ -65,8 +65,10 @@ use crate::{
     block::BlockError,
     bus::{
         dma::DmaAllocator,
+        irq::MsiMessage,
         mmio::Mmio,
         pci::{self, ConfigSpace, Function},
+        virtio::retarget_msix,
     },
     firmware as resources, registers as map_registers,
 };
@@ -74,7 +76,7 @@ use alloc::{format, string::String, vec::Vec};
 use core::{
     fmt,
     mem::ManuallyDrop,
-    sync::atomic::{Ordering, fence},
+    sync::atomic::{AtomicBool, Ordering, fence},
 };
 mod firmware;
 mod hardware;
@@ -92,6 +94,51 @@ const NBASE_LINK_POLL_US: u64 = 10_000;
 /// The events that send the completion signal: rtl8169's RTL_EVENT_NAPI_RX
 /// and its link change.
 const SIGNALLED_EVENTS: u16 = RX_OK | RX_ERROR | LINK_CHANGE;
+
+/// The size of an MSI-X table entry (PCI 3.0 section 6.8.2).
+const MSIX_ENTRY_BYTES: u64 = 16;
+
+/// Whether an adapter started from now on keeps its MSI-X table entry for
+/// [`Link::retarget`] ([`allow_retarget`]).
+static RETARGET: AtomicBool = AtomicBool::new(false);
+
+/// Let the adapters started after this move their receive signal to another
+/// processor. Off unless the boot asks for it (`--network-retarget`): Linux
+/// rewrites the entry of a running chip the same way when an interrupt's
+/// affinity changes, but this driver's rewrite has not run on a real one.
+pub fn allow_retarget() {
+    RETARGET.store(true, Ordering::Relaxed);
+}
+
+/// The MSI-X table entry [`Function::enable_message`] programmed, which it
+/// chooses over MSI wherever `interrupts` has it; none for a function that
+/// signals by MSI, whose message lives in configuration space.
+fn msix_entry(
+    handoff: &Handoff,
+    bars: &[Option<pci::Bar>],
+    interrupts: pci::Interrupts,
+) -> Option<Mmio> {
+    let msix = interrupts.msix?;
+    let bar = bars.get(usize::from(msix.table_bar)).copied().flatten();
+    map_registers(handoff, bar, u64::from(msix.table_offset), MSIX_ENTRY_BYTES).ok()
+}
+
+/// The entry a start keeps for [`Link::retarget`]: [`msix_entry`]'s where the
+/// function `signalled` and the boot `allowed` the move. Otherwise none, and
+/// `interrupts` is not asked, so a start without the option reads nothing
+/// more of the chip than it did.
+fn movable_entry(
+    signalled: bool,
+    allowed: bool,
+    handoff: &Handoff,
+    bars: &[Option<pci::Bar>],
+    interrupts: impl FnOnce() -> Option<pci::Interrupts>,
+) -> Option<Mmio> {
+    if !(signalled && allowed) {
+        return None;
+    }
+    msix_entry(handoff, bars, interrupts()?)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -172,12 +219,18 @@ trait Registers {
 }
 impl Registers for Mmio {
     fn read8(&self, o: usize) -> u8 {
+        #[cfg(test)]
+        tests::reading(o);
         self.read8(o)
     }
     fn read16(&self, o: usize) -> u16 {
+        #[cfg(test)]
+        tests::reading(o);
         self.read16(o)
     }
     fn read32(&self, o: usize) -> u32 {
+        #[cfg(test)]
+        tests::reading(o);
         self.read32(o)
     }
     fn write8(&self, o: usize, v: u8) {
@@ -256,6 +309,19 @@ impl fmt::Display for Warning {
     }
 }
 
+/// `--realtek-link-per-run`: a chip whose link is one register read
+/// (PHYstatus) has it read once per run of received frames already complete
+/// in the ring, not once per frame ([`Realtek::receive_frame`]). The boot sets it once from its
+/// options, before any device starts, and each adapter keeps what it
+/// started with. Off unless given, until it has run on the chips whose
+/// receive ring has gone wrong before (the RTL8168H).
+pub static LINK_PER_RUN: AtomicBool = AtomicBool::new(false);
+
+/// How long a run of received frames goes on one PHYstatus read at most
+/// ([`LINK_PER_RUN`]): about eight full frames at 1 Gbit/s. The first frame
+/// after this reads the link again, so a long backlog still sees it change.
+const RUN_LINK_US: u64 = 100;
+
 pub struct Realtek {
     device: Mmio,
     clock: crate::timing::Timing,
@@ -270,12 +336,17 @@ pub struct Realtek {
     pub location: String,
     /// Whether the function's vector sends the handoff's completion signal.
     signalled: bool,
+    /// The MSI-X entry that sends it, for [`Link::retarget`]; none by MSI,
+    /// or where the boot did not [`allow_retarget`].
+    msix: Option<Mmio>,
     /// The receive events acknowledged so far, for [`Link::diagnostic`].
     events: Events,
     /// Whether Linux's fetch mode was left for a frame that missed its
     /// buffer ([`Realtek::leave_multiple_fetch`]).
     fetch_left: bool,
     jam: Jam,
+    /// [`LINK_PER_RUN`] as this adapter started.
+    link_per_run: bool,
 }
 
 /// How long a receiver overflows its FIFO without a frame, and how many
@@ -458,6 +529,15 @@ impl Realtek {
         self.revision
     }
 
+    /// Whether the diagnostic line may be read while the link is up. It
+    /// reads BMSR, whose link bit holds a drop until it is read, and a 2.5G
+    /// or faster chip's link is polled from that bit ([`RuntimeLink`]): the
+    /// line would take a short drop from the poll. The others' link comes
+    /// from the MAC's `PHY_STATUS`, which the line's reads do not change.
+    pub fn states_while_up(&self) -> bool {
+        !self.revision.nbase()
+    }
+
     /// Initialize one exclusively owned physical function after ExitBootServices.
     /// The provider's exact binding is `driver=realtek`, lowercase PCI identity
     /// (e.g. `10ec:8168`), `revision=xid-2c8`, `board=None`. XID contains every
@@ -519,6 +599,12 @@ impl Realtek {
             }
             _ => false,
         };
+        // Without its entry the signal stays where it is: no reason to fail
+        // a start that has already programmed it.
+        let allowed = RETARGET.load(Ordering::Relaxed);
+        let msix = movable_entry(signalled, allowed, handoff, &bars, || {
+            function.interrupts().ok()
+        });
         let subsystem = function.config().read32(0x2c)?;
         let mut hardware = Hardware::new(&device, &clock, revision, function.address.function);
         if revision.nbase() && hardware.mac_ocp_read(0xd006)? & 0xff == 7 {
@@ -566,9 +652,11 @@ impl Realtek {
                 function.address, revision.name, revision.xid
             ),
             signalled,
+            msix,
             events: Events::default(),
             fetch_left: false,
             jam: Jam::default(),
+            link_per_run: LINK_PER_RUN.load(Ordering::Relaxed),
         };
         if !net.receive.linux_layout() {
             net.warnings.push(Warning::PackedReceiveBuffers);
@@ -588,9 +676,31 @@ impl Realtek {
         Ok(net)
     }
 
+    /// Whether this adapter reads its link once per run of received frames
+    /// ([`LINK_PER_RUN`]).
+    #[cfg(test)]
+    fn link_per_run(&self) -> bool {
+        self.link_per_run
+    }
+
     fn update_link(&mut self) -> Result<bool, LinkError> {
         let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
-        self.link.update(&hardware).map_err(|error| {
+        let looked = self.link.update(&hardware);
+        self.link_error(looked)
+    }
+
+    /// [`Self::update_link`] for a receive that found its next descriptor
+    /// complete, with [`LINK_PER_RUN`].
+    fn update_link_for_run(&mut self) -> Result<(), LinkError> {
+        let ring = &self.receive;
+        let (taken, completed) = (ring.taken, || ring.completed());
+        let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
+        let looked = self.link.update_for_run(&hardware, taken, completed);
+        self.link_error(looked)
+    }
+
+    fn link_error<T>(&self, looked: Result<T, BlockError>) -> Result<T, LinkError> {
+        looked.map_err(|error| {
             if matches!(error, BlockError::PciPower(_)) {
                 return LinkError::Pci(error);
             }
@@ -607,8 +717,43 @@ struct RuntimeLink {
     status: Option<u8>,
     failure: Option<BlockError>,
     last_phy_poll: Option<u64>,
+    /// The run of received frames going on ([`Self::update_for_run`]): when
+    /// the link was read for it, and the receive ring's count of taken
+    /// descriptors that uses up those complete before that read. None
+    /// between runs.
+    run: Option<(u64, u64)>,
+    /// PHYstatus reads made, for the state line.
+    reads: u64,
 }
 impl RuntimeLink {
+    /// [`Self::update`] for a receive whose next descriptor is complete, as
+    /// the ring's count `taken` stands: the link is read for the descriptors
+    /// `completed` counts before the read, and not again until those are
+    /// taken or [`RUN_LINK_US`] has passed. A descriptor that completes
+    /// after the read gets a read of its own, since the earlier one says
+    /// nothing of its data. Nor does a send's or a carrier look's, so only
+    /// this starts a run.
+    fn update_for_run<R: Registers, T: Timer>(
+        &mut self,
+        hw: &Hardware<'_, R, T>,
+        taken: u64,
+        completed: impl FnOnce() -> usize,
+    ) -> Result<(), BlockError> {
+        let now = hw.timer.now();
+        if self.failure.is_none()
+            && self
+                .run
+                .is_some_and(|(read, until)| taken < until && now.wrapping_sub(read) < RUN_LINK_US)
+        {
+            return Ok(());
+        }
+        // Counted before the read, which is what orders their data.
+        let until = taken + completed() as u64;
+        self.update(hw)?;
+        self.run = Some((now, until));
+        Ok(())
+    }
+
     fn update<R: Registers, T: Timer>(
         &mut self,
         hw: &Hardware<'_, R, T>,
@@ -648,6 +793,7 @@ impl RuntimeLink {
                 Ok(if status & up == up { LINK_STATUS } else { 0 })
             })()
         } else {
+            self.reads += 1;
             Ok(hw.registers.read8(PHY_STATUS))
         };
         let status = match observed {
@@ -1158,6 +1304,19 @@ impl Link for Realtek {
     fn signals(&self) -> bool {
         self.signalled
     }
+    /// An event the chip has while its entry is masked goes to the new
+    /// processor once unmasked. Were one lost, the next host service turn
+    /// still reads the ring and acknowledges the event, which arms the
+    /// vector again ([`Realtek::receive_frame`]).
+    fn retarget(&mut self, message: MsiMessage) -> bool {
+        match self.msix.as_ref() {
+            Some(entry) => {
+                retarget_msix(entry, message);
+                true
+            }
+            None => false,
+        }
+    }
     fn adopts_station(&self) -> bool {
         true
     }
@@ -1191,11 +1350,18 @@ impl Link for Realtek {
             self.signalled,
         );
         let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
-        Some(format!(
+        let mut line = format!(
             "{line} restarts={} {}",
             self.jam.restarts,
             phy_line(&hardware, &self.warnings)
-        ))
+        );
+        if self.link_per_run {
+            line.push_str(&format!(
+                " link_per_run=true link_reads={}",
+                self.link.reads
+            ));
+        }
+        Some(line)
     }
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         self.receive_frame(<[u8]>::to_vec)
@@ -1214,16 +1380,47 @@ impl Link for Realtek {
 impl Realtek {
     /// The next good frame in the receive ring, passed to `take` while its
     /// buffer is still held.
+    ///
+    /// The link is read first, for every frame, an uncached read over PCIe
+    /// each. Linux's `rtl_rx` reads no register per frame. With
+    /// [`LINK_PER_RUN`] the ring is looked at first, in memory, and the link
+    /// is read once for all the frames complete in it
+    /// ([`RuntimeLink::update_for_run`]), before any of them is copied: the
+    /// answer to a read pushes ahead of it the writes the chip made before,
+    /// those frames' data among them. An RTL8168H has completed descriptors
+    /// whose buffers were not written, so a frame that completes after the
+    /// run's read is not taken on it, but gets a read of its own. An empty look checks the link and
+    /// the events as without the option, and ends the run. A chip that has
+    /// once completed a descriptor without its frame goes back to a read per
+    /// frame, and one with an NBASE PHY keeps its own cache
+    /// ([`RuntimeLink::update`]). Sends are left alone: each one's read also
+    /// keeps its doorbell apart from the one before, and Linux notes that
+    /// this family loses doorbells rung too close together (`rtl_tx`).
     fn receive_frame<T>(
         &mut self,
         mut take: impl FnMut(&[u8]) -> T,
     ) -> Result<Option<T>, LinkError> {
-        self.update_link()?;
+        let run = self.link_per_run
+            && !self.revision.nbase()
+            && self.receive.misplaced == 0
+            && self.receive.available();
+        match run {
+            true => self.update_link_for_run()?,
+            false => {
+                self.update_link()?;
+            }
+        }
         let frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
         if frame.is_some() {
             self.jam.received(|| self.clock.now());
             return Ok(frame);
+        }
+        self.link.run = None;
+        if run {
+            // Completed descriptors, but none with a good frame: an empty
+            // look like any other, which checks the link.
+            self.update_link()?;
         }
         // rtl8169_interrupt acknowledges every event it read (rtl_ack_events
         // of the whole status), so the next frame or link change raises the
@@ -1281,7 +1478,10 @@ impl Realtek {
             hardware.interrupts_on(SIGNALLED_EVENTS);
         }
         // The next look at the link applies what its speed needs.
-        self.link = RuntimeLink::default();
+        self.link = RuntimeLink {
+            reads: self.link.reads,
+            ..RuntimeLink::default()
+        };
     }
 
     /// Clears `RX_MULTI_EN` once, after the first completed descriptor

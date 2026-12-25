@@ -66,6 +66,27 @@ impl AirError {
         detail: [0; 256],
     };
 
+    /// Whether the same compilation is refused the same way whenever it
+    /// runs: the refusal is of what the AIR holds. A failed allocation may
+    /// pass later; so may what LLVM's reader refused, as it answers alike
+    /// for a buffer it had no memory for; and an invalid request, or a
+    /// failure that names no kind, says nothing of the AIR.
+    pub(super) const fn repeats(&self) -> bool {
+        matches!(
+            self.kind,
+            kind::LLVM_VERSION
+                | kind::VERIFY
+                | kind::TARGET
+                | kind::METADATA
+                | kind::ARGUMENT
+                | kind::CONTROL_FLOW
+                | kind::INSTRUCTION
+                | kind::TYPE
+                | kind::MEMORY
+                | kind::LIMIT
+        )
+    }
+
     /// The detail up to its terminator.
     pub(super) fn detail(&self) -> String {
         let end = self.detail.iter().position(|byte| *byte == 0);

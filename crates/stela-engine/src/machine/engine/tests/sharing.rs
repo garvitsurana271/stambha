@@ -33,16 +33,16 @@ fn words() -> Vec<u32> {
 
 /// One machine of a board of `pes` over a window of `memory`, and the
 /// board's other machines' maker.
-struct Board {
-    hub: Arc<Hub>,
-    code: Arc<board::Code>,
+pub(super) struct Board {
+    pub(super) hub: Arc<Hub>,
+    pub(super) code: Arc<board::Code>,
     variants: Arc<numbering::Registry<Variant>>,
     reads: Arc<numbering::Registry<Encoding>>,
     writes: Arc<numbering::Registry<Encoding>>,
 }
 
 impl Board {
-    fn new(pes: usize, memory: &mut [u8]) -> Self {
+    pub(super) fn new(pes: usize, memory: &mut [u8]) -> Self {
         let address = memory.as_mut_ptr() as usize;
         let mut template = machine(&words());
         template.code = Arc::new(board::Code::new(
@@ -63,7 +63,7 @@ impl Board {
         }
     }
 
-    fn machine(&self, pe: usize) -> Machine<FakeHost, NoDevices> {
+    pub(super) fn machine(&self, pe: usize) -> Machine<FakeHost, NoDevices> {
         let mut machine = machine(&words());
         machine.code = Arc::clone(&self.code);
         machine.variants = Arc::clone(&self.variants);
@@ -81,7 +81,7 @@ impl Board {
 /// attempt. With `legacy`, the shared writes the path made before: a
 /// clone of the board's `Arc` at each link attempt, a count on the
 /// block's record at each exit and on its ring part at each fetch.
-fn round(machine: &mut Machine<FakeHost, NoDevices>, base: u64, legacy: bool) {
+pub(super) fn round(machine: &mut Machine<FakeHost, NoDevices>, base: u64, legacy: bool) {
     for group in 0..GROUPS {
         let pc = base + 16 * group;
         for (pc, exit) in [(pc, ExitKind::Direct), (pc + 8, ExitKind::Return)] {

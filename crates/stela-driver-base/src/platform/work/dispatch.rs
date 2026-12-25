@@ -413,11 +413,13 @@ impl<const N: usize> Runtime<N> {
         let switched = step_counts::now();
         // SAFETY: task `i` is valid and IRQs are disabled; this read ends
         // before the switch.
-        let (id, sequence) = unsafe {
+        let (id, sequence, lane) = unsafe {
             let task = &*self.task(i);
-            (task.id.get(), task.job.map_or(0, |(_, job)| job.sequence))
+            let sequence = task.job.map_or(0, |(_, job)| job.sequence);
+            (task.id.get(), sequence, task.lane)
         };
         step_counts::begin(id, sequence, switched);
+        step_times::STEP_TIMES.begin(id, sequence, lane, switched);
         // SAFETY: both frames are held, pinned and initialized; IRQs stay disabled
         // across the switch, and no lock or borrow spans it.
         unsafe {
@@ -428,6 +430,7 @@ impl<const N: usize> Runtime<N> {
         };
         let returned = step_counts::now();
         step_counts::end(returned);
+        step_times::STEP_TIMES.end(returned);
         if self.current.get() != NONE || self.queue.active.id.load(Ordering::Acquire) != 0 {
             self.queue.cpu.fatal(WorkError::corrupt());
         }

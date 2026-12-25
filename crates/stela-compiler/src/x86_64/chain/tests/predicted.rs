@@ -296,6 +296,7 @@ impl Run {
                 word,
                 RAN,
                 self.region.at(PROBES + CELL_PROBE_ENTRY),
+                table.site_cell(site).map(|held| held.entry),
             )
             .unwrap()
             .to_vec(),
@@ -793,9 +794,8 @@ fn branch_cell_probes_take_entries_that_accept_their_btype() {
             code.extend(pc.to_le_bytes());
             let at = region.at(code.len());
             let word = ExitWord::from(ExitKind::Indirect);
-            code.extend(
-                cell_tail(at, cell, pc, word, 2, region.at(PROBES + CELL_PROBE_ENTRY)).unwrap(),
-            );
+            let probe = region.at(PROBES + CELL_PROBE_ENTRY);
+            code.extend(cell_tail(at, cell, pc, word, 2, probe, Some(entry.entry)).unwrap());
             put(&region, 0, &code);
             let mut control = ChainControl {
                 contexts: [CONTEXTS[0], CONTEXTS[1]],

@@ -208,6 +208,27 @@ fn work_raised_while_the_turn_is_held_is_woken_for_as_it_is_given_back() {
     assert!(!held.release(|| pending.load(Ordering::SeqCst)));
 }
 
+/// An event raised beside a pump for a Linux timer that cannot enter Linux
+/// called no processor. The one called for it fails too while Linux stays
+/// busy, and calls no further one; a later event is a new episode.
+#[test]
+fn pumps_that_find_linux_busy_call_one_more_processor_for_each_event() {
+    let (turn, wakes) = (Turn::new(), Wakes::new());
+    let held = turn.try_take(3).expect("free turn");
+    assert!(!held.release_untaken(&wakes, || None), "nothing raised");
+
+    for raised_at in [100, 900] {
+        let held = turn.try_take(3).expect("free turn");
+        assert!(!turn.wake_due(), "the raiser calls none");
+        assert!(held.release_untaken(&wakes, || Some(raised_at)));
+        assert!(turn.wake_due(), "given back before the call");
+        for processor in 4..8 {
+            let held = turn.try_take(processor).expect("free turn");
+            assert!(!held.release_untaken(&wakes, || Some(raised_at)));
+        }
+    }
+}
+
 /// A raise and a release that race: the raiser sees the turn free or the
 /// holder sees the work raised, never neither, which would leave the work
 /// for the boot PE's deferral.

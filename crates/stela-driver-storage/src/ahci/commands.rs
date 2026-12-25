@@ -847,7 +847,11 @@ impl Disk {
             match result {
                 Err(error) => command.result = Some(Err(error)),
                 Ok(()) => {
-                    if let Command::Read { .. } = command.command {
+                    if let Command::Read { bytes, .. } = command.command {
+                        // The whole read's memory at once, as NVMe's
+                        // `gathered` takes it: grown a page at a time, a
+                        // large read's data moves again at each doubling.
+                        command.data.reserve_exact(bytes - command.data.len());
                         self.gather(command.slot, issue.bytes, &mut command.data);
                     }
                     command.done += issue.bytes.max(1);

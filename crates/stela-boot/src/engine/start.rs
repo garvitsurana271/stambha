@@ -419,6 +419,18 @@ fn start(handoff: u64) -> Started {
     }
     // Nor does the Wi-Fi of a Wireless-AC 3165 start unasked.
     stela_drivers::net::wifi::intel::gen1::enable(options.intel_wifi_7000);
+    // A Realtek adapter reads its link once per run of received frames, not
+    // per frame, only when asked; no device has started yet.
+    if options.realtek_link_per_run {
+        stela_drivers::net::realtek::LINK_PER_RUN
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // The guest's disk is looked at from any PE, and by its own time, only
+    // when asked; no disk is open yet.
+    if options.disk_look_any_pe {
+        super::storage::LOOK_ANY_PE.store(true, core::sync::atomic::Ordering::Relaxed);
+        stela_soc::ans::TIME_BY_LOOKS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {
@@ -556,7 +568,11 @@ fn open_host(
         owner: mut host_owner,
         apic_hz,
         tsc_base: native_tsc_base,
-    } = install_host(handoff, options, &ram);
+    } = {
+        // Every processor's host maps this much around a shadow fault.
+        host::set_fill_window(options.shadow_window());
+        install_host(handoff, options, &ram)
+    };
     let Platform {
         acpi: host_acpi,
         mmio: native_mmio,
@@ -1710,10 +1726,12 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         traces: options.traces.clone(),
         watches: options.watches.clone(),
         step_timing: options.profile,
+        loop_counts: options.profile_loops,
         amx_model: options.amx_model().0,
         tlbi_keep: options.tlbi_keep(),
         share_aliases: options.share_aliases(),
         refill_cap: options.refill_cap(),
+        refill_learn: options.refill_learn(),
         hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
         tier2: super::tier2_options(options),
     };
@@ -3782,6 +3800,11 @@ fn start_devices(
             // Frames reaching a host network adapter make the host's service
             // due on a vector of their own (`host::network_signal`).
             storage_handoff.network = host::network_signal(bsp_apic);
+            // `--network-retarget`: a Realtek adapter's may then move off
+            // the BSP once the guest's link is up (`network::set_receive_core`).
+            if options.network_retarget {
+                stela_drivers::net::realtek::allow_retarget();
+            }
             // A disk step given up to another core's hold wakes it too.
             storage::ring_owed_steps_at(bsp_apic);
             #[cfg(feature = "diagnostics")]
@@ -4000,6 +4023,16 @@ fn start_devices(
             });
             #[cfg(feature = "nvk")]
             gpu::display::set_hybrid_scanout(options.hybrid_scanout());
+            #[cfg(feature = "nvk")]
+            gpu::display::set_early_flip(options.early_flip());
+            #[cfg(feature = "nvk")]
+            gpu::display::set_vblank_hold(options.vblank_hold());
+            #[cfg(feature = "nvk")]
+            gpu::display::set_hold_swaps(options.hold_swaps());
+            #[cfg(feature = "nvk")]
+            gpu::display::set_pace_flips(options.pace_flips());
+            #[cfg(feature = "nvk")]
+            gpu::gate::set_prompt_jobs(options.prompt_jobs());
             gpu::link::choose(
                 options,
                 host_firmware
@@ -4061,6 +4094,8 @@ fn start_devices(
                     stela_boot_core::options::intel_ccs_line(options.intel_ccs)
                 ));
             }
+            #[cfg(feature = "nvk")]
+            gpu::client::RADV_DCC.ask(options.radv_dcc);
             if options.boots_macos()
                 && let Ok(work) = work
                 && let Some(mut fallback) = open_gpus(

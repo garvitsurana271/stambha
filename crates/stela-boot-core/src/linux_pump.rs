@@ -130,6 +130,19 @@ pub struct Held<'a> {
 }
 
 impl Held<'_> {
+    /// Gives the turn back from a pump that took no work, as it could not
+    /// enter Linux: whether to call another processor for what is raised
+    /// since `since()`. An event raised meanwhile called none
+    /// ([`Turn::wake_due`]). Whoever keeps Linux busy may do so for many
+    /// milliseconds, and the processor called then fails as well, so `wakes`
+    /// allows one call for each episode: without it the waiting PEs would
+    /// call each other until Linux is free.
+    pub fn release_untaken(self, wakes: &Wakes, since: impl FnOnce() -> Option<u64>) -> bool {
+        drop(self);
+        fence(Ordering::SeqCst);
+        since().is_some_and(|since| wakes.first_for(since))
+    }
+
     /// Gives the turn back, then answers `pending()`: whether work is still
     /// raised, which a raiser that found the turn held called no processor
     /// for ([`Turn::wake_due`]), so the caller calls one.

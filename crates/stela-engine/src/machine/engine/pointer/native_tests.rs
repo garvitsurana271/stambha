@@ -7,7 +7,7 @@
 //! leave the rest to it, which completes or refuses them as before.
 
 use super::*;
-use alloc::format;
+use alloc::{format, vec::Vec};
 use stela_compiler::{
     GuestAddress, GuestState, TargetCpu,
     block::{

@@ -1439,16 +1439,20 @@ fn a_host_call_ends_a_run_and_wakes_a_sleeping_pe() {
 fn host_work_for_an_idle_core_calls_a_pe_that_sleeps_waiting_for_an_interrupt() {
     let (hub, kicks) = hub(3);
     // Nobody sleeps.
+    assert!(!hub.server_sleeps(0));
     assert!(!hub.call_sleeping_server(0));
     // PE 0 sleeps serving, but is skipped; PE 2 sleeps in WFE.
     hub.inboxes[0].sleeping.store(true, Ordering::SeqCst);
     hub.inboxes[0].serves.store(true, Ordering::SeqCst);
     hub.inboxes[2].sleeping.store(true, Ordering::SeqCst);
+    assert!(!hub.server_sleeps(0));
     assert!(!hub.call_sleeping_server(0));
     assert_eq!(kicks.load(Ordering::Relaxed), 0);
     assert!(!hub.take_host_call(0) && !hub.take_host_call(2));
     // PE 2 now waits for an interrupt: it is called and woken.
     hub.inboxes[2].serves.store(true, Ordering::SeqCst);
+    assert!(hub.server_sleeps(0));
+    assert_eq!(kicks.load(Ordering::Relaxed), 0, "a look calls nobody");
     assert!(hub.call_sleeping_server(0));
     assert_eq!(kicks.load(Ordering::Relaxed), 1);
     assert!(!hub.take_host_call(0));
@@ -4162,6 +4166,73 @@ fn a_stream_of_signals_gets_at_most_one_step_a_release() {
     assert_eq!(work(&signals), (1, 3));
     assert_eq!(*signals.kicked.lock().unwrap(), [2]);
     assert_eq!(steps(&home), (1, 1, 3));
+}
+
+/// A completion no signal told of is looked for by a release outside the
+/// run loop that did no other host work, which then steps it itself or hands
+/// it to a sleeping PE; a PE inside its run loop never looks.
+#[test]
+fn a_release_outside_the_run_loop_looks_for_what_no_signal_told_of() {
+    #[derive(Default)]
+    struct Looks {
+        kicked: Mutex<Vec<usize>>,
+        due: AtomicBool,
+        signal: AtomicBool,
+        posted: AtomicBool,
+        looked: AtomicUsize,
+        stepped: AtomicUsize,
+    }
+    struct Looking(Arc<Looks>);
+    impl Kick for Looking {
+        fn kick(&self, pe: usize) {
+            self.0.kicked.lock().unwrap().push(pe);
+        }
+        fn release_due(&self) -> bool {
+            self.0.due.swap(false, Ordering::SeqCst)
+        }
+        fn signal_due(&self) -> bool {
+            self.0.signal.swap(false, Ordering::SeqCst)
+        }
+        fn look_due(&self) -> bool {
+            self.0.looked.fetch_add(1, Ordering::SeqCst);
+            self.0.posted.load(Ordering::SeqCst)
+        }
+        fn look_step(&self) -> bool {
+            self.0.stepped.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+    }
+    let looks = Arc::new(Looks::default());
+    let hub = Hub::new(3, Looking(Arc::clone(&looks)));
+    for pe in 0..3 {
+        hub.set_live(pe, true);
+    }
+    let home = SharedDevices::new(Pending::default(), Arc::clone(&hub));
+    let mut worker = home.worker();
+    let mut release = |looks: &Looks| {
+        assert_eq!(worker.read(1, 0x40, 8, 0), Ok(0));
+        (
+            looks.looked.load(Ordering::SeqCst),
+            looks.stepped.load(Ordering::SeqCst),
+        )
+    };
+    looks.posted.store(true, Ordering::SeqCst);
+    assert_eq!(release(&looks), (0, 0), "inside its run loop");
+    hub.inboxes[1].outside.store(true, Ordering::SeqCst);
+    assert_eq!(release(&looks), (1, 1));
+    looks.posted.store(false, Ordering::SeqCst);
+    assert_eq!(release(&looks), (2, 1), "nothing found, nothing stepped");
+    // One piece of host work a release: none looks after a step or signal.
+    looks.posted.store(true, Ordering::SeqCst);
+    looks.due.store(true, Ordering::SeqCst);
+    assert_eq!(release(&looks), (2, 1));
+    looks.signal.store(true, Ordering::SeqCst);
+    assert_eq!(release(&looks), (2, 1));
+    // A sleeping PE takes what the look found.
+    hub.inboxes[2].sleeping.store(true, Ordering::SeqCst);
+    hub.inboxes[2].serves.store(true, Ordering::SeqCst);
+    assert_eq!(release(&looks), (3, 1));
+    assert_eq!(*looks.kicked.lock().unwrap(), [2]);
 }
 
 /// A core whose halt waits on a doorbell never polls before it halts; any

@@ -368,6 +368,21 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// Have the host bring the words [`Self::fetched_through`] marks for a
+    /// leaf holding `pc` into its caches, if it is of the smallest size the
+    /// half's leaves had.
+    pub(super) fn prefetch_fetched(&self, half: usize, pc: u64) {
+        let size = self.fetched_sizes[half].isolate_lowest_one();
+        if size == 0 {
+            return;
+        }
+        for (word, _) in fetched_leaf_bits(pc & !(size - 1), size) {
+            if let Some(word) = self.fetched_leaves[half].get(word) {
+                chain::prefetch(word);
+            }
+        }
+    }
+
     /// Whether a fetch of `half` translated through the leaf of `size` bytes
     /// at `base`, or through one that shares its filter bits.
     fn leaf_fetched(&self, half: usize, base: u64, size: u64) -> bool {

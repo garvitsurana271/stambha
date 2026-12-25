@@ -328,6 +328,15 @@ impl Arena {
         self.window.exec + place.part as usize * self.part_bytes + place.offset as usize
     }
 
+    /// The block entry at `entry` for a cell tail to compare by its low half
+    /// ([`chain::cell_tail`]): only where no other block's entry can share
+    /// it, in a window of at most 4 GiB, which holds every block the board's
+    /// tables and cells name.
+    pub(super) fn linked_entry(&self, entry: u64) -> Option<u64> {
+        let unique = self.window.bytes as u64 <= 1 << 32;
+        (unique && self.part_of(entry as usize).is_some()).then_some(entry)
+    }
+
     /// The part holding executable `address`, if the window does.
     pub(super) fn part_of(&self, address: usize) -> Option<usize> {
         let offset = address.checked_sub(self.window.exec)?;

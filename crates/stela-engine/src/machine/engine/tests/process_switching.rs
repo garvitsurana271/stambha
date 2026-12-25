@@ -1077,6 +1077,35 @@ fn held_pages(machine: &Machine<FakeHost, NoDevices>, pages: u64) -> Vec<bool> {
         .collect()
 }
 
+/// `page_keeps_variant`, which a refill asks before it copies a variant,
+/// is false exactly where a page's sets touch the variant: a translated
+/// page once the host has the helper, a tagged page, and a two-sided page
+/// under the one-sided check alone.
+#[test]
+fn a_page_keeps_its_variant_exactly_where_no_set_touches_it() {
+    let [translated, tagged, two_sided, plain] = [0, 1, 2, 3].map(|n| BASE + n * FETCH_PAGE);
+    let mut machine = machine(&[]);
+    machine.translated_pages.insert(translated);
+    machine.code.tagged.insert(tagged);
+    machine.code.two_sided.insert(two_sided);
+    let mut current = machine.current_variant(false, false);
+    for helper in [None, Some(0x1000)] {
+        machine.host.translation_helper = helper;
+        for one_sided in [false, true] {
+            current.checks.range = current.checks.range.one_sided(one_sided);
+            for (page, kept) in [
+                (translated, helper.is_none()),
+                (tagged, false),
+                (two_sided, !one_sided),
+                (plain, true),
+            ] {
+                assert_eq!(machine.page_keeps_variant(&current, page + 0x40), kept);
+                assert_eq!(machine.page_variant_of(current, page + 0x40).1, !kept);
+            }
+        }
+    }
+}
+
 /// Only fetches' takes go in the fill log: a page a refill took after a
 /// TLBI of everything is walked again after the next only when an engine
 /// fetch reached it since, or while it was refilled fewer times in a row
@@ -1135,6 +1164,75 @@ fn a_refilled_page_no_fetch_reaches_is_walked_again_only_within_its_limit() {
         fetch_page(&mut machine, 0);
         assert!(held_pages(&machine, PAGES)[3]);
     }
+}
+
+/// Native code runs the pages the ITLB holds without the engine, so one in
+/// use looks like one left behind. With `--refill-learn on` a page that
+/// misses each time a refill first leaves it out is refilled up to
+/// [`refill_learn::MOST`] times in a row; a page not run again is left out
+/// as without it, and each refill still walks the tables as they are: a
+/// page unmapped meanwhile faults at its fetch. Contexts of the guarded
+/// level and of other SPRR permissions, which a boot's kernel makes under
+/// the same table after the same TLBI, change none of it.
+#[test]
+fn a_page_native_code_runs_after_every_tlbi_soon_misses_seldom() {
+    use mmu::tlbi::{Everywhere, Reach};
+    const PAGES: u64 = 4;
+    const IN_USE: u64 = 2;
+    const LEFT: u64 = 3;
+    let mut misses = [[0; 2]; 2];
+    for (learn, others) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut machine = private_pages(PAGES);
+        let permissions = machine.cpu.apple.sprr_perm;
+        let el = machine.cpu.pstate.el;
+        let variant = machine.current_variant(false, false);
+        machine.set_refill_learning(learn);
+        for page in 0..PAGES {
+            fetch_page(&mut machine, page);
+        }
+        let mut left_held = 0;
+        for _ in 0..64 {
+            machine.tlb_maintained(Reach::All, Everywhere::All, None);
+            if others {
+                let guarded = machine.contexts(el | 1 << 4, variant)[0];
+                machine.cpu.apple.sprr_perm = permissions.map(|value| value ^ 0x10);
+                machine.permissions_changed();
+                let permitted = machine.contexts(el, variant)[0];
+                machine.cpu.apple.sprr_perm = permissions;
+                machine.permissions_changed();
+                let own = machine.contexts(el, variant)[0];
+                let salt = |context: u64| context % chain::LOOKUP_SALTS as u64;
+                assert!(guarded != own && permitted != own && guarded != permitted);
+                assert!(
+                    [guarded, permitted]
+                        .iter()
+                        .all(|&other| salt(other) == salt(own))
+                );
+            }
+            fetch_page(&mut machine, 0);
+            left_held += usize::from(held_pages(&machine, PAGES)[LEFT as usize]);
+            if !held_pages(&machine, PAGES)[IN_USE as usize] {
+                misses[usize::from(others)][usize::from(learn)] += 1;
+                fetch_page(&mut machine, IN_USE);
+            }
+        }
+        assert_eq!(
+            left_held, 1,
+            "learn {learn}, others {others}: refilled once, not run"
+        );
+        // Refilled unreached or not, an unmapped page is never held.
+        let [_, _, l3] = SPACES_TABLES[0];
+        write_entry(&mut machine, l3 + IN_USE * 8, 0);
+        machine.tlb_maintained(Reach::All, Everywhere::All, None);
+        fetch_page(&mut machine, 0);
+        assert!(!held_pages(&machine, PAGES)[IN_USE as usize]);
+        assert!(matches!(
+            machine.fetch_block(BASE + IN_USE * 0x1000, false),
+            Ok(Fetched::Exception(_))
+        ));
+    }
+    // Every other TLBI; then after 1, 3, 7 and 15 refills in a row.
+    assert_eq!(misses, [[32, 6]; 2]);
 }
 
 /// XNU flushes everything at a switch between processes of different shared

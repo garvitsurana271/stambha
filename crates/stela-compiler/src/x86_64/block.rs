@@ -64,7 +64,10 @@ pub(crate) fn align_exits(
             Some(_) => align_relative_exit(code, exit.offset, 0),
             None => align_direct_exit(code, exit.offset, 0),
         };
-        terminal = terminal.min(exit.offset - slot);
+        // A paired call's continuation lies before the terminal's own exit.
+        if !exit.is_continuation() {
+            terminal = terminal.min(exit.offset - slot);
+        }
     }
     if let Some(offset) = terminal.checked_sub(DYNAMIC_EXIT_BYTES) {
         align_dynamic_exit(code, offset, 0);
@@ -468,7 +471,7 @@ fn settle_loop(asm: &mut Asm, less: u8, counts: bool) {
     if less != 0 {
         asm.alu_imm8(Alu::Sub, Size::Qword, Gpr::Rax, less as i8);
     }
-    // The engine's counts, while it profiles: the entry and what its
+    // The engine's counts, when asked for: the entry and what its
     // iterations retired.
     if counts {
         asm.place(Gpr::Rcx, super::chain::CONTROL_PLACE);
@@ -898,10 +901,10 @@ fn emit_selected(
         // A region keeps its own landings (`region_landings`).
         loop_exits.landings[copy] = vec![None; instructions.len() + 1];
         while cursor < instructions.len() {
+            // A self-loop's join reads the host flags as a side exit does;
+            // its jump stores the word where it lands live.
             if let Some(borrow) = pending
-                && (landing[cursor]
-                    || (region.is_none() && joins.iter().any(|&(at, _)| at == cursor))
-                    || !reads_host_flags(&instructions[cursor].operation))
+                && (landing[cursor] || !reads_host_flags(&instructions[cursor].operation))
             {
                 pending = None;
                 if !dead_from(cursor) {
@@ -1739,7 +1742,9 @@ fn emit_selected(
         // and lands in its copy; the flags are not held there.
         for (jump, copy, to, skipped, flags) in core::mem::take(&mut loop_exits.joins) {
             code.asm().bind(jump);
-            if let Some(borrow) = flags {
+            if let Some(borrow) = flags
+                && !dead_from(to)
+            {
                 super::flag_word::capture(code, borrow);
             }
             let mut asm = code.asm();
@@ -2453,6 +2458,11 @@ fn emit_single(
             .expect("decoded Q pair displacement and ADD immediate fit i32");
         super::address_add(code, adjustment, super::AddressMode::Offset);
         super::store(code, destination);
+    } else if let Operation::Bitfield(operand) = &instruction.operation
+        && !code.constant_time()
+        && held.rax == super::Rax::Guest(operand.source)
+    {
+        super::bitfield::emit_after(code, operand, target, true);
     } else if let Operation::MemoryRegisterOffset(operand) = &instruction.operation {
         super::register_offset::emit_after(code, operand, checks, held.rax);
     } else if live_nzcv {
@@ -2752,7 +2762,8 @@ pub(crate) fn successor_exits(
 }
 
 /// The direct exits that end `code`, a block's of `ran` instructions: a
-/// paired call's ([`paired_exit`]) end with its continuation's.
+/// paired call's ([`paired_exit`]) are its own, if it has one, and its
+/// continuation's, which lies before it.
 fn terminal_exits(
     code: &[u8],
     terminal: Option<&(GuestAddress, Terminator)>,
@@ -2782,10 +2793,18 @@ fn terminal_exits(
         return terminal_exits_before(code, terminal, fallthrough, linked, home);
     }
     let word = continuation_word(ran);
-    let Some(offset) = code.len().checked_sub(exit_bytes) else {
-        return vec![];
+    // BL's exit has a static target; every other call's goes to RAX.
+    let own = match terminal.map(|(_, terminal)| terminal) {
+        Some(Terminator::DirectCall(target)) => {
+            link_slot(linked, *target, ExitKind::Call) + exit_bytes
+        }
+        _ => super::chain::DYNAMIC_EXIT_BYTES,
     };
-    if !is_exit(&code[offset..], fallthrough, word, home) {
+    let after = own + super::chain::PAIR_REFUSED_BYTES;
+    let offset = code.len().checked_sub(after + exit_bytes);
+    let Some(offset) = offset
+        .filter(|&offset| is_exit(&code[offset..offset + exit_bytes], fallthrough, word, home))
+    else {
         // Under `--share-aliases on`, a call whose return lies in another page
         // pairs no frame (`paired_exit`): its exit ends the code.
         let skipped_cross_page_pair =
@@ -2794,11 +2813,8 @@ fn terminal_exits(
             true => terminal_exits_before(code, terminal, fallthrough, linked, home),
             false => vec![],
         };
-    }
-    let Some(before) = offset.checked_sub(link_slot(linked, fallthrough, word.kind)) else {
-        return vec![];
     };
-    let mut exits = terminal_exits_before(&code[..before], terminal, fallthrough, linked, home);
+    let mut exits = terminal_exits_before(code, terminal, fallthrough, linked, home);
     exits.push(DirectExit {
         offset,
         target: fallthrough,
@@ -2808,7 +2824,7 @@ fn terminal_exits(
     exits
 }
 
-/// [`terminal_exits`] up to a paired call's continuation.
+/// [`terminal_exits`] but a paired call's continuation.
 fn terminal_exits_before(
     code: &[u8],
     terminal: Option<&(GuestAddress, Terminator)>,
@@ -2929,7 +2945,21 @@ fn emit_terminal(
                 let transfer = native
                     .pointer
                     .zip(super::pointer::inline::transfer(request.operation));
-                if let Some((cells, kind)) = transfer {
+                if let Some((cells, ExitKind::Return)) = transfer
+                    && returns_in_block(code, sharing)
+                {
+                    // RETA* authenticates in line, then returns as RET
+                    // does.
+                    let slow = super::pointer::inline::authenticate_return(
+                        code,
+                        request.operation,
+                        *pc,
+                        cells,
+                    );
+                    paired_return(code, source_map.len(), |code| {
+                        super::pointer::inline::place(code, slow, cells)
+                    });
+                } else if let Some((cells, kind)) = transfer {
                     // RETA*, BRA* and BLRA* authenticate in line, then
                     // branch as RET, BR and BLR do.
                     super::pointer::inline::authenticate_transfer(
@@ -3004,7 +3034,8 @@ fn emit_terminal(
 
 /// The exit of BR, BLR or RET (`kind`) to the target in RAX, from a block
 /// of `ran` instructions that falls through to `fallthrough`: a call links
-/// X30 first and pairs its frame ([`paired_exit`]).
+/// X30 first and pairs its frame ([`paired_exit`]), and in code that chains
+/// a return takes that frame ([`paired_return`]).
 fn register_transfer(
     code: &mut Code,
     kind: ExitKind,
@@ -3021,18 +3052,40 @@ fn register_transfer(
         paired_exit(code, fallthrough, ran, sharing, |asm| {
             exit_kind_with(asm, ExitKind::Call)
         });
+    } else if kind == ExitKind::Return && returns_in_block(code, sharing) {
+        paired_return(code, ran, |_| {});
     } else {
-        // A return's frame check is its lookup tail's
-        // (`chain::paired_tail`).
         exit_kind(code, kind);
     }
 }
 
+/// Whether a return in `code` looks at its call's frame itself
+/// ([`paired_return`]): in code that chains, but where aliases share
+/// translations, whose frames enter another page's code
+/// (`chain::paired_tail_for`): there its exit's tail alone does.
+fn returns_in_block(code: &mut Code, sharing: bool) -> bool {
+    !sharing && code.asm().linked_block().is_some()
+}
+
+/// The exit of a return to the target in RAX from a block of `ran`
+/// instructions, in code that chains: its call's paired frame if the host
+/// stack holds it (`chain::paired_return_in_block`), else the exit, whose
+/// tail looks for the frame again (`chain::paired_tail`). `behind` emits
+/// what lies behind the frame's `ret`, which nothing falls into.
+fn paired_return(code: &mut Code, ran: usize, behind: impl FnOnce(&mut Code)) {
+    let ran = u32::try_from(ran).expect("bounded block instructions");
+    let to_exit = super::chain::paired_return_in_block(&mut code.asm(), ran)
+        .expect("bounded block instructions");
+    behind(code);
+    code.asm().bind(to_exit);
+    exit_kind(code, ExitKind::Return);
+}
+
 /// The exit of a call to a guest return address of `return_address` from a
 /// block of `ran` instructions, which `exit` emits: in code that chains,
-/// after a paired frame and a host call of it (`chain::paired_call`), then
-/// the frame's continuation, an exit to `return_address` that leaves all
-/// `ran` unrun, as the call's exit counted them. Elsewhere `exit` alone.
+/// after a paired frame, a host call of it (`chain::paired_call`) and the
+/// frame's continuation, an exit to `return_address` that leaves all `ran`
+/// unrun, as the call's exit counted them. Elsewhere `exit` alone.
 fn paired_exit(
     code: &mut Code,
     return_address: GuestAddress,
@@ -3054,10 +3107,10 @@ fn paired_exit(
         exit(&mut asm);
         return;
     }
-    let continuation = super::chain::paired_call(&mut asm, return_address);
+    super::chain::paired_call(&mut asm, return_address, |asm| {
+        direct_exit_with(asm, return_address, continuation_word(ran));
+    });
     exit(&mut asm);
-    asm.bind(continuation);
-    direct_exit_with(&mut asm, return_address, continuation_word(ran));
 }
 
 /// The word of a paired call's continuation from a block of `ran`
@@ -3146,6 +3199,8 @@ mod flag_cost_tests;
 mod host_cost;
 #[cfg(test)]
 mod lazy_flags_tests;
+#[cfg(test)]
+mod store_forward_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

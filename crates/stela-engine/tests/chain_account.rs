@@ -455,6 +455,7 @@ fn native_runs_retire_exactly_what_they_ran() -> Result<()> {
             machine.set_self_loops(self_loops);
             machine.set_regions(regions);
             machine.set_step_timing(profiling);
+            machine.set_loop_counts(profiling);
             let mut state = GuestState::default();
             state.x[4] = iterations;
             state.x[2] = state.x[4];

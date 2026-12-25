@@ -239,8 +239,30 @@ impl SvcrError {
     }
 }
 
+/// Bytes before [`Cpu::state`] that put its vector registers on a cache
+/// line's start.
+const STATE_LEAD: usize =
+    (CACHE_LINE - core::mem::offset_of!(GuestState, v) % CACHE_LINE) % CACHE_LINE;
+/// The host's cache line, which [`Cpu`] is aligned to.
+const CACHE_LINE: usize = 64;
+const _: () = assert!(align_of::<Cpu>() == CACHE_LINE);
+const _: () = assert!(
+    (core::mem::offset_of!(Cpu, state) + core::mem::offset_of!(GuestState, v))
+        .is_multiple_of(CACHE_LINE)
+);
+
+/// One PE. Native code loads and stores its V registers whole, 16 bytes at
+/// a time, but [`GuestState`] is aligned to 8 bytes alone, with them at an
+/// odd multiple of 8 in it. Where the compiler's layout put the state on a
+/// multiple of 16, one register in four lay across two cache lines, and one
+/// could lie across two pages: a loop on such a register ran six times
+/// slower on a Zen 3. The lead keeps all 32 inside their lines, whatever
+/// the fields after the state are; the layout native code knows, from the
+/// state on, is unchanged.
 #[derive(Debug)]
+#[repr(C, align(64))]
 pub struct Cpu {
+    lead: [u8; STATE_LEAD],
     pub state: GuestState,
     pub pc: u64,
     pub pstate: Pstate,
@@ -430,6 +452,7 @@ impl Cpu {
         // reset.
         registers.set_raw(Register::CPTR_EL2, 0, 0b11 << FPEN);
         Self {
+            lead: [0; STATE_LEAD],
             state: GuestState::default(),
             pc,
             pstate,

@@ -88,8 +88,8 @@ impl Default for Sets {
     }
 }
 
-/// The entries a [`Table`] holds.
-pub const ENTRIES: usize = 8;
+/// The entries a [`Table`] holds, within the host's root-set capacity.
+pub const ENTRIES: usize = 16;
 
 /// One TTBR0 value a native switch may write.
 #[repr(C)]
@@ -260,27 +260,21 @@ pub fn switch_thunk(
     // The entry for the value, of the table's generation.
     asm.place(Rdx, places.table);
     asm.mov_load(Qword, R9, table(offset_of!(Table, generation)));
-    let mut hits = Vec::new();
-    for index in 0..ENTRIES {
-        let at = offset_of!(Table, entries) + index * size_of::<Entry>();
-        asm.alu_load(Alu::Cmp, Qword, Rax, table(at + offset_of!(Entry, value)));
-        let other = asm.jcc8(Cond::Ne);
-        asm.alu_load(
-            Alu::Cmp,
-            Qword,
-            R9,
-            table(at + offset_of!(Entry, generation)),
-        );
-        let old = asm.jcc8(Cond::Ne);
-        asm.lea(Qword, R8, table(at));
-        hits.push(asm.jmp());
-        asm.bind(other);
-        asm.bind(old);
-    }
+    let entries = offset_of!(Table, entries);
+    asm.lea(Qword, R8, table(entries));
+    asm.lea(Qword, Rcx, table(entries + size_of::<[Entry; ENTRIES]>()));
+    let search = asm.len();
+    asm.alu_load(Alu::Cmp, Qword, Rax, entry(offset_of!(Entry, value)));
+    let other = asm.jcc8(Cond::Ne);
+    asm.alu_load(Alu::Cmp, Qword, R9, entry(offset_of!(Entry, generation)));
+    let hit = asm.jcc8(Cond::E);
+    asm.bind(other);
+    asm.lea(Qword, R8, entry(size_of::<Entry>()));
+    asm.alu(Alu::Cmp, Qword, R8, Rcx);
+    let more = asm.jcc8(Cond::Ne);
+    asm.bind_back(more, search);
     misses.push(asm.jmp());
-    for hit in hits {
-        asm.bind(hit);
-    }
+    asm.bind(hit);
     // Made in this state: the upper half's context is the entry's.
     asm.place(Rcx, places.contexts);
     asm.mov_load(Qword, Rcx, Mem::base(Rcx, 8));

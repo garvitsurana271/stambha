@@ -95,8 +95,12 @@ pub struct Tier2Counts {
     pub promoted: u64,
     /// Tier-2 blocks installed in their tier-1 blocks' places.
     pub installed: u64,
-    /// Promoted blocks tier 2 compiled as tier 1 did, which stay.
+    /// Promoted blocks that formed no region or emitted tier 1's code.
     pub unchanged: u64,
+    /// Of the unchanged promotions, those that formed no region.
+    pub no_region: u64,
+    /// Of the unchanged promotions, regions whose code matched tier 1.
+    pub identical: u64,
     /// Promoted blocks tier 2 could not compile or install.
     pub refused: u64,
     /// Exits to the engine from tier-2 blocks, and of those the side exits
@@ -120,6 +124,8 @@ impl core::ops::AddAssign for Tier2Counts {
             promoted,
             installed,
             unchanged,
+            no_region,
+            identical,
             refused,
             exits,
             exits_side,
@@ -132,6 +138,8 @@ impl core::ops::AddAssign for Tier2Counts {
         self.promoted += promoted;
         self.installed += installed;
         self.unchanged += unchanged;
+        self.no_region += no_region;
+        self.identical += identical;
         self.refused += refused;
         self.exits += exits;
         self.exits_side += exits_side;
@@ -289,7 +297,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     tier2.cool(key);
                 }
             }
-            Promotion::Unchanged => {
+            Promotion::NoRegion => {
+                self.statistics.tier2.no_region += 1;
+                self.statistics.tier2.unchanged += 1;
+                self.tier2_settle(key);
+            }
+            Promotion::Identical => {
+                self.statistics.tier2.identical += 1;
                 self.statistics.tier2.unchanged += 1;
                 self.tier2_settle(key);
             }
@@ -362,14 +376,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let first = self.preparation(variant);
         first.admit(source);
         let preparation = self.preparation(Self::traced(variant));
-        let Some(Ok(super::prepare::Prepared::Block {
-            compiled, input, ..
-        })) = preparation.prepare_window(source, pc, limit, true)
-        else {
-            return Promotion::Refused;
+        let (compiled, input) = match preparation.prepare_region(source, pc, limit) {
+            Ok(Some(super::prepare::Prepared::Block {
+                compiled, input, ..
+            })) => (compiled, input),
+            Ok(None) => return Promotion::NoRegion,
+            _ => return Promotion::Refused,
         };
         if !compiled.region {
-            return Promotion::Unchanged;
+            return Promotion::NoRegion;
         }
         // A region tier 1 formed too (one with a loop): the same code.
         if let Some(Ok(super::prepare::Prepared::Block {
@@ -377,7 +392,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         })) = first.prepare_window(source, pc, limit, true)
             && tier1.native.x86_64_code == compiled.native.x86_64_code
         {
-            return Promotion::Unchanged;
+            return Promotion::Identical;
         }
         let emission = Arc::new(super::stored::Emission::new(
             source[..input].to_vec(),
@@ -418,6 +433,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
 /// What a promotion did.
 enum Promotion {
     Installed,
-    Unchanged,
+    NoRegion,
+    Identical,
     Refused,
 }

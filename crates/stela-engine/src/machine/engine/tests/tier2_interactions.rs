@@ -20,6 +20,17 @@ const SUPERBLOCK: [u32; 6] = [
     0xd65f_03c0,
 ];
 const RET: u32 = 0xd65f_03c0;
+const LOOP: [u32; 9] = [
+    0x3840_1408, // 1: ldrb w8,[x0],#1
+    0x7100_811f, //    cmp w8,#32
+    0x5400_0061, //    b.ne 2f
+    0x9100_054a, //    add x10,x10,#1
+    0x1400_0002, //    b 3f
+    0x9100_056b, // 2: add x11,x11,#1
+    0xf100_0442, // 3: subs x2,x2,#1
+    0x54ff_ff21, //    b.ne 1b
+    RET,
+];
 
 /// Every block promoted at its first heat, checked never.
 fn tier2_on(machine: &mut M) {
@@ -47,6 +58,20 @@ fn promoted(machine: &mut M, pc: u64) -> usize {
     machine.tier2_heat(tier1, tier1, false);
     machine.tier2_after_run();
     fetched(machine, pc)
+}
+
+#[test]
+fn unchanged_promotions_count_single_blocks_and_identical_regions() {
+    for (words, expected) in [(&[RET][..], (1, 0)), (&LOOP[..], (0, 1))] {
+        let mut machine = machine(words);
+        tier2_on(&mut machine);
+        let tier1 = fetched(&mut machine, BASE);
+        assert_eq!(promoted(&mut machine, BASE), tier1);
+        assert_eq!(promoted(&mut machine, BASE), tier1);
+        let counts = machine.statistics.tier2;
+        assert_eq!((counts.promoted, counts.unchanged), (1, 1));
+        assert_eq!((counts.no_region, counts.identical), expected);
+    }
 }
 
 /// A TLBI of everything.

@@ -195,6 +195,14 @@ pub enum Filter {
     Guarded,
 }
 
+const FILTERS: usize = 3;
+
+/// The PMCR0 or PMCR1 field whose PMC0 to PMC7 bits start at `low` and
+/// PMC8's and PMC9's at `high` ([`counter_bit`]), counter `n` in bit `n`.
+fn counter_field(control: u64, low: u32, high: u32) -> u16 {
+    (control >> low & 0xff | (control >> high & 0b11) << 8) as u16
+}
+
 /// The register an access to `encoding` reaches: PMCR1 in the EL1&0
 /// regime is that regime's copy, PMCR1_EL12, as the VHE `_EL1` encodings
 /// reach the EL1 registers below EL2 (inference from the name).
@@ -218,6 +226,11 @@ pub struct Pmu {
     pmcr1_el12: u64,
     /// PMCR1_GL1, mirrored from its `machine::impdef` entry.
     pmcr1_gl1: u64,
+    /// The counters PMCR0 and each filter let count at EL0 and above it, a
+    /// bit each, by [`Filter`]: kept since every native entry asks for
+    /// every state, and only writes of the controls change them
+    /// ([`Self::refresh_counting`]).
+    counting: [[u16; 2]; FILTERS],
     pmesr: [Option<u64>; 2],
     extension: [Option<u64>; EXTENSIONS],
     /// [`KPC_C5_1`], on a layout that has it.
@@ -238,20 +251,6 @@ pub struct Pmu {
     /// Every counter counts alike in every context but a wait, as of the
     /// last update: a change of EL or guarded level changes no count.
     alike: bool,
-}
-
-/// Every context native code runs in: each EL under each filter, not
-/// waiting.
-fn running_contexts() -> impl Iterator<Item = Context> {
-    [Filter::Host, Filter::Guest, Filter::Guarded]
-        .into_iter()
-        .flat_map(|filter| {
-            (0..=2).map(move |el| Context {
-                el,
-                filter,
-                waiting: false,
-            })
-        })
 }
 
 impl Pmu {
@@ -280,6 +279,7 @@ impl Pmu {
             pmcr1: 0,
             pmcr1_el12: 0,
             pmcr1_gl1: 0,
+            counting: [[0; 2]; FILTERS],
             pmesr: [None; 2],
             extension: [None; EXTENSIONS],
             kpc_c5_1: None,
@@ -376,19 +376,26 @@ impl Pmu {
 
     /// Whether counter `n` counts in `context`.
     fn counts(&self, n: usize, context: Context) -> bool {
-        let (pmcr1, el) = match context.filter {
-            Filter::Host => (self.pmcr1, context.el),
-            Filter::Guest => (self.pmcr1_el12, context.el),
-            Filter::Guarded => (self.pmcr1_gl1, 1),
-        };
-        let filter = if el == 0 {
-            counter_bit(8, 40, n)
-        } else {
-            counter_bit(16, 48, n)
-        };
-        self.pmcr0 & counter_bit(0, 32, n) != 0
-            && pmcr1 & filter != 0
-            && !(self.event(n) == Some(Event::Cycles) && context.waiting)
+        self.counting(context) >> n & 1 != 0
+            && !(context.waiting && self.event(n) == Some(Event::Cycles))
+    }
+
+    /// The counters that count in `context` but for a wait, a bit each.
+    fn counting(&self, context: Context) -> u16 {
+        self.counting[context.filter as usize][usize::from(context.el != 0)]
+    }
+
+    /// [`Self::counting`] for the controls now.
+    fn refresh_counting(&mut self) {
+        let enabled = counter_field(self.pmcr0, 0, 32);
+        let user = |pmcr1| enabled & counter_field(pmcr1, 8, 40);
+        let kernel = |pmcr1| enabled & counter_field(pmcr1, 16, 48);
+        // In `Filter`'s order.
+        self.counting = [
+            [user(self.pmcr1), kernel(self.pmcr1)],
+            [user(self.pmcr1_el12), kernel(self.pmcr1_el12)],
+            [kernel(self.pmcr1_gl1); 2],
+        ];
     }
 
     /// The index of the counter `encoding` names, if it is one.
@@ -548,18 +555,9 @@ impl Pmu {
     /// the filters of other regimes (PMCR1_EL12 outside a VM's EL1&0).
     pub fn alike_in(&self, contexts: &[Context]) -> bool {
         self.alike
-            || (0..COUNTERS).all(|n| {
-                let mut counts = contexts.iter().map(|&context| self.counts(n, context));
-                let first = counts.next();
-                counts.all(|count| Some(count) == first)
-            })
-    }
-
-    /// Whether counter `n` counts alike in every context but a wait.
-    fn counts_alike(&self, n: usize) -> bool {
-        let mut counts = running_contexts().map(|context| self.counts(n, context));
-        let first = counts.next();
-        counts.all(|count| Some(count) == first)
+            || contexts
+                .windows(2)
+                .all(|pair| self.counting(pair[0]) == self.counting(pair[1]))
     }
 
     /// When the armed counters that `counting` selects reach their PMI from
@@ -684,9 +682,13 @@ impl Pmu {
         self.update();
     }
 
-    /// [`Self::alike`] for the controls now, which only writes change.
+    /// [`Self::counting`] and [`Self::alike`] for the controls now, which
+    /// only writes change.
     fn refresh_alike(&mut self) {
-        self.alike = (0..COUNTERS).all(|n| self.counts_alike(n));
+        self.refresh_counting();
+        let mut each = self.counting.as_flattened().iter();
+        let first = each.next();
+        self.alike = each.all(|counting| Some(counting) == first);
     }
 
     pub fn read(

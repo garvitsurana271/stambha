@@ -212,6 +212,15 @@ impl InputDevice {
         })
     }
 
+    /// For a USB interface on an xHCI: the reports received since it
+    /// started, whatever they came to. `None` for any other device.
+    pub fn usb_reports(&self) -> Option<u64> {
+        match self {
+            Self::Usb(device) => Some(device.received()),
+            _ => None,
+        }
+    }
+
     /// The last HID report the device sent, as it arrived, for diagnostics;
     /// empty for a device that sends no HID reports.
     pub fn last_report(&self) -> &[u8] {

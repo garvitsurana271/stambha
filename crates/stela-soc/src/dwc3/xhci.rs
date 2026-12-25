@@ -61,7 +61,7 @@ mod slot;
 
 use super::super::typec::Usb2Speed;
 use crate::Result;
-use alloc::{boxed::Box, collections::VecDeque, format, string::String};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec::Vec};
 use slot::Slot;
 use stela_contracts::refuse;
 use {crate::usb::Function, stela_contracts::dma::Port};
@@ -255,6 +255,13 @@ pub struct Xhci {
     /// The microframe count of the next wrap event, while EWE is set.
     next_wrap: u64,
     trace: Trace,
+    /// Where a run of whole packets gathers for its one DMA transfer; it
+    /// holds nothing between runs.
+    staging: Vec<u8>,
+    /// Moves every packet by its own DMA transfer, the reference the tests
+    /// hold runs to.
+    #[cfg(test)]
+    single_packets: bool,
 }
 
 #[derive(Clone, Default)]
@@ -351,6 +358,9 @@ impl Xhci {
             started: None,
             next_wrap: 0,
             trace: Trace::default(),
+            staging: Vec::new(),
+            #[cfg(test)]
+            single_packets: false,
         }
     }
 

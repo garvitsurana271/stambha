@@ -778,6 +778,17 @@ fn random_controls(random: &mut Random) -> Controls {
     }
 }
 
+impl WalkLeaf {
+    fn point_span_bits(&self) -> u32 {
+        self.point.span_bits()
+    }
+
+    /// Where the table holds the entry of `address`.
+    fn slot(&self, address: u64) -> u64 {
+        self.point.slot(address, self.translation.size)
+    }
+}
+
 /// A walk that starts at a table an earlier walk noted gives what a full
 /// walk gives, for every entry of that table, every access and requester,
 /// any regime, granule, stage 2, SPRR and hierarchical limits; an address
@@ -879,6 +890,126 @@ fn walks_from_a_noted_table_translate_as_full_walks() {
     }
     assert!(held > 10_000 && outside > 500, "{held} {outside}");
     assert!(compared > 200_000 && mapped > 20_000, "{compared} {mapped}");
+}
+
+/// A leaf beside one a walk translated gets from its descriptor alone what
+/// a full walk gives, or is left to one: for every entry of the table, with
+/// runs of entries that differ in their output address alone and entries
+/// that differ in one other bit, both data accesses, any requester, regime,
+/// granule, SPRR, hierarchical limits and CTRR regions across the outputs.
+#[test]
+fn a_leaf_beside_a_walked_one_translates_as_a_full_walk() {
+    const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
+    test_translation_chip();
+    let mut random = Random(0x0be5_1de0_1eaf);
+    let requesters = [
+        KERNEL,
+        Requester {
+            pan: true,
+            ..KERNEL
+        },
+        Requester { el: 0, ..KERNEL },
+        Requester {
+            unprivileged: true,
+            ..KERNEL
+        },
+        Requester {
+            guarded: true,
+            ..KERNEL
+        },
+    ];
+    let (mut leaves, mut beside, mut limited, mut left) = (0u64, 0u64, 0u64, 0u64);
+    for _ in 0..3000 {
+        let mut controls = random_controls(&mut random);
+        if random.chance(50) {
+            let mut region = || {
+                let first = random.below(1 << 20) << 12;
+                (first, first + (random.below(1 << 18) << 12) + 0xfff)
+            };
+            let (core, memory) = (region(), region());
+            controls.ctrr.privileged[0] = Some(CtrrRegion {
+                first: core.0,
+                last: core.1,
+                write_protect: true,
+                execute_inside_only: random.chance(50),
+            });
+            controls.ctrr.memory[1] = Some(memory);
+        }
+        let mut tables = Tables::default();
+        for block in 0..4u64 {
+            tables.0.insert(
+                IDENTITY_VTTBR + block * 8,
+                block << 30 | 1 | 1 << 10 | 0b11 << 6 | 0b1111 << 2 | 0b11 << 8,
+            );
+        }
+        let upper = controls.regime != Regime::El2 && random.chance(50);
+        let low = random.below(1 << 36);
+        let address = if upper {
+            low | 0xffff_fff0_0000_0000
+        } else {
+            low
+        };
+        random_tables(&mut random, &controls, address, &mut tables);
+        let requester = random.pick(&requesters);
+        let access = random.pick(&[Access::Read, Access::Write]);
+        let (outcome, table, leaf) =
+            translate_leaf(&controls, address, access, requester, &mut tables);
+        assert_eq!(
+            (outcome, table),
+            translate_noting(&controls, address, access, requester, &mut tables)
+        );
+        let Some(leaf) = leaf else {
+            continue;
+        };
+        leaves += 1;
+        assert!(!controls.stage2);
+        let size = leaf.translation.size;
+        let span = 1u64 << leaf.point_span_bits();
+        let base = address & !(span - 1);
+        let own = tables.0[&leaf.slot(address)];
+        for entry in 0..(span / size).min(64) {
+            let target = (base + entry * size) | random.below(size);
+            // The run the guest mapped at once, mostly; else one bit apart,
+            // or what the random table holds.
+            let output = random.below(0x1_0000_0000 / size) * size;
+            let near = own & !OUTPUT | output;
+            match random.below(10) {
+                0..6 => drop(tables.0.insert(leaf.slot(target), near)),
+                6..9 => drop(
+                    tables
+                        .0
+                        .insert(leaf.slot(target), near ^ 1 << random.below(64)),
+                ),
+                _ => {}
+            }
+        }
+        let mut targets: alloc::vec::Vec<u64> = (0..(span / size).min(64))
+            .map(|entry| (base + entry * size) | random.below(size))
+            .collect();
+        targets.extend([address ^ 1 << 33, address ^ 1 << 55, address ^ 1 << 60]);
+        for target in targets {
+            for access in [Access::Read, Access::Write, Access::Execute] {
+                let full = translate(&controls, target, access, requester, &mut tables);
+                match translate_beside(&controls, &leaf, target, access, &mut tables) {
+                    Some(translation) => {
+                        beside += 1;
+                        limited += u64::from(translation.writable != leaf.translation.writable);
+                        assert_eq!(
+                            Outcome::Mapped(translation),
+                            full,
+                            "{target:#x} {access:?} {requester:?} beside {address:#x} \
+                             {controls:#x?}"
+                        );
+                    }
+                    None => left += 1,
+                }
+            }
+        }
+    }
+    assert!(
+        leaves > 500 && beside > 10_000 && limited > 500 && left > 10_000,
+        "{leaves} {beside} {limited} {left}"
+    );
 }
 
 /// A batch of walks through one [`WalkMemo`] gives, for every address of a

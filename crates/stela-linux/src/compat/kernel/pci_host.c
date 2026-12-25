@@ -70,6 +70,21 @@ static int write_port(struct pci_bus *bus, unsigned int devfn, int where, int si
 
 static struct pci_ops port_ops = {.read = read_port, .write = write_port};
 
+/* The function's header type as pci_setup_device in drivers/pci/probe.c keeps
+ * it: the layout in hdr_type and the multi-function bit apart, because the
+ * capability search and pci_is_bridge compare hdr_type with the layouts. */
+static int read_header_type(struct pci_dev *dev)
+{
+	u8 type;
+	int error = pci_read_config_byte(dev, PCI_HEADER_TYPE, &type);
+
+	if (error)
+		return error;
+	dev->hdr_type = type & PCI_HEADER_TYPE_MASK;
+	dev->multifunction = !!(type & PCI_HEADER_TYPE_MFD);
+	return 0;
+}
+
 /* At most the depth of a PCI Express hierarchy that any GPU sits in: a root
  * port, a platform switch and a GPU's own switch, with room to spare. */
 #define MAX_UPSTREAM_PORTS 8
@@ -98,7 +113,7 @@ static int attach_ports(struct host_function *host, const struct stela_linux_pci
 		dev->current_state = PCI_D0;
 		pci_read_config_word(dev, PCI_VENDOR_ID, &dev->vendor);
 		pci_read_config_word(dev, PCI_DEVICE_ID, &dev->device);
-		pci_read_config_byte(dev, PCI_HEADER_TYPE, &dev->hdr_type);
+		read_header_type(dev);
 		pci_read_config_dword(dev, PCI_CLASS_REVISION, &class_revision);
 		dev->revision = (u8)class_revision;
 		dev->class = class_revision >> 8;
@@ -606,7 +621,7 @@ struct pci_dev *stela_linux_pci_attach(const struct stela_linux_pci_function *fu
     if (!error)
         error = pci_read_config_word(dev, PCI_SUBSYSTEM_ID, &dev->subsystem_device);
     if (!error)
-        error = pci_read_config_byte(dev, PCI_HEADER_TYPE, &dev->hdr_type);
+        error = read_header_type(dev);
     if (!error)
         error = pci_read_config_dword(dev, PCI_CLASS_REVISION, &class_revision);
     if (!error)
@@ -1050,7 +1065,9 @@ static void identify(u32 *dwords, u16 vendor, u16 device, u32 class)
  * 1479) and the GPU, all at 16 GT/s x16, with the slot's link trained at
  * 8 GT/s x8. amdgpu skips the card's switch and finds the root port, with
  * its speeds and width, as on Linux; the slowest trained link is the
- * slot's, which the root port reports first from the top. */
+ * slot's, which the root port reports first from the top. The root port and
+ * the GPU are each one function of several, whose header types have bit 7
+ * set, as a Ryzen 5 5600G's root port and an RX 9060 XT read. */
 static void test_upstream(struct stela_linux_pci_function function)
 {
 	static struct stela_linux_pci_port ports[3];
@@ -1060,6 +1077,7 @@ static void test_upstream(struct stela_linux_pci_function function)
 
 	memcpy(saved, config, sizeof(saved));
 	express((u32 *)config, PCI_EXP_TYPE_ENDPOINT, 4, 16, 4, 16);
+	config[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_NORMAL | PCI_HEADER_TYPE_MFD;
 	memset(ports, 0, sizeof(ports));
 	identify(downstream->config, PCI_VENDOR_ID_ATI, 0x1479, PCI_CLASS_BRIDGE_PCI << 8);
 	express(downstream->config, PCI_EXP_TYPE_DOWNSTREAM, 4, 16, 4, 16);
@@ -1068,6 +1086,7 @@ static void test_upstream(struct stela_linux_pci_function function)
 	express(upstream->config, PCI_EXP_TYPE_UPSTREAM, 4, 16, 3, 8);
 	upstream->bus = 1;
 	identify(root->config, PCI_VENDOR_ID_AMD, 0x14ab, PCI_CLASS_BRIDGE_PCI << 8);
+	((u8 *)root->config)[PCI_HEADER_TYPE] |= PCI_HEADER_TYPE_MFD;
 	express(root->config, PCI_EXP_TYPE_ROOT_PORT, 5, 16, 3, 8);
 	root->devfn = PCI_DEVFN(1, 1);
 	function.upstream = ports;
@@ -1097,6 +1116,10 @@ static void test_upstream(struct stela_linux_pci_function function)
 	assert(pcie_get_width_cap(partner) == PCIE_LNK_X16);
 	assert(pcie_get_speed_cap(link) == PCIE_SPEED_16_0GT);
 	assert(pcie_get_speed_cap(gpu) == PCIE_SPEED_16_0GT);
+	assert(pcie_get_width_cap(gpu) == PCIE_LNK_X16);
+	assert(pci_is_bridge(partner) && partner->multifunction);
+	assert(pci_is_bridge(link) && !link->multifunction);
+	assert(!pci_is_bridge(gpu) && gpu->multifunction);
 	assert(!stela_linux_pci_upstream(partner));
 
 	struct pci_dev *limiting = NULL;
@@ -1574,6 +1597,55 @@ static void test_release_leaves_nothing(void)
 	pci_unregister_driver(&unloaded);
 }
 
+static enum system_states shutdown_state;
+static unsigned int shutdowns;
+
+static int stopped_probe(struct pci_dev *dev, const struct pci_device_id *id)
+{
+	(void)dev;
+	(void)id;
+	return 0;
+}
+
+static void stopped_shutdown(struct pci_dev *dev)
+{
+	(void)dev;
+	shutdown_state = system_state;
+	shutdowns++;
+}
+
+/* A driver that keeps its device's memory across a suspend, as amdgpu does,
+ * tells a power-off from one by system_state. */
+static void test_shutdown_finds_the_machine_powering_off(void)
+{
+	static const struct pci_device_id table[] = {
+		{.vendor = PCI_VENDOR_ID_ATI, .device = 0x7590,
+		 .subvendor = (u32)PCI_ANY_ID, .subdevice = (u32)PCI_ANY_ID}, {}};
+	static struct pci_driver stopped = {.name = "stopped", .id_table = table,
+					    .probe = stopped_probe, .shutdown = stopped_shutdown};
+	enum system_states before = system_state;
+
+	memset(failing_config, 0, sizeof(failing_config));
+	memcpy(&failing_config[PCI_VENDOR_ID], "\x02\x10\x90\x75", 4);
+	memcpy(&failing_config[PCI_CLASS_REVISION], "\xc0\x00\x00\x03", 4);
+	struct stela_linux_pci_function function = {
+		.context = failing_config, .read_config = fallback_read,
+		.write_config = fallback_write, .dma_map = test_map, .dma_unmap = test_unmap,
+		.enable_msi = test_enable_msi, .disable_msi = test_disable_msi,
+		.dma_limit = DMA_BIT_MASK(40), .bus = 1, .devfn = PCI_DEVFN(0, 0), .irq = 16,
+	};
+	assert(before != SYSTEM_POWER_OFF);
+	assert(!pci_register_driver(&stopped));
+	struct pci_dev *dev = stela_linux_pci_attach(&function, NULL);
+
+	assert(dev && stela_linux_pci_bound(dev) && !shutdowns);
+	stela_linux_pci_shutdown(dev);
+	assert(shutdowns == 1 && shutdown_state == SYSTEM_POWER_OFF);
+	system_state = before;
+	stela_linux_pci_remove_device(dev);
+	pci_unregister_driver(&stopped);
+}
+
 static const struct stela_linux_services test_services = {
 	.unsupported = test_unsupported,
 	.map_device = test_map_device,
@@ -1775,6 +1847,7 @@ int main(void)
 #ifdef STELA_LINUX_PCI_HOST_FAILED_PROBE_TEST
 	test_failed_probe_leaves_nothing();
 	test_release_leaves_nothing();
+	test_shutdown_finds_the_machine_powering_off();
 #endif
 	/* An atomic final put cannot destroy the host or callback context. */
 	function.release_context = test_release_context;

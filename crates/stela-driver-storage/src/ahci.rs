@@ -41,7 +41,6 @@ use stepped::Failed;
 pub const CLASS: [u8; 3] = [0x01, 0x06, 0x01];
 /// `ahci_pci_tbl`: AMD uses the RAID class only for AHCI controllers.
 const VENDOR_AMD: u16 = 0x1022;
-/// ATI's own ID, which AMD's southbridges before the FCHs kept.
 const VENDOR_ATI: u16 = 0x1002;
 const CLASS_RAID: [u8; 3] = [0x01, 0x04, 0x00];
 
@@ -574,6 +573,8 @@ pub struct Disk {
     no_dma_log: bool,
     /// `dev->quirks`: the table's, which configuration accumulates.
     quirks: u32,
+    /// The controller's PCI vendor, on which some quirks depend.
+    vendor: u16,
     /// `ATA_DFLAG_DEVSLP`: the disk has DevSleep and its SATA Settings page.
     devslp: bool,
     /// Slots 1 and up's command tables and pool pages, for queued commands;
@@ -732,23 +733,11 @@ impl Ncq {
     }
 }
 
-/// What a port's start reads of its host: the function's PCI vendor, CAP and
-/// CAP2.
-#[derive(Clone, Copy)]
-struct HostTraits {
-    vendor: u16,
-    capabilities: u32,
-    capabilities_2: u32,
-}
-
 /// Linux link power management for one port.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Lpm {
     capabilities: u32,
     capabilities_2: u32,
-    /// The host's PCI vendor: the LPM of some disks fails on one vendor's
-    /// hosts alone.
-    vendor: u16,
     /// Not `ATA_LFLAG_NO_LPM`: an internal, LPM-capable port whose
     /// configuration has not failed with one try left.
     allowed: bool,
@@ -796,11 +785,6 @@ impl Lpm {
     /// Not `ATA_FLAG_NO_DIPM`: the host has both Partial and Slumber.
     fn host_dipm(&self) -> bool {
         self.capabilities & (CAP_PARTIAL | CAP_SLUMBER) == CAP_PARTIAL | CAP_SLUMBER
-    }
-
-    /// `ata_dev_check_adapter` for ATI's and AMD's hosts.
-    fn ati_or_amd(&self) -> bool {
-        matches!(self.vendor, VENDOR_ATI | VENDOR_AMD)
     }
 }
 
@@ -1368,6 +1352,15 @@ pub(super) struct Link {
     control: u32,
 }
 
+/// What a port's configuration takes from its controller: the PCI vendor, on
+/// which some disk quirks depend, and CAP and CAP2.
+#[derive(Clone, Copy)]
+struct Controller {
+    vendor: u16,
+    capabilities: u32,
+    capabilities_2: u32,
+}
+
 /// One port's SStatus.DET once [`debounce_ports`] stopped watching it, and
 /// whether it held still rather than changing past the limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1439,7 +1432,14 @@ pub struct Attached {
     /// NVMe controllers remapped behind the BAR of an Intel controller in
     /// RAID mode ([`REMAPPED_NVME`]), which stay unreachable.
     pub remapped_nvme: u32,
+    /// The locations of the disks whose link stays at full power, as their
+    /// link power management is broken behind this controller
+    /// ([`FULL_POWER`]).
+    pub full_power: Vec<alloc::string::String>,
 }
+
+/// What to report once for each disk in [`Attached::full_power`].
+pub const FULL_POWER: &str = "SATA link kept at full power: link power management is broken for this disk behind AMD and ATI controllers";
 
 /// What to report once for an [`Attached::remapped_nvme`] other than 0.
 pub const REMAPPED_NVME: &str = "NVMe drives are remapped behind the SATA controller in RAID mode; set the firmware's SATA mode to AHCI to use them";
@@ -1518,11 +1518,6 @@ pub fn attach(
             }
         }
         let address = function.address;
-        let traits = HostTraits {
-            vendor: function.vendor,
-            capabilities,
-            capabilities_2,
-        };
         kept.get_mut().remapped_nvme = remapped_nvme(handoff, function, bars[5]);
         let mut ports = Vec::new();
         for index in (0..MAX_PORTS).filter(|index| implemented >> index & 1 == 1) {
@@ -1537,6 +1532,11 @@ pub fn attach(
             clock,
             &control,
         );
+        let controller = Controller {
+            vendor: function.vendor,
+            capabilities,
+            capabilities_2,
+        };
         for ((index, port), link) in ports.into_iter().zip(links) {
             // A prior minimum failure forbids even starting the next port.
             control.ready()?;
@@ -1546,7 +1546,7 @@ pub fn attach(
                     // or dying took every later disk with it.
                     stela_driver_base::working(&alloc::format!("{address} port {index}"));
                     stela_driver_base::budget::renew();
-                    Disk::configure_port(port, link, traits, clock, dma, control.clone())
+                    Disk::configure_port(port, link, controller, clock, dma, control.clone())
                 }
                 Ok(None) => Ok(None),
                 Err(error) => Err(PortRefusal::unstarted(error, control.clone(), port)),
@@ -1591,11 +1591,17 @@ pub fn attach(
         failures,
         remapped_nvme,
     } = *kept.into_inner();
+    let full_power = disks
+        .iter()
+        .filter(|disk| disk.full_power_for_host())
+        .map(|disk| disk.identity.location.clone())
+        .collect();
     Ok(Attached {
         host,
         disks: disks.into_iter().map(AhciDisk::new).collect(),
         failures,
         remapped_nvme,
+        full_power,
     })
 }
 

@@ -135,6 +135,15 @@ fn write(lba: u64) -> Request {
     }
 }
 
+/// A write of one block a piece.
+fn write_pieces(lba: u64, pieces: usize) -> Request {
+    Request::WritePieces {
+        lba,
+        pieces: vec![vec![7; 4096]; pieces],
+        durable: false,
+    }
+}
+
 fn release(log: &Log, tag: u32) {
     log.0.borrow_mut().1.push(tag);
 }
@@ -189,6 +198,50 @@ fn a_write_waits_out_the_batch_it_overlaps() {
     assert_eq!(log.started().len(), 3, "the held write started");
     release(&log, 1);
     release(&log, 2);
+    let mut keys: Vec<u32> = disk.poll(0).iter().map(|(key, _)| *key).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [1, 2]);
+}
+
+#[test]
+fn a_write_in_pieces_keeps_every_pieces_blocks_from_a_later_batch() {
+    let (mut disk, log) = queued(256, false);
+    disk.discard(0, 8);
+    assert!(disk.submit(1, write_pieces(2, 3), 0).is_none());
+    for tag in 0..3 {
+        release(&log, tag);
+    }
+    assert_eq!(disk.poll(0).len(), 1);
+    assert_eq!(log.started().len(), 3, "no batch while transfers run");
+    assert!(disk.poll(DISCARD_QUIET).is_empty());
+    assert_eq!(
+        log.started().last().unwrap(),
+        &Command::Discard {
+            extents: vec![Extent { lba: 0, blocks: 2 }, Extent { lba: 5, blocks: 3 }],
+        }
+    );
+}
+
+/// The batch overlaps the last piece alone: the whole write waits, as its
+/// pieces are one request, while one that ends where the batch starts goes.
+#[test]
+fn a_write_in_pieces_waits_out_a_batch_its_last_piece_overlaps() {
+    let (mut disk, log) = queued(256, false);
+    disk.discard(4, 4);
+    disk.poll(0);
+    assert!(disk.submit(1, write_pieces(2, 2), 0).is_none());
+    assert_eq!(log.started().len(), 3);
+    assert!(disk.discards.held.is_empty());
+    assert!(disk.submit(2, write_pieces(2, 3), 0).is_none());
+    assert_eq!(disk.discards.held.len(), 1);
+    assert!(disk.poll(0).is_empty());
+    assert_eq!(log.started().len(), 3, "no piece beside the batch");
+    release(&log, 0);
+    assert!(disk.poll(0).is_empty());
+    assert_eq!(log.started().len(), 6, "the held write started");
+    for tag in 1..6 {
+        release(&log, tag);
+    }
     let mut keys: Vec<u32> = disk.poll(0).iter().map(|(key, _)| *key).collect();
     keys.sort_unstable();
     assert_eq!(keys, [1, 2]);
@@ -274,6 +327,32 @@ fn an_urgent_discard_waits_for_a_running_write_to_its_blocks() {
     );
     release(&log, 1);
     assert!(disk.poll(30).is_empty());
+    assert_eq!(log.started().last(), Some(&Command::Flush));
+}
+
+/// The same for a write in pieces and a deallocation of its last piece's
+/// block alone, until every piece completed.
+#[test]
+fn an_urgent_discard_waits_for_every_piece_of_a_running_write() {
+    let (mut disk, log) = queued(256, true);
+    assert!(disk.submit(1, write_pieces(2, 3), 0).is_none());
+    disk.discard(4, 1);
+    assert!(disk.submit(2, Request::Flush, 10).is_none());
+    assert!(disk.poll(10).is_empty());
+    release(&log, 0);
+    release(&log, 1);
+    assert!(disk.poll(20).is_empty());
+    assert_eq!(log.started().len(), 3, "no discard beside the last piece");
+    release(&log, 2);
+    assert_eq!(disk.poll(30).len(), 1);
+    assert_eq!(
+        log.started().last(),
+        Some(&Command::Discard {
+            extents: vec![Extent { lba: 4, blocks: 1 }],
+        })
+    );
+    release(&log, 3);
+    assert!(disk.poll(40).is_empty());
     assert_eq!(log.started().last(), Some(&Command::Flush));
 }
 
@@ -800,4 +879,89 @@ fn urgent_discards_go_in_large_commands_that_measure_nothing() {
     release(&log, 0);
     assert!(disk.poll(100 * DISCARD_TARGET).is_empty());
     assert!(disk.diagnostic(0).contains("piece=65536KiB last=none"));
+}
+
+/// What commands of a disk that needs `disk` ticks take until the model has
+/// their results, one after another, when each look comes up to twice
+/// `late` ticks after it is due (`late` on average), and the looks a command
+/// took: the averages of the last half of 400. The disk is staged: a
+/// look only asks for the step that finds the completion, which the model
+/// sees 20 us later.
+fn seen(by_looks: bool, disk: u64, late: u64) -> (u64, u64) {
+    const STEP: u64 = 480;
+    let (mut host, log) = queued(1, false);
+    host.disk_time = by_looks.then_some(FIRST_LATENCY);
+    let (mut now, mut total, mut looks) = (0, 0, 0);
+    let mut random = 1u64;
+    for command in 0..400u32 {
+        let start = now;
+        assert!(host.submit(command, write(0), start).is_none());
+        let mut due = host.next_look(start);
+        loop {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            now = due.max(now) + (random >> 33) % (2 * late + 1);
+            looks += u64::from(command >= 200);
+            assert!(host.poll(now).is_empty());
+            due = host.next_look(now);
+            if now >= start + disk {
+                break;
+            }
+        }
+        release(&log, command);
+        now += STEP;
+        assert_eq!(host.poll(now).len(), 1);
+        if command >= 200 {
+            total += now - start;
+        }
+    }
+    (total / 200, looks / 200)
+}
+
+#[test]
+fn a_late_look_puts_off_no_later_commands_look() {
+    // 240 us, a SATA disk's read of a few pages.
+    let disk = 5_760;
+    for late in [4_800, 9_600, 19_200] {
+        let (before, _) = seen(false, disk, late);
+        let (after, looks) = seen(true, disk, late);
+        std::println!(
+            "late {} us: {} us before, {} us after, {looks} looks",
+            late / 24,
+            before / 24,
+            after / 24
+        );
+        // The least any poller this late can do, and one late look more.
+        assert!(after < disk.max(late) + late + 480, "{after} {late}");
+        assert!(after < before, "{after} {before}");
+    }
+}
+
+#[test]
+fn a_look_on_time_waits_for_the_disk_as_before() {
+    for disk in [1_440, 5_760, 24_000, 240_000] {
+        let (before, polls) = seen(false, disk, 0);
+        let (after, looks) = seen(true, disk, 0);
+        assert!(after <= before + before / 16, "{disk}: {after} {before}");
+        assert!(looks <= polls + 4, "{disk}: {looks} {polls}");
+    }
+}
+
+#[test]
+fn looks_at_a_command_far_slower_than_the_disk_spread_out() {
+    let (mut disk, _log) = queued(1, false);
+    disk.disk_time = Some(SHORTEST_TIME);
+    assert!(disk.submit(1, Request::Flush, 0).is_none());
+    let (mut now, mut looks) = (0, 0);
+    // A flush of 100 ms.
+    while now < 2_400_000 {
+        now = disk.next_look(now);
+        assert!(disk.poll(now).is_empty());
+        looks += 1;
+    }
+    assert!(looks < 80, "{looks}");
+    // A write beside it is looked for at its own pace.
+    assert!(disk.submit(2, write(0), now).is_none());
+    assert_eq!(disk.next_look(now), now + SHORTEST_POLL);
 }

@@ -16,6 +16,7 @@ struct World {
     table: Table,
     contexts: [u64; 2],
     salts: [u32; 2],
+    moves: u64,
     contexts_generation: u64,
     closes: [u64; 2],
     cr3: u64,
@@ -49,6 +50,7 @@ fn places(sets: bool, world: &World) -> Places {
         table: at(offset_of!(World, table)),
         contexts: at(offset_of!(World, contexts)),
         salts: at(offset_of!(World, salts)),
+        moves: at(offset_of!(World, moves)),
         contexts_generation: at(offset_of!(World, contexts_generation)),
         closes: alloc::vec![
             at(offset_of!(World, closes)),
@@ -72,6 +74,7 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
         table: Table::default(),
         contexts: [0x11, UPPER],
         salts: [0x21, 0x22],
+        moves: 3,
         contexts_generation: 9,
         closes: [1, 1],
         cr3: root(2, 3) | (FIRST_CONTEXT + 2 * 8 + 3),
@@ -209,6 +212,20 @@ fn an_entry_switches_the_register_contexts_cells_and_publication() {
     );
     // And back is a miss until the engine keeps an entry for OLD.
     assert_eq!(run(&thunk(false, &world), &mut world, OLD), MISS);
+}
+
+/// A paired frame pushed before the switch holds the moves of its push: a
+/// return in the new address space must not take it, and one after a write
+/// that switched nothing may.
+#[test]
+fn only_a_write_that_switches_fails_the_paired_frames_of_before() {
+    for sets in [false, true] {
+        for (value, exit, moves) in [(OLD, NEXT, 3), (3 << 48, MISS, 3), (NEW, NEXT, 4)] {
+            let mut world = world(sets);
+            assert_eq!(run(&thunk(sets, &world), &mut world, value), exit);
+            assert_eq!(world.moves, moves, "{value:#x} sets={sets}");
+        }
+    }
 }
 
 #[test]

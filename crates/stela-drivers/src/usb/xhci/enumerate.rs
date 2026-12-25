@@ -173,6 +173,54 @@ pub struct PortProbe {
     pub reset_us: u64,
     /// Addressing, descriptors and configuration, every try included.
     pub enumerate_us: u64,
+    /// The USB 2 port's reset ended with the port disabled.
+    pub left: Option<LeftAtReset>,
+}
+
+/// A USB 2 root port whose reset ended with the port disabled: its device
+/// left or moved, as a USB 3 device the firmware ran at USB 2 does when the
+/// reset has it try SuperSpeed again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftAtReset {
+    /// PORTSC once the reset's recovery time had passed.
+    pub portsc: u32,
+    /// The port a device was then found on, the same one or a USB 3 port
+    /// that was empty before, and the microseconds from the failed reset
+    /// until its connection held steady.
+    pub found: Option<(u8, u64)>,
+}
+
+impl core::fmt::Display for LeftAtReset {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "left at its reset, portsc={:#010x}: ", self.portsc)?;
+        match self.found {
+            Some((port, us)) => write!(
+                f,
+                "a device was steady on port {port} {} ms later",
+                us / 1000
+            ),
+            None => f.write_str("no device came back"),
+        }
+    }
+}
+
+/// How a root port's reset ended.
+pub(super) enum RootReset {
+    /// Nothing is connected.
+    Empty,
+    /// The port is enabled, with its device's speed.
+    Enabled(u8),
+    /// A USB 2 port's reset completed and left the port disabled.
+    Disabled { portsc: u32 },
+}
+
+/// A root port [`Controller::enumerate_timed`] looks for again.
+struct Left {
+    port: u8,
+    /// When its reset was found to have failed.
+    at: u64,
+    /// What to report unless a device turns up.
+    failure: Option<(String, BlockError)>,
 }
 
 impl core::fmt::Display for PortProbe {
@@ -290,7 +338,13 @@ pub(super) struct Connected {
     pub(super) reset_us: u64,
     /// The speed of the last root port reset that found a device.
     pub(super) speed: Option<u8>,
+    /// PORTSC after a [`Reset::Root`] port's reset that left it disabled,
+    /// and when; the failure pushed last is that reset's.
+    disabled: Option<(u32, u64)>,
 }
+
+/// The failure of a root port whose reset left it disabled.
+const NOT_ENABLED: BlockError = BlockError::Unsupported("root port did not enable");
 
 /// A USB 2 hub child's attachment.
 fn usb2_child(hub: u8, parent: Attachment, port: u8, speed: u8) -> Attachment {
@@ -329,9 +383,17 @@ impl Reset {
             Self::Root(port) => {
                 let clock = a.with(|c| c.clock);
                 let start = clock.now_us();
-                let speed = Controller::root_reset_with(a, *port, retry).await;
-                connected.reset_us += clock.now_us().saturating_sub(start);
-                Ok(speed?.map(|speed| root(*port, speed)))
+                let reset = Controller::root_reset_with(a, *port, retry).await;
+                let end = clock.now_us();
+                connected.reset_us += end.saturating_sub(start);
+                match reset? {
+                    RootReset::Empty => Ok(None),
+                    RootReset::Enabled(speed) => Ok(Some(root(*port, speed))),
+                    RootReset::Disabled { portsc } => {
+                        connected.disabled = Some((portsc, end));
+                        Err(NOT_ENABLED)
+                    }
+                }
             }
             Self::Changed(port) => {
                 let Some(speed) = Controller::root_port_with(a, *port).await? else {
@@ -673,7 +735,9 @@ impl Controller {
     /// at once; only connected ports are reset and enumerated, one at a time.
     /// A port that shows a connection does not wait out the connect settle
     /// time of those that show none: they are debounced again once the
-    /// connected ones are enumerated, which spends that time.
+    /// connected ones are enumerated, which spends that time. Only after a
+    /// USB 2 port's reset left it disabled are the empty ports looked at once
+    /// more ([`Self::find_left`]).
     pub fn enumerate_timed(
         &mut self,
         dma: &mut dyn DmaAllocator,
@@ -682,15 +746,21 @@ impl Controller {
     ) -> Vec<Device> {
         let mut devices = Vec::new();
         let location = |c: &Self, port: u8| format!("{} port {port}", c.location);
+        let mut left = Vec::new();
+        // USB 3 ports, empty when a reset failed, that a device was then
+        // found on, and when each was steady.
+        let mut arrived = Vec::new();
         let mut ports: Vec<u8> = (1..=self.max_ports).collect();
         for settle in [false, true] {
             if ports.is_empty() {
                 break;
             }
+            let (from, after_reset) = (self.clock.now_us(), !left.is_empty());
             let settled = match self.debounce_roots(&ports, settle) {
                 Ok(settled) => settled,
                 Err(error) => {
                     failures.push((format!("{} root ports", self.location), error));
+                    failures.extend(left.into_iter().filter_map(|left: Left| left.failure));
                     return devices;
                 }
             };
@@ -708,37 +778,170 @@ impl Controller {
                         continue;
                     }
                 };
-                let mut probe = PortProbe {
-                    port,
-                    connected,
-                    debounce_us,
-                    reset_us: 0,
-                    enumerate_us: 0,
-                };
-                if connected {
-                    let location = location(self, port);
-                    crate::working(&location);
-                    let clock = self.clock;
-                    let start = clock.now_us();
-                    let done = self.connect(
-                        location,
-                        None,
-                        Reset::Root(port),
-                        dma,
-                        &mut devices,
-                        failures,
-                    );
-                    probe.reset_us = done.reset_us;
-                    probe.enumerate_us = clock
-                        .now_us()
-                        .saturating_sub(start)
-                        .saturating_sub(done.reset_us);
-                }
-                probes.push(probe);
+                probes.push(if connected {
+                    let before = devices.len();
+                    let (probe, gone) =
+                        self.start_root(port, debounce_us, dma, &mut devices, failures);
+                    left.extend(gone);
+                    if after_reset && devices.len() > before && self.is_usb3(port) {
+                        arrived.push((port, from + debounce_us));
+                    }
+                    probe
+                } else {
+                    PortProbe {
+                        port,
+                        connected,
+                        debounce_us,
+                        reset_us: 0,
+                        enumerate_us: 0,
+                        left: None,
+                    }
+                });
             }
             ports = quiet;
         }
+        if !left.is_empty() {
+            self.find_left(left, arrived, dma, &mut devices, failures, probes);
+        }
         devices
+    }
+
+    fn is_usb3(&self, port: u8) -> bool {
+        self.port_major.get(usize::from(port.wrapping_sub(1))) == Some(&3)
+    }
+
+    /// Reset a debounced, connected root port and enumerate its device. A
+    /// USB 2 port its reset left disabled is given back with its failure,
+    /// which is then not in `failures`.
+    fn start_root(
+        &mut self,
+        port: u8,
+        debounce_us: u64,
+        dma: &mut dyn DmaAllocator,
+        devices: &mut Vec<Device>,
+        failures: &mut Vec<(String, BlockError)>,
+    ) -> (PortProbe, Option<Left>) {
+        let location = format!("{} port {port}", self.location);
+        crate::working(&location);
+        let clock = self.clock;
+        let start = clock.now_us();
+        let done = self.connect(location, None, Reset::Root(port), dma, devices, failures);
+        let probe = PortProbe {
+            port,
+            connected: true,
+            debounce_us,
+            reset_us: done.reset_us,
+            enumerate_us: clock
+                .now_us()
+                .saturating_sub(start)
+                .saturating_sub(done.reset_us),
+            left: done.disabled.map(|(portsc, _)| LeftAtReset {
+                portsc,
+                found: None,
+            }),
+        };
+        let left = done.disabled.map(|(_, at)| Left {
+            port,
+            at,
+            failure: failures.pop(),
+        });
+        (probe, left)
+    }
+
+    /// Look once more for the devices of the USB 2 ports in `left`, whose
+    /// resets left them disabled. A USB 3 device the firmware ran at USB 2
+    /// tries SuperSpeed again at that reset and connects on its USB 3 port
+    /// some time later, when that port had already counted as empty: a boot
+    /// stick was lost so, with its translations and log. The connect settle
+    /// time runs anew from the last such reset, over these ports and every
+    /// empty one, once for them all. A failure is reported unless a device
+    /// is found on its own port or on a USB 3 port that was empty: now, or
+    /// already, among `earlier`, which may as well be another device and so
+    /// does not spare the look.
+    fn find_left(
+        &mut self,
+        mut left: Vec<Left>,
+        earlier: Vec<(u8, u64)>,
+        dma: &mut dyn DmaAllocator,
+        devices: &mut Vec<Device>,
+        failures: &mut Vec<(String, BlockError)>,
+        probes: &mut [PortProbe],
+    ) {
+        // The wait is no enumerated device's: it has the start's whole time.
+        crate::budget::renew();
+        self.settle_from = left.iter().map(|left| left.at).max();
+        let ports: Vec<u8> = probes
+            .iter()
+            .filter(|probe| !probe.connected || left.iter().any(|left| left.port == probe.port))
+            .map(|probe| probe.port)
+            .collect();
+        // The change a device made by leaving says nothing of its return: it
+        // is cleared, or its port would count as empty after one debounce.
+        for &port in &ports {
+            self.sample_root(port);
+        }
+        let from = self.clock.now_us();
+        let settled = match self.debounce_roots(&ports, true) {
+            Ok(settled) => settled,
+            Err(error) => {
+                failures.push((format!("{} root ports", self.location), error));
+                Vec::new()
+            }
+        };
+        let mut arrived = Vec::new();
+        for (port, settled) in ports.into_iter().zip(settled) {
+            let debounce_us = match settled {
+                Ok((true, debounce_us)) => debounce_us,
+                Ok((false, _)) => continue,
+                Err(error) => {
+                    let location = format!("{} port {port} debounce", self.location);
+                    failures.push((location, error));
+                    continue;
+                }
+            };
+            let (devices_before, failures_before) = (devices.len(), failures.len());
+            let (mut probe, again) = self.start_root(port, debounce_us, dma, devices, failures);
+            let found = devices.len() > devices_before;
+            let steady = from + debounce_us;
+            if let Some(own) = left.iter_mut().find(|left| left.port == port) {
+                if found || failures.len() > failures_before {
+                    // Its device, or this try's failure, replaces the first.
+                    own.failure = None;
+                }
+            } else {
+                failures.extend(again.and_then(|again| again.failure));
+                if found && self.is_usb3(port) {
+                    arrived.push((port, steady));
+                }
+            }
+            if let Some(seen) = probes.iter_mut().find(|probe| probe.port == port) {
+                probe.left = probe.left.or(seen.left);
+                if found && let Some(at) = left.iter().find(|left| left.port == port) {
+                    probe.left = probe.left.map(|gone| LeftAtReset {
+                        found: Some((port, steady.saturating_sub(at.at))),
+                        ..gone
+                    });
+                }
+                *seen = probe;
+            }
+        }
+        let mut arrived = arrived.into_iter().chain(earlier);
+        for left in left {
+            let Some(failure) = left.failure else {
+                continue;
+            };
+            let Some((port, steady)) = arrived.next() else {
+                failures.push(failure);
+                continue;
+            };
+            if let Some(gone) = probes
+                .iter_mut()
+                .find(|probe| probe.port == left.port)
+                .and_then(|probe| probe.left.as_mut())
+            {
+                gone.found = Some((port, steady.saturating_sub(left.at)));
+            }
+        }
     }
 
     /// Power every unpowered root port and wait once for them all. The
@@ -918,11 +1121,15 @@ impl Controller {
         if !connected {
             return Ok(None);
         }
-        Self::root_reset_with(a, port, false).await
+        match Self::root_reset_with(a, port, false).await? {
+            RootReset::Empty => Ok(None),
+            RootReset::Enabled(speed) => Ok(Some(speed)),
+            RootReset::Disabled { .. } => Err(NOT_ENABLED),
+        }
     }
 
-    /// Reset a debounced root port and return its device's speed once the
-    /// port is enabled, or `None` once nothing is connected.
+    /// Reset a debounced root port and say how that ended: enabled with its
+    /// device's speed, empty, or, for a USB 2 port, left disabled.
     ///
     /// A USB 3 port's link trains and enables it without a reset, so the
     /// first try sends none. `retry` hot-resets it (PR on a USB 3 port,
@@ -934,7 +1141,7 @@ impl Controller {
         a: &Access<'_>,
         port: u8,
         retry: bool,
-    ) -> Result<Option<u8>, BlockError> {
+    ) -> Result<RootReset, BlockError> {
         let started = a.with(|c| {
             c.check_minimum()?;
             c.validate_current_graph(port)?;
@@ -958,7 +1165,7 @@ impl Controller {
             Ok::<_, BlockError>(Some((at, warm, usb3, hot)))
         })?;
         let Some((at, warm, usb3, hot)) = started else {
-            return Ok(None);
+            return Ok(RootReset::Empty);
         };
         if warm {
             if !a
@@ -985,15 +1192,21 @@ impl Controller {
             // not a failure. The warm reset cleared CAS, so the next look does
             // not reset it again.
             if warm && portsc & CCS == 0 {
-                return Ok(None);
+                return Ok(RootReset::Empty);
             }
             if portsc & PED == 0 {
-                return Err(BlockError::Unsupported("root port did not enable"));
+                return if usb3 {
+                    Err(NOT_ENABLED)
+                } else {
+                    Ok(RootReset::Disabled { portsc })
+                };
             }
             if !usb3 || warm || hot {
                 c.current_port_reset(None, port)?;
             }
-            Ok(Some((portsc >> PORT_SPEED_SHIFT & PORT_SPEED_FIELD) as u8))
+            Ok(RootReset::Enabled(
+                (portsc >> PORT_SPEED_SHIFT & PORT_SPEED_FIELD) as u8,
+            ))
         })
     }
 

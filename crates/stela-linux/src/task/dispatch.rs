@@ -10,6 +10,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
+use stela_driver_base::platform::work::step_counts;
 
 pub(super) type SourceEntry = unsafe extern "C" fn(*mut c_void) -> i32;
 pub(super) const SOURCE_FREED: u8 = 2;
@@ -248,4 +249,21 @@ unsafe extern "C" fn stela_linux_task_native_process_one(owner: *const RawOwner)
     }
     // SAFETY: The owner matches the calling supervisor and the dispatch retains its context.
     unsafe { (d.process)(d.context) }
+}
+
+/// `counts.c`: a stretch of the running step ended, for the name of the
+/// longest step.
+#[unsafe(no_mangle)]
+extern "C" fn stela_linux_step_ran(item: usize, function: usize) {
+    step_counts::RAN.stretch(item as u64, function as u64, step_counts::now());
+}
+/// `timer.c` and `hrtimer.c`: the time a timer callback begins.
+#[unsafe(no_mangle)]
+extern "C" fn stela_linux_step_timer_begin() -> u64 {
+    step_counts::now()
+}
+/// `timer.c` and `hrtimer.c`: the callback `function` ran since `began`.
+#[unsafe(no_mangle)]
+extern "C" fn stela_linux_step_timer_ran(function: usize, began: u64) {
+    step_counts::RAN.timer(function as u64, began, step_counts::now());
 }

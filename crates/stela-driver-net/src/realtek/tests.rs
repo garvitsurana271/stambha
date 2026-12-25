@@ -4,7 +4,7 @@
 //! tested separately. The revision/analogue expectations are from the pinned
 //! Linux sources; this is not a physical-device or RTL8139 emulator claim.
 use super::*;
-use alloc::{collections::BTreeMap, rc::Rc};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc};
 use core::cell::{Cell, RefCell};
 
 #[derive(Clone, Default)]
@@ -191,6 +191,28 @@ impl Model {
     fn store32(s: &mut State, o: usize, v: u32) {
         s.bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
+}
+
+extern crate std;
+std::thread_local! {
+    static WATCH: RefCell<Option<Box<dyn FnMut(usize)>>> = const { RefCell::new(None) };
+}
+/// Runs before each register read a driver makes through [`Registers`] on
+/// this test's thread ([`watch_reads`]), with the register's offset.
+pub(super) fn reading(offset: usize) {
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(watch) = watch {
+            watch(offset);
+        }
+    });
+}
+/// Give every register read of `body` over plain memory to `watch`, as a
+/// chip sees them.
+fn watch_reads<T>(watch: impl FnMut(usize) + 'static, body: impl FnOnce() -> T) -> T {
+    WATCH.set(Some(Box::new(watch)));
+    let result = body();
+    WATCH.set(None);
+    result
 }
 
 fn revision(version: u8) -> Revision {

@@ -229,7 +229,9 @@ void stela_linux_timers_run(const struct stela_linux_timer_delivery *delivery)
 			stela_linux_atomic_callback_begin_soft(&scope);
         stela_linux_count(&stela_linux_counts.timers, (unsigned long)function);
         running_timer = timer;
+        u64 began = stela_linux_step_timer_begin();
         function(timer);
+        stela_linux_step_timer_ran((unsigned long)function, began);
         running_timer = NULL;
         stela_linux_atomic_callback_end(&scope);
 	}

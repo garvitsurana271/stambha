@@ -1,12 +1,15 @@
 //! Acquire/release accesses and DMB on write-back memory.
 //!
-//! Release stores use XCHG so a later acquire load cannot pass them, and a
-//! full DMB is MFENCE. Checked loads crossing eight bytes read one aligned
+//! Release stores use XCHG so a later acquire load cannot pass them. A full
+//! DMB of the inner shareable or non-shareable domain is a locked OR of zero
+//! to the host stack ([`Asm::locked_stack_or`](crate::x86_64::asm::Asm)), and
+//! one of the outer shareable domain or the full system is MFENCE
+//! ([`stack_or_orders`]). Checked loads crossing eight bytes read one aligned
 //! 16-byte snapshot. For PSTATE.DIT ([`super::plain_ordering`]), which the
 //! engine admits only while one PE runs, every access is a plain load or
 //! store and a DMB emits nothing: no other agent observes guest memory, and
 //! one PE observes its own accesses in program order.
-use super::atomic::{address_offset, commit_rax, input_rcx, read_rax, store_rcx};
+use super::atomic::{address_offset, commit_rax, granule_check, input_rcx, read_rax, store_rcx};
 use crate::x86_64::asm::{Alu, Code, Cond, Gpr, Mem, Patch, Rm, ShiftOp, Size};
 use crate::x86_64::isa::SimdOpcode;
 use crate::{
@@ -17,6 +20,10 @@ use crate::{
     },
 };
 
+/// DMB's CRm of a full barrier of the non-shareable and the inner shareable
+/// domain (Arm ARM C6.2, DMB).
+const NON_SHAREABLE: u8 = 0b0111;
+const INNER_SHAREABLE: u8 = 0b1011;
 const BYTE_BYTES: u8 = 1;
 const HALFWORD_BYTES: u8 = 2;
 const DWORD_BYTES: u8 = 4;
@@ -75,6 +82,16 @@ fn branch_within_granule(code: &mut Code, bytes: u8) -> Patch {
     asm.jcc8(Cond::Be)
 }
 
+/// Jump, by a rel8 the caller binds, when the access at RDX, whose address
+/// [`address_offset`] left in RAX too, is naturally aligned. It then lies
+/// inside its quadword, where every x86-64 host's plain load is single-copy
+/// atomic, and so inside its 16-byte granule. No register changes.
+fn branch_aligned(code: &mut Code, bytes: u8) -> Patch {
+    let mut asm = code.asm();
+    asm.test_accumulator_imm(Size::Byte, i32::from(bytes - 1));
+    asm.jcc8(Cond::E)
+}
+
 fn jump_over(code: &mut Code) -> Patch {
     code.asm().jmp8()
 }
@@ -115,6 +132,23 @@ pub(super) fn requires_atomic_load16(
                 > i32::from(BASELINE_ATOMIC_BYTES - bytes))
 }
 
+/// Whether a full DMB with this CRm needs no more than the locked OR. Its
+/// domain is this machine's PEs: their accesses are ordinary loads and
+/// stores of guest RAM, which the host maps write-back alone (the shadow
+/// tables' leaves carry no caching bits, `stela_boot_core::shadow_leaf`, and
+/// `stela-boot`'s `native_smp::canonical` checks that the RAM behind them is
+/// write-back), and a device access leaves native code. A locked instruction
+/// is as strong as MFENCE there: MFENCE adds only the order of weaker memory
+/// types and non-temporal accesses, which native code never makes.
+///
+/// A guest names the outer shareable domain and the full system, or a
+/// reserved option that acts as SY, for observers past its PEs, such as a
+/// device about to read a buffer. Those keep the fence that orders every
+/// memory type.
+const fn stack_or_orders(option: u8) -> bool {
+    matches!(option, INNER_SHAREABLE | NON_SHAREABLE)
+}
+
 pub(super) fn emit(
     code: &mut Code,
     operand: &Operand,
@@ -123,11 +157,15 @@ pub(super) fn emit(
 ) {
     let plain = super::plain_ordering(target, checks);
     match *operand {
-        Operand::Barrier { requirement, .. } => {
+        Operand::Barrier {
+            option,
+            requirement,
+        } => {
             // Cached ordinary WB accesses already preserve reads→reads/writes
             // and writes→writes. Full barriers additionally close store→load,
             // which only another agent could observe.
             match requirement {
+                Barrier::All if !plain && stack_or_orders(option) => code.asm().locked_stack_or(),
                 Barrier::All if !plain => code.asm().mfence(),
                 Barrier::All | Barrier::Reads | Barrier::Writes => code.asm().nop(),
             }
@@ -141,15 +179,21 @@ pub(super) fn emit(
             extension,
             ..
         } => {
-            address_offset(
-                code,
-                base,
-                bytes,
-                displacement,
-                checks,
-                checks.ordered_granule,
-                super::Access::of(kind == Kind::Release, bytes.into()),
-            );
+            let access = super::Access::of(kind == Kind::Release, bytes.into());
+            // The base's residue is unknown and a crossing load needs the
+            // snapshot: a natural alignment test first, as nearly every
+            // load-acquire passes it and then needs neither other check.
+            let test_alignment = requires_atomic_load16(operand, target, checks)
+                && !(base == Register::Sp && checks.stack_alignment);
+            let granule = checks.ordered_granule && !test_alignment;
+            address_offset(code, base, bytes, displacement, checks, granule, access);
+            let aligned = test_alignment.then(|| {
+                let aligned = branch_aligned(code, bytes);
+                if checks.ordered_granule {
+                    granule_check(code, bytes);
+                }
+                aligned
+            });
             // An access that crosses its granule needs no single-copy
             // atomicity: it takes a plain load, or a store and a full fence.
             let crossing = crossing(base, bytes, displacement, checks);
@@ -208,6 +252,12 @@ pub(super) fn emit(
                     }
                 } else {
                     read_extended(code, bytes, extension);
+                }
+                if let Some(aligned) = aligned {
+                    let done = jump_over(code);
+                    patch(code, aligned);
+                    read_extended(code, bytes, extension);
+                    patch(code, done);
                 }
                 if let Some(done) = done {
                     patch(code, done);
@@ -400,6 +450,80 @@ mod tests {
             target.with_line_atomic(),
             MemoryChecks::DEFAULT
         ));
+    }
+
+    /// Every CRm: ISH and NSH take the locked OR, OSH, SY and the reserved
+    /// options that act as SY keep MFENCE, and the one-sided options need
+    /// nothing. With data-independent timing none emits a fence.
+    #[test]
+    fn only_a_full_barrier_among_this_machines_pes_is_a_locked_stack_or() {
+        const LOCKED_OR: &[u8] = &[0xf0, 0x83, 0x0c, 0x24, 0x00];
+        for option in 0..16_u8 {
+            let word = 0xd503_30bf | u32::from(option) << 8;
+            let operand = crate::aarch64::ordered::decode(word).unwrap();
+            let emitted = |target| {
+                let mut code = Code::new();
+                emit(&mut code, &operand, target, MemoryChecks::DEFAULT);
+                code
+            };
+            let expected = match option {
+                0b1011 | 0b0111 => LOCKED_OR,
+                _ if option & 3 == 1 || option & 3 == 2 => &[0x90],
+                _ => MFENCE,
+            };
+            assert_eq!(emitted(TargetCpu::detect()), expected, "{option:#06b}");
+            assert_eq!(emitted(TargetCpu::Baseline), expected, "{option:#06b}");
+            let timed = TargetCpu::detect().with_data_independent_timing();
+            assert_eq!(emitted(timed), [0x90], "{option:#06b}");
+        }
+    }
+
+    #[test]
+    fn only_a_generic_load_that_may_cross_its_quadword_tests_natural_alignment_first() {
+        let emitted = |kind, bytes, base, target, checks| {
+            let mut code = Code::new();
+            let operand = Operand::Transfer {
+                feature: crate::aarch64::ordered::Feature::Base,
+                kind,
+                bytes,
+                data: Register::X(1),
+                base,
+                displacement: 0,
+                extension: LoadExtension::Zero,
+            };
+            emit(&mut code, &operand, target, checks);
+            code
+        };
+        let relaxed = MemoryChecks {
+            ordered_granule: false,
+            ..MemoryChecks::DEFAULT
+        };
+        let amd = TargetCpu::X86_64_V3.with_atomic_load16();
+        let tested = |code: &[u8], bytes: u8| {
+            // test al,bytes-1; jz, then the granule check or test.
+            code.windows(3)
+                .any(|window| window == [0xa8, bytes - 1, 0x74])
+        };
+        for bytes in [HALFWORD_BYTES, DWORD_BYTES, QWORD_BYTES] {
+            for checks in [MemoryChecks::DEFAULT, relaxed] {
+                for kind in [Kind::Acquire, Kind::AcquirePc] {
+                    let code = emitted(kind, bytes, Register::X(2), amd, checks);
+                    assert!(tested(&code, bytes) && code.windows(4).any(|w| w == MOVDQA_XMM0_RDX));
+                    // Neither an SP whose residue is known nor an Intel or
+                    // data-independent-timing load has a snapshot to skip.
+                    assert!(!tested(
+                        &emitted(kind, bytes, Register::Sp, amd, checks),
+                        bytes
+                    ));
+                    for other in [amd.with_line_atomic(), amd.with_data_independent_timing()] {
+                        let code = emitted(kind, bytes, Register::X(2), other, checks);
+                        assert!(!tested(&code, bytes));
+                    }
+                }
+                let release = emitted(Kind::Release, bytes, Register::X(2), amd, checks);
+                assert!(!tested(&release, bytes));
+            }
+        }
     }
 
     #[test]

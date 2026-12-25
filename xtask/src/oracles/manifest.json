@@ -5540,6 +5540,14 @@
     "reason": "host timing of the xHCI schedule scan; run on request"
   },
   {
+    "package": "stela-soc",
+    "test": "ncm_bulk_packet_cost",
+    "source": "crates/stela-soc/src/dwc3/xhci/slot.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "host timing of one USB packet of an NCM transfer block; run in release on request"
+  },
+  {
     "package": "xtask",
     "test": "a_real_cache_names_its_own_functions_back",
     "source": "xtask/src/symbolize/code.rs",

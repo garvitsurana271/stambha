@@ -76,7 +76,7 @@ pub use monitor::{MonitorEvent, MonitorKind, MonitorLocation};
 pub use native_timing::{NativeInstructionSample, NativeTimingPhase, NativeTimingWork};
 pub use parallel::{
     BroadcastCounts, BroadcastKind, BroadcastProfile, Call, Counts, GlobalSpan, GuestWatch, Hub,
-    Kick, LockTimes, MaterializedSource, ParallelAdmissionError, Pending, SharedDevices,
+    Kick, LockTimes, MaterializedSource, ParallelAdmissionError, Pending, RunEnd, SharedDevices,
     SourceObservation, SourcePhase,
 };
 pub use rebase::RebaseCounts;
@@ -98,6 +98,8 @@ mod page_sets;
 mod processors;
 mod recovery;
 pub mod refill;
+mod refill_learn;
+mod refill_marks;
 mod scalable;
 mod shared_memory;
 pub mod step_timing;
@@ -1069,11 +1071,14 @@ pub struct Machine<H: Host, D: Devices> {
     /// The ITLB entries refills took that no fetch has reached since, by
     /// context and page, with the refills in a row that none reached
     /// (`Machine::note_refill_hit`), and a bit per ITLB set holding one.
-    refill_marks: BTreeMap<(u64, u64), u8>,
+    refill_marks: refill_marks::RefillMarks,
     refill_mark_sets: Vec<u64>,
     /// What a TLBI of everything leaves to walk again
     /// ([`Self::set_refill_limits`]).
     refill_limits: RefillLimits,
+    /// Each page's own limit of refills unreached, where learning is on
+    /// (`--refill-learn on`, [`refill_learn`]).
+    refill_learned: refill_learn::Learned,
     /// The pages TLBIs by VA dropped of each live context, by its number:
     /// the next fetch in the context walks them again
     /// ([`Self::refill_dropped`]).
@@ -1110,6 +1115,9 @@ pub struct Machine<H: Host, D: Devices> {
     /// iterations inside themselves (`NativeSystem::self_loops`): on, but
     /// for tests that compare both forms.
     self_loops: bool,
+    /// Whether self-loops count their entries and iterations
+    /// ([`Machine::set_loop_counts`]).
+    loop_counts: bool,
     /// The [`Self::event_sample`] the event stream native WFEs sample
     /// was published for ([`Self::enter_events`]); `None` once the
     /// streams' controls may have changed.
@@ -1592,9 +1600,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             share: share_aliases::Share::default(),
             pending_refills: BTreeMap::new(),
             refills: Vec::new(),
-            refill_marks: BTreeMap::new(),
+            refill_marks: Default::default(),
             refill_mark_sets: Vec::new(),
             refill_limits: RefillLimits::default(),
+            refill_learned: refill_learn::Learned::default(),
             dropped_refills: BTreeMap::new(),
             mail_returned: 0,
             applying_mail: false,
@@ -1608,6 +1617,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             derived_version: 0,
             fetch_variant: None,
             self_loops: true,
+            loop_counts: false,
             regions: true,
             event_sample: None,
             stream_sample: None,

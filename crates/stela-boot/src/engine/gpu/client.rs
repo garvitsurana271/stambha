@@ -48,6 +48,7 @@ use stela_boot_core::gpu_requests::{HostCall, Request as Code};
 use stela_boot_core::page_window::Cache;
 use stela_boot_core::posted_call::{self, Claim};
 use stela_drivers::gpu::stack::{GpuStack, Reset, ResetState};
+use stela_drivers::platform::work::step_times::{Role, STEP_TIMES};
 use stela_drivers::platform::work::{WorkError, service::Idle};
 use stela_linux::{
     client,
@@ -862,6 +863,7 @@ struct Worker {
 unsafe impl ManagedJob for Worker {
     fn run(self: Pin<&mut Self>) {
         self.ran.set(true);
+        STEP_TIMES.name_running(Role::PostedCalls);
         let gpu = installed().expect("workers have a running environment");
         let service = &gpu.service;
         service.starting.set(service.starting.get() - 1);
@@ -971,6 +973,7 @@ struct ThreadJob {
 unsafe impl ManagedJob for ThreadJob {
     fn run(mut self: Pin<&mut Self>) {
         self.ran.set(true);
+        STEP_TIMES.name_running(Role::MesaThread);
         let gpu = installed().expect("threads have a running environment");
         // SAFETY: the request stays live until it is completed below.
         let request = unsafe { self.request.as_ref() };
@@ -2300,6 +2303,16 @@ pub(in crate::engine) fn keep_intel_ccs(on: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_intel_ccs() -> c_int {
     c_int::from(INTEL_CCS.load(Ordering::Relaxed))
+}
+
+/// Whether RADV keeps its color compression on (`--radv-dcc`); off by
+/// default, as `compat/libc/libc.c`'s RADV_DEBUG says.
+pub(in crate::engine) static RADV_DCC: stela_boot_core::radv_dcc::Choice =
+    stela_boot_core::radv_dcc::Choice::new();
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_radv_dcc() -> c_int {
+    c_int::from(RADV_DCC.on())
 }
 
 #[unsafe(no_mangle)]

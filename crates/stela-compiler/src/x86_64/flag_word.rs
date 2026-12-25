@@ -222,14 +222,18 @@ pub(super) fn store_constant(asm: &mut Asm, value: u32) {
 }
 
 /// CF = the guest's C, which frame code holds in `arm_bit`.
+///
+/// Pinned code reads 16 bits, as a capture stores no more ([`store_captured`]):
+/// a wider load than the store before it cannot take the store's data, and
+/// waits until the store has left the core's store queue.
 pub(super) fn carry(asm: &mut Asm, arm_bit: u8) {
-    let bit = if asm.is_pinned() {
-        CARRY.trailing_zeros() as u8
+    let (size, bit) = if asm.is_pinned() {
+        (Size::Word, CARRY.trailing_zeros() as u8)
     } else {
-        arm_bit
+        (Size::Dword, arm_bit)
     };
     asm.with_flags(0, |asm, word| {
-        asm.bit_imm(BitTest::Bt, Size::Dword, word, bit);
+        asm.bit_imm(BitTest::Bt, size, word, bit);
     });
 }
 
@@ -359,6 +363,23 @@ mod tests {
                 ],
             );
         }
+    }
+
+    /// A read wider than the capture's store would wait for that store to
+    /// reach the cache.
+    #[test]
+    fn pinned_code_reads_c_from_the_word_a_capture_stores() {
+        let mut stored = Code::pinned();
+        store_captured(&mut stored.asm());
+        let mut read = Code::pinned();
+        carry(&mut read.asm(), 29);
+        // mov [rdi+0x100],ax; bt word [rdi+0x100],8.
+        assert_eq!(&stored[..], [0x66, 0x89, 0x87, 0, 1, 0, 0]);
+        assert_eq!(&read[..], [0x66, 0x0f, 0xba, 0xa7, 0, 1, 0, 0, 8]);
+        // Frame code holds an Arm word: bt dword [rdi+0x100],29.
+        let mut frame = Code::new();
+        carry(&mut frame.asm(), 29);
+        assert_eq!(&frame[..], [0x0f, 0xba, 0xa7, 0, 1, 0, 0, 29]);
     }
 
     /// LAHF leaves AF, PF and its fixed bit in AH.

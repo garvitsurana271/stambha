@@ -21,7 +21,7 @@
 //! for BLRA* ([`transfer`]). What it does not complete leaves at the
 //! instruction with the PAC exit the block ended with before.
 use super::{Finish, Form, Lookup, Routine, call_service, lookup, unopened};
-use crate::x86_64::asm::{Code, Patch, Size, resolve};
+use crate::x86_64::asm::{Asm, Code, Patch, Size, resolve};
 use crate::{
     Anchor, GuestAddress, Place,
     aarch64::Register,
@@ -84,14 +84,7 @@ pub(crate) fn authenticate_transfer(
         .filter(|form| form.completion != Finish::Register)
         .expect("a branch form");
     let mut asm = code.asm();
-    let tags = Place::new(Anchor::Pointer, cells.tags as usize);
-    let computed = match cells.cipher {
-        Some(cipher) => {
-            let cipher = Place::new(Anchor::Pointer, cipher as usize);
-            super::cipher::compute(&mut asm, form, tags, cipher)
-        }
-        None => lookup(&mut asm, form, tags),
-    };
+    let computed = computed(&mut asm, form, cells);
     let complete = asm.jmp();
     let (disabled, modifier) = unopened(&mut asm, computed);
     let failed = call_service(&mut asm, form, Routine::Cell(cells.routine), modifier);
@@ -103,6 +96,41 @@ pub(crate) fn authenticate_transfer(
         .flatten()
     {
         asm.bind(patch);
+    }
+}
+
+/// [`authenticate_transfer`] of RETA*, its service call and PAC exit left
+/// to [`place`]: the caller has a place for them behind the transfer's own
+/// `ret`, which the authentication then falls into with no jump over them.
+pub(crate) fn authenticate_return(
+    code: &mut Code,
+    operation: Operation,
+    pc: GuestAddress,
+    cells: Cells,
+) -> Slow {
+    let form = Form::of(operation)
+        .filter(|form| form.completion == Finish::Return)
+        .expect("a return");
+    let mut asm = code.asm();
+    let computed = computed(&mut asm, form, cells);
+    let complete = asm.len();
+    Slow {
+        pc,
+        service: Some((form, computed, complete)),
+        exits: vec![],
+    }
+}
+
+/// `form`'s result in RAX, from the cipher where the engine keeps one, else
+/// from the memo.
+fn computed(asm: &mut Asm, form: Form, cells: Cells) -> Lookup {
+    let tags = Place::new(Anchor::Pointer, cells.tags as usize);
+    match cells.cipher {
+        Some(cipher) => {
+            let cipher = Place::new(Anchor::Pointer, cipher as usize);
+            super::cipher::compute(asm, form, tags, cipher)
+        }
+        None => lookup(asm, form, tags),
     }
 }
 
@@ -140,14 +168,7 @@ pub(crate) fn emit(code: &mut Code, operation: Operation, pc: GuestAddress, cell
     let form = Form::of(operation)
         .filter(|form| form.completion == Finish::Register)
         .expect("a form that completes into its register");
-    let tags = Place::new(Anchor::Pointer, cells.tags as usize);
-    let computed = match cells.cipher {
-        Some(cipher) => {
-            let cipher = Place::new(Anchor::Pointer, cipher as usize);
-            super::cipher::compute(&mut asm, form, tags, cipher)
-        }
-        None => lookup(&mut asm, form, tags),
-    };
+    let computed = computed(&mut asm, form, cells);
     let complete = asm.len();
     let result = asm.guest(Register::X(form.result)).expect("X0..X30");
     asm.mov_store(Size::Qword, result, crate::x86_64::asm::Gpr::Rax);

@@ -90,6 +90,14 @@ impl Kick for Doorbells {
     fn signal_step(&self) -> bool {
         super::storage::signal_step()
     }
+
+    fn look_due(&self) -> bool {
+        super::storage::look_due()
+    }
+
+    fn look_step(&self) -> bool {
+        super::storage::look_step()
+    }
 }
 
 /// What every PE's machine shares with the home machine's settings.
@@ -98,6 +106,9 @@ pub(crate) struct Settings {
     pub watches: Vec<(u64, u64)>,
     /// `--profile`: time each engine phase, as the home machine does.
     pub step_timing: bool,
+    /// `--profile-loops`, as on the home machine: the PEs share blocks
+    /// only under one context.
+    pub loop_counts: bool,
     /// `--amx-native`: the AMX register operations the reference model
     /// completes alone, by number, as on the home machine.
     pub amx_model: u32,
@@ -110,6 +121,9 @@ pub(crate) struct Settings {
     /// `--refill-cap` ([`stela_boot_core::options::System::refill_cap`]),
     /// as on the home machine.
     pub refill_cap: Option<usize>,
+    /// `--refill-learn` ([`stela_boot_core::options::System::refill_learn`]),
+    /// as on the home machine.
+    pub refill_learn: bool,
     /// `--hle` and `--hle-off`: the functions native routines replace, as
     /// on the home machine.
     pub hle: stela_engine::hle::Config,
@@ -146,10 +160,12 @@ pub(crate) fn spawn<H: Host>(
             traces: settings.traces.clone(),
             watches: settings.watches.clone(),
             step_timing: settings.step_timing,
+            loop_counts: settings.loop_counts,
             amx_model: settings.amx_model,
             tlbi_keep: settings.tlbi_keep,
             share_aliases: settings.share_aliases,
             refill_cap: settings.refill_cap,
+            refill_learn: settings.refill_learn,
             hle: settings.hle.clone(),
             tier2: settings.tier2,
         };
@@ -174,10 +190,12 @@ struct Pe {
     traces: Vec<u64>,
     watches: Vec<(u64, u64)>,
     step_timing: bool,
+    loop_counts: bool,
     amx_model: u32,
     tlbi_keep: (bool, bool),
     share_aliases: bool,
     refill_cap: Option<usize>,
+    refill_learn: bool,
     hle: stela_engine::hle::Config,
     tier2: Option<stela_engine::machine::engine::tier2::Tier2Options>,
 }
@@ -192,10 +210,12 @@ impl Pe {
             traces,
             watches,
             step_timing,
+            loop_counts,
             amx_model,
             tlbi_keep,
             share_aliases,
             refill_cap,
+            refill_learn,
             hle,
             tier2,
         } = self;
@@ -220,6 +240,7 @@ impl Pe {
             .start(cpu, owner.host(), devices, pe)
             .unwrap_or_else(|error| output::fatal(error));
         machine.set_step_timing(step_timing);
+        machine.set_loop_counts(loop_counts);
         machine.set_amx_model(amx_model);
         machine.set_tlbi_keep(tlbi_keep.0, tlbi_keep.1);
         machine.set_share_aliases(share_aliases);
@@ -227,6 +248,7 @@ impl Pe {
             let (_, unhit) = machine.refill_limits();
             machine.set_refill_limits(pages, unhit);
         }
+        machine.set_refill_learning(refill_learn);
         machine.set_hle(hle);
         machine.set_tier2(tier2);
         if step_timing {

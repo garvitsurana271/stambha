@@ -8,14 +8,16 @@
 //! composition: the next present or a flush on the boot CPU queues it once
 //! the service shows it complete. A newer frame before then is composed
 //! over it, the GPU running both in order, so the older one is replaced,
-//! never torn. A frame the CPU draws first waits for the composition, for
-//! [`SETTLE_MS`] at most. One still running then is drawn over: its rows,
-//! an older frame's, land after the CPU's, in a buffer that may be on
-//! screen by then. Once it ends, every buffer is drawn whole again when it
-//! is next the hidden one ([`Display::invalidate`]), so its rows show for a
-//! frame or two at most, where they stayed until the guest drew those rows
-//! again (dev64's Iris Xe, 2026-12-04: after a display wake, under the lock
-//! screen's GPU load, its screen glitched in parts).
+//! never torn. With `--hold-swaps on` the DCP keeps the newer swaps queued
+//! until the driver took that flip ([`Composition::accepts_present`]), for
+//! [`SETTLE_MS`] from the commit at most. A frame the CPU draws waits for
+//! the composition until that same deadline. One still running then is drawn
+//! over: its rows, an older frame's, land after the CPU's, in a buffer that
+//! may be on screen by then. Once it ends, every buffer is drawn whole again
+//! when it is next the hidden one ([`Display::invalidate`]), so its rows
+//! show for a frame or two at most, where they stayed until the guest drew
+//! those rows again (dev64's Iris Xe, 2026-12-04: after a display wake,
+//! under the lock screen's GPU load, its screen glitched in parts).
 //!
 //! A lost device takes the shared buffers with it: the CPU composes until
 //! the service serves a reopened device, a new generation
@@ -41,6 +43,7 @@ use super::{
 use crate::{engine::host, output};
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
+use stela_boot_core::scanout_wait::{self, PendingComposition, SETTLE_MS};
 use stela_contracts::gate::MemoryRange;
 use stela_drivers::gpu::metal::{
     binding::ComposeFormat,
@@ -50,9 +53,6 @@ use stela_drivers::gpu::metal::{
     service::DisplayTarget,
 };
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer, PixelFormat};
-
-/// The longest a frame the CPU draws waits for the composition before it.
-pub(super) const SETTLE_MS: u64 = 50;
 
 /// Why the CPU composes while the device that shared the display's buffers
 /// is lost and no reopened one replaced it.
@@ -70,6 +70,15 @@ pub(in crate::engine) fn set_hybrid(on: bool) {
     stela_drivers::gpu::metal::kms::set_system_scanout(on);
 }
 
+/// Whether a new frame waits until the one composed before it flips
+/// (`--hold-swaps on`).
+static HOLD_SWAPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `--hold-swaps`, chosen before any display is taken.
+pub(in crate::engine) fn set_hold_swaps(on: bool) {
+    HOLD_SWAPS.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The GPU's composition of the display's frames.
 #[derive(Default)]
 pub(super) struct Composition {
@@ -77,7 +86,10 @@ pub(super) struct Composition {
     shared: Option<Shared>,
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
-    pending: Option<(u64, u64)>,
+    pending: Option<PendingComposition>,
+    /// The last frame seen complete. The display tells whether its flip
+    /// still waits to be taken ([`Self::unflipped`]).
+    composed: Option<PendingComposition>,
     /// The serial of the last composition the CPU drew over while it ran
     /// ([`Self::settle`]), until it ends and the buffers are drawn whole.
     overdrawn: Option<u64>,
@@ -127,7 +139,11 @@ impl Composition {
         // being composed is composed over.
         let replaced = match self.composed() {
             Some(true) => {
-                self.flipped(display, tsc_hz);
+                if self.ended(display, tsc_hz) {
+                    // A refused flip is dropped: this frame replaces its
+                    // frame in the same buffer.
+                    let _ = display.present_drawn();
+                }
                 false
             }
             Some(false) => true,
@@ -139,6 +155,7 @@ impl Composition {
             }
         };
         self.redraw_overdrawn(display);
+        self.drop_unflipped(display);
         let Some(shared) = &self.shared else {
             return GpuPresent::Declined("the display's buffers are not shared");
         };
@@ -161,8 +178,14 @@ impl Composition {
             .compose_display(&shared.target, index, &frame)
         {
             Ok((serial, copied)) => {
-                if let Some((_, committed)) = self.pending.replace((serial, host::rdtsc())) {
-                    self.note(committed, tsc_hz, replaced);
+                let frame = PendingComposition::new(serial, host::rdtsc(), tsc_hz);
+                if let Some(previous) = self.pending.replace(frame) {
+                    self.note(
+                        previous.committed,
+                        tsc_hz,
+                        display.refresh_millihertz(),
+                        replaced,
+                    );
                 }
                 self.stats.copied = self
                     .stats
@@ -189,15 +212,30 @@ impl Composition {
         self.pending.is_some()
     }
 
+    /// Whether the DCP may present another frame ([`scanout_wait::admits`]):
+    /// always without `--hold-swaps on`, else once `display`'s driver took
+    /// the last composed frame's flip. A stalled composition leaves the CPU
+    /// fallback reachable.
+    pub(super) fn accepts_present(&self, display: &Display<Node>) -> bool {
+        let hold = HOLD_SWAPS.load(core::sync::atomic::Ordering::Relaxed);
+        scanout_wait::admits(hold, self.pending, self.unflipped(display), host::rdtsc())
+    }
+
     /// Queues the flip of the hidden buffer's composed frame once its
-    /// composition completed. On the boot CPU, the display's buffers are
+    /// composition completed, for the display's own flush, which follows, to
+    /// ask for: asking here too repeated each request the display engine had
+    /// just refused as busy. On the boot CPU, the display's buffers are
     /// shared first, so presents on any processor may compose.
     pub(super) fn flush(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
         if self.refused.is_none() {
             let _ = self.share(name, display);
         }
         match self.composed() {
-            Some(true) => self.flipped(display, tsc_hz),
+            Some(true) => {
+                if self.ended(display, tsc_hz) {
+                    display.queue_drawn();
+                }
+            }
             Some(false) => {}
             None => self.forget_lost(),
         }
@@ -210,12 +248,12 @@ impl Composition {
     /// it ends, every buffer is drawn whole again ([`Self::redraw_overdrawn`]).
     pub(super) fn settle(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
         self.redraw_overdrawn(display);
-        let Some((serial, committed)) = self.pending else {
+        self.drop_unflipped(display);
+        let Some(frame) = self.pending else {
             return;
         };
-        let deadline = committed.saturating_add(tsc_hz / 1000 * SETTLE_MS);
         while self.composed() == Some(false) {
-            if host::rdtsc() >= deadline {
+            if !frame.waiting(host::rdtsc()) {
                 if !core::mem::replace(&mut self.outlasted, true) {
                     output::arguments(format_args!(
                         "GPU {name}: a display composition outlasted {SETTLE_MS} ms; the CPU \
@@ -223,14 +261,14 @@ impl Composition {
                          ends (each counted as gpu_overdrawn in DCP PACING)\n"
                     ));
                 }
-                self.overdrawn = Some(serial);
+                self.overdrawn = Some(frame.serial);
                 self.stats.overdrawn = self.stats.overdrawn.saturating_add(1);
                 break;
             }
             core::hint::spin_loop();
         }
         self.pending = None;
-        self.note(committed, tsc_hz, true);
+        self.note(frame.committed, tsc_hz, display.refresh_millihertz(), true);
     }
 
     /// Once the last composition the CPU drew over has ended, or its
@@ -251,6 +289,21 @@ impl Composition {
         }
     }
 
+    /// The composed frame whose flip the driver has not taken: still busy
+    /// with the flip before, or not asked, as another processor than the
+    /// boot CPU saw the composition complete.
+    fn unflipped(&self, display: &Display<Node>) -> Option<PendingComposition> {
+        self.composed.filter(|_| display.frame_queued())
+    }
+
+    /// Before another frame is drawn into the hidden buffer: a composed one
+    /// still waiting there for its flip is counted, as it is never shown.
+    fn drop_unflipped(&mut self, display: &Display<Node>) {
+        let dropped = self.unflipped(display).is_some();
+        self.stats.unflipped = self.stats.unflipped.saturating_add(dropped.into());
+        self.composed = None;
+    }
+
     pub(super) fn take_stats(&mut self) -> GpuStats {
         core::mem::take(&mut self.stats)
     }
@@ -258,35 +311,31 @@ impl Composition {
     /// Whether the pending composition completed: true with none, `None`
     /// once its device was lost or replaced.
     fn composed(&self) -> Option<bool> {
-        let Some((serial, _)) = self.pending else {
+        let Some(frame) = self.pending else {
             return Some(true);
         };
         let shared = self.shared.as_ref()?;
-        shared.service.display_composed(&shared.target, serial)
+        shared
+            .service
+            .display_composed(&shared.target, frame.serial)
     }
 
-    /// The pending composition completed: its flip is queued.
-    fn flipped(&mut self, display: &mut Display<Node>, tsc_hz: u64) {
-        let Some((_, committed)) = self.pending.take() else {
-            return;
+    /// The pending composition completed, if there was one: it is counted,
+    /// and its flip is the caller's to queue.
+    fn ended(&mut self, display: &Display<Node>, tsc_hz: u64) -> bool {
+        let Some(frame) = self.pending.take() else {
+            return false;
         };
-        self.note(committed, tsc_hz, false);
-        // A refused flip is the display's to report at its next flush.
-        let _ = display.present_drawn();
+        self.note(frame.committed, tsc_hz, display.refresh_millihertz(), false);
+        self.composed = Some(frame);
+        true
     }
 
-    fn note(&mut self, committed: u64, tsc_hz: u64, replaced: bool) {
+    fn note(&mut self, committed: u64, tsc_hz: u64, millihertz: u32, replaced: bool) {
         let ticks = host::rdtsc().saturating_sub(committed);
         let ns = u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(tsc_hz.max(1)))
             .unwrap_or(u64::MAX);
-        let stats = &mut self.stats;
-        if replaced {
-            stats.replaced += 1;
-        } else {
-            stats.flipped += 1;
-        }
-        stats.total_ns = stats.total_ns.saturating_add(ns);
-        stats.longest_ns = stats.longest_ns.max(ns);
+        self.stats.ended(ns, replaced, millihertz);
     }
 
     /// Shares `display`'s buffers with the service of its GPU `name`, on

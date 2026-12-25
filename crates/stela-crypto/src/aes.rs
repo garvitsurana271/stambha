@@ -236,3 +236,45 @@ cipher!(
     32,
     "AES-256 with the host's usable backend."
 );
+
+impl Aes128 {
+    /// AES-XTS over `blocks` in place with this as the data cipher, `tweak`
+    /// being the first block's: the data-unit number already encrypted under
+    /// the tweak key. Returns whether it ran. Without usable AES
+    /// instructions it does not touch `blocks`, and the caller goes through
+    /// the block API, whose results are the same.
+    ///
+    /// One kernel call covers a whole data unit, where the block API costs a
+    /// call, a control register read on UEFI and two integer passes over the
+    /// data for every eight blocks.
+    #[must_use]
+    pub fn xts_in_place(&self, tweak: &[u8; 16], blocks: &mut [[u8; 16]], encrypt: bool) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if let Some((schedule, _)) = self
+            .hardware
+            .as_ref()
+            .filter(|_| super::x86_64::aes_usable())
+        {
+            let (kernel, keys): (unsafe extern "sysv64" fn(_, _, _, _, _), _) = if encrypt {
+                (super::x86_64::xts_encrypt, &schedule.enc)
+            } else {
+                (super::x86_64::xts_decrypt, &schedule.dec)
+            };
+            // SAFETY: the AES and SSE controls were just checked, the
+            // schedule holds rounds + 1 keys for this direction and `blocks`
+            // is an exclusive extent of whole blocks.
+            unsafe {
+                kernel(
+                    keys.as_ptr(),
+                    tweak.as_ptr(),
+                    blocks.as_mut_ptr().cast::<u8>(),
+                    blocks.len(),
+                    schedule.rounds,
+                );
+            }
+            return true;
+        }
+        let _ = (tweak, blocks, encrypt);
+        false
+    }
+}

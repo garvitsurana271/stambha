@@ -626,6 +626,14 @@ fn commit(
         asm.mov_load(Qword, Rax, to(offset_of!(Record, contexts) + half * 8));
         asm.mov_store(Qword, Mem::base(Rcx, (half * 8) as i32), Rax);
     }
+    // Every paired frame of before fails from here on.
+    let moves = offset_of!(super::chain::ChainControl, moves);
+    asm.alu_imm8(
+        Alu::Add,
+        Qword,
+        Mem::base(Rcx, (moves - contexts) as i32),
+        1,
+    );
     let salts = offset_of!(super::chain::ChainControl, salts);
     asm.place(Rcx, Place::new(Anchor::Control, salts));
     asm.mov_load(Qword, Rax, to(offset_of!(Record, salts)));
@@ -1307,6 +1315,8 @@ mod tests {
             assert_eq!(self.words.status, 0);
             assert_eq!(self.state.anchors[Anchor::Cells], 0x1234_5000);
             assert_eq!(self.control.contexts, [11, 12]);
+            // Its paired frames fail from here on.
+            assert_eq!(self.control.moves, 1);
             assert_eq!(self.control.salts, [5, 7]);
         }
     }

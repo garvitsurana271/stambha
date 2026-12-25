@@ -76,9 +76,11 @@
 //! stack pointer first ([`EXIT_RETURN`]), so native code may leave words
 //! on the host stack between blocks: a guest call pushes a paired frame
 //! and calls its own exit ([`paired_call`]), and the return whose target
-//! and contexts are the frame's takes a host `ret` into the call's
-//! continuation ([`paired_return`], [`paired_tail`]), which the CPU's
-//! return predictor serves, instead of a probe and an indirect jump.
+//! and key (retire epoch and context moves) are the frame's takes a host
+//! `ret` into the call's continuation, in its own block
+//! ([`paired_return_in_block`]) or its exit's tail ([`paired_tail`]), which
+//! the CPU's return predictor serves, instead of a probe and an indirect
+//! jump.
 use crate::x86_64::asm::{
     Alu, BitTest, Code, Cond,
     Gpr::{self, R8, R9, R10, R11, Rax, Rcx, Rdx},
@@ -321,6 +323,13 @@ pub struct DirectExit {
 }
 
 impl DirectExit {
+    /// Whether this is a paired call's continuation ([`paired_call`]),
+    /// which lies before the call's own exit: of the exits a block falls
+    /// through at, the one that leaves instructions unrun, all of them.
+    pub fn is_continuation(&self) -> bool {
+        self.kind == ExitKind::Fallthrough && self.skipped != 0
+    }
+
     pub fn word(&self) -> ExitWord {
         ExitWord {
             kind: self.kind,
@@ -426,12 +435,19 @@ pub struct ChainControl {
     pub reserved: u32,
     /// The host address of the board's retire epoch, which every step that
     /// retires blocks advances, or 0 with `frame_room` 0. A frame holds
-    /// the epoch of its push; a return takes it only while the epoch is
-    /// unchanged, as its continuation may lie in a block retired since.
+    /// the epoch of its push plus `moves`; a return takes it only while
+    /// that sum is unchanged, as its continuation may lie in a block
+    /// retired since or in other contexts.
     pub retire_epoch: u64,
     /// What paired frames did ([`PairCount`]): native code's counts, which
     /// only grow.
     pub pairs: [u64; PAIR_COUNTS],
+    /// Advanced by every native write of `contexts` (a transition's commit
+    /// and a native TTBR0 switch), and never lowered: as the retire epoch only grows too,
+    /// their sum, which a paired frame holds, is unchanged only while both
+    /// are. The engine's own writes of `contexts` come between native runs,
+    /// which keep no frames.
+    pub moves: u64,
 }
 
 /// The counts of [`ChainControl::pairs`].
@@ -459,10 +475,10 @@ impl PairCount {
 pub const DEFAULT_FRAME_BOUND: u32 = 64;
 /// Bytes of one paired frame on the host stack, from the top of the stack
 /// down: the host return address, the guest return address, the calling
-/// block's word, the retire epoch and the lower and upper half's contexts
-/// ([`FrameWord`]). A multiple of 16, so code between blocks keeps its
-/// stack alignment.
-pub const FRAME_BYTES: usize = 48;
+/// block's word and the frame's key, the retire epoch plus the context
+/// moves ([`ChainControl::moves`], [`FrameWord`]). A multiple of 16, so
+/// code between blocks keeps its stack alignment.
+pub const FRAME_BYTES: usize = 32;
 
 /// The words of a paired frame above its host return address, by their
 /// offset from RSP while the return address is on top.
@@ -470,17 +486,15 @@ pub const FRAME_BYTES: usize = 48;
 enum FrameWord {
     Address = 8,
     Block = 16,
-    Epoch = 24,
-    LowerContext = 32,
-    UpperContext = 40,
+    Key = 24,
 }
-const _: () = assert!(FrameWord::UpperContext as usize + 8 == FRAME_BYTES);
+const _: () = assert!(FrameWord::Key as usize + 8 == FRAME_BYTES);
 
 // Epoch and observed state are naturally aligned atomic-width words. Capture
 // and storage owners keep the mapped control alive for every embedded address.
 const _: () = assert!(core::mem::offset_of!(ChainControl, interrupt_epoch) == 64);
 const _: () = assert!(core::mem::offset_of!(ChainControl, observed_interrupt_epoch) == 72);
-const _: () = assert!(core::mem::size_of::<ChainControl>() == 184);
+const _: () = assert!(core::mem::size_of::<ChainControl>() == 192);
 // The gates read the quiet word with no displacement, on `block`'s line.
 const _: () = assert!(core::mem::offset_of!(ChainControl, quiet) == 0);
 
@@ -895,6 +909,15 @@ impl TableReader {
         lookup_slot(pc, key, self.generation().mask)
     }
 
+    /// Have the host bring the set a [`Self::find`] of `pc` with `key` soon
+    /// reads into its caches: a hint, which changes nothing it finds.
+    #[inline]
+    pub fn prefetch(&self, pc: u64, key: u64) {
+        let generation = self.generation();
+        let slot = lookup_slot(pc, key, generation.mask);
+        prefetch(generation.slots.get(slot));
+    }
+
     /// The entry of `pc` with `key` as a probe would find it
     /// ([`Self::find`] at [`Self::slot`]), in one table.
     #[inline]
@@ -924,6 +947,21 @@ impl TableReader {
         let generation = self.generation();
         (generation.slots.address(), generation.mask)
     }
+}
+
+/// Have the host bring the line of `at` into its caches ahead of its use, so
+/// that several lines a path reads in turn come from memory at once: a hint
+/// with no effect on any value.
+#[inline(always)]
+pub fn prefetch<T>(at: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is x86-64's baseline, and a prefetch faults on no address.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(at).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
 }
 
 /// The entry of `pc` with `key` in the set of `slot`, as a probe would find
@@ -2173,6 +2211,13 @@ impl LookupTable {
 
     /// Put `entry` in `slot` alone, and in every cell of its PC.
     pub fn set(&mut self, slot: usize, entry: LookupEntry) {
+        // Whether the set is in the list of the entry's group already: every
+        // set holding an entry of a group is ([`Granule`]). An ITLB page
+        // taken again after a TLBI of everything mostly takes the place of
+        // its older self, whose context keeps its salt. Pushed each time,
+        // the set would fill the list with copies of itself, which every
+        // TLBI or two sorts out again.
+        let mut listed_already = false;
         if self.grouping == Grouping::Pc {
             // A page of a context that leaves: a drop. Another page put
             // out of the slot is not one; its translation still holds.
@@ -2181,6 +2226,9 @@ impl LookupTable {
                 self.dropped(resident.pc);
             }
             self.note_rekey(slot, &entry);
+            listed_already = resident.key != 0
+                && entry.key != 0
+                && self.grouping.of(&resident) == self.grouping.of(&entry);
         }
         self.put(slot, entry);
         if entry.key == 0 {
@@ -2196,6 +2244,10 @@ impl LookupTable {
                     entry,
                 );
             }
+        }
+        if listed_already {
+            debug_assert!(self.lists_set(slot / 2, &entry));
+            return;
         }
         let set = (slot / 2) as u32;
         let group = self.grouping.of(&entry);
@@ -2243,6 +2295,19 @@ impl LookupTable {
             }
         }
         listed.sets.push(set);
+    }
+
+    /// Whether set `set` is in the list of `entry`'s group, as every set
+    /// holding an entry of the group is.
+    fn lists_set(&self, set: usize, entry: &LookupEntry) -> bool {
+        self.granules
+            .get(&self.grouping.of(entry))
+            .is_some_and(|&place| {
+                self.lists[place as usize]
+                    .sets
+                    .iter()
+                    .any(|&listed| listed as usize == set)
+            })
     }
 
     /// Drop the sets of each group's list that hold none of its entries,
@@ -2621,6 +2686,15 @@ const OBSERVED_INTERRUPT_EPOCH: i32 =
 const FRAME_ROOM: i32 = core::mem::offset_of!(ChainControl, frame_room) as i32;
 const RETIRE_EPOCH: i32 = core::mem::offset_of!(ChainControl, retire_epoch) as i32;
 const PAIRS: i32 = core::mem::offset_of!(ChainControl, pairs) as i32;
+const MOVES: i32 = core::mem::offset_of!(ChainControl, moves) as i32;
+
+/// R8 = a paired frame's key now: the board's retire epoch plus the context
+/// moves ([`ChainControl::moves`]), RCX at the control.
+fn frame_key(asm: &mut crate::x86_64::asm::Asm) {
+    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
+    asm.mov_load(Qword, R8, Mem::base(R8, 0));
+    asm.alu_load(Alu::Add, Qword, R8, Mem::base(Rcx, MOVES));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Interruption {
@@ -3372,11 +3446,11 @@ fn link_body(
 /// target, RDX its word), before its exit: unless the frames already below
 /// the entry's stack fill the control's room, a paired frame
 /// ([`FRAME_BYTES`]) and a host `call` of the exit that follows, whose
-/// return comes back to a jump to the call's continuation. The frame holds
-/// `return_address`, the calling block's word, the board's retire epoch
-/// and both halves' contexts, under the call's own return address, so a
-/// guest return to `return_address` in this native run, in the same
-/// contexts, can `ret` into the continuation ([`paired_return`]). The
+/// return comes back to the call's continuation, right behind it. The frame holds
+/// `return_address`, the calling block's word and its key (the board's
+/// retire epoch plus the context moves), under the call's own return
+/// address, so a guest return to `return_address` in this native run, with
+/// no context moved, can `ret` into the continuation ([`paired_return`]). The
 /// continuation is the caller's own exit to `return_address`, which runs
 /// none of the block's instructions: the call's exit counted them. A call
 /// past the room counts its refusal and takes the exit as a plain one;
@@ -3387,13 +3461,17 @@ fn link_body(
 /// block, thunk and tail leaves RSP as it found it but for these. A run
 /// that leaves native code at any exit leaves every frame with it, as the
 /// exit reloads RSP: an exit the called code takes before its return, or
-/// the call's own exit while unlinked, discards the frames whole. The jump
-/// to the continuation is the patch this returns, which the caller binds
-/// after the call's exit.
+/// the call's own exit while unlinked, discards the frames whole.
+///
+/// `continuation` emits the continuation, which nothing falls out of, right
+/// where the call returns to: a return then runs into it with no jump over
+/// the call's exit, in the cache line the call left. The caller emits that
+/// exit after this, [`PAIR_REFUSED_BYTES`] past the continuation.
 pub(crate) fn paired_call(
     asm: &mut crate::x86_64::asm::Asm,
     return_address: GuestAddress,
-) -> crate::x86_64::asm::Patch {
+    continuation: impl FnOnce(&mut crate::x86_64::asm::Asm),
+) {
     asm.place(Rcx, CONTROL);
     asm.test(Qword, Rcx, Rcx);
     let uncontrolled = asm.jcc(Cond::E);
@@ -3402,15 +3480,14 @@ pub(crate) fn paired_call(
     asm.alu(Alu::Sub, Qword, R8, Gpr::Rsp);
     asm.alu_load(Alu::Cmp, Dword, R8, Mem::base(Rcx, FRAME_ROOM));
     let refused = asm.jcc(Cond::Ae);
-    asm.push_rm(Mem::base(Rcx, CONTEXTS + 8));
-    asm.push_rm(Mem::base(Rcx, CONTEXTS));
-    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
-    asm.push_rm(Mem::base(R8, 0));
+    frame_key(asm);
+    asm.push(R8);
     asm.push_rm(Mem::base(Rcx, BLOCK));
     asm.guest_imm64(R8, return_address);
     asm.push(R8);
     let call = asm.call();
-    let continuation = asm.jmp();
+    continuation(asm);
+    let refusal = asm.len();
     asm.bind(refused);
     asm.alu_imm8(
         Alu::Add,
@@ -3418,26 +3495,31 @@ pub(crate) fn paired_call(
         Mem::base(Rcx, PairCount::Refused.offset()),
         1,
     );
+    debug_assert_eq!(asm.len() - refusal, PAIR_REFUSED_BYTES);
     asm.bind(call);
     asm.bind(uncontrolled);
-    continuation
 }
+
+/// Bytes between a [`paired_call`]'s continuation and the call's own exit:
+/// the count of a call past the room.
+pub(crate) const PAIR_REFUSED_BYTES: usize = 8;
 
 /// The start of a return to the target in RAX, from a block that ran `ran`
 /// instructions, in code that RCX, R8 and flags are free in, before its
 /// lookup: when the host stack holds a frame ([`paired_call`]), which it
 /// does below the entry's stack pointer, and that frame holds the target,
-/// the board's retire epoch has not moved since its push, both halves'
-/// contexts are the frame's, no interruption is pending and budget is
+/// neither the board's retire epoch nor the contexts moved since its push
+/// (its key, [`ChainControl::moves`]), no interruption is pending and budget is
 /// left, the return counts `ran`, names the calling block again and
 /// `ret`s into the frame's continuation, taking the frame. Anything else
 /// goes on to the lookup, its frames left in place.
 ///
 /// A frame's continuation is an exit to its address from a block that ran
-/// in the frame's contexts, so any return to that address in those
-/// contexts in the same native run may take it, whichever call pushed it:
+/// in the frame's contexts, so any return to that address with no context
+/// moved in the same native run may take it, whichever call pushed it:
 /// in one run the PE's ITLB changes only by contexts (a native SVC, ERET
-/// or exception entry loads another state's), and a TLBI, a TTBR or
+/// or exception entry loads another state's and advances the moves, even
+/// back to the frame's), and a TLBI, a TTBR or
 /// translation control write and every fill leave native code, which
 /// discards the frames. A block retired meanwhile, by any PE, advances
 /// the epoch, which every frame of the run then fails, so a return never
@@ -3447,12 +3529,56 @@ pub(crate) fn paired_return(asm: &mut crate::x86_64::asm::Asm, ran: u32) -> Opti
     paired_return_for(asm, ran, false)
 }
 
+/// [`paired_return`] at the end of a return's own block, before its exit:
+/// a return whose call paired a frame, as nearly every one has, then goes
+/// from its block to its caller by one host `ret`, where the exit's jump
+/// to a tail elsewhere ([`paired_tail`]) came first. Over a program of
+/// thousands of functions that jump is a branch the host's predictor has
+/// no room for and a cache line it has not fetched. A return that takes no
+/// frame takes the jump this gives, past what the caller puts behind the
+/// `ret`, to the exit, and counts there: its tail looks again.
+pub(crate) fn paired_return_in_block(
+    asm: &mut crate::x86_64::asm::Asm,
+    ran: u32,
+) -> Option<crate::x86_64::asm::Patch> {
+    let (misses, empty) = paired_return_hit(asm, ran, false)?;
+    for miss in misses {
+        asm.bind(miss);
+    }
+    asm.bind(empty);
+    Some(asm.jmp())
+}
+
 /// [`paired_return`] for code whose aliases share translations
-/// (`sharing`): the continuation runs at the page of the frame's address,
-/// which the state's page base takes first ([`enter_page`]). A position
-/// independent block pairs only a call whose return address is in its
-/// own page (`x86_64::block::paired_exit`), so that page is the caller's.
+/// (`sharing`), whose frames not taken it counts.
 fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool) -> Option<()> {
+    let (misses, empty) = paired_return_hit(asm, ran, sharing)?;
+    for miss in misses {
+        asm.bind(miss);
+    }
+    asm.alu_imm8(
+        Alu::Add,
+        Qword,
+        Mem::base(Rcx, PairCount::Missed.offset()),
+        1,
+    );
+    asm.bind(empty);
+    Some(())
+}
+
+/// The check of [`paired_return`] and the `ret` of a frame it takes, with
+/// the short jumps of a frame it does not take and of a stack without one.
+/// Where aliases share translations (`sharing`) the continuation runs at
+/// the page of the frame's address, which the state's page base takes
+/// first ([`enter_page`]). A position independent block pairs only a call
+/// whose return address is in its own page (`x86_64::block::paired_exit`),
+/// so that page is the caller's.
+#[allow(clippy::type_complexity)]
+fn paired_return_hit(
+    asm: &mut crate::x86_64::asm::Asm,
+    ran: u32,
+    sharing: bool,
+) -> Option<(Vec<crate::x86_64::asm::Patch>, crate::x86_64::asm::Patch)> {
     let ran = i32::try_from(i64::from(ran) << ACCOUNT_LANE_BITS).ok()?;
     let frame = |word: FrameWord| Mem::base(Gpr::Rsp, word as i32);
     asm.alu_load(
@@ -3466,15 +3592,9 @@ fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool)
     let mut misses = Vec::new();
     asm.alu_load(Alu::Cmp, Qword, Rax, frame(FrameWord::Address));
     misses.push(asm.jcc8(Cond::Ne));
-    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
-    asm.mov_load(Qword, R8, Mem::base(R8, 0));
-    asm.alu_load(Alu::Cmp, Qword, R8, frame(FrameWord::Epoch));
+    frame_key(asm);
+    asm.alu_load(Alu::Cmp, Qword, R8, frame(FrameWord::Key));
     misses.push(asm.jcc8(Cond::Ne));
-    for (half, word) in [(0, FrameWord::LowerContext), (1, FrameWord::UpperContext)] {
-        asm.mov_load(Qword, R8, Mem::base(Rcx, CONTEXTS + 8 * half));
-        asm.alu_load(Alu::Cmp, Qword, R8, frame(word));
-        misses.push(asm.jcc8(Cond::Ne));
-    }
     // A transfer left and no interruption pending. A return spends none,
     // and counts the block's instructions.
     misses.push(stop_check(asm, Interruption::Quiet, false));
@@ -3489,19 +3609,9 @@ fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool)
         1,
     );
     enter_page(asm, sharing, Rax, R8);
-    // ret 40: into the continuation, the rest of the frame taken.
+    // ret 24: into the continuation, the rest of the frame taken.
     asm.fixed(&[0xc2, (FRAME_BYTES - 8) as u8, 0]);
-    for miss in misses {
-        asm.bind(miss);
-    }
-    asm.alu_imm8(
-        Alu::Add,
-        Qword,
-        Mem::base(Rcx, PairCount::Missed.offset()),
-        1,
-    );
-    asm.bind(empty);
-    Some(())
+    Some((misses, empty))
 }
 
 /// Bytes of the cell probe of a [`lookup_dispatcher`], which comes first.
@@ -3517,9 +3627,13 @@ pub const STAMPING_PROBE_ENTRY: usize = PROBE_ENTRY + 640;
 /// Bytes in a tail's call of a probe: `mov edx, word`, `call probe` and
 /// `jmp r9` into the block the probe found.
 pub const TAIL_BYTES: usize = 5 + 5 + 3;
-/// Bytes in a [`cell_tail`]: the target's and the cell's MOVABS and the
-/// call of the cell probe.
-pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES;
+/// Bytes in a [`cell_tail`], padded: the target's and the cell's MOVABS,
+/// the call of the cell probe, and before the tail's `jmp r9` the compare
+/// with the linked entry, `jne` and direct jump of [`linked_jump`]. 47
+/// bytes take the 48 that a tail without those takes in an arena of 16-byte
+/// steps.
+pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES + 7 + 2 + 5;
+const _: () = assert!(CELL_TAIL_BYTES <= 48);
 
 /// The probes the per-site tails of the exits of branches that set `btype`
 /// jump to ([`lookup_tail`]): the target in RAX, the tail's word in EDX.
@@ -3537,7 +3651,9 @@ pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES;
 /// Every tail calls its probe, which returns to it with the block's code in
 /// R9 for the tail's own `jmp r9`: the host predicts that jump per site,
 /// where one shared indirect jump in the probes mispredicted across many
-/// hot sites. The return pops the call's return stack entry, so the stack
+/// hot sites. A cell's tail jumps straight to the block it was linked with
+/// when R9 holds that one ([`linked_jump`]). The return pops the call's
+/// return stack entry, so the stack
 /// stays as the tail found it; a cell probe that goes on to the table probe
 /// jumps there with the return address kept, and an exit to the engine
 /// reloads RSP ([`EXIT_RETURN`]).
@@ -3778,8 +3894,10 @@ fn stamp(asm: &mut crate::x86_64::asm::Asm) {
     asm.bind(kept);
 }
 
-/// Bytes in a [`stamped_tail`]: 132 at most, with a 32-bit displacement
-/// for the stamp of a cell numbered 8 or above.
+/// Bytes in a [`stamped_tail`], padded: the longest, of a nonzero BTYPE
+/// with aliases sharing translations and a 32-bit displacement for the
+/// stamp of a cell numbered 8 or above, fits
+/// (`the_longest_stamped_tail_fits_its_bytes`).
 pub const STAMPED_TAIL_BYTES: usize = 176;
 
 /// The tail at host address `at` of a hot direct exit to `target` out of
@@ -3959,8 +4077,11 @@ fn stamped_with_policy(
     for patch in to_tail {
         crate::x86_64::asm::resolve(&mut code, patch, tail_at);
     }
-    let cell_code = cell_tail(at + tail_at as u64, cell, target, word, ran, probe)?;
-    code.asm().fixed(&cell_code);
+    code.asm().mov_imm64(Rax, target);
+    code.asm().mov_imm64(R9, cell);
+    call_probe(&mut code, at, word, ran, probe)?;
+    linked_jump(&mut code, at, entry, Compare::Whole)?;
+    code.asm().jmp_rm(R9);
     let padding = STAMPED_TAIL_BYTES.checked_sub(code.len())?;
     for _ in 0..padding {
         code.asm().int3();
@@ -4399,7 +4520,13 @@ fn fill_jump_cache(asm: &mut crate::x86_64::asm::Asm) {
 /// the target in RAX, which the exit's patch point did not load, the word
 /// in EDX as in a [`lookup_tail`], then a call of the cell probe at `probe`
 /// ([`CELL_PROBE_ENTRY`]), which returns only when it found the block, and
-/// the tail's own jump into it. `None` as for a [`lookup_tail`].
+/// the tail's own jump into it: a direct one while the block is at `linked`,
+/// the entry the cell held at the link ([`linked_jump`]), else through R9.
+///
+/// `linked` is compared by its low half, so the caller names one only when
+/// every block the probes can find lies in one window of at most 4 GiB
+/// with it. Without one, or with one out of a direct jump's reach, the tail
+/// has the jump through R9 alone. `None` as for a [`lookup_tail`].
 pub fn cell_tail(
     at: u64,
     cell: u64,
@@ -4407,12 +4534,92 @@ pub fn cell_tail(
     word: impl Into<ExitWord>,
     ran: u32,
     probe: u64,
+    linked: Option<u64>,
 ) -> Option<[u8; CELL_TAIL_BYTES]> {
     let mut code = Code::new();
     code.asm().mov_imm64(Rax, target);
-    code.asm().mov_imm64(R9, cell);
-    tail(&mut code, at, word.into(), ran, probe)?;
+    through_cell(&mut code, at, cell, word.into(), ran, probe, linked)?;
+    let padding = CELL_TAIL_BYTES.checked_sub(code.len())?;
+    for _ in 0..padding {
+        code.asm().int3();
+    }
     code.try_into().ok()
+}
+
+/// A [`cell_tail`] in `code` after its target, unpadded.
+fn through_cell(
+    code: &mut Code,
+    at: u64,
+    cell: u64,
+    word: ExitWord,
+    ran: u32,
+    probe: u64,
+    linked: Option<u64>,
+) -> Option<()> {
+    code.asm().mov_imm64(R9, cell);
+    call_probe(code, at, word, ran, probe)?;
+    if let Some(linked) = linked {
+        // Out of reach it adds nothing, and the jump through R9 serves.
+        let _ = linked_jump(code, at, linked, Compare::LowHalf);
+    }
+    code.asm().jmp_rm(R9);
+    Some(())
+}
+
+/// How [`linked_jump`] compares the found block's address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compare {
+    /// All of it, through R8: 10 bytes.
+    Whole,
+    /// Its low 32 bits, exact only where every block lies in one window of
+    /// at most 4 GiB: 7 bytes, which keep a [`cell_tail`] within 48.
+    LowHalf,
+}
+
+/// In a tail in `code`, which runs from `at`, after its probe returned the
+/// found block's code in R9: a direct jump to `linked`, the entry the cell
+/// held when the tail was made, taken when R9 is that address; else the
+/// tail goes on to its `jmp r9`.
+///
+/// A direct exit has one target, so its cell nearly always holds the block
+/// it was linked with, yet the host knows where `jmp r9` goes only once its
+/// predictor has met it: at each of many sites that run seldom, its front
+/// end waited for the probe's loads. It decodes a direct jump without them,
+/// and predicts an unmet `jne` not taken. On a Ryzen 5 5600G `jmp r9`
+/// mispredicted at every transfer of a ring of 4096 cell tails
+/// (`linked_cell_tail_costs`). A tail whose block was replaced since costs
+/// a taken `jne` more where the host has met it, and no more than before
+/// where it has not. The probe's checks decide the block as before: one
+/// replaced since the link has another address, or is the block at this one.
+///
+/// `None`, with nothing added, when `linked` is out of a direct jump's
+/// reach.
+fn linked_jump(code: &mut Code, at: u64, linked: u64, compare: Compare) -> Option<()> {
+    const JNE_BYTES: usize = 2;
+    let start = code.len();
+    let compared = match compare {
+        Compare::Whole => 10,
+        Compare::LowHalf => 7,
+    };
+    let jump_at = at + (start + compared + JNE_BYTES) as u64;
+    let to_linked = jump(jump_at, linked)?;
+    // From the end of the LEA, for the whole compare.
+    let displacement = relative(at + (start + 7) as u64, linked)?;
+    let mut asm = code.asm();
+    match compare {
+        Compare::Whole => {
+            // lea r8, [rip + linked]
+            asm.fixed(&[0x4c, 0x8d, 0x05]);
+            asm.fixed(&displacement.to_le_bytes());
+            asm.alu(Alu::Cmp, Qword, R9, R8);
+        }
+        Compare::LowHalf => asm.alu_imm32(Alu::Cmp, Dword, R9, linked as u32 as i32),
+    }
+    let other = asm.jcc8(Cond::Ne);
+    debug_assert_eq!(asm.len(), start + compared + JNE_BYTES);
+    asm.fixed(&to_linked);
+    asm.bind(other);
+    Some(())
 }
 
 /// A [`cell_tail`] that takes the target in RAX as it is: for tests that
@@ -4424,10 +4631,10 @@ fn rax_cell_tail(
     word: impl Into<ExitWord>,
     ran: u32,
     probe: u64,
+    linked: Option<u64>,
 ) -> Option<Vec<u8>> {
     let mut code = Code::new();
-    code.asm().mov_imm64(R9, cell);
-    tail(&mut code, at, word.into(), ran, probe)?;
+    through_cell(&mut code, at, cell, word.into(), ran, probe, linked)?;
     Some(code.into_bytes())
 }
 
@@ -4507,6 +4714,13 @@ pub fn open_predicted_tail(
 /// `mov edx` with `word` and `ran`, `call probe` and `jmp r9`, the site's
 /// own jump into the block the probe found ([`lookup_dispatcher`]).
 fn tail(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Option<()> {
+    call_probe(code, at, word, ran, probe)?;
+    code.asm().jmp_rm(R9);
+    Some(())
+}
+
+/// [`tail`] up to its call, which returns with the found block's code in R9.
+fn call_probe(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Option<()> {
     if ran >= 1 << (u32::BITS - ExitWord::RAN_SHIFT) {
         return None;
     }
@@ -4515,7 +4729,6 @@ fn tail(code: &mut Code, at: u64, word: ExitWord, ran: u32, probe: u64) -> Optio
     let call = asm.call();
     let relative = relative(at + call.end() as u64, probe)?;
     code.patch(call.offset(), relative.to_le_bytes());
-    code.asm().jmp_rm(R9);
     Some(())
 }
 
@@ -5072,6 +5285,61 @@ mod tests {
             table.table_bytes(),
             2 * MIN_LOOKUP_ENTRIES * size_of::<LookupEntry>()
         );
+    }
+
+    /// A page taken again over its older self, as after each TLBI of
+    /// everything, lists its set once, and pages that take each other's
+    /// places stay listed: forgetting a granule finds every entry of it.
+    #[test]
+    fn pages_taken_again_in_place_are_listed_once_and_found() {
+        const PAGE: u64 = 0xffff_fe00_0123_4000;
+        // The same pages in contexts of one salt, each forgotten before the
+        // next is made.
+        let again = |made: u64| made * LOOKUP_SALTS as u64 + 3;
+        let mut itlb = LookupTable::itlb();
+        for made in 1..=100 {
+            for page in (0..4).map(|n| PAGE + 0x1000 * n) {
+                let context = again(made);
+                itlb.set(
+                    itlb_slot(page, context),
+                    LookupEntry::page(page, context, 1),
+                );
+            }
+        }
+        let place = itlb.granules[&(PAGE >> GRANULE_SHIFT)] as usize;
+        assert_eq!(itlb.lists[place].sets.len(), 4);
+
+        // Pages of three granules that share sets, in any order.
+        let mut draws = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |below: u64| {
+            draws ^= draws << 13;
+            draws ^= draws >> 7;
+            draws ^= draws << 17;
+            draws % below
+        };
+        let bases = [0u64, 1, 2].map(|n| PAGE ^ (n << (PAGE_SHIFT + ITLB_SET_BITS)));
+        for _ in 0..2000 {
+            for _ in 0..40 {
+                let page = bases[draw(3) as usize] + 0x1000 * draw(4);
+                let context = again(1 + draw(3));
+                let slot = itlb_slot(page, context) ^ draw(2) as usize;
+                match draw(3) {
+                    0 => itlb.set(slot, LookupEntry::page(page, context, 1 + draw(2))),
+                    _ => itlb.insert(slot & !1, LookupEntry::page(page, context, 1)),
+                }
+            }
+            let base = bases[draw(3) as usize];
+            itlb.forget_range(base..=base + 0x3fff, u64::MAX);
+            let left = itlb
+                .sets
+                .iter()
+                .map(|slot| slot.load())
+                .filter(|entry| {
+                    entry.key != 0 && entry.pc >> GRANULE_SHIFT == base >> GRANULE_SHIFT
+                })
+                .count();
+            assert_eq!(left, 0, "an entry no list names");
+        }
     }
 
     /// A span's ITLB entries go in every context its salts reach, wherever
@@ -6066,6 +6334,7 @@ mod tests {
             ExitKind::Return,
             3,
             0x2000,
+            None,
         )
         .unwrap();
         assert_eq!(&cell[..2], &[0x48, 0xb8]);
@@ -6075,7 +6344,31 @@ mod tests {
         assert_eq!(&cell[20..25], &expected[..5]);
         // call probe; jmp r9.
         assert_eq!(&cell[25..30], &[0xe8, 0xe2, 0x0f, 0, 0]);
-        assert_eq!(&cell[30..], &[0x41, 0xff, 0xe1]);
+        assert_eq!(&cell[30..33], &[0x41, 0xff, 0xe1]);
+        assert!(cell[33..].iter().all(|byte| *byte == 0xcc));
+        // With the entry linked: cmp r9d, entry; jne +5; jmp entry; jmp r9.
+        let linked = |entry: u64| {
+            let word = ExitKind::Return;
+            cell_tail(
+                0x1000,
+                0xdead_beef_0000,
+                0x4000,
+                word,
+                3,
+                0x2000,
+                Some(entry),
+            )
+            .unwrap()
+        };
+        let direct = linked(0x9000_1234);
+        // Beyond a direct jump's reach the tail is the one without an entry.
+        assert_eq!(direct, cell);
+        let direct = linked(0x7000_1234);
+        assert_eq!(direct[..30], cell[..30]);
+        assert_eq!(&direct[30..37], &[0x41, 0x81, 0xf9, 0x34, 0x12, 0, 0x70]);
+        assert_eq!(&direct[37..39], &[0x75, 5]);
+        assert_eq!(&direct[39..44], &jump(0x1000 + 39, 0x7000_1234).unwrap());
+        assert_eq!(&direct[44..], &[0x41, 0xff, 0xe1]);
         assert!(lookup_tail(0, ExitKind::Return, 0, 1 << 40, 0).is_none());
         assert!(lookup_tail(0, ExitKind::Return, 1 << 12, 0, 0).is_none());
         for btype in 0..4 {
@@ -6086,6 +6379,32 @@ mod tests {
             }
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             assert!(dispatcher_with_policy(btype, Interruption::Legacy).is_some());
+        }
+    }
+
+    /// The longest form: aliases sharing translations, a nonzero BTYPE, the
+    /// last stamped cell and the most instructions run.
+    #[test]
+    fn the_longest_stamped_tail_fits_its_bytes() {
+        for btype in 0..4 {
+            let tail = stamped_branch_tail_for(
+                0x1000,
+                0xdead_beef_0000,
+                STAMPED_CELLS as u32 - 1,
+                0xffff_fe00_1234_5678,
+                ExitKind::Indirect,
+                (1 << (u32::BITS - ExitWord::RAN_SHIFT)) - 1,
+                i32::MAX as u32,
+                0x7000_1234,
+                0x2000,
+                btype,
+                true,
+            )
+            .expect("a stamped tail");
+            // The padding begins right after the tail's last jump.
+            let end = tail.iter().rposition(|byte| *byte != 0xcc).unwrap() + 1;
+            assert_eq!(&tail[end - 3..end], &[0x41, 0xff, 0xe1]);
+            std::println!("BTYPE {btype}: {end} bytes");
         }
     }
 

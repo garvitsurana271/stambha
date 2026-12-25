@@ -186,9 +186,10 @@ impl RootCpu {
             .map_err(|error| self.health.fail(error))
     }
     fn now(&self) -> Result<u64, WorkError> {
-        self.check_cpu()?;
         let flags = flags_disable();
-        let result = self.sample();
+        // The check and the sample share one IF-clear scope, as in
+        // `CounterEpoch::sample_ticks`: nothing runs between them.
+        let result = self.check_cpu().and_then(|()| self.sample());
         // SAFETY: enclosing save, no switch/callback or migration.
         unsafe {
             restore(flags);

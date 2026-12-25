@@ -36,6 +36,7 @@ impl ParseState<'_> {
             "--parallel" => options.parallel = true,
             "--serialized" => options.parallel = false,
             "--profile" => options.profile = true,
+            PROFILE_LOOPS => options.profile_loops = true,
             "--lid-sleep" => options.lid_sleep = true,
             "--brightness-keys" => options.brightness_keys = true,
             ACPI_HARDWARE => options.acpi_hardware = true,
@@ -51,6 +52,18 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            SHADOW_WINDOW => {
+                let window = value()
+                    .and_then(|text| {
+                        SHADOW_WINDOWS
+                            .into_iter()
+                            .find(|window| alloc::format!("{window}") == text)
+                    })
+                    .ok_or(Error::ShadowWindow)?;
+                if options.shadow_window.replace(window).is_some() {
+                    return Err(Error::DuplicateShadowWindow);
+                }
+            }
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,
@@ -96,6 +109,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateRefillCap);
                 }
             }
+            REFILL_LEARN => {
+                let on = match value() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(Error::RefillLearn),
+                };
+                if options.refill_learn.replace(on).is_some() {
+                    return Err(Error::DuplicateRefillLearn);
+                }
+            }
             TLBI_VERIFY_CHECK => flag(
                 &mut options.tlbi_verify_check,
                 Error::DuplicateTlbiVerifyCheck,
@@ -134,6 +157,10 @@ impl ParseState<'_> {
             }
             STORE_ESP => options.store_esp = true,
             IO_CSTATES => options.io_cstates = true,
+            REALTEK_LINK_PER_RUN => options.realtek_link_per_run = true,
+            NETWORK_RETARGET => options.network_retarget = true,
+            DISK_LOOK_ANY_PE => options.disk_look_any_pe = true,
+            SKIP_LATE_NVIDIA => options.skip_late_nvidia = true,
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);
@@ -154,6 +181,56 @@ impl ParseState<'_> {
                 };
                 if options.hybrid_scanout.replace(on).is_some() {
                     return Err(Error::DuplicateHybridScanout);
+                }
+            }
+            EARLY_FLIP => {
+                let on = match value().ok_or(Error::EarlyFlip)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::EarlyFlip),
+                };
+                if options.early_flip.replace(on).is_some() {
+                    return Err(Error::DuplicateEarlyFlip);
+                }
+            }
+            VBLANK_HOLD => {
+                let on = match value().ok_or(Error::VblankHold)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::VblankHold),
+                };
+                if options.vblank_hold.replace(on).is_some() {
+                    return Err(Error::DuplicateVblankHold);
+                }
+            }
+            PROMPT_JOBS => {
+                let on = match value().ok_or(Error::PromptJobs)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::PromptJobs),
+                };
+                if options.prompt_jobs.replace(on).is_some() {
+                    return Err(Error::DuplicatePromptJobs);
+                }
+            }
+            HOLD_SWAPS => {
+                let on = match value().ok_or(Error::HoldSwaps)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::HoldSwaps),
+                };
+                if options.hold_swaps.replace(on).is_some() {
+                    return Err(Error::DuplicateHoldSwaps);
+                }
+            }
+            PACE_FLIPS => {
+                let on = match value().ok_or(Error::PaceFlips)? {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::PaceFlips),
+                };
+                if options.pace_flips.replace(on).is_some() {
+                    return Err(Error::DuplicatePaceFlips);
                 }
             }
             ASUS_MODE => {
@@ -195,6 +272,7 @@ impl ParseState<'_> {
             GPU_ORDER_BLENDS => options.gpu_order_blends = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            RADV_DCC => options.radv_dcc = true,
             NVME_APST_OFF => options.nvme_apst_off = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,

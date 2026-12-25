@@ -10,7 +10,10 @@
 //! that lock, so a present only copies rows into a hidden buffer there and
 //! queues its page flip. The flip is requested on the boot CPU: by its own
 //! presents, or by the display's flush at the next vblank, which the home
-//! machine's device deadline brings there.
+//! machine's device deadline brings there. With `--early-flip on` that
+//! deadline also brings a few flushes before the monitor's next blank
+//! ([`Scanout::flip_pending`]), where a composition done within half a
+//! refresh otherwise waited for the next vblank and missed that blank.
 //!
 //! Hot-plug: once a second the same flush on the boot CPU reads the
 //! connectors as the driver last detected them, which its hot-plug
@@ -36,7 +39,53 @@ use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
-pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
+pub(in crate::engine) use composition::{set_hold_swaps, set_hybrid as set_hybrid_scanout};
+
+/// Whether a frame's flip is asked for soon after its composition completes
+/// (`--early-flip on`).
+static EARLY_FLIP: AtomicBool = AtomicBool::new(false);
+
+/// `--early-flip`, chosen before any display is taken.
+pub(in crate::engine) fn set_early_flip(on: bool) {
+    EARLY_FLIP.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY flips are asked for as compositions complete, before the monitor's next \
+             blank (--early-flip on); gpu_late in DCP PACING counts the ones that missed it\n"
+        ));
+    }
+}
+
+/// Whether the vblank interrupt stays on across short pauses between frames
+/// (`--vblank-hold on`, [`stela_boot_core::vblank_dating::Hold`]).
+static VBLANK_HOLD: AtomicBool = AtomicBool::new(false);
+
+/// `--vblank-hold`, chosen before any display is taken.
+pub(in crate::engine) fn set_vblank_hold(on: bool) {
+    VBLANK_HOLD.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY the vblank interrupt stays on for {} ms after each frame (--vblank-hold on)\n",
+            stela_boot_core::vblank_dating::HOLD_MILLIS
+        ));
+    }
+}
+
+/// Whether a flip the display engine was too busy to take is asked for
+/// again a millisecond later at the soonest, or at the display's own next
+/// look, and not at every access to the display controller
+/// (`--pace-flips on`).
+static PACE_FLIPS: AtomicBool = AtomicBool::new(false);
+
+/// `--pace-flips`, chosen before any display is taken.
+pub(in crate::engine) fn set_pace_flips(on: bool) {
+    PACE_FLIPS.store(on, Ordering::Relaxed);
+    if on {
+        output::arguments(format_args!(
+            "DISPLAY repeats of a busy flip are spaced out (--pace-flips on)\n"
+        ));
+    }
+}
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
@@ -103,15 +152,14 @@ struct KmsScanout {
     tsc_hz: u64,
     /// A refused look was reported.
     reported: bool,
-    /// The counter at the display's last vertical blank as the last look
-    /// that read it did, when it could ([`Display::last_vblank_ns`]).
+    /// The counter at the display's last vertical blank as it was last
+    /// read, when it could be ([`Self::date_vblank`]).
     vblank_tsc: Option<u64>,
-    /// A frame was presented since the last look, and the last look found
-    /// none: the blank is read only for a screen that changes, as Linux
-    /// turns the vblank interrupt on for the read, which takes the display
-    /// engine out of its idle states and a panel out of self refresh.
-    drawn: bool,
-    still: bool,
+    /// When it is read again, and the display's mode sets at the last read.
+    dating: stela_boot_core::vblank_dating::Dating,
+    dated_sets: u64,
+    /// The reads that keep the interrupt on after a flip ([`VBLANK_HOLD`]).
+    hold: stela_boot_core::vblank_dating::Hold,
     /// The display's frames its GPU composes.
     composition: composition::Composition,
     /// The outputs' power as the guest's display sleep and the lid's
@@ -140,7 +188,7 @@ impl Scanout for KmsScanout {
     }
 
     fn present(&mut self, rows: &[u8]) -> Result<()> {
-        self.note_frame();
+        self.presented = true;
         let Some((name, display)) = &mut self.display else {
             // Shown nowhere: a display taken later asks every row of the
             // next frame, its buffers holding none.
@@ -161,7 +209,7 @@ impl Scanout for KmsScanout {
         damage: Option<Range<usize>>,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<()>,
     ) -> Result<bool> {
-        self.note_frame();
+        self.presented = true;
         let Some((name, display)) = &mut self.display else {
             self.look();
             return Ok(true);
@@ -192,7 +240,7 @@ impl Scanout for KmsScanout {
             .composition
             .offer(name, display, layers, damage, physical, self.tsc_hz);
         if offered == GpuPresent::Taken {
-            self.note_frame();
+            self.presented = true;
             self.blank = false;
             console::release();
         }
@@ -200,7 +248,13 @@ impl Scanout for KmsScanout {
     }
 
     fn take_gpu_stats(&mut self) -> GpuStats {
-        self.composition.take_stats()
+        let mut stats = self.composition.take_stats();
+        if let Some((_, display)) = &mut self.display {
+            let flips = display.take_flips();
+            stats.flips_taken = flips.taken;
+            stats.flips_busy = flips.busy;
+        }
+        stats
     }
 
     fn refresh_rates(&self) -> Vec<u32> {
@@ -228,8 +282,8 @@ impl Scanout for KmsScanout {
         Ok(())
     }
 
-    /// The display's vertical blanks run on from the one the last look
-    /// read; the model takes the age past whole periods.
+    /// The display's vertical blanks run on from the one last read
+    /// ([`Self::date_vblank`]); the model takes the age past whole periods.
     fn vblank_age_ns(&self) -> Option<u64> {
         let tsc = self.vblank_tsc?;
         let elapsed = host::rdtsc().saturating_sub(tsc);
@@ -247,18 +301,43 @@ impl Scanout for KmsScanout {
                 .as_ref()
                 .is_some_and(|(_, display)| display.queued())
             || self.composition.pending()
+            || self.holds_vblank()
+    }
+
+    /// The lid's dark display takes no flip until it is lit again.
+    fn flip_pending(&self) -> bool {
+        EARLY_FLIP.load(Ordering::Relaxed)
+            && !self.panel.lid_dark()
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|(_, display)| display.queued() || self.composition.pending())
+    }
+
+    fn accepts_present(&self) -> bool {
+        self.display
+            .as_ref()
+            .is_none_or(|(_, display)| self.composition.accepts_present(display))
+    }
+
+    fn busy_flips(&self) -> Option<u64> {
+        let (_, display) = self.display.as_ref()?;
+        PACE_FLIPS
+            .load(Ordering::Relaxed)
+            .then(|| display.busy_flips())
     }
 
     fn flush(&mut self) -> Result<()> {
-        if let Some((name, display)) = &mut self.display {
-            self.composition.flush(name, display, self.tsc_hz);
-            let flushed = display.flush();
-            finish_present(display, flushed)?;
-        }
-        self.follow_lid();
-        self.follow_brightness();
-        self.look();
-        Ok(())
+        self.flush_by(|display| display.flush())
+    }
+
+    fn flush_held(&mut self) -> Result<bool> {
+        let mut held = false;
+        self.flush_by(|display| {
+            held = display.flush_held()?;
+            Ok(())
+        })?;
+        Ok(held)
     }
 
     /// Display sleep turns the outputs off, and a wake lights them again;
@@ -293,15 +372,21 @@ fn panels_only(display: &Display<Node>) -> bool {
 }
 
 impl KmsScanout {
-    /// The guest presented a frame. The first after a still screen has the
-    /// next flush look at once: the blank read before the stillness has
-    /// drifted from the monitor's.
-    fn note_frame(&mut self) {
-        self.presented = true;
-        self.drawn = true;
-        if core::mem::take(&mut self.still) {
-            self.next_look = host::rdtsc();
+    /// What a flush does, the display's own part of it by `flush`.
+    fn flush_by(
+        &mut self,
+        flush: impl FnOnce(&mut Display<Node>) -> Result<(), DisplayError>,
+    ) -> Result<()> {
+        if let Some((name, display)) = &mut self.display {
+            self.composition.flush(name, display, self.tsc_hz);
+            let flushed = flush(display);
+            finish_present(display, flushed)?;
         }
+        self.date_vblank();
+        self.follow_lid();
+        self.follow_brightness();
+        self.look();
+        Ok(())
     }
 
     /// Follow a move of the lid's request ([`crate::engine::lid`],
@@ -409,12 +494,60 @@ impl KmsScanout {
             tsc_hz,
             reported: false,
             vblank_tsc: None,
-            drawn: false,
-            still: false,
+            dating: stela_boot_core::vblank_dating::Dating::default(),
+            dated_sets: 0,
+            hold: stela_boot_core::vblank_dating::Hold::default(),
             composition: composition::Composition::default(),
             panel: stela_boot_core::lid_panel::PanelPower::new(),
             last_backlight: None,
         }
+    }
+
+    /// Whether a frame that flipped lately keeps the display flushed at each
+    /// vblank, so that its interrupt stays on ([`VBLANK_HOLD`]).
+    fn holds_vblank(&self) -> bool {
+        VBLANK_HOLD.load(Ordering::Relaxed)
+            && self
+                .display
+                .as_ref()
+                .is_some_and(|(_, display)| self.hold.waits(host::rdtsc(), display.flips()))
+    }
+
+    /// Read the display's last vertical blank when it is due, on the boot
+    /// CPU: as a frame just flipped, or seldom on a still screen, where the
+    /// read alone takes the display engine out of its idle state and back
+    /// ([`stela_boot_core::vblank_dating`]).
+    fn date_vblank(&mut self) {
+        let Some((_, display)) = &mut self.display else {
+            return;
+        };
+        if !on_boot_cpu() {
+            return;
+        }
+        // A mode set started the blanks anew: the model keeps its own grid
+        // until they are read.
+        if core::mem::replace(&mut self.dated_sets, display.mode_sets()) != display.mode_sets() {
+            self.vblank_tsc = None;
+        }
+        let (now, flips) = (host::rdtsc(), display.flips());
+        let dated = self.vblank_tsc.is_some();
+        let due = self.dating.due(now, self.tsc_hz, flips, dated);
+        let held = VBLANK_HOLD.load(Ordering::Relaxed) && {
+            let refresh = u64::from(self.refresh_millihertz.max(1));
+            let period = self.tsc_hz.saturating_mul(1000) / refresh;
+            self.hold.due(now, self.tsc_hz, period, flips)
+        };
+        if !due && !held {
+            return;
+        }
+        // Linux's clock and the counter read together date the blank on the
+        // counter.
+        self.vblank_tsc = display.last_vblank_ns().and_then(|blank| {
+            let (tsc, now) = (host::rdtsc(), client::now_ns());
+            let age = u128::from(now.checked_sub(blank)?);
+            let ticks = age * u128::from(self.tsc_hz) / 1_000_000_000;
+            Some(tsc.saturating_sub(u64::try_from(ticks).ok()?))
+        });
     }
 
     /// When a look is due and this is the boot CPU: watch the display's
@@ -428,17 +561,6 @@ impl KmsScanout {
         self.looks = self.looks.wrapping_add(1);
         match &mut self.display {
             Some((name, display)) => {
-                self.still = !core::mem::take(&mut self.drawn);
-                if !self.still {
-                    // Linux's clock and the counter read together date the
-                    // blank on the counter.
-                    self.vblank_tsc = display.last_vblank_ns().and_then(|blank| {
-                        let (tsc, now) = (host::rdtsc(), client::now_ns());
-                        let age = u128::from(now.checked_sub(blank)?);
-                        let ticks = age * u128::from(self.tsc_hz) / 1_000_000_000;
-                        Some(tsc.saturating_sub(u64::try_from(ticks).ok()?))
-                    });
-                }
                 // A monitor connected under a closed lid, as a dock's: the
                 // display lights, so this look shows the picture there.
                 if self.panel.lid_dark() && display.external_waiting() {

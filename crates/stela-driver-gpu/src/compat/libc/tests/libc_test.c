@@ -579,6 +579,11 @@ static void test_time(void)
 	CHECK(!getenv("NVK_DEBUG"));
 	stela_nvk_place_in_system_memory();
 	CHECK(getenv("NVK_DEBUG") && !strcmp(getenv("NVK_DEBUG"), "gart"));
+	/* RADV runs with DCC off unless the boot keeps it. */
+	CHECK(!strcmp(getenv("RADV_DEBUG"), "nodcc"));
+	radv_dcc = 1;
+	CHECK(!getenv("RADV_DEBUG"));
+	radv_dcc = 0;
 	CHECK(!strcmp(getenv("RADV_DEBUG"), "nodcc"));
 	CHECK(!getenv("HOME"));
 	/* ANV's heap is all of the share i915 reports. */

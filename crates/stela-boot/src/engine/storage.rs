@@ -806,17 +806,19 @@ impl Service {
     }
 
     /// Enter the drivers for `call`; `None` when a service turn's store puts
-    /// it off while another processor holds them ([`drivers_turn::entry`]).
+    /// it off while another processor holds them ([`drivers_turn::entry`]),
+    /// as a release's own look always does ([`look_due`]).
     #[track_caller]
     fn enter_for(&self, call: Call) -> Option<RestoreRoot> {
         let turn = turn_here();
-        match drivers_turn::entry(turn, call) {
+        match drivers_turn::entry(turn || looking_here(), call) {
             Entry::Try => {
                 // SAFETY: open() captured the loader root, as for every
                 // service call.
                 let root = unsafe { RestoreRoot::try_enter(self.root) };
                 if root.is_none() {
-                    TURN_PUT_OFF.fetch_add(1, Ordering::Relaxed);
+                    let put_off = if turn { &TURN_PUT_OFF } else { &ANY_LOOKS[2] };
+                    put_off.fetch_add(1, Ordering::Relaxed);
                 }
                 root
             }
@@ -1069,8 +1071,12 @@ impl BlockDevice for Service {
         };
         let posted = timed(DiskPart::Posted, || self.inner.posted());
         self.held(since, "look", self.running_command());
-        gate.looked(posted, doorbells, now);
-        self.looked.set(gate);
+        // A release's own look excuses no step's: the step was asked for
+        // and would find nothing, where the completion may just have come.
+        if !looking_here() {
+            gate.looked(posted, doorbells, now);
+            self.looked.set(gate);
+        }
         posted
     }
     fn signals(&self) -> bool {
@@ -1346,6 +1352,33 @@ static STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// taking its completions.
 static RELEASED_STEPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// By [`staged_disk::Finder`], the completions its steps took since the
+/// last report, and the counter ticks from the step that started each
+/// command to the one that took it.
+static FOUND: [[AtomicU64; 2]; staged_disk::Finder::ALL.len()] =
+    [const { [const { AtomicU64::new(0) }; 2] }; staged_disk::Finder::ALL.len()];
+
+/// `--disk-look-any-pe`: a release of the devices' lock may look for a
+/// completion no signal told of ([`look_due`]).
+pub(super) static LOOK_ANY_PE: AtomicBool = AtomicBool::new(false);
+/// The time between two such looks, over all processors: a tenth of what a
+/// SATA disk's read takes, and some twenty times what a look costs.
+const LOOK_ANY_MICROS: u64 = 30;
+static ANY_LOOK: staged_disk::SharedLook = staged_disk::SharedLook::new();
+/// The GS base of the processor in such a look, which waits for no lock
+/// ([`Service::enter_for`]); zero while none is.
+static LOOKING_GS: AtomicU64 = AtomicU64::new(0);
+/// Since the last report: the looks taken, those that found a completion or
+/// a step given up to a look, and those another processor beat to the host
+/// drivers.
+static ANY_LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether this processor is in a look of [`look_due`].
+fn looking_here() -> bool {
+    let gs = LOOKING_GS.load(Ordering::Acquire);
+    gs != 0 && gs == this_gs()
+}
+
 /// Whether a device call left a staged disk a step ([`released`]), without
 /// taking it: a PE in a guest exit hands it to a sleeping PE's service.
 pub(super) fn release_due() -> bool {
@@ -1380,7 +1413,7 @@ pub(super) fn released() -> bool {
     for worker in staged_workers() {
         if worker.work() {
             let started = super::host::rdtsc();
-            match step(worker) {
+            match step(worker, staged_disk::Finder::Call) {
                 Some(step) => {
                     finished |= step.finished != 0;
                     RELEASED_STEPS[0].fetch_add(1, Ordering::Relaxed);
@@ -1429,8 +1462,8 @@ fn ring_owed() {
 
 /// One step of `worker`, unless another core is inside the host drivers:
 /// a step would wait for it there, and the work keeps for the next, which
-/// that core's release rings for.
-fn step(worker: &DiskWorker) -> Option<staged_disk::Step> {
+/// that core's release rings for. What it took counts as found by `finder`.
+fn step(worker: &DiskWorker, finder: staged_disk::Finder) -> Option<staged_disk::Step> {
     if host_drivers_taken() {
         OWED.owe(super::host::fresh_counter());
         // A holder that let go before the debt was recorded rings for none.
@@ -1451,9 +1484,15 @@ fn step(worker: &DiskWorker) -> Option<staged_disk::Step> {
     // A step ends once it has had its time: the rest waits for the next.
     let budget = super::host::COUNTER_HZ / 1_000_000 * STEP_MICROS;
     let mut over = || super::host::fresh_counter().wrapping_sub(now) >= budget;
-    Some(timed(DiskPart::Step, || {
+    let step = timed(DiskPart::Step, || {
         worker.step_within(now, super::host::COUNTER_HZ / 1000 * LOST_MILLIS, &mut over)
-    }))
+    });
+    if step.finished != 0 {
+        let [found, took] = &FOUND[finder as usize];
+        found.fetch_add(step.finished as u64, Ordering::Relaxed);
+        took.fetch_add(step.took, Ordering::Relaxed);
+    }
+    Some(step)
 }
 
 /// Stage the host disk behind a guest storage model
@@ -1512,12 +1551,17 @@ pub(super) fn serve_staged(whole: bool) -> bool {
     ) {
         return false;
     }
+    let finder = if whole {
+        staged_disk::Finder::Idle
+    } else {
+        staged_disk::Finder::Slice
+    };
     let mut finished = false;
     let started = super::host::fresh_counter();
     let budget = super::host::COUNTER_HZ / 1_000_000 * STEP_MICROS;
     for worker in staged_workers() {
         while worker.work() {
-            let step = step(worker);
+            let step = step(worker, finder);
             finished |= step.as_ref().is_some_and(|step| step.finished != 0);
             if !whole || super::host::interrupted() {
                 break;
@@ -1591,6 +1635,51 @@ pub(super) fn signal_due() -> bool {
 /// leaves the step owed to its release ([`step`]). Whether it collected a
 /// completion.
 pub(super) fn signal_step() -> bool {
+    step_each(staged_disk::Finder::Signal)
+}
+
+/// After a device call released the devices' lock on a processor outside
+/// its run loop, with `--disk-look-any-pe`: whether a staged disk has posted
+/// a completion, seen by a look at memory that waits for no lock. At most
+/// one look each [`LOOK_ANY_MICROS`] over all processors; none while a
+/// processor is inside the host drivers.
+pub(super) fn look_due() -> bool {
+    if !LOOK_ANY_PE.load(Ordering::Relaxed) || !staged_workers().any(DiskWorker::work) {
+        return false;
+    }
+    let now = super::host::fresh_counter();
+    let window = super::host::COUNTER_HZ / 1_000_000 * LOOK_ANY_MICROS;
+    if !ANY_LOOK.due(now, window)
+        || super::host::in_interrupt()
+        || host_drivers_taken()
+        || !ANY_LOOK.claim(now, window)
+    {
+        return false;
+    }
+    // One processor looks at a time: a look held up past the window keeps
+    // the next one out rather than sharing the mark.
+    if LOOKING_GS
+        .compare_exchange(0, this_gs(), Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let posted = staged_workers().any(DiskWorker::look);
+    LOOKING_GS.store(0, Ordering::Release);
+    ANY_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+    ANY_LOOKS[1].fetch_add(u64::from(posted), Ordering::Relaxed);
+    posted
+}
+
+/// With no PE asleep to take what [`look_due`] found: one step of each
+/// staged disk with work, as [`signal_step`].
+pub(super) fn look_step() -> bool {
+    step_each(staged_disk::Finder::Look)
+}
+
+/// One step of each staged disk with work, within [`STEP_MICROS`] in all,
+/// for what `finder` found; none inside an interrupt or the host drivers.
+fn step_each(finder: staged_disk::Finder) -> bool {
     if super::host::in_interrupt() || host_drivers_held_here() {
         return false;
     }
@@ -1602,7 +1691,7 @@ pub(super) fn signal_step() -> bool {
             break;
         }
         if worker.work() {
-            finished |= step(worker).is_some_and(|step| step.finished != 0);
+            finished |= step(worker, finder).is_some_and(|step| step.finished != 0);
         }
     }
     finished
@@ -1785,6 +1874,24 @@ impl HostDisks {
             counter_micros(&OWED_TIMES[1]),
             counter_micros(&OWED_TIMES[2]),
         ));
+        // Who took the completions, and how long after their commands'
+        // starts in all; then the releases' own looks.
+        line.push_str(" found/us");
+        for (finder, [found, took]) in staged_disk::Finder::ALL.iter().zip(&FOUND) {
+            line.push_str(&format!(
+                " {}={}/{}",
+                finder.name(),
+                found.swap(0, Ordering::Relaxed),
+                counter_micros(took),
+            ));
+        }
+        if LOOK_ANY_PE.load(Ordering::Relaxed) {
+            let [looks, posted, refused] =
+                [0, 1, 2].map(|slot: usize| ANY_LOOKS[slot].swap(0, Ordering::Relaxed));
+            line.push_str(&format!(
+                " any_looks=taken/found/refused:{looks}/{posted}/{refused}"
+            ));
+        }
         output::arguments(format_args!("{line}\n"));
         // The host disk call that held its processor longest over 50 ms
         // since the last report, if any did.
@@ -2063,6 +2170,28 @@ pub unsafe fn open(
         .chain(fdr.map(Named::Host))
         .chain(journal.map(Named::Unique))
         .collect();
+    // The boot goes on without these: one that cannot be opened is reported
+    // and left out. Both are named only when the loader read their volume in
+    // this boot (its files, its log), so their disk was there before the
+    // drivers started.
+    let mut optional: Vec<(Named, Optional)> = store
+        // By default `Optional::Store` uses `Named::Unique` so an internal ESP
+        // shared with another OS is not written unasked; `--store-esp` opts
+        // into `Named::Host`, like `log` and `fdr`.
+        .map(|guid| (Named::store(guid, store_esp), Optional::Store))
+        .into_iter()
+        .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
+        .collect();
+    // Whether the disk Stela started from is on a USB host the waits below
+    // look at. The log is on that disk, and so is the store unless another
+    // volume has one: a PC started from an internal disk is not made to
+    // start later for a store on a USB disk that went away.
+    let started_from_usb = observer.first.is_some_and(|first| {
+        devices
+            .usb_hosts
+            .iter()
+            .any(|host| host.function() == Some(first))
+    });
     let service = |partition: PartitionDevice<Window>, role: &str| -> Box<dyn BlockDevice> {
         output::arguments(format_args!(
             "HOST PARTITION serial={} partition={} blocks={} block_size={} rotation={}{role}\n",
@@ -2094,19 +2223,18 @@ pub unsafe fn open(
             .and_then(|mut opened| opened.pop())
             .map(|partition| service(partition, " (boot log)"))
     };
+    let mut late_optional = None;
     let waited = {
         let clock = handoff.clock;
         let mut late = Vec::new();
         let usb_hosts = &mut devices.usb_hosts;
         let dma = &mut dma;
-        let mut announced = false;
+        // What the wait under way is for, until its first look says so.
+        let waiting_for = Cell::new(Some("a disk or partition this boot needs"));
         let mut now_us = || clock.now_us();
         let mut look = || {
-            if !announced {
-                announced = true;
-                output::arguments(format_args!(
-                    "HOST DISKS waiting for a disk or partition this boot needs\n"
-                ));
+            if let Some(what) = waiting_for.take() {
+                output::arguments(format_args!("HOST DISKS waiting for {what}\n"));
                 crate::status::progress("waiting for the USB devices");
             }
             let mut arrival = storage::Arrival::default();
@@ -2171,6 +2299,28 @@ pub unsafe fn open(
                 observer.store();
                 STARTING_GS.store(0, Ordering::Release);
             }
+            // The store and the log last, and not for a boot about to stop:
+            // their stick can leave its port as its controller starts and
+            // come back at another, such as its connector's USB 3 one, and
+            // once macOS runs a disk that arrives is not started.
+            if waited.missing.is_none() && started_from_usb {
+                waiting_for.set(Some(
+                    "the translation store or boot log, which this boot can go on without",
+                ));
+                // Each wait has the step watchdog's whole time: together
+                // they can pass it.
+                super::step_watchdog::progress();
+                let names: Vec<Named> = optional.iter().map(|(named, _)| named.clone()).collect();
+                late_optional = Some(storage::wait_for_optional(
+                    &mut devices.disks,
+                    &required,
+                    usb_disks,
+                    &names,
+                    &mut now_us,
+                    &mut look,
+                    &mut pause,
+                ));
+            }
             waited
         });
         for found in late {
@@ -2213,6 +2363,43 @@ pub unsafe fn open(
                 "still missing"
             }
         ));
+    }
+    if let Some(late) = &late_optional
+        && late.waited.looks != 0
+    {
+        output::arguments(format_args!(
+            "HOST DISKS waited {} ms for the translation store or boot log, {} looks, {} disks \
+             arrived\n",
+            late.waited.waited_us / 1000,
+            late.waited.looks,
+            late.waited.arrived
+        ));
+        for (at, (_, which)) in optional.iter().enumerate() {
+            let role = which.role();
+            match late.refused.iter().find(|(refused, _)| *refused == at) {
+                None => {
+                    output::arguments(format_args!("HOST DISKS after the wait: {role} found\n"))
+                }
+                Some((_, why)) => output::arguments(format_args!(
+                    "HOST DISKS after the wait: {role} not usable: {why}\n"
+                )),
+            }
+        }
+        let unrelated = late.unrelated.iter().map(|disk| {
+            let why = "it arrived late, without the translation store or boot log waited for";
+            (disk, why)
+        });
+        let copies = late.copies.iter().map(|disk| {
+            let why = "it arrived late, and with it a disk or partition this boot had already \
+                       found would no longer be the only one of its name";
+            (disk, why)
+        });
+        for (disk, why) in unrelated.chain(copies) {
+            output::arguments(format_args!(
+                "HOST DISK serial={} kept unused: {why}\n",
+                stela_contracts::masked::Tail(&disk.identity().serial)
+            ));
+        }
     }
     // The log only: the serials stay off the screen.
     for (named, reported) in storage::serial_fallbacks(&mut devices.disks, &required) {
@@ -2320,6 +2507,15 @@ pub unsafe fn open(
             stela_drivers::usb::xhci::failure_line(location, error)
         ));
     }
+    // Also where the device was found, when no failure is left to say so.
+    for (address, probe) in &devices.usb_port_probes {
+        if let Some(left) = &probe.left {
+            output::arguments(format_args!(
+                "USB MOVED xhci {address} port {} {left}\n",
+                probe.port
+            ));
+        }
+    }
     for (location, why) in &devices.usb_unused {
         output::arguments(format_args!("USB UNUSED {location}: {why}\n"));
     }
@@ -2383,9 +2579,7 @@ pub unsafe fn open(
     );
     // One disk may hold several of them: the stick holds the Mac's internal
     // SSD, the install medium, the translation store and the boot log, and
-    // the internal SSD the installed system the Preboot volume names. The
-    // store and the log are optional: one that cannot be opened is reported
-    // and left out.
+    // the internal SSD the installed system the Preboot volume names.
     let mut named: Vec<Named> = targets
         .iter()
         .map(|target| Named::Disk((*target).clone()))
@@ -2395,14 +2589,6 @@ pub unsafe fn open(
         .chain(journal.map(Named::Unique))
         .collect();
     let required = named.len();
-    let mut optional: Vec<(Named, Optional)> = store
-        // By default `Optional::Store` uses `Named::Unique` so an internal ESP
-        // shared with another OS is not written unasked; `--store-esp` opts
-        // into `Named::Host`, like `log` and `fdr`.
-        .map(|guid| (Named::store(guid, store_esp), Optional::Store))
-        .into_iter()
-        .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
-        .collect();
     // The controllers that could hold a missing disk and were not driven.
     let not_driven = devices
         .unsupported

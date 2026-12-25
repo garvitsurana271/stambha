@@ -19,6 +19,8 @@ const SAMPLED_EXITS: usize = 4096;
 /// moving its interrupt epoch (mail left for its next read, a device's
 /// reset or start) waits at most this many native runs more.
 const DIRECT_RUNS: u32 = 8;
+/// [`Machine::lookup_miss`]'s answer where the ITLB lacked the target's page.
+const LOOKUP_MISS_ITLB: usize = 1;
 
 /// What a step left for the native run it entered: PSTATE, the device
 /// lines and the timer deadline ([`Machine::continues_directly`]).
@@ -637,6 +639,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 let probed = self.lookup_miss(last, next_pc, kind, exhausted);
                 if let Some(miss) = probed {
                     self.statistics.lookup_misses[miss] += 1;
+                    if miss == LOOKUP_MISS_ITLB {
+                        self.prefetch_walk(next_pc);
+                    }
                 }
                 let mut slot = kind as usize;
                 if kind == ExitKind::System as u64 && self.step_timing.is_some() {
@@ -744,7 +749,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         match probed {
             Some(0) => return Some(BranchMiss::Unlinked),
-            Some(1) => return Some(BranchMiss::Itlb),
+            Some(LOOKUP_MISS_ITLB) => return Some(BranchMiss::Itlb),
             Some(2) => return Some(BranchMiss::Table),
             _ => {}
         }
@@ -801,7 +806,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             return Some(0);
         }
         let Some(key) = self.current_key(next_pc) else {
-            return Some(1);
+            return Some(LOOKUP_MISS_ITLB);
         };
         let table = &self.code.table;
         let entry = table.find(table.slot(next_pc, key), next_pc, key);
@@ -1338,7 +1343,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// next one the table takes: a transfer through it translates the
     /// target's page through the ITLB and compares the target and the key,
     /// as a lookup does, without hashing or probing the table, and its jump
-    /// is the site's own. A cell that does not hold the target with that key
+    /// is the site's own, a direct one to the block the cell holds at the link
+    /// while it holds it. A cell that does not hold the target with that key
     /// sends the transfer to the table probe. The cell goes with the exit's
     /// code ([`Self::evict_code`]), and its entry with the block's.
     ///
@@ -1425,7 +1431,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let code = match stamped {
             Some((code, _)) => Some(code.to_vec()),
             None => {
-                chain::cell_tail(at, cell, next_pc, word, retired, entry).map(|code| code.to_vec())
+                // The block the cell holds now, which the tail jumps to
+                // directly while it holds it: the board's arena alone keeps
+                // every block in one window.
+                let arena = self.code.arena.as_ref();
+                let linked = arena.zip(current).and_then(|(arena, current)| {
+                    // An entry a cell holds for no block is 0, outside it.
+                    arena.linked_entry(current.entry)
+                });
+                chain::cell_tail(at, cell, next_pc, word, retired, entry, linked)
+                    .map(|code| code.to_vec())
             }
         };
         let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {

@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     GuestState, Options,
     block::{BlockProfile, CompilationPlan, Features},
-    x86_64::{native, pinned},
+    context::ExecutionContext,
+    x86_64::{asm::vector_extensions::execution::Native, native, pinned},
 };
 
 const PC: GuestAddress = GuestAddress(0x1af89b3ac);
@@ -207,6 +208,131 @@ fn single_table_groups_share_indices_until_the_guest_overwrites_them() {
                 assert_eq!(actual, expected);
             }
         }
+    }
+}
+
+/// TBL and TBX of one to four registers, one byte at a time.
+fn tables_reference(state: &mut GuestState, word: u32) {
+    let field = |shift: u32| (word >> shift & 31) as usize;
+    let registers = (word >> 13 & 3) as usize + 1;
+    let bytes = |vector: [u64; 2]| vector.map(u64::to_le_bytes).concat();
+    let table: Vec<u8> = (0..registers)
+        .flat_map(|at| bytes(state.v[(field(5) + at) % 32]))
+        .collect();
+    let indices = bytes(state.v[field(16)]);
+    let mut result = bytes(state.v[field(0)]);
+    for (lane, byte) in result.iter_mut().enumerate() {
+        *byte = if lane >= 8 && word & (1 << 30) == 0 {
+            0
+        } else {
+            match table.get(usize::from(indices[lane])) {
+                Some(found) => *found,
+                None if word & (1 << 12) != 0 => *byte,
+                None => 0,
+            }
+        };
+    }
+    state.v[field(0)] = core::array::from_fn(|half| {
+        u64::from_le_bytes(result[half * 8..half * 8 + 8].try_into().unwrap())
+    });
+}
+
+/// Every lane of the index register sees all 256 bytes, over tables whose
+/// bytes are distinct and never zero, with the destination apart from the
+/// sources, equal to the indices and equal to each table register, the
+/// indices inside the table, and tables that wrap past V31.
+#[test]
+fn tables_of_every_size_look_up_every_index_byte_in_every_lane() {
+    let mut runs = 0;
+    for target in [
+        TargetCpu::Baseline,
+        TargetCpu::Ssse3,
+        TargetCpu::Ssse3.with_data_independent_timing(),
+        TargetCpu::X86_64_V3,
+        TargetCpu::X86_64_V3.with_data_independent_timing(),
+    ] {
+        if !TargetCpu::detect().supports(target) {
+            continue;
+        }
+        for (system, registers) in [false, true]
+            .into_iter()
+            .flat_map(|system| (1..=4u32).map(move |registers| (system, registers)))
+        {
+            for first in [4u32, 29, 30, 31] {
+                let table = |at: u32| (first + at) % 32;
+                let apart = [(20, 21), (21, 21)].into_iter();
+                let inside = (0..registers).flat_map(|at| {
+                    [
+                        (table(at), 21),
+                        (20, table(at)),
+                        (table(at), table(at)),
+                        (table(at), table(registers - 1 - at)),
+                    ]
+                });
+                for (destination, indices) in apart.chain(inside) {
+                    for (q, preserve) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+                        let word = 0x0e00_0000
+                            | q << 30
+                            | indices << 16
+                            | (registers - 1) << 13
+                            | preserve << 12
+                            | first << 5
+                            | destination;
+                        let block = compile(&[word], PC, target, system);
+                        let mut code = if system {
+                            pinned::entered(&block.x86_64_code)
+                        } else {
+                            block.x86_64_code
+                        };
+                        code.push(0xc3); // the block's exit falls through to it
+                        let code = Native::new(&code);
+                        for base in 0..=u8::MAX {
+                            let mut actual = GuestState::default();
+                            for (register, value) in actual.v.iter_mut().enumerate() {
+                                let start = (register % 8 * 16 + 0x41) as u8;
+                                *value = core::array::from_fn(|half| {
+                                    u64::from_le_bytes(core::array::from_fn(|byte| {
+                                        start + (half * 8 + byte) as u8
+                                    }))
+                                });
+                            }
+                            // An odd step puts different registers' bytes
+                            // in one lookup, and each byte in each lane.
+                            actual.v[indices as usize] = core::array::from_fn(|half| {
+                                u64::from_le_bytes(core::array::from_fn(|byte| {
+                                    base.wrapping_add(((half * 8 + byte) * 37) as u8)
+                                }))
+                            });
+                            let mut expected = actual.clone();
+                            tables_reference(&mut expected, word);
+                            let exit = code.run(&mut actual, &mut ExecutionContext::default());
+                            assert_eq!(exit, PC.0 + 4);
+                            assert_eq!(actual, expected, "{target:?} {word:08x} base={base}");
+                            runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(runs > 0);
+}
+
+#[test]
+fn tables_of_two_to_four_registers_compare_no_index() {
+    for registers in 2..=4u32 {
+        let word = 0x4e15_0094 | (registers - 1) << 13;
+        let count = |word: u32, opcode: Host| {
+            compile(&[word], PC, TargetCpu::Ssse3, false)
+                .x86_64_code
+                .windows(opcode.encoding().len())
+                .filter(|bytes| *bytes == opcode.encoding())
+                .count()
+        };
+        assert_eq!(count(word, Host::EqualByte), 0);
+        assert_eq!(count(word, Host::ByteShuffle), registers as usize);
+        // TBX keeps the bytes of indices past the table, so it compares.
+        assert_eq!(count(word | 1 << 12, Host::EqualByte), registers as usize);
     }
 }
 

@@ -182,3 +182,39 @@ fn clock_request_uses_narrow_link_control_and_rejects_failed_config_reads() {
     );
     assert_eq!(config.writes.len(), 2);
 }
+
+/// A long backlog of received frames has the link read again each
+/// `RUN_LINK_US`, so a change is seen within that, and once the link has
+/// failed no later frame of a run is let through on the earlier read.
+#[test]
+fn a_long_run_reads_the_link_again_each_interval_and_stops_at_a_failure() {
+    let time = Time::default();
+    let model = Model::ready(&time);
+    model.state.borrow_mut().bytes[PHY_STATUS] = 0x12;
+    let mut link = RuntimeLink {
+        status: Some(0x12),
+        ..RuntimeLink::default()
+    };
+    let hw = Hardware::new(&model, &time, revision(46), 0);
+    // 100 frames complete at once, taken 12 us apart.
+    for frame in 0..100 {
+        assert_eq!(
+            link.update_for_run(&hw, frame, || 100 - frame as usize),
+            Ok(())
+        );
+        time.delay(12).unwrap();
+    }
+    // Frames 0, 9, 18, ...: the first at least 100 us after the last read.
+    assert_eq!(link.reads, 12);
+    // The link drops: seen at the next interval.
+    model.state.borrow_mut().bytes[PHY_STATUS] = 0;
+    time.delay(RUN_LINK_US).unwrap();
+    assert_eq!(link.update_for_run(&hw, 100, || 8), Ok(()));
+    assert_eq!(link.status, Some(0));
+    link.failure = Some(BlockError::Timeout);
+    assert_eq!(
+        link.update_for_run(&hw, 100, || 8),
+        Err(BlockError::Timeout)
+    );
+    assert_eq!(link.reads, 13);
+}

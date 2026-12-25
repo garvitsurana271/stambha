@@ -86,6 +86,11 @@ impl Host {
             .try_borrow()
             .is_ok_and(|c| matches!(c.hardware, hardware::State::Died))
     }
+    /// The PCI function this controller is, so the boot can tell the one the
+    /// disk Stela started from was on.
+    pub fn function(&self) -> Option<crate::bus::pci::Address> {
+        self.controller.try_borrow().ok().and_then(|c| c.function)
+    }
     /// What the controller was doing when it stopped answering.
     pub fn death(&self) -> Option<super::Death> {
         self.controller.try_borrow().ok().and_then(|c| c.death)

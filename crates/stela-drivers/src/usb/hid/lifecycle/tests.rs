@@ -167,7 +167,7 @@ fn stale_hid_stop_and_cached_stopped_success_preserve_state_before_mmio() {
             assert_eq!(previous.state(), State::Stopped);
         }
         assert!(current.poll_hid().reports.is_empty());
-        assert!(current.queued.is_some());
+        assert!(!current.queued.is_empty());
         peer.borrow_mut().push_event(key_report);
         peer.borrow_mut().receive(3); // Real DMA data and unread event-ring completion.
         let original = previous.controller.clone();
@@ -175,7 +175,7 @@ fn stale_hid_stop_and_cached_stopped_success_preserve_state_before_mmio() {
         let before_state = (
             previous.state,
             previous.error.clone(),
-            previous.queued,
+            previous.queued.clone(),
             previous.retry,
             previous.translator.held.clone(),
             previous.translator.buttons,
@@ -193,7 +193,7 @@ fn stale_hid_stop_and_cached_stopped_success_preserve_state_before_mmio() {
             (
                 previous.state,
                 previous.error.clone(),
-                previous.queued,
+                previous.queued.clone(),
                 previous.retry,
                 previous.translator.held.clone(),
                 previous.translator.buttons,
@@ -328,7 +328,7 @@ fn same_controller_root_reuse_refuses_kept_hid_stop_without_touching_current_dma
                 let previous_state = (
                     previous.state,
                     previous.error.clone(),
-                    previous.queued,
+                    previous.queued.clone(),
                     previous.retry,
                     previous.translator.held.clone(),
                     previous.translator.buttons,
@@ -337,7 +337,7 @@ fn same_controller_root_reuse_refuses_kept_hid_stop_without_touching_current_dma
                     previous.translator.dropped,
                     previous.translator.last_report.clone(),
                 );
-                let current_ticket = current.queued;
+                let current_ticket = current.queued.clone();
                 let accesses = hardware.borrow().accesses;
                 let before = memory.clone();
                 hardware.borrow_mut().trap_mmio = true;
@@ -351,7 +351,7 @@ fn same_controller_root_reuse_refuses_kept_hid_stop_without_touching_current_dma
                     (
                         previous.state,
                         previous.error.clone(),
-                        previous.queued,
+                        previous.queued.clone(),
                         previous.retry,
                         previous.translator.held.clone(),
                         previous.translator.buttons,

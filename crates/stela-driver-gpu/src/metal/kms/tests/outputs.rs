@@ -576,3 +576,26 @@ fn the_screens_are_the_reachable_connected_outputs_the_lit_one_first() {
     };
     assert_eq!(screens(&mut &mut card), Ok(vec![panel]));
 }
+
+#[test]
+fn a_held_flush_still_flips_the_output_that_follows() {
+    let mut card = two_monitors();
+    // The second output is busy for the first frame, then the first output
+    // for the next.
+    card.busy = 1;
+    let mut display = Display::take(&mut card, (6, 4)).unwrap();
+    display.present(&[7; 96]).unwrap();
+    assert!(display.heads[1].behind);
+    display.drm.busy_40 = 1;
+    display.drm.immediate = false;
+    display.present(&[8; 96]).unwrap();
+    display.drm.immediate = true;
+    display.drm.busy = 1;
+    display.flush().unwrap();
+    assert!(display.heads[1].behind);
+    assert_eq!(display.drm.flips.len(), 0);
+    assert_eq!(display.flush_held(), Ok(true));
+    assert!(!display.heads[1].behind);
+    assert_eq!(display.drm.flips.len(), 1);
+    assert!(display.drm.flips_40.len() == 1 && display.queued());
+}

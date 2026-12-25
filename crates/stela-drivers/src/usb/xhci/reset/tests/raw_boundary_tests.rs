@@ -50,6 +50,7 @@ fn unpublished_profile(
         outputs: BTreeMap::new(),
         cursors: BTreeMap::new(),
         pending: BTreeMap::new(),
+        backlog: Vec::new(),
         deferred: Vec::new(),
         enabled: vec![false; max_slots + 1],
         enables: Vec::new(),
@@ -134,6 +135,7 @@ fn unpublished_profile(
         outstanding: None,
         finished: Vec::new(),
         location: "reset model".into(),
+        function: None,
     };
     let slot = controller.address(attachment(speed), &mut dma).unwrap();
     let id = controller.device_id(slot).unwrap();

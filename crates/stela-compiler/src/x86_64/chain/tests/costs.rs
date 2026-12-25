@@ -283,7 +283,10 @@ fn cost(path: Path) -> (f64, f64, f64) {
                 }
                 _ => {
                     let probe = base + (PROBES + CELL_PROBE_ENTRY) as u64;
-                    cell_tail(at, cell, pc, word, RAN, probe).unwrap().to_vec()
+                    let linked = Some(held.entry);
+                    cell_tail(at, cell, pc, word, RAN, probe, linked)
+                        .unwrap()
+                        .to_vec()
                 }
             }
         }
@@ -292,7 +295,9 @@ fn cost(path: Path) -> (f64, f64, f64) {
             let number = world.table.site_cell_number(site).unwrap();
             let cell = LookupTable::cell_slot(&world.table.cells, number) as *const Slot as u64;
             let probe = base + (PROBES + CELL_PROBE_ENTRY) as u64;
-            cell_tail(at, cell, pc, word, RAN, probe).unwrap().to_vec()
+            cell_tail(at, cell, pc, word, RAN, probe, None)
+                .unwrap()
+                .to_vec()
         }
         Path::Lookup(_) | Path::LookupRuns(..) => {
             let probe = base + (PROBES + PROBE_ENTRY) as u64;
@@ -370,8 +375,14 @@ enum Ring {
     Thunk,
     /// A hot exit's stamped tail, its stamp written.
     Stamped,
-    /// A cell tail, through the cell probe.
+    /// A cell tail, through the cell probe, linked with the block its cell
+    /// holds.
     Cell,
+    /// [`Ring::Cell`] whose tails know no entry and jump through R9.
+    CellUnlinked,
+    /// [`Ring::Cell`] whose cells' blocks were replaced since the link: the
+    /// tails compare, then jump through R9.
+    CellReplaced,
     /// An indirect exit to the target in RAX, one per site, through its
     /// lookup tail and this PE's jump cache, or the table probe.
     Lookup,
@@ -488,12 +499,17 @@ fn spread_cost(ring: Ring, blocks: usize) -> (f64, [f64; STAMP_COUNTS]) {
                 .unwrap();
                 (jump(at, tail).unwrap().to_vec(), Some(code.to_vec()))
             }
-            Ring::Cell => {
+            Ring::Cell | Ring::CellUnlinked | Ring::CellReplaced => {
                 world.table.link_cell(site, pc, Some(held));
                 let number = world.table.site_cell_number(site).unwrap();
                 let cell = LookupTable::cell_slot(&world.table.cells, number) as *const Slot as u64;
                 let probe = base + (PROBES + CELL_PROBE_ENTRY) as u64;
-                let code = cell_tail(tail, cell, pc, word, RAN, probe).unwrap();
+                let linked = match ring {
+                    Ring::Cell => Some(entry),
+                    Ring::CellReplaced => Some(entry + 16),
+                    _ => None,
+                };
+                let code = cell_tail(tail, cell, pc, word, RAN, probe, linked).unwrap();
                 (jump(at, tail).unwrap().to_vec(), Some(code.to_vec()))
             }
             Ring::Lookup | Ring::PolyLookup => {
@@ -633,6 +649,21 @@ fn either_jump(at: u64, first: u64, second: u64, tail: u64) -> Vec<u8> {
     let end = at + code.len() as u64;
     code.extend(jump(end, tail).unwrap());
     code
+}
+
+/// What a cell tail's direct jump to its linked block saves and costs,
+/// each form in turn, three times over.
+#[test]
+#[ignore = "manual: opt-in"]
+fn linked_cell_tail_costs() {
+    for blocks in [256, 1024, 4096, 16384, 32768] {
+        for _ in 0..3 {
+            for ring in [Ring::CellUnlinked, Ring::Cell, Ring::CellReplaced] {
+                let (ticks, _) = spread_cost(ring, blocks);
+                std::println!("{blocks} blocks, {ring:?}: {ticks:.1} TSC ticks per transfer");
+            }
+        }
+    }
 }
 
 #[test]

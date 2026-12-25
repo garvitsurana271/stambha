@@ -9,10 +9,21 @@
 //! The guest's clock and the host's drift apart, and service turns come
 //! late (50 to 90 ms between turns on a busy laptop), so the router keeps
 //! what the output holds between [`LOW_FRAMES`] and [`HIGH_FRAMES`], as
-//! the USB sink on upstream's `future/guest-audio` does: frames past the
-//! high mark are dropped, and an output that ran below the low mark while
-//! the guest streams is topped up with silence to [`REFILL_FRAMES`] and
-//! counted as an underrun. Every count is in stereo frames.
+//! the USB sink on upstream's `future/guest-audio` does. The frames in hand
+//! count toward every mark, as they continue the sound without a gap:
+//!
+//! - A stream's first frames go behind silence that brings the output to
+//!   [`REFILL_FRAMES`] with them, so the reserve is there before the sound
+//!   starts and never has to be put inside it.
+//! - An output that ran dry while the guest streams, or that is below the
+//!   low mark even with the frames in hand, is an underrun, counted. Silence
+//!   before the frames brings it to [`REFILL_FRAMES`] again, or none does
+//!   when the late frames alone reach that.
+//! - A stream's last frames ([`Router::finish`]) go out as they are, since
+//!   nothing after them needs a reserve.
+//! - Frames past the high mark are dropped.
+//!
+//! Every count is in stereo frames.
 //!
 //! The format is converted, never guessed: 16-bit output takes each
 //! sample's top 16 bits; 20, 24 and 32-bit output a 32-bit container with
@@ -29,10 +40,12 @@ use stela_soc::usb::audio::{CHANNELS, Counters as GuestCounters, RATE};
 
 /// Frames per millisecond at the guest's rate.
 const MS: usize = RATE as usize / 1000;
-/// The least an output should hold while the guest streams: 40 ms, so a
-/// service 50 ms late after a refill still finds frames queued.
+/// The least an output should hold, with the frames in hand, while the
+/// guest streams: 40 ms, so a service 50 ms late after a refill still finds
+/// frames queued.
 pub const LOW_FRAMES: usize = 40 * MS;
-/// What silence tops a starved output up to: 60 ms.
+/// What silence brings an output up to, with the frames in hand, at a
+/// stream's start and after an underrun: 60 ms.
 pub const REFILL_FRAMES: usize = 60 * MS;
 /// The most an output holds; frames past it are dropped: 120 ms.
 pub const HIGH_FRAMES: usize = 120 * MS;
@@ -143,9 +156,11 @@ pub struct Counters {
     pub played: u64,
     /// Frames dropped: past the high mark, or with no output to take them.
     pub dropped: u64,
-    /// Times the output ran below the low mark while the guest streamed.
+    /// Times the output ran dry, or below the low mark with the frames in
+    /// hand, while the guest streamed.
     pub underruns: u64,
-    /// Silence written for those underruns.
+    /// Silence written for those underruns; what goes before a stream's
+    /// first frames is not counted.
     pub silence: u64,
 }
 
@@ -245,9 +260,11 @@ impl Router {
         core::mem::take(&mut self.lines)
     }
 
-    /// The guest stopped streaming: the output may drain without an
-    /// underrun.
-    pub fn idle(&mut self) {
+    /// The guest stopped streaming, and `frames` are the last it sent, or
+    /// none: they go behind what the output holds without silence between,
+    /// and the output may then drain without an underrun.
+    pub fn finish(&mut self, frames: &[[i32; CHANNELS]]) {
+        self.route(frames, true);
         if let Route::Playing { started, .. } = &mut self.route {
             *started = false;
         }
@@ -271,8 +288,14 @@ impl Router {
         }
     }
 
-    /// Frames the guest sent, to the output as far as it has room.
+    /// Frames the guest sent while it streams, to the output as far as it
+    /// has room.
     pub fn play(&mut self, frames: &[[i32; CHANNELS]]) {
+        self.route(frames, false);
+    }
+
+    /// `frames` to the output, the stream's `last` or with more to come.
+    fn route(&mut self, frames: &[[i32; CHANNELS]], last: bool) {
         let Route::Playing {
             output,
             encoder,
@@ -285,7 +308,7 @@ impl Router {
         if frames.is_empty() {
             return;
         }
-        let mut queued = match output.queued() {
+        let queued = match output.queued() {
             Ok(queued) => queued,
             Err(why) => {
                 self.counters.dropped += frames.len() as u64;
@@ -294,15 +317,24 @@ impl Router {
             }
         };
         self.scratch.clear();
-        if *started && queued < LOW_FRAMES {
-            let silence = REFILL_FRAMES - queued;
-            self.scratch.resize(silence * encoder.frame_bytes(), 0);
+        let in_hand = queued + frames.len();
+        // An output whose drivers were busy answers its last count, which
+        // can only be too high: that puts a refill off, never adds one.
+        let underrun = *started && (queued == 0 || (!last && in_hand < LOW_FRAMES));
+        let silence = if !last && (underrun || !*started) {
+            REFILL_FRAMES.saturating_sub(in_hand)
+        } else {
+            0
+        };
+        if underrun {
             self.counters.underruns += 1;
             self.counters.silence += silence as u64;
-            queued = REFILL_FRAMES;
         }
         *started = true;
-        let take = frames.len().min(HIGH_FRAMES.saturating_sub(queued));
+        self.scratch.resize(silence * encoder.frame_bytes(), 0);
+        let take = frames
+            .len()
+            .min(HIGH_FRAMES.saturating_sub(queued + silence));
         encoder.encode(&frames[..take], &mut self.scratch);
         if let Err(why) = output.write(&self.scratch) {
             self.counters.dropped += frames.len() as u64;
@@ -319,11 +351,11 @@ impl Router {
             played,
             dropped,
             underruns,
-            ..
+            silence,
         } = self.counters;
         format!(
             "AUDIO frames played={played} dropped={dropped} underruns={underruns} \
-             guest_received={} guest_overflowed={} guest_split_bytes={}\n",
+             silence={silence} guest_received={} guest_overflowed={} guest_split_bytes={}\n",
             guest.received, guest.overflowed, guest.split
         )
     }

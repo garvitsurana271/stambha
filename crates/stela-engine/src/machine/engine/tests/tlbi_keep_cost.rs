@@ -322,6 +322,40 @@ fn fetch_path_cost() {
     );
 }
 
+/// A monitor counting cycles and instructions at EL0 and in the kernel of
+/// the host and the guarded levels, and of the EL1&0 regime where `alike`.
+fn exit_monitor(alike: bool) -> crate::machine::pmu::Pmu {
+    use crate::machine::pmu::{self, Context, Filter, Pmu};
+    let at = Context {
+        el: 2,
+        filter: Filter::Host,
+        waiting: false,
+    };
+    let mut monitor = Pmu::new(36_000_000, 24_000_000);
+    monitor.write(pmu::PMCR1, 0x30300, 0, 0, at).unwrap();
+    if alike {
+        monitor.write(pmu::PMCR1_EL12, 0x30300, 0, 0, at).unwrap();
+    }
+    monitor.write(pmu::PMCR0, 0b11, 0, 0, at).unwrap();
+    monitor.set_guarded_filter(0x30300, 0, 0, at);
+    assert_eq!(monitor.alike(), alike);
+    monitor
+}
+
+/// A record of each kind that holds, leading to the PE's own state.
+fn record_transitions(machine: &mut M) {
+    let state = machine.mirror_state();
+    let table = &mut machine.mirrors.transitions;
+    for slot in 0..3 {
+        table.records[state][slot] = transition::Record {
+            generation: table.generation,
+            contexts_generation: table.contexts_generation,
+            to: state as u64,
+            ..transition::Record::default()
+        };
+    }
+}
+
 /// Host timing of an exit whose target's page the ITLB lacks, against one
 /// it holds, on the same PE shape: a RET that ends each run at the next
 /// page of an address space's working set, each run taking `EXIT_KIB` of
@@ -330,12 +364,16 @@ fn fetch_path_cost() {
 /// walked ahead, so that every page's first fetch misses. The time is
 /// what `PES EXIT TIME` counts: from a run's return to the next entry.
 /// Manual: `cargo test -p stela-engine --release --lib missed_exit_cost --
-/// --ignored --nocapture` (`EXIT_ROUNDS`, default 400).
+/// --ignored --nocapture` (`EXIT_ROUNDS`, default 400; `EXIT_MONITOR`, the
+/// performance monitor: 0, the default, none; 1 counting in every state;
+/// 2 not in the EL1&0 regime, which no record leads to, so that each entry
+/// asks which states the run reaches).
 #[test]
 #[ignore = "manual: opt-in"]
 fn missed_exit_cost() {
     use stela_compiler::block::ExitKind;
     let rounds = number("EXIT_ROUNDS", 400) as u64;
+    let monitor = number("EXIT_MONITOR", 0);
     let busy = 27;
     let per_ns = tsc_per_ns();
     for kib in [0, 64, 256] {
@@ -382,12 +420,18 @@ fn missed_exit_cost() {
                     None => break,
                 }
             }
+            if monitor != 0 {
+                machine.cpu.pmu = Some(exit_monitor(monitor == 1));
+            }
             let misses = machine.statistics.itlb[0];
             for round in 0..rounds {
                 machine.host.away.as_mut().unwrap().pause();
                 select(&mut machine, round % busy);
                 if missed {
                     all(&mut machine);
+                }
+                if monitor != 0 {
+                    record_transitions(&mut machine);
                 }
                 machine.cpu.pc = pc(order[0]);
                 let blocks = machine.statistics.blocks;
@@ -396,7 +440,7 @@ fn missed_exit_cost() {
             let misses = machine.statistics.itlb[0] - misses;
             let away = machine.host.away.as_ref().unwrap();
             println!(
-                "bench exit kib={kib} missed={missed}: ns_per_exit={:.1} exits={} misses={misses}",
+                "bench exit monitor={monitor} kib={kib} missed={missed}: ns_per_exit={:.1} exits={} misses={misses}",
                 away.ticks as f64 / per_ns / away.exits as f64,
                 away.exits,
             );

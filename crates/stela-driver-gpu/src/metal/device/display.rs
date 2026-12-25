@@ -7,11 +7,11 @@
 //! them: the compose kernel writes the frame's damaged rows into a shared
 //! buffer, and the CPU only flips it once the command buffer completes.
 //! The guest RAM imports are the device's own, so freeing them retires no
-//! guest token, and a later frame over the same pages takes the kept
-//! binding back. A two-plane extended-range layer the device rendered
-//! itself, whose planes it keeps a device copy of, is composed from the
-//! copy instead: a WindowServer framebuffer's rows then never cross the bus
-//! twice.
+//! guest token. Consecutive frames over the same physical pages keep
+//! their imported buffers. A two-plane extended-range layer the device
+//! rendered itself, whose planes it keeps a device copy of, is composed
+//! from the copy instead: a WindowServer framebuffer's rows then never
+//! cross the bus twice.
 use super::{Device, pins::Scope};
 use crate::metal::{
     binding::{ComposeArguments, ComposeFormat, ComposeLayer},
@@ -91,11 +91,18 @@ pub struct DisplayFrame {
     pub layers: Vec<DisplayLayer>,
 }
 
-/// A plane's pages imported for one composition.
+/// A GPU buffer and the memory it reads or writes.
 #[derive(Clone, Copy)]
 struct Imported {
     memory: Memory,
     buffer: Buffer,
+}
+
+/// An imported plane, keyed by its freshly resolved physical ranges.
+pub(super) struct PlaneImport {
+    ranges: Vec<MemoryRange>,
+    imported: Imported,
+    address: u64,
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
@@ -123,6 +130,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Frees `scanout` once no composition writes it.
     pub fn release_scanout(&mut self, scanout: ScanoutBuffer) {
+        self.clear_display_imports();
         self.release_imported(Imported {
             memory: scanout.memory,
             buffer: scanout.buffer,
@@ -152,11 +160,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .width
             .checked_mul(rows)
             .ok_or(Error::Unsupported("display frames of 4 Gi pixels"))?;
-        let mut imported = Vec::new();
-        let made = self.compose_layers(scanout, frame, count, &mut imported);
-        for plane in imported {
-            self.release_imported(plane);
-        }
+        let mut used = 0;
+        let made = self.compose_layers(scanout, frame, count, &mut used);
+        self.keep_display_imports(if made.is_ok() { used } else { 0 });
         made
     }
 
@@ -165,7 +171,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         scanout: &ScanoutBuffer,
         frame: &DisplayFrame,
         count: u32,
-        imported: &mut Vec<Imported>,
+        used: &mut usize,
     ) -> Result<u64> {
         let mut layers = Vec::new();
         for layer in &frame.layers {
@@ -198,18 +204,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
                 _ => None,
             };
-            let color = self.import_plane(&layer.color, layer.stride, 4, layer.source)?;
-            imported.push(color.0);
+            let color = self.import_plane(&layer.color, layer.stride, 4, layer.source, used)?;
             let alpha = match alpha {
                 Some(plane) => {
-                    let alpha = self.import_plane(plane, layer.alpha_stride, 1, layer.source)?;
-                    imported.push(alpha.0);
-                    alpha.1
+                    self.import_plane(plane, layer.alpha_stride, 1, layer.source, used)?
                 }
                 None => 0,
             };
             layers.push(ComposeLayer {
-                color: color.1,
+                color,
                 alpha,
                 stride: layer.stride,
                 alpha_stride: layer.alpha_stride,
@@ -250,7 +253,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         stride: u32,
         size: u32,
         source: [u32; 4],
-    ) -> Result<(Imported, u64)> {
+        used: &mut usize,
+    ) -> Result<u64> {
         let bytes: u64 = plane.ranges.iter().map(|range| range.bytes).sum();
         let [x, y, width, height] = source.map(i128::from);
         let origin = i128::from(plane.origin);
@@ -260,14 +264,56 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             width > 0 && height > 0 && first >= 0 && end <= i128::from(bytes),
             "a display layer's source lies in its pages",
         )?;
-        let memory = self.backend.import_own(&plane.ranges)?;
-        if let Some(key) = self.backend.kept_bound(memory) {
-            self.book.retaken(key);
+        let index = if let Some(index) = self
+            .display_imports
+            .iter()
+            .position(|entry| entry.ranges == plane.ranges)
+        {
+            index
+        } else {
+            let memory = self.backend.import_own(&plane.ranges)?;
+            if let Some(key) = self.backend.kept_bound(memory) {
+                self.book.retaken(key);
+            }
+            self.book_memory(memory, bytes, || format!("display layer of {bytes} bytes"));
+            let (buffer, address) = self.addressed(memory, bytes)?;
+            let index = self.display_imports.len();
+            self.display_imports.push(PlaneImport {
+                ranges: plane.ranges.clone(),
+                imported: Imported { memory, buffer },
+                address,
+            });
+            index
+        };
+        let address = self.display_imports[index]
+            .address
+            .wrapping_add_signed(plane.origin);
+        // The prefix holds the planes used by this frame. Retire the unused
+        // suffix after submission, without allocating a new list every frame.
+        if index >= *used {
+            self.display_imports.swap(index, *used);
+            *used += 1;
         }
-        self.book_memory(memory, bytes, || format!("display layer of {bytes} bytes"));
-        let (buffer, address) = self.addressed(memory, bytes)?;
-        let imported = Imported { memory, buffer };
-        Ok((imported, address.wrapping_add_signed(plane.origin)))
+        Ok(address)
+    }
+
+    pub(super) fn clear_display_imports(&mut self) {
+        self.keep_display_imports(0);
+    }
+
+    /// Retires cached planes of a replaced device whose backend proved idle.
+    pub(crate) fn release_idle_display_imports(&mut self) {
+        for plane in core::mem::take(&mut self.display_imports) {
+            self.destroy_now(Object::Buffer(plane.imported.buffer));
+            self.destroy_now(Object::Memory(plane.imported.memory));
+        }
+    }
+
+    fn keep_display_imports(&mut self, used: usize) {
+        while self.display_imports.len() > used {
+            let plane = self.display_imports.pop().expect("an unused plane remains");
+            self.release_imported(plane.imported);
+        }
     }
 
     /// A buffer over all of `memory`, with its GPU address; the memory is

@@ -29,6 +29,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             completed: self.completed,
             submitted: self.submitted,
         });
+        self.clear_display_imports();
     }
 
     pub fn is_quiescing(&self) -> bool {

@@ -1,6 +1,6 @@
 use super::{DisplayFrame, DisplayLayer, DisplayPlane};
 use crate::metal::{
-    binding::{ComposeArguments, ComposeFormat},
+    binding::{ComposeArguments, ComposeFormat, ComposeLayer},
     device::fixture::{MockBackend, TestDevice, device_on},
     error::Error,
     vulkan::{backend::Object, command::Command, object::Memory},
@@ -128,21 +128,90 @@ fn a_frame_is_composed_into_the_shared_buffer_from_the_layers_guest_pages() {
         device.retired().is_none(),
         "the device's own imports retire no guest token"
     );
-    assert!(
-        device
-            .backend
-            .destroyed
-            .iter()
-            .any(|object| matches!(object, Object::Memory(memory) if device.backend.own_imports.contains_key(&memory.0))),
-        "the layer's import goes once its composition completed"
-    );
+    let imported = Object::Memory(Memory(*device.backend.own_imports.keys().next().unwrap()));
+    assert!(!device.backend.destroyed.contains(&imported));
     device.release_scanout(scanout);
+    assert!(device.backend.destroyed.contains(&imported));
     assert!(
         device
             .backend
             .destroyed
             .contains(&Object::Memory(Memory(memory)))
     );
+}
+
+#[test]
+fn moving_a_layer_reuses_the_import_and_placed_buffer_across_frames() {
+    let mut device = device_on(MockBackend::new());
+    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let mut layer = layer();
+    let mut address = None;
+    for frame_index in 0..120 {
+        layer.destination[0] = frame_index % 8;
+        layer.color.origin = 8 + i64::from(frame_index % 2) * 4;
+        device
+            .compose_display(&scanout, &frame(vec![layer.clone()]))
+            .unwrap();
+        let (arguments, _) = compositions(&device).pop().unwrap();
+        let used = double(&arguments, ComposeArguments::LAYERS_OFFSET);
+        assert_eq!(
+            used,
+            *address.get_or_insert(used) + u64::from(frame_index % 2) * 4
+        );
+        device.backend.finish();
+        device.poll().unwrap();
+    }
+    assert_eq!(device.backend.own_imports.len(), 1);
+    device.release_scanout(scanout);
+    let imported = Object::Memory(Memory(*device.backend.own_imports.keys().next().unwrap()));
+    assert!(device.backend.destroyed.contains(&imported));
+}
+
+#[test]
+fn changing_the_page_order_imports_again_and_retires_the_previous_plane_after_use() {
+    let mut device = device_on(MockBackend::new());
+    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let mut layer = layer();
+    let first = device
+        .compose_display(&scanout, &frame(vec![layer.clone()]))
+        .unwrap();
+    let imported = Object::Memory(Memory(*device.backend.own_imports.keys().next().unwrap()));
+    device
+        .compose_display(&scanout, &frame(vec![layer.clone()]))
+        .unwrap();
+    layer.color.ranges.reverse();
+    device
+        .compose_display(&scanout, &frame(vec![layer]))
+        .unwrap();
+    assert_eq!(device.backend.own_imports.len(), 2);
+    let composed = compositions(&device);
+    let addr = |i: usize| double(&composed[i].0, ComposeArguments::LAYERS_OFFSET);
+    assert_eq!(addr(0), addr(1));
+    assert_ne!(addr(1), addr(2));
+    device.backend.complete(device.timeline, first);
+    device.poll().unwrap();
+    assert!(!device.backend.destroyed.contains(&imported));
+    device.backend.finish();
+    device.poll().unwrap();
+    assert!(device.backend.destroyed.contains(&imported));
+}
+
+#[test]
+fn closing_display_admission_waits_for_the_last_use_before_releasing_cached_planes() {
+    let mut device = device_on(MockBackend::new());
+    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let frame = frame(vec![layer()]);
+    device.compose_display(&scanout, &frame).unwrap();
+    let imported = Object::Memory(Memory(*device.backend.own_imports.keys().next().unwrap()));
+    device.begin_quiesce();
+    assert!(matches!(
+        device.compose_display(&scanout, &frame),
+        Err(Error::Invalid(_))
+    ));
+    assert!(!device.backend.destroyed.contains(&imported));
+    device.backend.finish();
+    device.poll().unwrap();
+    assert!(device.backend.destroyed.contains(&imported));
 }
 
 #[test]
@@ -200,4 +269,32 @@ fn what_lies_outside_its_memory_is_refused_before_anything_runs() {
     );
     assert!(compositions(&device).is_empty());
     assert!(device.backend.own_imports.is_empty());
+}
+
+#[test]
+fn layers_sharing_pages_use_one_import_across_moving_frames() {
+    let mut device = device_on(MockBackend::new());
+    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let first = layer();
+    let mut second = first.clone();
+    second.color.origin += 4;
+    for x in 0..120 {
+        second.destination[0] = x % 8;
+        device
+            .compose_display(&scanout, &frame(vec![first.clone(), second.clone()]))
+            .unwrap();
+        device.backend.finish();
+        device.poll().unwrap();
+    }
+    assert_eq!(device.backend.own_imports.len(), 1);
+    let composed = compositions(&device);
+    assert_eq!(composed.len(), 120);
+    for (arguments, _) in composed {
+        let start = ComposeArguments::LAYERS_OFFSET;
+        assert_eq!(
+            double(&arguments, start + ComposeLayer::BYTES),
+            double(&arguments, start) + 4
+        );
+    }
+    device.release_scanout(scanout);
 }

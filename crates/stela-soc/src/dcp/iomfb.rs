@@ -348,6 +348,8 @@ pub struct Pacing {
     /// completed.
     pub overlapped: u32,
     pub most_unanswered: usize,
+    /// Vblanks with a swap ready while the scanout still had a frame in flight.
+    pub scanout_blocked: u32,
     /// Swaps composed on the GPU and on the CPU, and what became of the
     /// GPU's frames ([`Scanout::take_gpu_stats`]).
     pub gpu_composed: u32,
@@ -594,8 +596,9 @@ impl core::fmt::Display for Pacing {
         let gpu = self.gpu;
         write!(
             f,
-            " composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
+            " scanout_blocked={} composed=gpu:{}/cpu:{} gpu_frames=flipped:{}/replaced:{} gpu_ms={:.2}/{:.2} \
              gpu_copied_layers={} gpu_overdrawn={}",
+            self.scanout_blocked,
             self.gpu_composed,
             self.cpu_composed,
             gpu.flipped,
@@ -1272,7 +1275,13 @@ impl Methods {
     /// a display it took after that frame was presented: the frame is then
     /// presented again, whole ([`Self::repaint_wanted`]).
     pub fn frame_ready(&mut self, now: u64) -> bool {
-        self.swap_ready(now) || self.repaint_wanted()
+        self.sink_accepts_present() && (self.swap_ready(now) || self.repaint_wanted())
+    }
+
+    fn sink_accepts_present(&self) -> bool {
+        self.scanout
+            .as_ref()
+            .is_some_and(|scanout| scanout.accepts_present())
     }
 
     /// Whether the scanout wants the frame on screen presented again, whole,
@@ -1438,7 +1447,9 @@ impl Methods {
         }
         // The latch takes only what is ready at its vblank.
         self.latched = Some(due);
-        self.swap_ready(now);
+        if self.swap_ready(now) && self.composing.is_none() && !self.sink_accepts_present() {
+            self.pacing.scanout_blocked += 1;
+        }
         if self.vsyncs() {
             self.refresh = Some(due);
         }
@@ -1513,7 +1524,7 @@ impl Methods {
         if let Some(scanout) = &mut self.scanout {
             pacing.gpu = scanout.take_gpu_stats();
         }
-        if pacing.presented != 0 || pacing.submitted != 0 {
+        if pacing.presented != 0 || pacing.submitted != 0 || pacing.scanout_blocked != 0 {
             self.record_log(Log::Pacing(Box::new(Pacing {
                 ticks,
                 refresh: self.refresh_ticks,
@@ -1585,6 +1596,9 @@ impl Methods {
             return None;
         }
         self.refresh(now);
+        if !self.sink_accepts_present() {
+            return None;
+        }
         if !self.swap_ready(now) {
             // The frame on screen again, whole, completing no swap.
             let planes = self.shown.filter(|_| self.repaint_wanted())?;

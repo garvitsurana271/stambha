@@ -311,6 +311,12 @@ pub trait Scanout {
         false
     }
 
+    /// Whether this sink has room for another frame. While it is busy,
+    /// the display keeps newer swaps queued and continues to flush the sink.
+    fn accepts_present(&self) -> bool {
+        true
+    }
+
     /// Finish what an earlier present queued, as far as this processor may:
     /// what must wait for another processor stays queued for a later flush.
     fn flush(&mut self) -> Result<()> {

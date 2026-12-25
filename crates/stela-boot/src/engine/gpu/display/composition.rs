@@ -5,12 +5,12 @@
 //! the DCP model offers ([`Scanout::try_present_gpu`]) is committed as a
 //! composition of its damaged rows into the hidden buffer, from its
 //! layers' guest pages. The hidden buffer's flip waits for the
-//! composition: the next present or a flush on the boot CPU queues it once
-//! the service shows it complete. A newer frame before then is composed
-//! over it, the GPU running both in order, so the older one is replaced,
-//! never torn. A frame the CPU draws first waits for the composition, for
-//! [`SETTLE_MS`] at most. One still running then is drawn over: its rows,
-//! an older frame's, land after the CPU's, in a buffer that may be on
+//! composition. While it runs the DCP keeps incoming swaps queued, up to
+//! [`SETTLE_MS`] from submission. A flush that finds it complete queues
+//! its flip. At the deadline the next frame may replace it or use the
+//! existing CPU fallback. A CPU draw waits only until that same deadline.
+//! A composition still running then is drawn over: its rows land after
+//! the CPU's, in a buffer that may be on
 //! screen by then. Once it ends, every buffer is drawn whole again when it
 //! is next the hidden one ([`Display::invalidate`]), so its rows show for a
 //! frame or two at most, where they stayed until the guest drew those rows
@@ -41,6 +41,7 @@ use super::{
 use crate::{engine::host, output};
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
+use stela_boot_core::scanout_wait::{PendingComposition, SETTLE_MS};
 use stela_contracts::gate::MemoryRange;
 use stela_drivers::gpu::metal::{
     binding::ComposeFormat,
@@ -50,9 +51,6 @@ use stela_drivers::gpu::metal::{
     service::DisplayTarget,
 };
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer, PixelFormat};
-
-/// The longest a frame the CPU draws waits for the composition before it.
-pub(super) const SETTLE_MS: u64 = 50;
 
 /// Why the CPU composes while the device that shared the display's buffers
 /// is lost and no reopened one replaced it.
@@ -77,7 +75,7 @@ pub(super) struct Composition {
     shared: Option<Shared>,
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
-    pending: Option<(u64, u64)>,
+    pending: Option<PendingComposition>,
     /// The serial of the last composition the CPU drew over while it ran
     /// ([`Self::settle`]), until it ends and the buffers are drawn whole.
     overdrawn: Option<u64>,
@@ -161,8 +159,9 @@ impl Composition {
             .compose_display(&shared.target, index, &frame)
         {
             Ok((serial, copied)) => {
-                if let Some((_, committed)) = self.pending.replace((serial, host::rdtsc())) {
-                    self.note(committed, tsc_hz, replaced);
+                let frame = PendingComposition::new(serial, host::rdtsc(), tsc_hz);
+                if let Some(previous) = self.pending.replace(frame) {
+                    self.note(previous.committed, tsc_hz, replaced);
                 }
                 self.stats.copied = self
                     .stats
@@ -189,6 +188,12 @@ impl Composition {
         self.pending.is_some()
     }
 
+    /// A stalled composition must leave the CPU fallback reachable.
+    pub(super) fn accepts_present(&self) -> bool {
+        self.pending
+            .is_none_or(|frame| !frame.waiting(host::rdtsc()))
+    }
+
     /// Queues the flip of the hidden buffer's composed frame once its
     /// composition completed. On the boot CPU, the display's buffers are
     /// shared first, so presents on any processor may compose.
@@ -210,12 +215,11 @@ impl Composition {
     /// it ends, every buffer is drawn whole again ([`Self::redraw_overdrawn`]).
     pub(super) fn settle(&mut self, name: &str, display: &mut Display<Node>, tsc_hz: u64) {
         self.redraw_overdrawn(display);
-        let Some((serial, committed)) = self.pending else {
+        let Some(frame) = self.pending else {
             return;
         };
-        let deadline = committed.saturating_add(tsc_hz / 1000 * SETTLE_MS);
         while self.composed() == Some(false) {
-            if host::rdtsc() >= deadline {
+            if !frame.waiting(host::rdtsc()) {
                 if !core::mem::replace(&mut self.outlasted, true) {
                     output::arguments(format_args!(
                         "GPU {name}: a display composition outlasted {SETTLE_MS} ms; the CPU \
@@ -223,14 +227,14 @@ impl Composition {
                          ends (each counted as gpu_overdrawn in DCP PACING)\n"
                     ));
                 }
-                self.overdrawn = Some(serial);
+                self.overdrawn = Some(frame.serial);
                 self.stats.overdrawn = self.stats.overdrawn.saturating_add(1);
                 break;
             }
             core::hint::spin_loop();
         }
         self.pending = None;
-        self.note(committed, tsc_hz, true);
+        self.note(frame.committed, tsc_hz, true);
     }
 
     /// Once the last composition the CPU drew over has ended, or its
@@ -258,19 +262,21 @@ impl Composition {
     /// Whether the pending composition completed: true with none, `None`
     /// once its device was lost or replaced.
     fn composed(&self) -> Option<bool> {
-        let Some((serial, _)) = self.pending else {
+        let Some(frame) = self.pending else {
             return Some(true);
         };
         let shared = self.shared.as_ref()?;
-        shared.service.display_composed(&shared.target, serial)
+        shared
+            .service
+            .display_composed(&shared.target, frame.serial)
     }
 
     /// The pending composition completed: its flip is queued.
     fn flipped(&mut self, display: &mut Display<Node>, tsc_hz: u64) {
-        let Some((_, committed)) = self.pending.take() else {
+        let Some(frame) = self.pending.take() else {
             return;
         };
-        self.note(committed, tsc_hz, false);
+        self.note(frame.committed, tsc_hz, false);
         // A refused flip is the display's to report at its next flush.
         let _ = display.present_drawn();
     }

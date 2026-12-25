@@ -8,8 +8,9 @@ use core::cell::Cell;
 
 /// The 26B123 J473 install run's FirmwareUpdaterData and
 /// RecoveryOSLocalPolicy arguments with its BuildManifest identities 20 and
-/// 140, trimmed to what the requests read. Its ECID is made up, with as
-/// many decimal digits as the real one, so the request sizes are the run's.
+/// 140, trimmed to what the requests read. Every digest, nonce and build ID
+/// in it is made up, and so is its ECID, with as many decimal digits as the
+/// real one, so the request sizes are the run's.
 const RUN: &[u8] = include_bytes!("../../../../tests/fixtures/tss-install-26B123.plist");
 const RUN_ECID: u64 = 0xc118_e934_9665_abb9;
 

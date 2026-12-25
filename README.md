@@ -99,6 +99,8 @@ report helps just as much. Questions: the **#faq** channel on [Discord](https://
 
 ## Legal
 
+Stambha is an independent project. It is not affiliated with, authorized or endorsed by Apple Inc. Apple, Mac and macOS are trademarks of Apple Inc.
+
 Stambha contains no Apple software. You are responsible for following Apple's software license agreement and terms of
 use. Stambha's code is GPL-2.0-or-later; files whose SPDX line says otherwise keep their own terms. The boot program
 contains Linux code and is distributed as a whole under GPL-2.0-only; [NOTICE](NOTICE) gives the terms for each program.

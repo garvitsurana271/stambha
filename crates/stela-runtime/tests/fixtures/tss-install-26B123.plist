@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Comment</key>
-	<string>Recorded 26B123 J473 erase install: the restore's FirmwareUpdaterData and RecoveryOSLocalPolicy arguments and BuildManifest identities 20 (restore) and 140 (installed), trimmed to the keys the TSS requests read. The ECID is made up.</string>
+	<string>The shape of a recorded 26B123 J473 erase install: the restore's FirmwareUpdaterData and RecoveryOSLocalPolicy arguments and BuildManifest identities 20 (restore) and 140 (installed), trimmed to the keys the TSS requests read. Every digest, nonce and build ID, and the ECID, is made up, as long as the real one.</string>
 	<key>CryptexArguments</key>
 	<dict>
 		<key>DataChunkSize</key>
@@ -18,24 +18,24 @@
 			<dict>
 				<key>Digest</key>
 				<data>
-				l9NdyqSRKrxeIihAbce8eXuwi/x7RvjHY96E8H9j5zDW
-				eDG3qOggdbYrAdVDvaej
+				E/B3xLX+aMMUTPKuG8Eq7yJ4/8VvydoVLe3cobvLehp2
+				oF2nMHQgYlvR3c9gg+Ur
 				</data>
 			</dict>
 			<key>Cryptex1,AppTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wRfdMEB56cXHmHcH7BTWjcYdoYYW1dADl5X4o40AN2Cy
-				nltA+ft2nwk/HStEpRhM
+				e0jI2EupcVcmgylTCienT8vWoY7O7OE7Bu8xQOPGc/U3
+				kasJpTyhkYAZqQxxl8WR
 				</data>
 			</dict>
 			<key>Cryptex1,AppVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wR2lkK0l27Z7F3HoG3Q86dhivtJr8FPLl4Y8/TSei1wp
-				zTdmWHNuzf3qTqIDRnjP
+				5jvZA1Bet5DNtf4DtYFUwTYR1sqAFCn0HA3taJ2ewNJU
+				L32S5FIaOSRoue6i1zsT
 				</data>
 			</dict>
 			<key>Cryptex1,ChipID</key>
@@ -44,7 +44,7 @@
 			<string>0x101201301</string>
 			<key>Cryptex1,Nonce</key>
 			<data>
-			oq4agHuuPE1NItZVyao2szgs3tqCHbKdDKB6W0kOKTE=
+			FG8B5z228i431LA6y1kzMaYWQVTTcxbx0Xmn+tZ8kUc=
 			</data>
 			<key>Cryptex1,NonceDomain</key>
 			<integer>0</integer>
@@ -58,24 +58,24 @@
 			<dict>
 				<key>Digest</key>
 				<data>
-				xhQ+jYtJ7bqEgPAeacq25gUoE2C9taFRFhbWIzS8+5uH
-				1ZU1rzh6iXN9gUDdXPbm
+				pmweWDkJFNI1aNMY6MaLwG7Upu8vDP2nSKoOP0jMGR6/
+				7uDaOFmGNBjVMC8KgdJY
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				WDGGz/yXiaHz4a5/OOLGODLqVl7S4qWzSrNvcBf60S+u
-				CUKrHBqXZbPW/L+g3sbM
+				SgNYjd7kCQegLXczFqZH7kAWluZDbN1BEw/ZqLZLQlpI
+				rKR/xTUwnruWl8Wh1CcM
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				e/eG5Vf6l/cFEE/kg+MB+vTVUz7a+NGBf3mBTQDabmuI
-				ADoh6roGMxHY/AEg0ZC+
+				oRq5kDR4XOaxTDX3qvH7WW/h47tjZpqonBqbTVLGD38X
+				vXE18aCRfja8fSjZjpbD
 				</data>
 			</dict>
 			<key>Cryptex1,SubType</key>
@@ -84,24 +84,24 @@
 			<dict>
 				<key>Digest</key>
 				<data>
-				kSKJ6/Qf/4U0fk/lA4MZEGcySx2IqTniagVnoHf4iMNV
-				rNxye7z0cqJPV+YpjEk4
+				jNlXKCMAh0FrXl0Dp9kxFPuFs/z9DEE+6MafAE1pypc+
+				BFLfPVD639q2KrdE+xrP
 				</data>
 			</dict>
 			<key>Cryptex1,SystemTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				AJX0NUvLJa95VTia8Gjatz4H2oDW1cBfqb+UR86lGki4
-				Q7HmUQ83tU8b7fFd+PVk
+				n2McMmWgKNDoGGzZ2BdHXopAWMAdCr6UdKUZ3h41p7k5
+				J8+gegrKKwM337L0L7LV
 				</data>
 			</dict>
 			<key>Cryptex1,SystemVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				Fw9WoekHf0s+0cwP48HLvK6HNGxOTRuidJu+PxPgaPd/
-				ChSSX0/OhEb9EaRiq4NE
+				CPCsrKXgoApRPLnZ5Gnlv86TNTuSr4NqjTRfOoBCXlPi
+				QaFlE1TM/T1TWRZe3vBl
 				</data>
 			</dict>
 			<key>Cryptex1,Type</key>
@@ -114,7 +114,7 @@
 			<string>26.2.123.0.0,0</string>
 			<key>UniqueBuildID</key>
 			<data>
-			sIaSxoxZQyNOrQGB09FNrGwbJSQ=
+			v9ChIryG8bkpCwGodS5A6tRFmys=
 			</data>
 		</dict>
 		<key>DeviceGeneratedTags</key>
@@ -170,7 +170,7 @@
 			<true/>
 			<key>Nonce</key>
 			<data>
-			oq4agHuuPE1NItZVyao2szgs3tqCHbKdDKB6W0kOKTE=
+			FG8B5z228i431LA6y1kzMaYWQVTTcxbx0Xmn+tZ8kUc=
 			</data>
 		</dict>
 		<key>MessageArgType</key>
@@ -217,91 +217,91 @@
 			<dict>
 				<key>Digest</key>
 				<data>
-				l9NdyqSRKrxeIihAbce8eXuwi/x7RvjHY96E8H9j5zDW
-				eDG3qOggdbYrAdVDvaej
+				E/B3xLX+aMMUTPKuG8Eq7yJ4/8VvydoVLe3cobvLehp2
+				oF2nMHQgYlvR3c9gg+Ur
 				</data>
 			</dict>
 			<key>Cryptex1,AppTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wRfdMEB56cXHmHcH7BTWjcYdoYYW1dADl5X4o40AN2Cy
-				nltA+ft2nwk/HStEpRhM
+				e0jI2EupcVcmgylTCienT8vWoY7O7OE7Bu8xQOPGc/U3
+				kasJpTyhkYAZqQxxl8WR
 				</data>
 			</dict>
 			<key>Cryptex1,AppVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wR2lkK0l27Z7F3HoG3Q86dhivtJr8FPLl4Y8/TSei1wp
-				zTdmWHNuzf3qTqIDRnjP
+				5jvZA1Bet5DNtf4DtYFUwTYR1sqAFCn0HA3taJ2ewNJU
+				L32S5FIaOSRoue6i1zsT
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaOS</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				xhQ+jYtJ7bqEgPAeacq25gUoE2C9taFRFhbWIzS8+5uH
-				1ZU1rzh6iXN9gUDdXPbm
+				pmweWDkJFNI1aNMY6MaLwG7Upu8vDP2nSKoOP0jMGR6/
+				7uDaOFmGNBjVMC8KgdJY
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				WDGGz/yXiaHz4a5/OOLGODLqVl7S4qWzSrNvcBf60S+u
-				CUKrHBqXZbPW/L+g3sbM
+				SgNYjd7kCQegLXczFqZH7kAWluZDbN1BEw/ZqLZLQlpI
+				rKR/xTUwnruWl8Wh1CcM
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				e/eG5Vf6l/cFEE/kg+MB+vTVUz7a+NGBf3mBTQDabmuI
-				ADoh6roGMxHY/AEg0ZC+
+				oRq5kDR4XOaxTDX3qvH7WW/h47tjZpqonBqbTVLGD38X
+				vXE18aCRfja8fSjZjpbD
 				</data>
 			</dict>
 			<key>Cryptex1,SystemOS</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				kSKJ6/Qf/4U0fk/lA4MZEGcySx2IqTniagVnoHf4iMNV
-				rNxye7z0cqJPV+YpjEk4
+				jNlXKCMAh0FrXl0Dp9kxFPuFs/z9DEE+6MafAE1pypc+
+				BFLfPVD639q2KrdE+xrP
 				</data>
 			</dict>
 			<key>Cryptex1,SystemTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				AJX0NUvLJa95VTia8Gjatz4H2oDW1cBfqb+UR86lGki4
-				Q7HmUQ83tU8b7fFd+PVk
+				n2McMmWgKNDoGGzZ2BdHXopAWMAdCr6UdKUZ3h41p7k5
+				J8+gegrKKwM337L0L7LV
 				</data>
 			</dict>
 			<key>Cryptex1,SystemVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				Fw9WoekHf0s+0cwP48HLvK6HNGxOTRuidJu+PxPgaPd/
-				ChSSX0/OhEb9EaRiq4NE
+				CPCsrKXgoApRPLnZ5Gnlv86TNTuSr4NqjTRfOoBCXlPi
+				QaFlE1TM/T1TWRZe3vBl
 				</data>
 			</dict>
 		</dict>
 		<key>UniqueBuildID</key>
 		<data>
-		sIaSxoxZQyNOrQGB09FNrGwbJSQ=
+		v9ChIryG8bkpCwGodS5A6tRFmys=
 		</data>
 	</dict>
 	<key>PolicyArguments</key>
 	<dict>
 		<key>Ap,NextStageIM4MHash</key>
 		<data>
-		pzV4IuxJ/r8odQiZn4CONpXAhSqlk21J0VhPRxQ3Z6ywy8dIV5hcb/95DjSg
-		FaD2
+		nmEbV3SeDErz+c2Y5I36ZYaCDh721JvRAf3698PTVPni8AiWOUFxmvYSEvBL
+		Yj8V
 		</data>
 		<key>Ap,RecoveryOSPolicyNonceHash</key>
 		<data>
-		K1dkiwtdaJ6rQkDVoE/hxC49sUf2KCDD7Kfqzj7dTIuIRiilYZb+5tySySxk
-		39OJ
+		VlLFCBH5oisSYnwBgBKcbtk0N76Qq/QUVYkLK+dEXb4EsN3PmaIfpvk/ZJBw
+		6GDa
 		</data>
 		<key>Ap,VolumeUUID</key>
 		<string>3D3287DE-280D-4619-AAAB-D97469CA9C71</string>
@@ -341,78 +341,78 @@
 			<dict>
 				<key>Digest</key>
 				<data>
-				l9NdyqSRKrxeIihAbce8eXuwi/x7RvjHY96E8H9j5zDW
-				eDG3qOggdbYrAdVDvaej
+				E/B3xLX+aMMUTPKuG8Eq7yJ4/8VvydoVLe3cobvLehp2
+				oF2nMHQgYlvR3c9gg+Ur
 				</data>
 			</dict>
 			<key>Cryptex1,AppTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wRfdMEB56cXHmHcH7BTWjcYdoYYW1dADl5X4o40AN2Cy
-				nltA+ft2nwk/HStEpRhM
+				e0jI2EupcVcmgylTCienT8vWoY7O7OE7Bu8xQOPGc/U3
+				kasJpTyhkYAZqQxxl8WR
 				</data>
 			</dict>
 			<key>Cryptex1,AppVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				wR2lkK0l27Z7F3HoG3Q86dhivtJr8FPLl4Y8/TSei1wp
-				zTdmWHNuzf3qTqIDRnjP
+				5jvZA1Bet5DNtf4DtYFUwTYR1sqAFCn0HA3taJ2ewNJU
+				L32S5FIaOSRoue6i1zsT
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaOS</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				xhQ+jYtJ7bqEgPAeacq25gUoE2C9taFRFhbWIzS8+5uH
-				1ZU1rzh6iXN9gUDdXPbm
+				pmweWDkJFNI1aNMY6MaLwG7Upu8vDP2nSKoOP0jMGR6/
+				7uDaOFmGNBjVMC8KgdJY
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				WDGGz/yXiaHz4a5/OOLGODLqVl7S4qWzSrNvcBf60S+u
-				CUKrHBqXZbPW/L+g3sbM
+				SgNYjd7kCQegLXczFqZH7kAWluZDbN1BEw/ZqLZLQlpI
+				rKR/xTUwnruWl8Wh1CcM
 				</data>
 			</dict>
 			<key>Cryptex1,RosettaVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				e/eG5Vf6l/cFEE/kg+MB+vTVUz7a+NGBf3mBTQDabmuI
-				ADoh6roGMxHY/AEg0ZC+
+				oRq5kDR4XOaxTDX3qvH7WW/h47tjZpqonBqbTVLGD38X
+				vXE18aCRfja8fSjZjpbD
 				</data>
 			</dict>
 			<key>Cryptex1,SystemOS</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				kSKJ6/Qf/4U0fk/lA4MZEGcySx2IqTniagVnoHf4iMNV
-				rNxye7z0cqJPV+YpjEk4
+				jNlXKCMAh0FrXl0Dp9kxFPuFs/z9DEE+6MafAE1pypc+
+				BFLfPVD639q2KrdE+xrP
 				</data>
 			</dict>
 			<key>Cryptex1,SystemTrustCache</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				AJX0NUvLJa95VTia8Gjatz4H2oDW1cBfqb+UR86lGki4
-				Q7HmUQ83tU8b7fFd+PVk
+				n2McMmWgKNDoGGzZ2BdHXopAWMAdCr6UdKUZ3h41p7k5
+				J8+gegrKKwM337L0L7LV
 				</data>
 			</dict>
 			<key>Cryptex1,SystemVolume</key>
 			<dict>
 				<key>Digest</key>
 				<data>
-				Fw9WoekHf0s+0cwP48HLvK6HNGxOTRuidJu+PxPgaPd/
-				ChSSX0/OhEb9EaRiq4NE
+				CPCsrKXgoApRPLnZ5Gnlv86TNTuSr4NqjTRfOoBCXlPi
+				QaFlE1TM/T1TWRZe3vBl
 				</data>
 			</dict>
 		</dict>
 		<key>UniqueBuildID</key>
 		<data>
-		pZ+uB8Id0/W7+8wz6UH6BFMCX3g=
+		i6uBZH/AJ8dFVpH2MB0jvwLnFpI=
 		</data>
 	</dict>
 	<key>SentBytes</key>

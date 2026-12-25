@@ -49,8 +49,8 @@ pub mod entropy;
 pub mod exit_port;
 pub mod exit_times;
 pub mod fault_around;
-#[cfg(target_arch = "x86_64")]
 pub mod festive;
+#[cfg(target_arch = "x86_64")]
 pub mod fiber;
 pub mod file_kind;
 pub mod firmware_connect;

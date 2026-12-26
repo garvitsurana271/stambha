@@ -67,7 +67,9 @@ use {
     stela_formats::apfs::volume::APFS_VOL_ROLE_PREBOOT,
     stela_formats::apfs::volume::APFS_VOL_ROLE_RECOVERY, stela_formats::img4,
     stela_formats::payload::ReadAt, stela_formats::payload::gpt::Guid, stela_formats::preboot,
-    stela_formats::preboot::BootSet, stela_formats::preboot::SYSTEM_VERSION, stela_formats::sha256,
+    stela_formats::preboot::BootSet, stela_formats::preboot::CRYPTEX_SYSTEM_VERSION,
+    stela_formats::preboot::SYSTEM_VERSION, stela_formats::preboot::SYSTEM_VERSION_LIMIT,
+    stela_formats::sha256,
 };
 
 /// The RecoveryOSContainer (`Apple_APFS_Recovery`) partition type.
@@ -572,14 +574,42 @@ impl<R: ReadAt> Reader<'_, R> {
     /// `ProductVersion` and `ProductBuildVersion` from the directory's group
     /// on the volume, when it has a `SystemVersion.plist`; for the paired
     /// copy, otherwise from the restore objects of the same manifest on the
-    /// container's Preboot volume ([`Self::restore_version`]).
+    /// container's Preboot volume ([`Self::restore_version`]), or from the
+    /// installed system it is paired with ([`Self::installed_version`]).
     fn system_version(&mut self) -> Result<Option<(String, String)>> {
         let path = format!("{}/{SYSTEM_VERSION}", self.set.volume_group);
         let volume = self.volume;
         match version_at(&mut self.container.device, volume, &path)? {
-            None if self.kind == Kind::Paired => self.restore_version(),
+            None if self.kind == Kind::Paired => match self.restore_version()? {
+                None => Ok(self.installed_version()),
+                found => Ok(found),
+            },
             found => Ok(found),
         }
+    }
+
+    /// The installed system's version, as its own start reads it, when this
+    /// directory is that system's: both are of one build. A software update
+    /// replaces the directory and leaves `restore/` as the restore wrote it.
+    /// One that does not read is as none.
+    fn installed_version(&mut self) -> Option<(String, String)> {
+        let group = &self.set.volume_group;
+        let installed = installed::installed_boot_hash(self.container, group).ok()??;
+        if !installed.eq_ignore_ascii_case(&self.set.boot_hash) {
+            return None;
+        }
+        let preboot = self
+            .container
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .ok()?;
+        for file in [CRYPTEX_SYSTEM_VERSION, SYSTEM_VERSION] {
+            let path = format!("{group}/{file}");
+            let found = version_at(&mut self.container.device, &preboot, &path).ok()?;
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// The version restored records beside the restore source's boot
@@ -655,6 +685,11 @@ fn version_at<R: ReadAt>(
         Err(ApfsError::NotFound(_)) => return Ok(None),
         found => found.within(|| refuse!("{path}", path))?,
     };
+    require!(
+        inode.size.max(inode.logical_size()) <= SYSTEM_VERSION_LIMIT,
+        "{path} is larger than {SYSTEM_VERSION_LIMIT} bytes",
+        path
+    );
     let bytes = volume
         .read(device, &inode)
         .within(|| refuse!("{path}", path))?;
@@ -1108,6 +1143,38 @@ mod tests {
                 let (hash, _) = paired(state.disk).unwrap();
                 assert_eq!(hash, state.starts, "{}", state.what);
             }
+        }
+    }
+
+    #[test]
+    fn an_updated_paired_recoveryos_has_the_version_of_its_installed_system() {
+        let mut image = Image::new();
+        let old = made::system(&mut image, "26B131");
+        let new = made::system(&mut image, "26C62");
+        let version = |directory: &made::System, cryptex: &[u8]| {
+            let mut image = image.clone();
+            made::recovery_volume(&mut image, &[&old, &new]);
+            let bytes = made::disk(image, &[&old, &new], &[&old, &new], &new.hash, cryptex);
+            let mut disk = made::Memory(bytes);
+            let found = find(&mut disk, Kind::Paired, None).unwrap().remove(0);
+            let mut container = Container::open(&mut disk, 0).unwrap();
+            let named = |set: &&BootSet| set.boot_hash == directory.hash;
+            let version = Reader {
+                container: &mut container,
+                volume: &found.volume,
+                set: found.sets.iter().find(named).unwrap(),
+                kind: Kind::Paired,
+            }
+            .system_version();
+            version.unwrap()
+        };
+        let installed = Some(("27.3".to_string(), "26C62".to_string()));
+        assert_eq!(version(&new, &made::plist("26C62")), installed);
+        // The replaced system's directory is not said to be of that build.
+        assert_eq!(version(&old, &made::plist("26C62")), None);
+        let long = made::plist(&"9".repeat(70_000));
+        for cryptex in [&b""[..], b"<plist/>", b"bplist00", &[0xff; 9], &long] {
+            assert_eq!(version(&new, cryptex), None);
         }
     }
 

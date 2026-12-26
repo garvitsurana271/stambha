@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 17 Dec 2026 05:50:12 +0900
+Subject: [PATCH] hasvk/stela: widen the softpin low heap to 928 MiB
+
+---
+ src/intel/vulkan_hasvk/anv_private.h | 20 ++++++++++----------
+ 1 file changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 175a1faf51271d0c200b728f05809e066ef9670a..0d16ccdfdc4a989441d5b0a9ec30ffb01c143163 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -168,17 +168,17 @@ struct intel_perf_query_result;
+  * buffer, limited to 1 GiB, and ELK uniformizes the SSBO surface index, so
+  * lanes cannot select between two half-range surfaces per address. */
+ #define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
+-#define GENERAL_STATE_POOL_MAX_ADDRESS     0x000000ffffffULL /* 16 MiB */
+-#define LOW_HEAP_MIN_ADDRESS               0x00000c000000ULL /* 192 MiB */
++#define GENERAL_STATE_POOL_MAX_ADDRESS     0x0000007fffffULL /* 8 MiB */
++#define LOW_HEAP_MIN_ADDRESS               0x000006000000ULL /* 96 MiB */
+ #define LOW_HEAP_MAX_ADDRESS               0x0000003fffffffULL /* 1 GiB - 1 */
+-#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000001000000ULL /* 16 MiB */
+-#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000001ffffffULL /* 32 MiB */
+-#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000002000000ULL /* 32 MiB */
+-#define BINDING_TABLE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
+-#define SURFACE_STATE_POOL_MIN_ADDRESS     0x000004000000ULL /* 64 MiB */
+-#define SURFACE_STATE_POOL_MAX_ADDRESS     0x000007ffffffULL /* 128 MiB */
+-#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000008000000ULL /* 128 MiB */
+-#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x00000bffffffULL /* 192 MiB */
++#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000000800000ULL /* 8 MiB */
++#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000000ffffffULL /* 16 MiB */
++#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000001000000ULL /* 16 MiB */
++#define BINDING_TABLE_POOL_MAX_ADDRESS     0x000001ffffffULL /* 32 MiB */
++#define SURFACE_STATE_POOL_MIN_ADDRESS     0x000002000000ULL /* 32 MiB */
++#define SURFACE_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
++#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000004000000ULL /* 64 MiB */
++#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x000005ffffffULL /* 96 MiB */
+ #define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
+ #define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
+ #define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */

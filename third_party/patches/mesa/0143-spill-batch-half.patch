@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 12:00:00 +0900
+Subject: [PATCH] elk/stela: make the huge fixed shader's register allocation cheap
+
+The fixed-fragment shader needs hundreds of spills and holds tens of
+thousands of virtual registers. Each spill walked the whole CFG to insert
+its unspill and spill instructions (316 x 62k on a boot), the live range
+interference was built by checking every pair of registers, and each
+spill choice scanned the graph again. Spill a batch of the registers the
+allocator chooses in one walk, take the batch from one scan of the graph,
+spill half of what is already spilled per round rather than an eighth,
+and add the registers' interference by a sweep over their ranges, each
+pair once. Log the rounds with where their time went (graph build,
+choosing, allocate, spill walks).
+
+---
+ src/intel/compiler/elk/elk_fs_reg_allocate.cpp | 375 +++++++++++++-------
+ 1 file changed, 300 insertions(+), 75 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+index c6a10937cb05c30d356d81db36f402e1d48b8efb..705c6274e42ef7b8835320711d6688da6aa20e3f 100644
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+@@ -14,9 +14,12 @@
+       if (debug_get_bool_option("STELA_TRACE", false))                        \
+          mesa_logw(__VA_ARGS__);                                              \
+    } while (0)
++#include "util/os_time.h"
+ #include "util/set.h"
+ #include "util/register_allocate.h"
+ 
++#include <stdlib.h>
++
+ using namespace elk;
+ 
+ static void
+@@ -376,8 +379,10 @@ public:
+    bool assign_regs(bool allow_spilling, bool spill_all);
+ 
+ private:
++   void setup_payload_interference(unsigned node, int node_start_ip);
+    void setup_live_interference(unsigned node,
+                                 int node_start_ip, int node_end_ip);
++   void add_vgrf_interference();
+    void setup_inst_interference(const elk_fs_inst *inst);
+ 
+    void build_interference_graph(bool allow_spilling);
+@@ -396,7 +401,7 @@ private:
+    void set_spill_costs();
+    int choose_spill_reg();
+    elk_fs_reg alloc_spill_reg(unsigned size, int ip);
+-   void spill_reg(unsigned spill_reg);
++   void spill_regs(const unsigned *spill_regs, unsigned count);
+ 
+    void *mem_ctx;
+    elk_fs_visitor *fs;
+@@ -512,8 +517,7 @@ namespace {
+ }
+ 
+ void
+-elk_fs_reg_alloc::setup_live_interference(unsigned node,
+-                                      int node_start_ip, int node_end_ip)
++elk_fs_reg_alloc::setup_payload_interference(unsigned node, int node_start_ip)
+ {
+    /* Mark any virtual grf that is live between the start of the program and
+     * the last use of a payload node interfering with that payload node.
+@@ -537,6 +541,13 @@ elk_fs_reg_alloc::setup_live_interference(unsigned node,
+       for (int i = spill_base_mrf(fs); i < ELK_MAX_MRF(devinfo->ver); i++)
+          ra_add_node_interference(g, node, first_mrf_hack_node + i);
+    }
++}
++
++void
++elk_fs_reg_alloc::setup_live_interference(unsigned node,
++                                      int node_start_ip, int node_end_ip)
++{
++   setup_payload_interference(node, node_start_ip);
+ 
+    /* Add interference with every vgrf whose live range intersects this
+     * node's.  We only need to look at nodes below this one as the reflexivity
+@@ -730,12 +741,12 @@ elk_fs_reg_alloc::build_interference_graph(bool allow_spilling)
+       }
+    }
+ 
+-   /* Add interference based on the live range of the register */
+-   for (unsigned i = 0; i < fs->alloc.count; i++) {
+-      setup_live_interference(first_vgrf_node + i,
+-                              live.vgrf_start[i],
+-                              live.vgrf_end[i]);
+-   }
++   /* Add interference based on the live range of the register: its payload
++    * and MRF edges, then the registers' edges with each other by a sweep.
++    */
++   for (unsigned i = 0; i < fs->alloc.count; i++)
++      setup_payload_interference(first_vgrf_node + i, live.vgrf_start[i]);
++   add_vgrf_interference();
+ 
+    /* Add interference based on the instructions in which a register is used.
+     */
+@@ -743,6 +754,60 @@ elk_fs_reg_alloc::build_interference_graph(bool allow_spilling)
+       setup_inst_interference(inst);
+ }
+ 
++/// One virtual register's first live ip, for the sweep below.
++struct range_start {
++   int ip;
++   unsigned vgrf;
++};
++
++static int
++range_start_compare(const void *a, const void *b)
++{
++   const struct range_start *sa = (const struct range_start *) a;
++   const struct range_start *sb = (const struct range_start *) b;
++   return (sa->ip > sb->ip) - (sa->ip < sb->ip);
++}
++
++/// Adds the interference between virtual registers whose live ranges
++/// intersect, each pair once: a sweep over the ranges by their first ip,
++/// against those still live, rather than every pair checked. The edges are
++/// the ones setup_live_interference adds for the registers.
++void
++elk_fs_reg_alloc::add_vgrf_interference()
++{
++   const unsigned count = fs->alloc.count;
++   struct range_start *order =
++      ralloc_array(mem_ctx, struct range_start, count);
++   for (unsigned i = 0; i < count; i++) {
++      order[i].ip = live.vgrf_start[i];
++      order[i].vgrf = i;
++   }
++   qsort(order, count, sizeof(order[0]), range_start_compare);
++
++   unsigned *active = ralloc_array(mem_ctx, unsigned, count);
++   unsigned active_count = 0;
++   for (unsigned k = 0; k < count; k++) {
++      const unsigned vgrf = order[k].vgrf;
++      const int start = live.vgrf_start[vgrf];
++
++      /* Those whose range ended are no longer live. */
++      unsigned kept = 0;
++      for (unsigned a = 0; a < active_count; a++) {
++         if (live.vgrf_end[active[a]] > start)
++            active[kept++] = active[a];
++      }
++      active_count = kept;
++
++      for (unsigned a = 0; a < active_count; a++)
++         ra_add_node_interference(g, first_vgrf_node + vgrf,
++                                  first_vgrf_node + active[a]);
++      active[active_count++] = vgrf;
++   }
++
++   ralloc_free(active);
++   ralloc_free(order);
++}
++
+ void
+ elk_fs_reg_alloc::discard_interference_graph()
+ {
+@@ -992,12 +1057,26 @@ elk_fs_reg_alloc::alloc_spill_reg(unsigned size, int ip)
+    return elk_fs_reg(VGRF, vgrf);
+ }
+ 
++/// One register spilled in a batch, and where its scratch copy lives.
++struct spill_slot {
++   unsigned reg;
++   unsigned offset;
++};
++
++static int
++spill_slot_compare(const void *a, const void *b)
++{
++   const struct spill_slot *sa = (const struct spill_slot *) a;
++   const struct spill_slot *sb = (const struct spill_slot *) b;
++   return (sa->reg > sb->reg) - (sa->reg < sb->reg);
++}
++
+ void
+-elk_fs_reg_alloc::spill_reg(unsigned spill_reg)
++elk_fs_reg_alloc::spill_regs(const unsigned *spill_regs, unsigned spill_count)
+ {
+-   int size = fs->alloc.sizes[spill_reg];
+-   unsigned int spill_offset = fs->last_scratch;
+-   assert(align(spill_offset, 16) == spill_offset); /* oword read/write req. */
++   if (spill_count == 0)
++      return;
++
+ 
+    /* Spills may use MRFs 13-15 in the SIMD16 case.  Our texturing is done
+     * using up to 11 MRFs starting from either m1 or m2, and fb writes can use
+@@ -1014,26 +1093,28 @@ elk_fs_reg_alloc::spill_reg(unsigned spill_reg)
+       for (int i = spill_base_mrf(fs); i < ELK_MAX_MRF(devinfo->ver); i++) {
+          if (mrf_used[i]) {
+             fs->fail("Register spilling not supported with m%d used", i);
+-          return;
++            return;
+          }
+       }
+ 
+       fs->spilled_any_registers = true;
+    }
+ 
+-   fs->last_scratch += size * REG_SIZE;
+ 
+-   /* We're about to replace all uses of this register.  It no longer
+-    * conflicts with anything so we can get rid of its interference.
+-    */
+-   ra_set_node_spill_cost(g, first_vgrf_node + spill_reg, 0);
+-   ra_reset_node_interference(g, first_vgrf_node + spill_reg);
+ 
+    /* Generate spill/unspill instructions for the objects being
+     * spilled.  Right now, we spill or unspill the whole thing to a
+     * virtual grf of the same size.  For most instructions, though, we
+     * could just spill/unspill the GRF being accessed.
+     */
++   struct spill_slot *slots = ralloc_array(NULL, struct spill_slot, spill_count);
++   for (unsigned i = 0; i < spill_count; i++) {
++      slots[i].reg = spill_regs[i];
++      slots[i].offset = fs->last_scratch;
++      fs->last_scratch += fs->alloc.sizes[spill_regs[i]] * REG_SIZE;
++   }
++   qsort(slots, spill_count, sizeof(slots[0]), spill_slot_compare);
++
+    int ip = 0;
+    foreach_block_and_inst (block, elk_fs_inst, inst, fs->cfg) {
+       const fs_builder ibld = fs_builder(fs, block, inst);
+@@ -1041,10 +1122,17 @@ elk_fs_reg_alloc::spill_reg(unsigned spill_reg)
+       brw_exec_node *after = inst->next;
+ 
+       for (unsigned int i = 0; i < inst->sources; i++) {
+-	 if (inst->src[i].file == VGRF &&
+-             inst->src[i].nr == spill_reg) {
++         struct spill_slot key;
++         key.reg = inst->src[i].nr;
++         key.offset = 0;
++         const struct spill_slot *slot =
++            inst->src[i].file == VGRF ?
++            (const struct spill_slot *)
++            bsearch(&key, slots, spill_count, sizeof(slots[0]),
++                    spill_slot_compare) : NULL;
++         if (slot) {
+             int count = regs_read(inst, i);
+-            int subset_spill_offset = spill_offset +
++            int subset_spill_offset = slot->offset +
+                ROUND_DOWN_TO(inst->src[i].offset, REG_SIZE);
+             elk_fs_reg unspill_dst = alloc_spill_reg(count, ip);
+ 
+@@ -1070,10 +1158,16 @@ elk_fs_reg_alloc::spill_reg(unsigned spill_reg)
+ 	 }
+       }
+ 
+-      if (inst->dst.file == VGRF &&
+-          inst->dst.nr == spill_reg &&
+-          inst->opcode != ELK_SHADER_OPCODE_UNDEF) {
+-         int subset_spill_offset = spill_offset +
++      struct spill_slot key;
++      key.reg = inst->dst.nr;
++      key.offset = 0;
++      const struct spill_slot *slot =
++         inst->dst.file == VGRF && inst->opcode != ELK_SHADER_OPCODE_UNDEF ?
++         (const struct spill_slot *)
++         bsearch(&key, slots, spill_count, sizeof(slots[0]),
++                 spill_slot_compare) : NULL;
++      if (slot) {
++         int subset_spill_offset = slot->offset +
+             ROUND_DOWN_TO(inst->dst.offset, REG_SIZE);
+          elk_fs_reg spill_src = alloc_spill_reg(regs_written(inst), ip);
+ 
+@@ -1142,26 +1236,39 @@ elk_fs_reg_alloc::spill_reg(unsigned spill_reg)
+          ip++;
+    }
+ 
++   ralloc_free(slots);
++
+    assert(ip == live_instr_count);
+ }
+ 
+ bool
+ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+ {
++   const int64_t stela_start = os_time_get_nano();
+    build_interference_graph(fs->spilled_any_registers || spill_all);
++   int64_t stela_build = os_time_get_nano() - stela_start;
++   int64_t stela_alloc = 0, stela_spill = 0, stela_choose = 0;
+ 
+    unsigned spilled = 0;
++   unsigned rounds = 0;
+    while (1) {
++      rounds++;
+       /* Debug of register spilling: Go spill everything. */
+       if (unlikely(spill_all)) {
+          int reg = choose_spill_reg();
+          if (reg != -1) {
+-            spill_reg(reg);
++            unsigned one = reg;
++            ra_set_node_spill_cost(g, first_vgrf_node + reg, 0);
++            ra_reset_node_interference(g, first_vgrf_node + reg);
++            spill_regs(&one, 1);
+             continue;
+          }
+       }
+ 
+-      if (ra_allocate(g))
++      const int64_t alloc_start = os_time_get_nano();
++      const bool allocated = ra_allocate(g);
++      stela_alloc += os_time_get_nano() - alloc_start;
++      if (allocated)
+          break;
+ 
+       if (!allow_spilling)
+@@ -1173,33 +1280,71 @@ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+       unsigned nr_spills = 1;
+       if (compiler->spilling_rate)
+          nr_spills = MAX2(1, spilled / compiler->spilling_rate);
++      /* Stela: the huge fixed-fragment shader needs hundreds of spills, and
++       * ra_allocate over its graph costs seconds: spilling a share of what
++       * is already spilled, halving the rounds rather than growing them
++       * slowly, keeps the allocator's reruns few. */
+       if (fs->is_fixed_frag)
+-         nr_spills = MAX2(nr_spills, spilled / 8);
+-
+-      for (unsigned j = 0; j < nr_spills; j++) {
+-         int reg = choose_spill_reg();
+-         if (reg == -1) {
+-            if (j == 0)
+-               return false; /* Nothing to spill */
+-            break;
+-         }
++         nr_spills = MAX2(nr_spills, spilled / 2);
++
++      const int64_t choose_start = os_time_get_nano();
++      if (!have_spill_costs)
++         set_spill_costs();
++      /* The first spill rebuilds the graph with MRFs, so its node numbers
++       * are looked for one at a time; later rounds take the whole batch
++       * from one scan.
++       */
++      const unsigned want = fs->spilled_any_registers ? nr_spills : 1;
++      int *chosen = ralloc_array(mem_ctx, int, want);
++      const unsigned got = ra_get_best_spill_nodes(g, want, chosen);
++      unsigned *batch = ralloc_array(mem_ctx, unsigned, got);
++      unsigned batched = 0;
++      for (unsigned j = 0; j < got; j++) {
++         const int reg = chosen[j] - first_vgrf_node;
+ 
+          /* If we're going to spill but we've never spilled before, we need
+           * to re-build the interference graph with MRFs enabled to allow
+           * spilling.
+           */
+          if (!fs->spilled_any_registers) {
++            const int64_t rebuild_start = os_time_get_nano();
+             discard_interference_graph();
+             build_interference_graph(true);
++            stela_build += os_time_get_nano() - rebuild_start;
+          }
+ 
+-         spill_reg(reg);
++         /* We're about to replace all uses of this register.  It no longer
++          * conflicts with anything so we can get rid of its interference,
++          * and the next choice differs.
++          */
++         ra_set_node_spill_cost(g, first_vgrf_node + reg, 0);
++         ra_reset_node_interference(g, first_vgrf_node + reg);
++         batch[batched++] = reg;
+          spilled++;
+       }
++      ralloc_free(chosen);
++      stela_choose += os_time_get_nano() - choose_start;
++      if (batched == 0) {
++         ralloc_free(batch);
++         return false; /* Nothing to spill */
++      }
++      /* One walk of the CFG for the whole batch, where spilling each as it
++       * was chosen would walk it once each.
++       */
++      const int64_t spill_start = os_time_get_nano();
++      spill_regs(batch, batched);
++      stela_spill += os_time_get_nano() - spill_start;
++      ralloc_free(batch);
+    }
+ 
+    if (fs->is_fixed_frag && spilled)
+-      STELA_LOG("ELK FS fixed_frag spilled %u registers", spilled);
++      STELA_LOG("ELK FS fixed_frag spilled %u registers in %u rounds "
++                "(build %lld ms, choose %lld ms, allocate %lld ms, spill walks "
++                "%lld ms)", spilled, rounds,
++                (long long)(stela_build / 1000000),
++                (long long)(stela_choose / 1000000),
++                (long long)(stela_alloc / 1000000),
++                (long long)(stela_spill / 1000000));
+ 
+    if (spilled)
+       fs->invalidate_analysis(DEPENDENCY_INSTRUCTIONS | DEPENDENCY_VARIABLES);

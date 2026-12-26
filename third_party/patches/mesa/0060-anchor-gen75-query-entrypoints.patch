@@ -1,0 +1,41 @@
+From 1d4a1a4a39b611d8cb0af373b806c8b90119717e Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 23:45:03 +0900
+Subject: [PATCH] hasvk: pull Gen7.5's query entrypoints into the link
+
+The generated entrypoint table names gfx75_CreateQueryPool and its siblings
+weakly, and a weak reference does not pull the archive member that defines
+them; the table's entries then resolve to null and vkGetDeviceProcAddr
+returns no vkCreateQueryPool. Anchor the object with strong references.
+---
+ src/intel/vulkan_hasvk/anv_device.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 1e24f7bf..2bc52c17 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -43,6 +43,20 @@
+ #include "anv_private.h"
+ #include "anv_measure.h"
+ #include "util/u_debug.h"
++
++/* Stela: the generated entrypoint tables name each generation's calls weakly,
++ * and a weak reference does not pull the archive member that defines them.
++ * Name Gen7.5's query calls strongly so their table entries resolve instead
++ * of staying null (the first one macOS's Metal layer asks for). */
++__attribute__((used)) static const void *const stela_gen75_query_anchor[] = {
++   (const void *) gfx75_CreateQueryPool,
++   (const void *) gfx75_DestroyQueryPool,
++   (const void *) gfx75_GetQueryPoolResults,
++   (const void *) gfx75_ResetQueryPool,
++   (const void *) gfx75_ResetQueryPoolEXT,
++   (const void *) gfx75_CmdResetQueryPool,
++   (const void *) gfx75_CmdCopyQueryPoolResults,
++};
+ #include "util/build_id.h"
+ #include "util/disk_cache.h"
+ #include "util/mesa-blake3.h"
+-- 
+2.55.0
+

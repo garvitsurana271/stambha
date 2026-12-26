@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Sun, 20 Dec 2026 22:30:22 +0900
+Subject: [PATCH] hasvk: fail a kernel upload whose state pool has no room
+
+anv_state_pool_alloc answers ANV_STATE_NULL, whose map is NULL, when its
+block pool cannot grow, as when device memory runs short. Copying the
+kernel into that null map faults the host: return the failure instead,
+which the upload's caller already answers as VK_ERROR_OUT_OF_DEVICE_MEMORY.
+
+---
+ src/intel/vulkan_hasvk/anv_pipeline_cache.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline_cache.c b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+index ec4c0bb981f49869ab00557ce3d5b12d001b09ae..71a246f0f393ca78e96e38e51858932f4c9a9c1f 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline_cache.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+@@ -106,6 +106,14 @@ anv_shader_bin_create(struct anv_device *device,
+ 
+    shader->kernel =
+       anv_state_pool_alloc(&device->instruction_state_pool, kernel_size, 64);
++   if (shader->kernel.map == NULL) {
++      /* The pool could not grow, as when device memory ran short: the
++       * kernel has nowhere to go. Fail the creation rather than copy into
++       * a null map, which faults the host. */
++      vk_pipeline_cache_object_finish(&shader->base);
++      vk_free(&device->vk.alloc, shader);
++      return NULL;
++   }
+    memcpy(shader->kernel.map, kernel_data, kernel_size);
+    shader->kernel_size = kernel_size;
+ 

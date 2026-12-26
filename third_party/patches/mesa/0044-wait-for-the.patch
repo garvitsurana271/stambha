@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 06:14:20 +0000
+Subject: [PATCH] hasvk: wait for the device-init batch with a bound, so a GPU
+ that never signals it fails the device instead of freezing the boot
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 9cc674a95723c46ffb5336b2db23bbe050b1693b..163e53419b823851ad2060489cff95b7f1b74ae7 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
+ #include <stdbool.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -2431,7 +2432,12 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
+       goto fail;
+    }
+ 
+-   result = anv_device_wait(device, batch_bo, INT64_MAX);
++   /* Stela: a hasvk device init batch is waited for with a bound, so a GPU
++    * that never signals it fails the device with a line instead of freezing
++    * the boot. Five seconds is far past any init batch. */
++   fprintf(stderr, "HASVK INIT batch submitted, waiting\n");
++   result = anv_device_wait(device, batch_bo, 5ull * 1000000000ull);
++   fprintf(stderr, "HASVK INIT batch wait: %d\n", result);
+    if (result != VK_SUCCESS) {
+       result = vk_device_set_lost(&device->vk,
+                                   "anv_device_wait failed: %m");

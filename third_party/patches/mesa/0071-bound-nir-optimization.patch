@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Mon, 7 Dec 2026 23:40:40 +0000
+Subject: [PATCH] elk/stela: bound NIR optimization for large WindowServer
+ shaders
+
+---
+ src/intel/compiler/elk/elk_nir.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 9a01418d694476bbd0f0a7028431ba27c290cfc9..a9c5f9459e1ffbbeb7b90420dc9e90685ca36508 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -10,6 +10,8 @@
+ #include "dev/intel_debug.h"
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir_builder.h"
++#include "util/log.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ 
+ static bool
+@@ -654,6 +656,8 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+                  const struct intel_device_info *devinfo)
+ {
+    bool progress;
++   unsigned iterations = 0;
++   const int64_t started = os_time_get_nano();
+ 
+    OPT(nir_opt_uub, &(nir_opt_uub_options){});
+ 
+@@ -754,14 +758,27 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+          .discard_ok = true,
+       };
+       OPT(nir_opt_peephole_select, &peephole_discard_options);
+-      if (nir->options->max_unroll_iterations != 0) {
+-         OPT(nir_opt_loop_unroll);
+-      }
++      /* Stela: WindowServer's shaders take tens of seconds to compile on
++       * Haswell with loop unrolling; an unrolled loop is only an
++       * optimization, and the role of this port is bring-up. */
++      /* if (nir->options->max_unroll_iterations != 0)
++         OPT(nir_opt_loop_unroll); */
+       OPT(nir_opt_remove_phis);
+       OPT(nir_opt_gcm, false, true);
+       OPT(nir_opt_undef);
+       OPT(nir_lower_pack);
+-   } while (progress);
++      /* Every completed pass counts, including a first pass that made no
++       * progress (the loop's short-circuit skipped the increment before). */
++      iterations++;
++   } while (progress && iterations < 8);
++
++   const int64_t elapsed = os_time_get_nano() - started;
++   if (elapsed > 2000000000LL) {
++      mesa_logw("ELK NIR %s stage=%u took %lld ms in %u iterations",
++                nir->info.name ? nir->info.name : "(unnamed)",
++                (unsigned)nir->info.stage,
++                (long long)(elapsed / 1000000), iterations);
++   }
+ 
+    /* Workaround Gfxbench unused local sampler variable which will trigger an
+     * assert in the opt_large_constants pass.

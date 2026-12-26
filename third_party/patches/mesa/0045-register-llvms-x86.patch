@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 06:15:08 +0000
+Subject: [PATCH] stela: register LLVM's X86 target and passes for llvmpipe's
+ MCJIT, and keep lavapipe's device options as Stela sets them
+
+---
+ src/gallium/auxiliary/gallivm/lp_bld_misc.cpp | 72 +++++++++++++++++--
+ src/gallium/frontends/lavapipe/lvp_device.c   |  3 +-
+ 2 files changed, 68 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+index d787b9b22c82b7a170d7f392330d9ad45a61861a..15ee53de76dfdebe690b014c215dea1e2b3c0cb3 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+@@ -42,6 +42,21 @@
+ 
+ #include <stddef.h>
+ 
++/* Stela's host log, for the JIT refusal diagnostic below. */
++extern "C" void stela_libc_log(const char *text, size_t size);
++
++/* Stela's LLVM config declares no native target, so InitializeNativeTarget()
++ * is a no-op. Register the x86-64 target the image actually links. */
++extern "C" void LLVMInitializeX86TargetInfo(void);
++extern "C" void LLVMInitializeX86Target(void);
++extern "C" void LLVMInitializeX86TargetMC(void);
++extern "C" void LLVMInitializeX86AsmPrinter(void);
++
++namespace llvm {
++class PassRegistry;
++void initializeX86DAGToDAGISelLegacyPass(PassRegistry &);
++}
++
+ #include <llvm/Config/llvm-config.h>
+ #include <llvm-c/Core.h>
+ #include <llvm-c/Support.h>
+@@ -54,6 +69,8 @@
+ #include <llvm/Support/PrettyStackTrace.h>
+ #include <llvm/ExecutionEngine/ObjectCache.h>
+ #include <llvm/Support/TargetSelect.h>
++#include <llvm/InitializePasses.h>
++#include <llvm/PassRegistry.h>
+ #include <llvm/CodeGen/SelectionDAGNodes.h>
+ #if LLVM_VERSION_MAJOR >= 15
+ #include <llvm/Support/MemoryBuffer.h>
+@@ -110,11 +127,10 @@ void lp_bld_init_native_targets()
+ {
+    // If we have a native target, initialize it to ensure it is linked in and
+    // usable by the JIT.
+-   llvm::InitializeNativeTarget();
+-
+-   llvm::InitializeNativeTargetAsmPrinter();
+-
+-   llvm::InitializeNativeTargetDisassembler();
++   LLVMInitializeX86TargetInfo();
++   LLVMInitializeX86Target();
++   LLVMInitializeX86TargetMC();
++   LLVMInitializeX86AsmPrinter();
+ #if MESA_DEBUG
+    {
+       char *env_llc_options = os_get_option_dup("GALLIVM_LLC_OPTIONS");
+@@ -628,7 +644,53 @@ lp_build_create_jit_compiler_for_module(LLVMExecutionEngineRef *OutJIT,
+ 
+    ExecutionEngine *JIT;
+ 
++   /* Stela: MCJIT compiles shaders through LLVM's legacy pass manager, which
++    * requires every X86 pass to be in the registry.  The one-time
++    * initialization at gallivm start does not always reach this engine (the
++    * "X86 DAG->DAG Instruction Selection is not initialized" failure, with
++    * repeated "Required pass not found" reports).  Re-registering is safe:
++    * each pass' initializer is itself once-only. */
++   LLVMInitializeX86TargetInfo();
++   LLVMInitializeX86Target();
++   LLVMInitializeX86TargetMC();
++   LLVMInitializeX86AsmPrinter();
++   {
++      /* LLVM's legacy pass manager, which MCJIT compiles llvmpipe's shaders
++       * with, requires every pass it schedules to be in the registry.  The
++       * generic analysis and codegen passes have no static constructors: a
++       * normal executable registers them from its main(), which Stela has
++       * not.  Register them here before the first shader is compiled. */
++      llvm::PassRegistry &PR = *llvm::PassRegistry::getPassRegistry();
++      llvm::initializeCore(PR);
++      llvm::initializeTransformUtils(PR);
++      llvm::initializeScalarOpts(PR);
++      llvm::initializeVectorization(PR);
++      llvm::initializeInstCombine(PR);
++      llvm::initializeIPO(PR);
++      /* Analysis.cpp (with initializeAnalysis) is not part of the image;
++       * the analysis passes the codegen pipeline needs are initialized
++       * individually below. */
++      llvm::initializeCodeGen(PR);
++      llvm::initializeAAResultsWrapperPassPass(PR);
++      llvm::initializeAssumptionCacheTrackerPass(PR);
++      llvm::initializeBranchProbabilityInfoWrapperPassPass(PR);
++      llvm::initializeDominatorTreeWrapperPassPass(PR);
++      llvm::initializeGCModuleInfoPass(PR);
++      llvm::initializeLoopInfoWrapperPassPass(PR);
++      llvm::initializeProfileSummaryInfoWrapperPassPass(PR);
++      llvm::initializeStackProtectorPass(PR);
++      llvm::initializeTargetLibraryInfoWrapperPassPass(PR);
++      llvm::initializeTargetTransformInfoWrapperPassPass(PR);
++      llvm::initializeX86DAGToDAGISelLegacyPass(PR);
++   }
++
+    JIT = builder.create();
++   if (!JIT) {
++      /* Stela: why the JIT engine was refused, before Mesa dereferences it. */
++      stela_libc_log("LP JIT create refused: ", 23);
++      stela_libc_log(Error.c_str(), Error.size());
++      stela_libc_log("\n", 1);
++   }
+ 
+    if (cache_out) {
+       LPObjectCache *objcache = new LPObjectCache(cache_out);
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index 5dc1ace07e9a10a73b17fdf30718b62063cd61c8..337e7c9aac16831fc185e42d5455457dcc7f9c0a 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -38,6 +38,7 @@
+ #include "frontend/drisw_api.h"
+ 
+ #include "util/u_inlines.h"
++
+ #include "util/os_file.h"
+ #include "util/os_memory.h"
+ #include "util/os_time.h"
+@@ -1967,7 +1968,6 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDevice(
+                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!device)
+       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+-
+    device->queue.state = device + 1;
+    device->poison_mem = debug_get_bool_option("LVP_POISON_MEMORY", false);
+    device->print_cmds = debug_get_bool_option("LVP_CMD_DEBUG", false);
+@@ -2043,7 +2043,6 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDevice(
+    device->bda_image_handles = UTIL_DYNARRAY_INIT;
+ 
+    device->group_handle_alloc = 1;
+-
+    result = vk_meta_device_init(&device->vk, &device->meta);
+    if (result != VK_SUCCESS) {
+       lvp_DestroyDevice(lvp_device_to_handle(device), pAllocator);

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 10 Dec 2026 10:35:09 +0000
+Subject: [PATCH] elk/stela: strip discards from fixed_frag (kill-mask test)
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 41 +++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index d0bac449f0bca4a1183aa850ae58481ac07ddfa4..eeec23fa5e127b521693165fa89eae0c6f2ec992 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -27,6 +27,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
++#include "util/u_debug.h"
+ #include "util/u_math.h"
+ 
+ #include <memory>
+@@ -6697,6 +6698,46 @@ elk_compile_fs(const struct elk_compiler *compiler,
+       }
+    }
+ 
++   /* Stela diagnostic (boots 281/282 still black with the square
++    * inserted, EOT pinned and texture reads forced green): strip
++    * every discard from fixed_frag and clear uses_discard, so the
++    * framebuffer write runs unpredicated. If output appears, the
++    * kill-mask path (f1.0 sample mask) is what blacks the screen;
++    * if not, fragments never execute or never reach the RT. */
++   if (fixed_frag &&
++       debug_get_bool_option("STELA_STRIP_DISCARDS", false)) {
++      unsigned removed = 0;
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr_safe(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++               switch (intrin->intrinsic) {
++               case nir_intrinsic_demote:
++               case nir_intrinsic_terminate:
++               case nir_intrinsic_demote_if:
++               case nir_intrinsic_terminate_if:
++                  nir_instr_remove(instr);
++                  removed++;
++                  break;
++               default:
++                  break;
++               }
++            }
++         }
++      }
++      if (removed) {
++         nir->info.fs.uses_discard = false;
++         static bool strip_logged;
++         if (!strip_logged) {
++            strip_logged = true;
++            mesa_logw("STELA discard strip: removed %u discards (v3)",
++                      removed);
++         }
++      }
++   }
++
+    /* Stela: Core Animation's generic Vfx fragment shader is ~42k
+     * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+     * the guest's watchdog. A solid magenta fill keeps that pipeline and the

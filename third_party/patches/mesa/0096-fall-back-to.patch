@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 05:44:40 +0000
+Subject: [PATCH] hasvk/stela: fall back to the typed storage surface when the
+ lowered one is null
+
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index eac3c1ea133fa8dc67bafdb08644a7710dfd326c..4bcda93c88f0c237235a50347bf622d6688dbcef 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2296,6 +2296,19 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                   binding->lowered_storage_surface
+                   ? desc->image_view->planes[binding->plane].lowered_storage_surface_state
+                   : desc->image_view->planes[binding->plane].storage_surface_state;
++               /* Stela (Haswell): a BGRA8 view has no lowered storage
++                * surface (isl_is_storage_image_format is false for it), so
++                * a shader that reads any image of the shared heap variable
++                * leaves the flag set and every BGRA8 storage write would
++                * land on the null descriptor. The typed storage surface
++                * is what such a view's writes name; fall back to it
++                * instead of discarding them. */
++               if (binding->lowered_storage_surface && sstate.state.offset == 0) {
++                  struct anv_surface_state typed =
++                     desc->image_view->planes[binding->plane].storage_surface_state;
++                  if (typed.state.offset != 0)
++                     sstate = typed;
++               }
+                surface_state = sstate.state;
+                assert(surface_state.alloc_size);
+                if (surface_state.offset == 0) {

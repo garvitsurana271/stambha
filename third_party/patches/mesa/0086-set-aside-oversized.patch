@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 12:41:11 +0000
+Subject: [PATCH] elk/stela: set aside oversized fragment shaders, compile the
+ rest
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 38 +++++++++++++++++++++++--------
+ 1 file changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index fc4193e710c5c45b4831104a50106737c08a47dc..2bc5c8ef352203b01dd7c2e9d978b94d920ef5dd 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6603,6 +6603,25 @@ elk_register_blocks(int reg_count)
+    return align(reg_count, 16) / 16 - 1;
+ }
+ 
++/* Stela: whether `nir` has more than `budget` instructions. A fragment shader
++ * this large takes tens of seconds to compile on Haswell and trips the
++ * guest's watchdog, so it is set aside with a solid fill. */
++static bool
++stela_oversized(nir_shader *nir, unsigned budget)
++{
++   unsigned count = 0;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            (void)instr;
++            if (++count > budget)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ const unsigned *
+ elk_compile_fs(const struct elk_compiler *compiler,
+                struct elk_compile_fs_params *params)
+@@ -6613,22 +6632,21 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    bool allow_spilling = params->allow_spilling;
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
+-   /* Stela: every fragment shader's output as solid magenta. On Haswell the
+-    * generic Vfx shader is ~42k instructions and a single ELK compile takes
+-    * ~37 s, which trips the guest's watchdog even with 0.6.5's background
+-    * scheduling. */
+-   const bool magenta_all = true;
++   /* Stela: a fragment shader above this many instructions takes tens of
++    * seconds in ELK on Haswell and trips the guest's watchdog; set it aside
++    * with a solid fill while every smaller shader compiles as written. */
++   const bool oversized = stela_oversized(nir, 12000);
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
+-   if (fixed_frag || magenta_all) {
+-      static bool logged = false;
+-      if (!logged) {
+-         mesa_logw("ELK FS magenta fallback active");
+-         logged = true;
++   if (fixed_frag || oversized) {
++      static unsigned logged = 0;
++      if (logged < 16) {
++         mesa_logw("ELK FS set aside %s", nir->info.name ? nir->info.name : "?");
++         logged++;
+       }
+       nir_builder b = nir_builder_init_simple_shader(
+          MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");

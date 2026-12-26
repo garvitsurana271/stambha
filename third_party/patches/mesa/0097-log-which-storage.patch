@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 07:36:34 +0000
+Subject: [PATCH] hasvk/stela: log which storage surface a binding records with
+
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 4bcda93c88f0c237235a50347bf622d6688dbcef..75f16b3022d145938188d5ca8d4ed4be4e30b072 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2311,6 +2311,25 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+                }
+                surface_state = sstate.state;
+                assert(surface_state.alloc_size);
++               /* Stela diagnostic (Haswell bring-up): which surface a
++                * storage binding records with, rate-limited. A null
++                * surface here discards the shader's storage writes. */
++               {
++                  static unsigned logged = 0;
++                  if (logged < 60) {
++                     logged++;
++                     mesa_logw("STELA bind set=%u index=%u format=%d lowered=%d "
++                               "chosen_off=%u lowered_off=%u typed_off=%u extent=%ux%u",
++                               binding->set, binding->index,
++                               (int)desc->image_view->vk.format,
++                               (int)binding->lowered_storage_surface,
++                               surface_state.offset,
++                               desc->image_view->planes[binding->plane].lowered_storage_surface_state.state.offset,
++                               desc->image_view->planes[binding->plane].storage_surface_state.state.offset,
++                               desc->image_view->image->vk.extent.width,
++                               desc->image_view->image->vk.extent.height);
++                  }
++               }
+                if (surface_state.offset == 0) {
+                   mesa_loge("Bound a image to a descriptor where the "
+                             "descriptor does not have NonReadable "

@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 14:45:23 +0000
+Subject: [PATCH] elk/stela: keep fixed_frag for the compile caps
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 2b1e5f18bf35c2c6b200f10937777692ea2aa0e7..b1b63e4b40dd4f544855f1961f63dabecd8c974a 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6615,6 +6615,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const struct elk_fs_prog_key *key = params->key;
+    struct elk_fs_prog_data *prog_data = params->prog_data;
+    bool allow_spilling = params->allow_spilling;
++   const bool fixed_frag =
++      nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
+    /* Stela diagnostic: name the first 64 fragment shaders compiled. */
+    {
+       static unsigned logged;

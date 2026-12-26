@@ -5,6 +5,7 @@
 //! and only becomes text when it is reported. Each kind is reported once,
 //! with the first number it came with.
 use super::factory_data::{FUNCTIONS, Unread};
+use super::local_policy;
 use super::reduced_security;
 use super::{String, Vec, eapfs, format};
 use core::fmt;
@@ -38,6 +39,10 @@ pub(super) enum Kind {
     FactoryDataPagedIn(usize),
     /// Function `.0` could not be read, at this address.
     FactoryDataUnread(usize, Unread),
+    /// Callback `.0` of a LocalPolicy chain of build `.1` answered success.
+    LocalPolicy(usize, usize),
+    /// Callback `.0` was called for another chain.
+    OtherChain(usize),
 }
 
 /// A PE's events: those seen, and how many of them were reported.
@@ -135,6 +140,15 @@ impl Kind {
                 "factory data: did nothing, what may be {} cannot be read at {value:#x}: {}",
                 name(function),
                 unread.why()
+            ),
+            Self::LocalPolicy(callback, build) => format!(
+                "LocalPolicy: the {} callback answered success (libbootpolicy {})",
+                local_policy::CALLBACKS[callback].name,
+                local_policy::BUILDS[build].name
+            ),
+            Self::OtherChain(callback) => format!(
+                "LocalPolicy: did nothing, the {} callback was for a chain not known",
+                local_policy::CALLBACKS[callback].name
             ),
         }
     }

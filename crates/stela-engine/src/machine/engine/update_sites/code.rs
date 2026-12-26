@@ -19,12 +19,14 @@ use stela_crypto::digest::Digest as _;
 
 /// `retab`.
 pub(super) const RETAB: u32 = 0xd65f_0fff;
+/// `blraaz x8`.
+pub(super) const BLRAAZ_X8: u32 = 0xd63f_091f;
 /// `pacibsp`: a function that signs its return address starts with it.
 pub(super) const PACIBSP: u32 = 0xd503_237f;
 
 /// Whether a site may be at `word`.
 pub(super) fn ends_in(word: u32) -> bool {
-    word == RETAB
+    word == RETAB || word == BLRAAZ_X8
 }
 
 /// The most bytes an [`Ending`] covers.

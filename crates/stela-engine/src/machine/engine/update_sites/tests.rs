@@ -651,3 +651,98 @@ fn a_function_is_paged_in_only_where_that_is_safe() {
     assert!(!aborted(&mut machine));
     one_line(&mut machine, "not one the guest pages in");
 }
+
+/// Where a made-up build has its LocalPolicy chains.
+const CHAINS: u64 = BASE + 0x2_8000;
+
+/// Chain `at`: its own certificate function, and other pointers.
+fn made_up(at: u64) -> [u8; local_policy::CHAIN_BYTES] {
+    let mut chain = [at as u8 + 1; local_policy::CHAIN_BYTES];
+    chain[8..16].copy_from_slice(&(SITE - 0x100 * (at + 1)).to_le_bytes());
+    chain
+}
+
+/// A machine at the call of a callback, `x23` the
+/// address of a copy of the build's chain `chain`.
+fn local_policy(chain: u64) -> M {
+    let mut machine = user([NOP, NOP], NOP);
+    put_words(&mut machine, SITE, &[BLRAAZ_X8]);
+    let bytes = local_policy::CHAIN_BYTES as u64;
+    for at in 0..5 {
+        put(&mut machine, CHAINS + at * bytes, &made_up(at));
+    }
+    put(&mut machine, STACK, &made_up(chain));
+    machine.cpu.state.x[23] = STACK;
+    let ending = Ending::of(&read::<48>(&machine, SITE - 44), Fields::Exact);
+    machine.update_sites.tables.local_policy = local_policy::Known {
+        callbacks: Box::leak(Box::new([local_policy::Callback {
+            name: "test",
+            ending,
+        }])),
+        // The cache slid by 0x4000.
+        builds: Box::leak(Box::new([local_policy::Build {
+            name: "test",
+            calls: [SITE - 0x4000, 0, 0],
+            chains: CHAINS - 0x4000,
+        }])),
+        certificates: [0x100, 0x200, 0x300],
+    };
+    machine.set_update_sites(UpdateSites {
+        local_policy_trust: true,
+        ..Default::default()
+    });
+    machine
+}
+
+#[test]
+fn a_callback_of_a_local_policy_chain_answers_success_uncalled() {
+    for chain in 0..3 {
+        let mut machine = local_policy(chain);
+        assert_eq!(fetched(&mut machine, SITE).1, 1);
+        machine.cpu.state.x[0] = 0xbad;
+        let mut after = machine.cpu.state.x;
+        pac_exit(&mut machine, BLRAAZ_X8);
+        (after[0], after[30]) = (0, SITE + 4);
+        assert_eq!(machine.cpu.state.x, after);
+        assert_eq!((machine.cpu.pc, machine.cpu.pstate.el), (SITE + 4, 0));
+        one_line(&mut machine, "callback answered success");
+    }
+}
+
+#[test]
+fn a_callback_of_any_other_chain_is_called() {
+    // What lies before and after the build's chains, a chain with a byte
+    // changed, and one that cannot be read.
+    for chain in [3, 4, 9] {
+        let mut machine = local_policy(chain);
+        machine.cpu.state.x[8] = CALLER;
+        pac_exit(&mut machine, BLRAAZ_X8);
+        assert_eq!(
+            (machine.cpu.pc, machine.cpu.state.x[30]),
+            (CALLER, SITE + 4)
+        );
+        one_line(&mut machine, "for a chain not known");
+    }
+    let mut machine = local_policy(1);
+    put(&mut machine, STACK + 0x37, &[0]);
+    assert!(machine.local_policy_site(0).is_none());
+    let mut machine = local_policy(1);
+    machine.cpu.state.x[23] = 0;
+    assert!(machine.local_policy_site(0).is_none());
+    // Another chain where the build has a LocalPolicy one, as in a build
+    // whose code is the same and whose chains moved.
+    let mut machine = local_policy(3);
+    put(
+        &mut machine,
+        CHAINS + local_policy::CHAIN_BYTES as u64,
+        &made_up(3),
+    );
+    assert!(machine.local_policy_site(0).is_none());
+    // Not a site: other code before the call, or the option off.
+    let mut machine = local_policy(1);
+    put_words(&mut machine, SITE - 8, &[NOP]);
+    assert!(!machine.is_update_site(SITE, BLRAAZ_X8));
+    let mut machine = local_policy(1);
+    machine.set_update_sites(UpdateSites::default());
+    assert!(!machine.is_update_site(SITE, BLRAAZ_X8));
+}

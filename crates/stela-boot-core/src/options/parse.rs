@@ -115,6 +115,7 @@ impl ParseState<'_> {
             GUEST_EAPFS => options.update_sites.eapfs = true,
             GUEST_REDUCED_SECURITY => options.update_sites.reduced_security = true,
             GUEST_HIDE_FDR_FAILURE => options.update_sites.hide_fdr_failure = true,
+            GUEST_LOCAL_POLICY_TRUST => options.update_sites.local_policy_trust = true,
             PACK_PRELOAD => {
                 let on = match value().ok_or(Error::PackPreload)? {
                     "on" => true,

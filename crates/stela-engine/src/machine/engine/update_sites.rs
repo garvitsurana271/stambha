@@ -33,9 +33,11 @@ use super::*;
 mod code;
 mod eapfs;
 mod factory_data;
+mod local_policy;
 mod log;
 mod reduced_security;
 
+use code::BLRAAZ_X8;
 use code::{ENDING_BYTES, Ending, RETAB};
 use log::{Kind, Log};
 
@@ -48,6 +50,8 @@ pub struct UpdateSites {
     pub reduced_security: bool,
     /// `--guest-hide-fdr-failure`: [`factory_data`].
     pub hide_fdr_failure: bool,
+    /// `--guest-local-policy-trust`: [`local_policy`].
+    pub local_policy_trust: bool,
 }
 
 impl UpdateSites {
@@ -62,6 +66,7 @@ struct Tables {
     eapfs: &'static [eapfs::Site],
     reduced_security: &'static [reduced_security::Site],
     factory_data: &'static [factory_data::Function],
+    local_policy: local_policy::Known,
 }
 
 impl Default for Tables {
@@ -70,6 +75,7 @@ impl Default for Tables {
             eapfs: eapfs::SITES,
             reduced_security: reduced_security::SITES,
             factory_data: factory_data::FUNCTIONS,
+            local_policy: local_policy::KNOWN,
         }
     }
 }
@@ -162,6 +168,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         match word {
             RETAB => self.retab_site(&before).is_some(),
+            BLRAAZ_X8 => {
+                on.local_policy_trust
+                    && local_policy::site(self.update_sites.tables.local_policy, &before).is_some()
+            }
             _ => false,
         }
     }
@@ -262,6 +272,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 }
                 RetabSite::FactoryData(site) => self.factory_data_site(site, physical),
             },
+            BLRAAZ_X8 if on.local_policy_trust => {
+                let index = local_policy::site(self.update_sites.tables.local_policy, &before)?;
+                self.local_policy_site(index)
+            }
             _ => None,
         }
     }

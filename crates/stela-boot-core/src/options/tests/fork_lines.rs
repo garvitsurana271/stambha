@@ -99,8 +99,14 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 35] {
+fn forks() -> [Fork; 36] {
     [
+        Fork {
+            valid: &["--guest-local-policy-trust"],
+            set: |o, _| o.update_sites.local_policy_trust = true,
+            bad: &[],
+            duplicate: None,
+        },
         Fork {
             valid: &["--guest-hide-fdr-failure"],
             set: |o, _| o.update_sites.hide_fdr_failure = true,

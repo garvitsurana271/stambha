@@ -591,6 +591,9 @@ pub const GUEST_REDUCED_SECURITY: &str = "--guest-reduced-security";
 /// not, as Apple's restore does on a development board. Hand-written, as
 /// [`GUEST_EAPFS`] is.
 pub const GUEST_HIDE_FDR_FAILURE: &str = "--guest-hide-fdr-failure";
+/// macOS decodes the LocalPolicies this machine's SEP signs, which have no
+/// certificate of Apple's. Hand-written, as [`GUEST_EAPFS`] is.
+pub const GUEST_LOCAL_POLICY_TRUST: &str = "--guest-local-policy-trust";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -2010,6 +2013,10 @@ impl fmt::Display for System {
         line.flag(GUEST_EAPFS, self.update_sites.eapfs)?;
         line.flag(GUEST_REDUCED_SECURITY, self.update_sites.reduced_security)?;
         line.flag(GUEST_HIDE_FDR_FAILURE, self.update_sites.hide_fdr_failure)?;
+        line.flag(
+            GUEST_LOCAL_POLICY_TRUST,
+            self.update_sites.local_policy_trust,
+        )?;
         line.value(
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),

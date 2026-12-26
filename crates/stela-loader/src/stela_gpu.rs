@@ -221,6 +221,61 @@ pub fn set_host(tree: &mut DeviceTree, index: usize, record: Vec<u8>) -> Result<
     tree.set_property(&format!("{ARM_IO}/stela-gpu{index}"), HOST_PROPERTY, record)
 }
 
+/// The gate node's property naming the Cryptex1 tickets the StelaGPU kext
+/// keeps a production board's copy of, for `--production-board`
+/// (`guest/stela-gpu/kext/ticket_alias.h`).
+pub const TICKET_ALIAS_PROPERTY: &str = "stela-ticket-alias";
+/// The alias record's first line, naming its format and version.
+pub const TICKET_ALIAS_FORMAT: &str = "stela-ticket-alias 1";
+
+/// The alias record for the Cryptex1 ticket a bundle started from, `member`
+/// (`<group>/cryptex1/current/apticket.<board>[.<ECID>].im4m`, the board a
+/// development one, `<target>dev`, or its production copy, `<target>ap`):
+/// [`TICKET_ALIAS_FORMAT`], then a line `<original> <copy>` per ticket the
+/// kext keeps a copy of, paths relative to the Preboot volume's root: the
+/// unpersonalized ticket and then the personalized one beside it, which alone
+/// decides whether the next start takes the copies. `None` for a
+/// member of any other shape.
+pub fn ticket_alias(member: &str) -> Option<Vec<u8>> {
+    let (directory, name) = member.rsplit_once('/')?;
+    let (group, rest) = directory.split_once('/')?;
+    let valid_group =
+        group.len() == 36 && group.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if !valid_group || rest != "cryptex1/current" {
+        return None;
+    }
+    let inner = name.strip_prefix("apticket.")?.strip_suffix(".im4m")?;
+    let (board, ecid) = inner.split_once('.')?;
+    let target = board
+        .strip_suffix("dev")
+        .or_else(|| board.strip_suffix("ap"))?;
+    let valid_target = !target.is_empty()
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let valid_ecid =
+        !ecid.is_empty() && ecid.len() <= 16 && ecid.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_target || !valid_ecid {
+        return None;
+    }
+    let mut record = format!("{TICKET_ALIAS_FORMAT}\n");
+    for suffix in [String::new(), format!(".{ecid}")] {
+        record.push_str(&format!(
+            "{directory}/apticket.{target}dev{suffix}.im4m {directory}/apticket.{target}ap{suffix}.im4m\n"
+        ));
+    }
+    Some(record.into_bytes())
+}
+
+/// Sets GPU `index`'s gate node's [`TICKET_ALIAS_PROPERTY`] to `record`.
+pub fn set_ticket_alias(tree: &mut DeviceTree, index: usize, record: Vec<u8>) -> Result<()> {
+    tree.set_property(
+        &format!("{ARM_IO}/stela-gpu{index}"),
+        TICKET_ALIAS_PROPERTY,
+        record,
+    )
+}
+
 /// `name`'s value as records of `count` little-endian `u64`s.
 fn quads(node: &Node, name: &str, count: usize) -> Option<Vec<Vec<u64>>> {
     let value = &node.property(name)?.value;
@@ -352,6 +407,39 @@ mod tests {
             .unwrap();
         assert!(place_gpu_gate(&mut narrow, 0, WINDOW).is_err());
         assert!(place_gpu_gate(&mut tree(Vec::new()), 0, 0x3000).is_err());
+    }
+
+    #[test]
+    fn the_alias_record_names_each_ticket_and_its_production_copy() {
+        const GROUP: &str = "D7D7D7D7-1111-4222-8333-444455556666";
+        let expected = format!(
+            "stela-ticket-alias 1\n\
+             {GROUP}/cryptex1/current/apticket.j473dev.im4m \
+             {GROUP}/cryptex1/current/apticket.j473ap.im4m\n\
+             {GROUP}/cryptex1/current/apticket.j473dev.123456789ABCDEF0.im4m \
+             {GROUP}/cryptex1/current/apticket.j473ap.123456789ABCDEF0.im4m\n"
+        );
+        // From the development board's ticket or from its copy alike.
+        for board in ["j473dev", "j473ap"] {
+            let member = format!("{GROUP}/cryptex1/current/apticket.{board}.123456789ABCDEF0.im4m");
+            assert_eq!(
+                ticket_alias(&member).map(String::from_utf8),
+                Some(Ok(expected.clone())),
+                "{member}"
+            );
+        }
+        for member in [
+            // Not personalized, not a ticket, not in cryptex1/current, a
+            // board of neither kind, an ECID that is not hexadecimal.
+            format!("{GROUP}/cryptex1/current/apticket.j473dev.im4m"),
+            format!("{GROUP}/cryptex1/current/os.dmg"),
+            format!("{GROUP}/cryptex1/proposed/apticket.j473dev.1.im4m"),
+            format!("{GROUP}/cryptex1/current/apticket.j473.1.im4m"),
+            format!("{GROUP}/cryptex1/current/apticket.j473dev.12G.im4m"),
+            "../cryptex1/current/apticket.j473dev.1.im4m".into(),
+        ] {
+            assert_eq!(ticket_alias(&member), None, "{member}");
+        }
     }
 
     #[test]

@@ -328,6 +328,7 @@ fn the_kext_c_code_passes_its_host_tests() {
         "file_rewrite",
         "host_record",
         "plugin_report",
+        "ticket_alias",
     ] {
         let output = Command::new(kext_test(name, built.path()))
             .output()
@@ -338,6 +339,30 @@ fn the_kext_c_code_passes_its_host_tests() {
             "{name}: {printed}"
         );
     }
+}
+
+#[test]
+fn the_kext_reads_the_ticket_aliases_stela_efi_writes() {
+    const GROUP: &str = "D7D7D7D7-1111-4222-8333-444455556666";
+    let built = tempfile::tempdir().unwrap();
+    let program = kext_test("ticket_alias", built.path());
+    let record = stela_loader::stela_gpu::ticket_alias(&format!(
+        "{GROUP}/cryptex1/current/apticket.j473dev.123456789ABCDEF0.im4m"
+    ))
+    .unwrap();
+    let file = built.path().join("aliases");
+    fs::write(&file, record).unwrap();
+    let output = Command::new(program).arg(&file).output().unwrap();
+    assert!(output.status.success());
+    let directory = format!("{GROUP}/cryptex1/current");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "{directory}/apticket.j473dev.im4m|{directory}/apticket.j473ap.im4m\n\
+             {directory}/apticket.j473dev.123456789ABCDEF0.im4m|\
+             {directory}/apticket.j473ap.123456789ABCDEF0.im4m\n"
+        )
+    );
 }
 
 #[test]

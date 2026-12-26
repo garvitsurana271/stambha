@@ -709,10 +709,22 @@ fn open_host(
             .is_some_and(|target| target.device_class.ends_with("dev"));
         // Only the installed system starts as another board.
         if options.production_board && built.is_some() && !options.upgrade {
-            if options.development_board {
+            // The kext keeps the production board's copy whichever board
+            // this boot is, so the boot after an update's is the AP one.
+            options.ticket_alias = manifest
+                .sources
+                .iter()
+                .find(|source| source.component == "Cryptex1 manifest")
+                .and_then(|source| stela_loader::stela_gpu::ticket_alias(&source.member));
+            if options.ticket_alias.is_none() {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD has no personalized Cryptex1 ticket to keep a copy of\n"
+                ));
+            } else if options.development_board {
                 output::arguments(format_args!(
                     "PRODUCTION BOARD unavailable: no copy apticket.<target>ap.<ECID>.im4m holds the \
-                     development board's ticket yet; the system starts as its development board\n"
+                     development board's ticket yet; the system starts as its development board, \
+                     and its graphics kext writes the copy for the next start\n"
                 ));
             } else {
                 output::arguments(format_args!(
@@ -1379,6 +1391,22 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     if let Some(assigned) = &mut assigned {
         hardware_step("describe-host");
         describe_host(&mut assigned.tree, gpu_gates.len(), canonical_ram.target());
+    }
+    #[cfg(feature = "nvk")]
+    if let (Some(assigned), Some(record)) = (&mut assigned, &options.ticket_alias) {
+        for index in 0..gpu_gates.len() {
+            if let Err(error) =
+                stela_loader::stela_gpu::set_ticket_alias(&mut assigned.tree, index, record.clone())
+            {
+                crate::status::warn(&alloc::format!(
+                    "GPU {index}'s Cryptex1 ticket aliases have no place: {error}"
+                ));
+            }
+        }
+        output::arguments(format_args!(
+            "PRODUCTION BOARD the graphics kext keeps the Cryptex1 tickets' copies ({} gates)\n",
+            gpu_gates.len()
+        ));
     }
     hardware_step("board");
     if let Some(assigned) = &assigned {

@@ -922,6 +922,10 @@ pub struct System {
     /// The disk's system was installed by a development restore, so it boots
     /// as the same development board; set from its bundle, not a flag.
     pub development_board: bool,
+    /// The alias record of the Cryptex1 tickets the StelaGPU kext keeps a
+    /// production board's copy of (`stela_loader::stela_gpu::ticket_alias`),
+    /// for `--production-board`; set from the bundle, not a flag.
+    pub ticket_alias: Option<Vec<u8>>,
     /// Answer device accesses no model implements and list them
     /// (`--survey`): research runs only.
     pub survey: bool,
@@ -1251,6 +1255,7 @@ impl Default for System {
             undo_journal: None,
             development_restore: false,
             development_board: false,
+            ticket_alias: None,
             survey: false,
             idle_skip: false,
             input: false,

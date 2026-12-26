@@ -117,6 +117,16 @@ fn from_disk(
     } else {
         stela_boot_core::bundle_repair::Boot::Normal
     });
+    if options.boot_command == Some(stela_loader::handoff::BootCommand::PostUpgrade)
+        && !options.update_sites.eapfs
+    {
+        output::arguments(format_args!(
+            "UPDATE this start finishes a macOS update that ran without {}: its ramdisk will \
+             have left the update's Cryptex1 out, and the start after this one will probably \
+             be of the old macOS, which takes the update back\n",
+            stela_boot_core::options::GUEST_EAPFS
+        ));
+    }
     let mut ecid = options.ecid;
     let result = if options.upgrade {
         bundle::upgrade_from_disk(partition, options.boot_volume, &defaults)

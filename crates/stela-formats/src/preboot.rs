@@ -48,7 +48,9 @@ const CRYPTEX_CURRENT: &str = "cryptex1/current";
 /// is abandoned).
 const CRYPTEX_PROPOSED_SYSTEM_VERSION: &str = "cryptex1/proposed/SystemVersion.plist";
 /// The largest `SystemVersion.plist` this reads.
-const SYSTEM_VERSION_LIMIT: u64 = 64 * 1024;
+pub const SYSTEM_VERSION_LIMIT: u64 = 64 * 1024;
+/// A manifest is some ten kilobytes; more behind a payload is damage.
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 /// The SEP firmware on the iBootSystemContainer's iSCPreboot volume, which
 /// `seputil` loads at boot.
 const SEP_FIRMWARE: &str = "SFR/current/sep-firmware.img4";
@@ -596,6 +598,44 @@ pub fn root_snapshot_name(root_hash: &str) -> String {
     format!("com.apple.os.update-{}", root_hash.to_ascii_uppercase())
 }
 
+/// The volume group's one System volume.
+fn system_volume<R: ReadAt>(container: &mut Container<R>, group: &str) -> Result<Volume> {
+    let mut systems: Vec<Volume> = container
+        .volumes()?
+        .into_iter()
+        .filter(|v| {
+            v.role == APFS_VOL_ROLE_SYSTEM && uuid_text(&v.volume_group).eq_ignore_ascii_case(group)
+        })
+        .collect();
+    match systems.len() {
+        1 => Ok(systems.remove(0)),
+        0 => Err(PrebootError::System(format!(
+            "volume group {group} has no System volume"
+        ))),
+        count => Err(PrebootError::System(format!(
+            "volume group {group} has {count} System volumes"
+        ))),
+    }
+}
+
+/// The volume group's System volume as the root snapshot `root_hash` names
+/// ([`root_snapshot_name`]) keeps it, its `xid` the snapshot's; `None` when
+/// the volume has no such snapshot.
+pub fn root_snapshot<R: ReadAt>(
+    container: &mut Container<R>,
+    group: &str,
+    root_hash: &str,
+) -> Result<Option<Volume>> {
+    let system = system_volume(container, group)?;
+    let device = &mut container.device;
+    let name = root_snapshot_name(root_hash);
+    let snapshots = system.snapshots(device)?;
+    match snapshots.iter().find(|snapshot| snapshot.name == name) {
+        Some(snapshot) => Ok(Some(system.snapshot(device, snapshot)?)),
+        None => Ok(None),
+    }
+}
+
 /// The seal of the file system the volume group's System volume roots from:
 /// the snapshot `root_hash` names, as a sealed live file system cannot be a
 /// root and may have lost its seal since, or else `apfs_root_to_xid`'s. `None`
@@ -605,32 +645,15 @@ pub fn system_seal<R: ReadAt>(
     group: &str,
     root_hash: Option<&str>,
 ) -> Result<Option<Seal>> {
-    let systems: Vec<Volume> = container
-        .volumes()?
-        .into_iter()
-        .filter(|v| {
-            v.role == APFS_VOL_ROLE_SYSTEM && uuid_text(&v.volume_group).eq_ignore_ascii_case(group)
-        })
-        .collect();
-    match &systems[..] {
-        [system] => {
-            let device = &mut container.device;
-            let named = root_hash
-                .map(|hash| system.snapshot_seal(device, &root_snapshot_name(hash)))
-                .transpose()?
-                .flatten();
-            match named {
-                Some(seal) => Ok(Some(seal)),
-                None => Ok(system.root_seal(device)?),
-            }
-        }
-        [] => Err(PrebootError::System(format!(
-            "volume group {group} has no System volume"
-        ))),
-        _ => Err(PrebootError::System(format!(
-            "volume group {group} has {} System volumes",
-            systems.len()
-        ))),
+    let system = system_volume(container, group)?;
+    let device = &mut container.device;
+    let named = root_hash
+        .map(|hash| system.snapshot_seal(device, &root_snapshot_name(hash)))
+        .transpose()?
+        .flatten();
+    match named {
+        Some(seal) => Ok(Some(seal)),
+        None => Ok(system.root_seal(device)?),
     }
 }
 
@@ -653,6 +676,12 @@ pub fn manifest<R: ReadAt>(
         .size
         .checked_sub(tail as u64)
         .ok_or_else(|| PrebootError::Object(format!("{}: truncated IMG4", object.path)))?;
+    if bytes > MANIFEST_LIMIT {
+        return Err(PrebootError::Object(format!(
+            "{}: {bytes} bytes follow its payload, more than a manifest has",
+            object.path
+        )));
+    }
     let mut rest =
         vec![0u8; usize::try_from(bytes).map_err(|_| ApfsError::Malformed("object size"))?];
     stream.read_at(tail as u64, &mut rest)?;
@@ -824,6 +853,57 @@ mod tests {
                 "{path}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_snapshot_is_read_as_it_was_and_a_prepared_updates_version_beside_it() -> Result<()> {
+        use crate::apfs::tests::{Memory, image::Image};
+        let group = [0x11; 16];
+        let name = uuid_text(&group);
+        let mut image = Image::new();
+        let old = image.files(&[(SYSTEM_VERSION, b"old")], true);
+        let new = image.files(&[(SYSTEM_VERSION, b"new")], true);
+        let hash = |files: crate::apfs::tests::image::Files| hex::encode(files.seal.unwrap());
+        let (first, second) = (
+            root_snapshot_name(&hash(old)),
+            root_snapshot_name(&hash(new)),
+        );
+        let live = image.files(&[], false);
+        let other = "com.apple.os.update-MSUPrepareUpdate";
+        // A software update names one for the boot directory too.
+        let directory = root_snapshot_name(&"5E".repeat(48));
+        let pending = format!("{second}.pending");
+        let snapshots = [
+            (first.as_str(), 5, old),
+            (pending.as_str(), 8, live),
+            (second.as_str(), 9, new),
+            (directory.as_str(), 12, live),
+            (other, 13, live),
+        ];
+        image.volume(APFS_VOL_ROLE_SYSTEM, group, live, &snapshots);
+        let proposed = format!("{name}/{CRYPTEX_PROPOSED_SYSTEM_VERSION}");
+        let stray = format!("other/{CRYPTEX_PROPOSED_SYSTEM_VERSION}");
+        let marker = format!("{name}/boot/active");
+        let files: [(&str, &[u8]); 3] = [(&proposed, b"plist"), (&stray, b"stray"), (&marker, b"")];
+        let preboot = image.files(&files, false);
+        image.volume(APFS_VOL_ROLE_PREBOOT, group, preboot, &[]);
+        let mut container = Container::open(Memory(image.finish()), 0)?;
+        for (files, xid, text) in [(old, 5, b"old"), (new, 9, b"new")] {
+            let root = root_snapshot(&mut container, &name, &hash(files))?.unwrap();
+            assert_eq!(root.xid, xid);
+            let device = &mut container.device;
+            let inode = root.lookup(device, SYSTEM_VERSION, true)?;
+            assert_eq!(root.read(device, &inode)?, text);
+            let seal = system_seal(&mut container, &name, Some(&hash(files)))?.unwrap();
+            assert_eq!(seal.root, files.seal.unwrap());
+        }
+        assert!(root_snapshot(&mut container, &name, "00")?.is_none());
+        assert!(root_snapshot(&mut container, "other", &hash(old)).is_err());
+        assert_eq!(
+            proposed_system_versions(&mut container)?,
+            [(proposed, b"plist".to_vec())]
+        );
         Ok(())
     }
 

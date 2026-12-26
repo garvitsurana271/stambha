@@ -137,6 +137,7 @@ fn boot_selection(options: &System) -> Result<(), Error> {
             || options.safe_boot
             || options.maintenance_write
             || options.single_user
+            || options.no_basesystem_pivot
             || options.bundle_repair
             || options.upgrade
             || options.recovery.is_some())

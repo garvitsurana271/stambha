@@ -598,6 +598,28 @@ pub fn root_snapshot_name(root_hash: &str) -> String {
     format!("com.apple.os.update-{}", root_hash.to_ascii_uppercase())
 }
 
+/// The cookie of a software update's template migration, in a volume group's
+/// directory of the Preboot volume. launchd (26C62) looks for it when macOS
+/// was reached through the Recovery volume's BaseSystem image, and then runs
+/// `templateMigrator` there in place of a normal start. A start that roots
+/// from the System volume does not look there.
+pub const TEMPLATE_MIGRATION_COOKIE: &str = "var/db/.com.apple.templatemigration";
+
+/// Whether `group` has a pending template migration
+/// ([`TEMPLATE_MIGRATION_COOKIE`]). What the cookie holds is not looked at.
+pub fn template_migration_pending<R: ReadAt>(
+    container: &mut Container<R>,
+    group: &str,
+) -> Result<bool> {
+    let preboot = container.volume_with_role(APFS_VOL_ROLE_PREBOOT)?;
+    let path = format!("{group}/{TEMPLATE_MIGRATION_COOKIE}");
+    match preboot.lookup(&mut container.device, &path, false) {
+        Ok(_) => Ok(true),
+        Err(ApfsError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The volume group's one System volume.
 fn system_volume<R: ReadAt>(container: &mut Container<R>, group: &str) -> Result<Volume> {
     let mut systems: Vec<Volume> = container

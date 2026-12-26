@@ -110,6 +110,10 @@ fn from_disk(
     if single_user {
         defaults.boot_args.push_str(" -s");
     }
+    if options.no_basesystem_pivot && !options.upgrade && options.recovery.is_none() {
+        defaults.boot_args.push(' ');
+        defaults.boot_args.push_str(installed::NO_PIVOT_BOOT_ARG);
+    }
     bundle_repair::boot(if options.bundle_repair {
         stela_boot_core::bundle_repair::Boot::Repair
     } else if options.single_user {

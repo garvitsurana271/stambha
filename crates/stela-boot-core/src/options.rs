@@ -139,6 +139,8 @@ impl fmt::Display for AmxModel {
 }
 /// Boots the installed system to its single-user shell.
 pub const SINGLE_USER: &str = "--single-user";
+/// Roots the installed system without the Recovery volume's BaseSystem image.
+pub const NO_BASESYSTEM_PIVOT: &str = "--no-basesystem-pivot";
 /// Keeps the newest presented frame at one logged address.
 pub const SCANOUT_MIRROR: &str = "--scanout-mirror";
 pub const WIFI: &str = "--wifi";
@@ -827,6 +829,12 @@ pub struct System {
     pub maintenance_write: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
+    /// Root the installed system from its own volume, without the kernel's
+    /// pivot through the paired recoveryOS's BaseSystem image. An update
+    /// replaces that image while it is prepared: when it is then not
+    /// installed, the old kernel can panic on the new image at every start
+    /// (`imageboot_pivot_image`, 27.2.1 with 27.3's).
+    pub no_basesystem_pivot: bool,
     /// This boot is the automatic Metal plugin repair NVRAM asked for
     /// (`--bundle-repair`, never from `stela.cfg`): single-user with
     /// filesystem protection off, its console driven by the engine
@@ -1204,6 +1212,7 @@ impl Default for System {
             safe_boot: false,
             maintenance_write: false,
             single_user: false,
+            no_basesystem_pivot: false,
             bundle_repair: false,
             scanout_mirror: false,
             gpu_order_blends: false,
@@ -1896,6 +1905,7 @@ impl fmt::Display for System {
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
         line.flag(SINGLE_USER, self.single_user)?;
+        line.flag(NO_BASESYSTEM_PIVOT, self.no_basesystem_pivot)?;
         line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_ORDER_BLENDS, self.gpu_order_blends)?;

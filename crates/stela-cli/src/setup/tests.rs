@@ -1641,6 +1641,7 @@ fn no_system_option_reads_as_install_mode(line: &str) {
         "--profile",
         options::MAINTENANCE_WRITE,
         options::SINGLE_USER,
+        options::NO_BASESYSTEM_PIVOT,
         options::SCANOUT_MIRROR,
         "--monitor-trace",
         "--display-trace",

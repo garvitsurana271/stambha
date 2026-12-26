@@ -524,6 +524,18 @@ fn round_trip(text: &str) -> System {
 }
 
 #[test]
+fn a_start_without_the_base_system_needs_a_preboot_selection() {
+    let ordinary = round_trip(&format!("--system --preboot {DISK}"));
+    assert!(!ordinary.no_basesystem_pivot);
+    let selected = round_trip(&format!("--system --preboot {DISK} {NO_BASESYSTEM_PIVOT}"));
+    assert!(selected.no_basesystem_pivot);
+    assert_eq!(
+        System::parse(&format!("--system {NO_BASESYSTEM_PIVOT}")),
+        Err(Error::Constraint(Constraint::PrebootSelection))
+    );
+}
+
+#[test]
 fn single_user_needs_a_preboot_selection() {
     let selected = round_trip(&format!("--system --preboot {DISK} {SINGLE_USER}"));
     assert!(selected.single_user);

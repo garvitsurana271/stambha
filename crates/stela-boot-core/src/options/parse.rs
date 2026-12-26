@@ -195,6 +195,7 @@ impl ParseState<'_> {
             INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
             SINGLE_USER => options.single_user = true,
+            NO_BASESYSTEM_PIVOT => options.no_basesystem_pivot = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_ORDER_BLENDS => options.gpu_order_blends = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,

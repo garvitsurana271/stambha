@@ -36,6 +36,7 @@
 //! and board name from the DeviceTree, and chip and board identifiers from
 //! the boot manifest.
 use crate::aux_kc::{self, Kext, Linked};
+use crate::recovery::BASE_SYSTEM_IMAGE;
 use crate::{Error, Result, Within};
 use crate::{
     apple_device_tree::DeviceTree,
@@ -53,6 +54,8 @@ use {
     stela_formats::apfs::Container,
     stela_formats::apfs::Volume,
     stela_formats::apfs::btree::Hash,
+    stela_formats::apfs::volume::APFS_VOL_ROLE_RECOVERY,
+    stela_formats::apfs::{ApfsError, FileKind},
     stela_formats::img4,
     stela_formats::payload::ReadAt,
     stela_formats::preboot,
@@ -75,6 +78,9 @@ const ROOT_HASH_RECORD_VERSION: u32 = 2;
 /// at 0xeaaec, its predicate 0xead70, the string 0x230bb6): BaseSystem roots
 /// from a ramdisk and finishes the update.
 const POST_UPGRADE_BOOT_ARGS: [&str; 2] = ["-bsdmgroot-ramdisk", "-post-upgrade"];
+/// The kernel roots from the installed System volume with it, without the
+/// pivot through the Recovery volume's BaseSystem image.
+pub const NO_PIVOT_BOOT_ARG: &str = "-nobsdmgroot";
 /// The record's header: version, reserved, hash type and hash length.
 const ROOT_HASH_HEADER_BYTES: usize = 16;
 /// The most a root-hash object has: a record and a manifest.
@@ -699,6 +705,9 @@ pub struct Installed {
     pub preboot: Volume,
     pub set: BootSet,
     pub evidence: Evidence,
+    /// What was found of the BaseSystem image this start pivots through, or
+    /// why it does not ([`skip_pivot`]).
+    pub pivot: Vec<String>,
 }
 
 /// The installed loader's inputs. Its constructor stays in this module
@@ -849,7 +858,7 @@ impl<R: ReadAt> Disk<'_, R> {
         let device = &mut self.container.device;
         let mut path = format!("{group}/{CRYPTEX_SYSTEM_VERSION}");
         let mut found = self.preboot.lookup(device, &path, true);
-        if matches!(found, Err(apfs::ApfsError::NotFound(_))) {
+        if matches!(found, Err(ApfsError::NotFound(_))) {
             path = format!("{group}/{SYSTEM_VERSION}");
             found = self.preboot.lookup(device, &path, true);
         }
@@ -933,14 +942,87 @@ fn manifest_id(manifest: Option<&im4m::Manifest>, key: &str) -> Result<Option<u3
     }
 }
 
-/// Add [`POST_UPGRADE_BOOT_ARGS`] to `boot_args`, each once.
-fn post_upgrade_boot_args(boot_args: &mut String) {
-    for arg in POST_UPGRADE_BOOT_ARGS {
-        if !boot_args.split_ascii_whitespace().any(|a| a == arg) {
-            boot_args.push(' ');
-            boot_args.push_str(arg);
+/// Add `arg` to `boot_args` unless it is there.
+fn add_boot_arg(boot_args: &mut String, arg: &str) {
+    if !boot_args.split_ascii_whitespace().any(|a| a == arg) {
+        boot_args.push(' ');
+        boot_args.push_str(arg);
+    }
+}
+
+/// Why this start must not pivot through the BaseSystem image of the chosen
+/// directory on the Recovery volume, or `None` when nothing speaks against it.
+///
+/// - A software update's template migration is pending for `group`. Through the
+///   pivot macOS would start the BaseSystem to migrate, whose Data volume is a
+///   template in memory that Stambha's Metal plugin is not on: WindowServer
+///   aborts again and again and the migration never ends (26C62).
+/// - The image is missing or empty, on which the kernel panics at every start
+///   (`imageboot_pivot_image`). An update that failed left an empty one: the
+///   directory's file is a link to the staged image, which the update replaces.
+///
+/// The installed system starts without the pivot. What cannot be read is no
+/// reason to skip it and goes to `notes`.
+fn no_pivot<R: ReadAt>(
+    container: &mut Container<R>,
+    set: &BootSet,
+    notes: &mut Vec<String>,
+) -> Option<String> {
+    let group = &set.volume_group;
+    match preboot::template_migration_pending(container, group) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Some(format!(
+                "a software update's migration is pending ({group}/{})",
+                preboot::TEMPLATE_MIGRATION_COOKIE
+            ));
+        }
+        Err(error) => notes.push(format!(
+            "whether a software update's migration is pending could not be read: {error}"
+        )),
+    }
+    let path = format!("{}/{BASE_SYSTEM_IMAGE}", set.directory());
+    let recovery = container.volume_with_role(APFS_VOL_ROLE_RECOVERY);
+    let image =
+        recovery.and_then(
+            |volume| match volume.lookup(&mut container.device, &path, true) {
+                Err(ApfsError::NotFound(_)) => Ok(None),
+                found => found.map(Some),
+            },
+        );
+    match image {
+        Ok(None) => Some(format!("the Recovery volume has no {path}")),
+        Ok(Some(inode)) if inode.kind != FileKind::Regular => {
+            notes.push(format!("the Recovery volume's {path} is not a file"));
+            None
+        }
+        Ok(Some(inode)) if inode.logical_size() == 0 => {
+            Some(format!("the Recovery volume's {path} is empty"))
+        }
+        Ok(Some(_)) => None,
+        Err(error) => {
+            notes.push(format!("the Recovery volume's {path}: {error}"));
+            None
         }
     }
+}
+
+/// Add [`NO_PIVOT_BOOT_ARG`] to `boot_args` when [`no_pivot`] has a reason;
+/// what to log of it.
+fn skip_pivot<R: ReadAt>(
+    container: &mut Container<R>,
+    set: &BootSet,
+    boot_args: &mut String,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(why) = no_pivot(container, set, &mut notes) {
+        add_boot_arg(boot_args, NO_PIVOT_BOOT_ARG);
+        notes.push(format!(
+            "{why}: this start roots from the installed system without the BaseSystem image \
+             ({NO_PIVOT_BOOT_ARG})"
+        ));
+    }
+    notes
 }
 
 /// Build the boot bundle of the installed system on `container`, as
@@ -1090,8 +1172,11 @@ pub fn prepare<R: ReadAt>(
         options.boot_args.push_str(" -x");
     }
     if request.post_upgrade {
-        post_upgrade_boot_args(&mut options.boot_args);
+        for arg in POST_UPGRADE_BOOT_ARGS {
+            add_boot_arg(&mut options.boot_args, arg);
+        }
     }
+    let pivot = skip_pivot(disk.container, &disk.set, &mut options.boot_args);
     options.root = Some(Root::System {
         volume_group: disk.set.volume_group.clone(),
         boot_hash: disk.set.boot_hash.clone(),
@@ -1116,6 +1201,7 @@ pub fn prepare<R: ReadAt>(
         preboot: disk.preboot,
         set: disk.set,
         evidence,
+        pivot,
     })
 }
 
@@ -1737,11 +1823,104 @@ pub(crate) mod tests {
     #[test]
     fn a_post_upgrade_start_has_iboots_boot_args_once() {
         let mut args = String::from("-v -post-upgrade-not");
-        post_upgrade_boot_args(&mut args);
+        for arg in [POST_UPGRADE_BOOT_ARGS, POST_UPGRADE_BOOT_ARGS].concat() {
+            add_boot_arg(&mut args, arg);
+        }
         let expected = "-v -post-upgrade-not -bsdmgroot-ramdisk -post-upgrade";
         assert_eq!(args, expected);
-        post_upgrade_boot_args(&mut args);
-        assert_eq!(args, expected);
+    }
+
+    /// The boot-args and the notes of a start from the volumes of `image`.
+    fn pivot(image: Image, damage: Option<&[u8]>) -> (String, String) {
+        let mut bytes = image.finish();
+        if let Some(name) = damage {
+            // The checksum of the tree this name is in no longer holds.
+            let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+            bytes[at] ^= 1;
+        }
+        let mut container = Container::open(Memory(bytes), 0).unwrap();
+        let set = BootSet {
+            volume_group: uuid_text(&GROUP),
+            boot_hash: "AB".repeat(48),
+            objects: Vec::new(),
+        };
+        let mut args = String::from("-v");
+        let notes = skip_pivot(&mut container, &set, &mut args);
+        (args, notes.join("\n"))
+    }
+
+    fn volume(image: &mut Image, role: u16, path: &str, bytes: &[u8]) {
+        let files = image.files(&[(path, bytes)], false);
+        image.volume(role, GROUP, files, &[]);
+    }
+
+    #[test]
+    fn a_pending_migration_starts_the_installed_system_without_the_base_system() {
+        let group = uuid_text(&GROUP);
+        let base = format!("{group}/boot/{}/{BASE_SYSTEM_IMAGE}", "AB".repeat(48));
+        let start = |role, path: &str, damage: Option<&[u8]>| {
+            let mut image = Image::new();
+            volume(&mut image, role, path, b"");
+            volume(&mut image, APFS_VOL_ROLE_RECOVERY, &base, b"image");
+            pivot(image, damage)
+        };
+        let cookie = format!("{group}/{}", preboot::TEMPLATE_MIGRATION_COOKIE);
+        let (args, notes) = start(APFS_VOL_ROLE_PREBOOT, &cookie, None);
+        assert_eq!(args, "-v -nobsdmgroot");
+        assert!(notes.contains(&cookie), "{notes}");
+        // Another group's cookie, and none.
+        for path in [cookie.replace(&group, "other"), format!("{group}/var/db/x")] {
+            let (args, notes) = start(APFS_VOL_ROLE_PREBOOT, &path, None);
+            assert_eq!((args.as_str(), notes.as_str()), ("-v", ""));
+        }
+        // No Preboot volume, and one that does not read.
+        let damaged = Some(&b".com.apple.templatemigration"[..]);
+        for (role, damage) in [
+            (APFS_VOL_ROLE_SYSTEM, None),
+            (APFS_VOL_ROLE_PREBOOT, damaged),
+        ] {
+            let (args, notes) = start(role, &cookie, damage);
+            assert_eq!(args, "-v");
+            assert!(notes.contains("could not be read"), "{notes}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_base_system_image_is_not_pivoted_through() {
+        let group = uuid_text(&GROUP);
+        let base = format!("{group}/boot/{}/{BASE_SYSTEM_IMAGE}", "AB".repeat(48));
+        let start = |role, path: &str, bytes: &[u8], damage: Option<&[u8]>| {
+            let mut image = Image::new();
+            volume(&mut image, APFS_VOL_ROLE_PREBOOT, "x", b"");
+            volume(&mut image, role, path, bytes);
+            pivot(image, damage)
+        };
+        let recovery = APFS_VOL_ROLE_RECOVERY;
+        assert_eq!(
+            start(recovery, &base, b"image", None),
+            ("-v".into(), String::new())
+        );
+        let other = base.replace("ABAB", "ACAB");
+        for (path, bytes, why) in [
+            (&base, &b""[..], "is empty"),
+            (&other, &b"image"[..], "has no"),
+        ] {
+            let (args, notes) = start(recovery, path, bytes, None);
+            assert_eq!(args, "-v -nobsdmgroot");
+            assert!(notes.contains(why) && notes.contains(&base), "{notes}");
+        }
+        // What does not show the image is no good starts as ever.
+        let beneath = format!("{base}/x");
+        let name = Some(&b"arm64eBaseSystem.dmg"[..]);
+        for (role, path, damage) in [
+            (APFS_VOL_ROLE_SYSTEM, &base, None),
+            (recovery, &beneath, None),
+            (recovery, &base, name),
+        ] {
+            let (args, notes) = start(role, path, b"image", damage);
+            assert_eq!(args, "-v");
+            assert!(notes.contains(&base), "{notes}");
+        }
     }
 
     #[test]

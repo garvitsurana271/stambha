@@ -503,7 +503,7 @@ pub fn from_disk(
             .as_deref()
             .unwrap_or("evidence alone")
     ));
-    for note in &installed.evidence.notes {
+    for note in installed.evidence.notes.iter().chain(&installed.pivot) {
         output::arguments(format_args!("PREBOOT {note}\n"));
     }
     let manifest = serde_json::to_vec(&installed.bundle.manifest)

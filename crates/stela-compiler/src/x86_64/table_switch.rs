@@ -17,7 +17,8 @@
 //! `Machine::publish_translating` does), and if that changed it and mail is
 //! then pending, takes the original exit: the engine reads the mail before
 //! the new context is used. Otherwise it writes the register, the lower
-//! half's ITLB context and salt, closes the cells a translation change
+//! half's ITLB context and salt, advances the control's context moves (the
+//! paired frames of before fail), closes the cells a translation change
 //! closes (`closes`), moves the transition records' contexts generation
 //! (records continue only once the engine gave them contexts again), counts
 //! the switch for the engine, which settles the rest at its next exit, and
@@ -210,6 +211,8 @@ pub struct Places {
     /// `ChainControl::contexts` and `salts`.
     pub contexts: Place,
     pub salts: Place,
+    /// `ChainControl::moves`.
+    pub moves: Place,
     /// The transition table's contexts generation.
     pub contexts_generation: Place,
     /// The `readable` words of cells the switch closes.
@@ -362,6 +365,9 @@ pub fn switch_thunk(
     asm.place(Rcx, places.salts);
     asm.mov_load(Dword, Rax, entry(offset_of!(Entry, salt)));
     asm.mov_store(Dword, Mem::base(Rcx, 0), Rax);
+    // Every paired frame of before fails from here on.
+    asm.place(Rcx, places.moves);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, 0), 1);
     for &close in &places.closes {
         asm.place(Rcx, close);
         asm.mov_rm_imm32(Qword, Mem::base(Rcx, 0), 0);

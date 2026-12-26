@@ -16,6 +16,7 @@ struct World {
     table: Table,
     contexts: [u64; 2],
     salts: [u32; 2],
+    moves: u64,
     contexts_generation: u64,
     closes: [u64; 2],
     cr3: u64,
@@ -49,6 +50,7 @@ fn places(sets: bool, world: &World) -> Places {
         table: at(offset_of!(World, table)),
         contexts: at(offset_of!(World, contexts)),
         salts: at(offset_of!(World, salts)),
+        moves: at(offset_of!(World, moves)),
         contexts_generation: at(offset_of!(World, contexts_generation)),
         closes: alloc::vec![
             at(offset_of!(World, closes)),
@@ -72,6 +74,7 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
         table: Table::default(),
         contexts: [0x11, UPPER],
         salts: [0x21, 0x22],
+        moves: 3,
         contexts_generation: 9,
         closes: [1, 1],
         cr3: root(2, 3) | (FIRST_CONTEXT + 2 * 8 + 3),
@@ -152,9 +155,9 @@ fn thunk(sets: bool, world: &World) -> Thunk {
     )
 }
 
-/// What a switch leaves: the register, contexts, salts, contexts
-/// generation, closed cells, translating word, switches and CR3.
-type Seen = (u64, [u64; 2], [u32; 2], u64, [u64; 2], u32, u64, u64);
+/// What a switch leaves: the register, contexts, salts, context moves,
+/// contexts generation, closed cells, translating word, switches and CR3.
+type Seen = (u64, [u64; 2], [u32; 2], u64, u64, [u64; 2], u32, u64, u64);
 
 /// What a switch leaves, as a tuple to compare.
 fn seen(world: &World) -> Seen {
@@ -162,6 +165,7 @@ fn seen(world: &World) -> Seen {
         world.register,
         world.contexts,
         world.salts,
+        world.moves,
         world.contexts_generation,
         world.closes,
         world.translating,
@@ -200,6 +204,7 @@ fn an_entry_switches_the_register_contexts_cells_and_publication() {
             NEW,
             [0x55, UPPER],
             [0x66, 0x22],
+            4,
             10,
             [0, 0],
             0x200,

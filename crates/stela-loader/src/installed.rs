@@ -490,6 +490,29 @@ fn updated<R: ReadAt>(
     ))
 }
 
+/// The boot hash of the system `group` starts, chosen as [`select`] chooses
+/// it without a verified policy: its paired recoveryOS's directory has the
+/// same name.
+pub(crate) fn installed_boot_hash<R: ReadAt>(
+    container: &mut Container<R>,
+    group: &str,
+) -> Result<Option<String>> {
+    let (preboot, sets) = preboot::candidates(container)?;
+    let mut in_group = sets.iter().filter(|s| s.volume_group == group);
+    if let (Some(only), None) = (in_group.next(), in_group.next()) {
+        return Ok(Some(only.boot_hash.clone()));
+    }
+    let named = named(
+        container,
+        &preboot,
+        group,
+        &sets,
+        &Request::default(),
+        &mut Vec::new(),
+    )?;
+    Ok(named.map(|(hash, _)| hash))
+}
+
 /// `set` with its root snapshot, when its evidence checks; `None` when the
 /// System volume does not have that snapshot (any more, or yet).
 fn rooted_at<R: ReadAt>(
@@ -1341,13 +1364,23 @@ pub(crate) mod tests {
     }
 
     /// One system of a made-up installed disk: its root's files and seal, its
-    /// boot hash and its root-hash object.
+    /// boot hash, its root-hash object and its paired recoveryOS's files.
     #[derive(Clone)]
     pub(crate) struct System {
         root: Files,
         snapshot: String,
         pub(crate) hash: String,
         object: Vec<u8>,
+        pub(crate) recovery: Vec<(String, Vec<u8>)>,
+    }
+
+    /// A payload of type `kind`, and its manifest entry.
+    fn payload(kind: &str, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let text = |text: &str| der(&[0x16], text.as_bytes());
+        let payload = [text("IM4P"), text(kind), text("1"), der(&[4], bytes)].concat();
+        let payload = der(&[0x30], &payload);
+        let digest = entry("DGST", &der(&[4], &im4m::sha384(&payload)));
+        (payload, entry(kind, &der(&[0x31], &digest)))
     }
 
     pub(crate) fn system(image: &mut Image, build: &str) -> System {
@@ -1368,18 +1401,47 @@ pub(crate) mod tests {
             record[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
         record[16..48].copy_from_slice(&seal);
-        let text = |text: &[u8]| der(&[0x16], text);
-        let payload = [text(b"IM4P"), text(b"isys"), text(b"1"), der(&[4], &record)].concat();
-        let payload = der(&[0x30], &payload);
-        let digest = entry("DGST", &der(&[4], &im4m::sha384(&payload)));
-        let ticket = manifest(properties, &[entry("isys", &der(&[0x31], &digest))]);
-        let object = [text(b"IMG4"), payload, der(&[0xa0], &ticket)].concat();
+        const RECOVERY: [&str; 6] = ["krnl", "dtre", "sptm", "trxm", "bstc", "csys"];
+        let (record, signed) = payload("isys", &record);
+        let recovery = RECOVERY.map(|kind| (kind, payload(kind, build.as_bytes())));
+        let mut objects = vec![signed];
+        objects.extend(recovery.iter().map(|(_, (_, signed))| signed.clone()));
+        let ticket = manifest(properties, &objects);
+        let object = |payload: &[u8]| {
+            let magic = der(&[0x16], b"IMG4");
+            let object = [&magic, payload, &der(&[0xa0], &ticket)].concat();
+            der(&[0x30], &object)
+        };
+        let mut recovery: Vec<_> = recovery
+            .iter()
+            .map(|(kind, (payload, _))| {
+                (
+                    format!("usr/standalone/firmware/{kind}.img4"),
+                    object(payload),
+                )
+            })
+            .collect();
+        recovery.push((crate::recovery::BASE_SYSTEM_IMAGE.into(), b"koly".to_vec()));
         System {
             root,
             snapshot: preboot::root_snapshot_name(&hex::encode(seal)),
             hash: hex::encode_upper(im4m::sha384(&ticket)),
-            object: der(&[0x30], &object),
+            object: object(&record),
+            recovery,
         }
+    }
+
+    /// Add a Recovery volume with the paired recoveryOS of each of `systems`.
+    pub(crate) fn recovery_volume(image: &mut Image, systems: &[&System]) {
+        let group = uuid_text(&GROUP);
+        let files: Vec<_> = systems
+            .iter()
+            .flat_map(|system| system.recovery.iter().map(move |file| (system, file)))
+            .map(|(system, (path, bytes))| (format!("{group}/boot/{}/{path}", system.hash), bytes))
+            .collect();
+        let files: Vec<_> = files.iter().map(|(p, b)| (p.as_str(), &b[..])).collect();
+        let files = image.files(&files, false);
+        image.volume(apfs::volume::APFS_VOL_ROLE_RECOVERY, GROUP, files, &[]);
     }
 
     /// A container whose System volume has the root snapshots of `rooted`,

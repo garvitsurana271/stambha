@@ -316,4 +316,6 @@ impl<H: Host, D: Devices> Machine<H, D> {
 }
 
 #[cfg(test)]
+mod scan;
+#[cfg(test)]
 mod tests;

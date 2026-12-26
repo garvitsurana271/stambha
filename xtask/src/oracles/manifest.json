@@ -10,6 +10,16 @@
     "reason": "requires a system recoveryOS LocalPolicy that Apple signed in STELA_TEST_SYSTEM_POLICY"
   },
   {
+    "package": "stela-engine",
+    "test": "update_sites_in_apple_binaries",
+    "source": "crates/stela-engine/src/machine/engine/update_sites/scan.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_UPDATE_BINARIES"
+    ],
+    "reason": "requires a macOS build's update binaries in STELA_UPDATE_BINARIES; reports the update sites in them"
+  },
+  {
     "package": "stela-loader",
     "test": "approved_downloads_match_recipe_and_license_content_pins",
     "source": "crates/stela-loader/src/host_firmware/recipes/wireless_resource_tests.rs",

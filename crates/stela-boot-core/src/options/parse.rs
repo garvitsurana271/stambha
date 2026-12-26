@@ -113,6 +113,7 @@ impl ParseState<'_> {
             }
             TIER2_CHECK => options.tier2_check = true,
             GUEST_EAPFS => options.update_sites.eapfs = true,
+            GUEST_REDUCED_SECURITY => options.update_sites.reduced_security = true,
             PACK_PRELOAD => {
                 let on = match value().ok_or(Error::PackPreload)? {
                     "on" => true,

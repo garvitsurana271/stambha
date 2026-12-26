@@ -33,6 +33,7 @@ use super::*;
 mod code;
 mod eapfs;
 mod log;
+mod reduced_security;
 
 use code::{ENDING_BYTES, Ending, RETAB};
 use log::{Kind, Log};
@@ -42,6 +43,8 @@ use log::{Kind, Log};
 pub struct UpdateSites {
     /// `--guest-eapfs`: [`eapfs`].
     pub eapfs: bool,
+    /// `--guest-reduced-security`: [`reduced_security`].
+    pub reduced_security: bool,
 }
 
 impl UpdateSites {
@@ -54,12 +57,14 @@ impl UpdateSites {
 #[derive(Clone, Copy)]
 struct Tables {
     eapfs: &'static [eapfs::Site],
+    reduced_security: &'static [reduced_security::Site],
 }
 
 impl Default for Tables {
     fn default() -> Self {
         Self {
             eapfs: eapfs::SITES,
+            reduced_security: reduced_security::SITES,
         }
     }
 }
@@ -67,6 +72,7 @@ impl Default for Tables {
 /// The site a `retab` is.
 enum RetabSite {
     Eapfs(usize),
+    ReducedSecurity(usize),
 }
 
 /// A PE's update sites.
@@ -157,7 +163,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
     fn retab_site(&self, before: &Before) -> Option<RetabSite> {
         let State { on, tables, .. } = &self.update_sites;
         let eapfs = || eapfs::site(tables.eapfs, before).map(RetabSite::Eapfs);
+        let reduced = || {
+            reduced_security::site(tables.reduced_security, before).map(RetabSite::ReducedSecurity)
+        };
         None.or_else(|| on.eapfs.then(eapfs).flatten())
+            .or_else(|| on.reduced_security.then(reduced).flatten())
     }
 
     /// The offset of the first site in `source`, the bytes at `physical`: a
@@ -233,6 +243,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             RETAB => match self.retab_site(&before)? {
                 RetabSite::Eapfs(index) => {
                     self.eapfs_site(index);
+                    None
+                }
+                RetabSite::ReducedSecurity(index) => {
+                    self.reduced_security_site(index);
                     None
                 }
             },

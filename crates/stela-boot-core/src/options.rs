@@ -584,6 +584,9 @@ pub const TIER2_CHECK: &str = "--tier2-check";
 /// A software update commits its Cryptex1 in its own ramdisk, as on a Mac whose
 /// Data volume supports eAPFS. Hand-written, for a boot that updates macOS.
 pub const GUEST_EAPFS: &str = "--guest-eapfs";
+/// A software update sees the Reduced Security a Stambha boot is, where macOS
+/// assumes Full. Hand-written, as [`GUEST_EAPFS`] is.
+pub const GUEST_REDUCED_SECURITY: &str = "--guest-reduced-security";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -2001,6 +2004,7 @@ impl fmt::Display for System {
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
         line.flag(GUEST_EAPFS, self.update_sites.eapfs)?;
+        line.flag(GUEST_REDUCED_SECURITY, self.update_sites.reduced_security)?;
         line.value(
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),

@@ -92,8 +92,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--no-cpu-balanced`, a hand-written option that keeps
 /// a low-power Intel laptop's cores at full speed: no line setup writes holds it.
-/// So does the fork's `--guest-eapfs`, a hand-written opt-in that corrects an
-/// answer macOS's own updater gets: no line setup writes holds it.
+/// So do the fork's `--guest-eapfs` and `--guest-reduced-security`,
+/// hand-written opt-ins that correct an answer macOS's own updater gets: no
+/// line setup writes holds them.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.

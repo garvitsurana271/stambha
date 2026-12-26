@@ -4,6 +4,7 @@
 //! functions of other programs, so an event is kept as a kind and a number
 //! and only becomes text when it is reported. Each kind is reported once,
 //! with the first number it came with.
+use super::reduced_security;
 use super::{String, Vec, eapfs, format};
 use core::fmt;
 
@@ -16,6 +17,14 @@ pub(super) enum Kind {
     EapfsCaller(usize),
     /// It answered no to a caller that cannot be read.
     EapfsUnread(usize),
+    /// Full security became reduced at site `.0`.
+    ReducedSecurity(usize),
+    /// The mode went to a caller of another shape, this far from the site.
+    ReducedSecurityCaller(usize),
+    /// Its caller cannot be read.
+    ReducedSecurityUnread(usize),
+    /// The caller's variable cannot be written.
+    ReducedSecurityKept(usize),
 }
 
 /// A PE's events: those seen, and how many of them were reported.
@@ -67,6 +76,24 @@ impl Kind {
                 "eapfs: did nothing, the check's caller at {} cannot be read ({})",
                 Distance(value),
                 eapfs::SITES[site].build
+            ),
+            Self::ReducedSecurityUnread(site) => format!(
+                "reduced security: did nothing, the mode's caller at {} cannot be read ({})",
+                Distance(value),
+                reduced_security::SITES[site].build
+            ),
+            Self::ReducedSecurityKept(site) => format!(
+                "reduced security: full security stayed, its variable cannot be written ({})",
+                reduced_security::SITES[site].build
+            ),
+            Self::ReducedSecurity(site) => format!(
+                "reduced security: a full security mode became reduced ({})",
+                reduced_security::SITES[site].build
+            ),
+            Self::ReducedSecurityCaller(site) => format!(
+                "reduced security: did nothing, the mode went to a caller of another shape at {} ({})",
+                Distance(value),
+                reduced_security::SITES[site].build
             ),
         }
     }

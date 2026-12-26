@@ -161,7 +161,10 @@ fn eapfs() -> M {
         build: "test",
         ending: ending(),
     }]));
-    machine.set_update_sites(UpdateSites { eapfs: true });
+    machine.set_update_sites(UpdateSites {
+        eapfs: true,
+        ..Default::default()
+    });
     machine
 }
 
@@ -379,4 +382,77 @@ fn a_sites_return_is_still_authenticated() {
     machine.cpu.state.x[30] = signed ^ 1 << 50;
     pac_exit(&mut machine, RETAB);
     assert_ne!(machine.cpu.pc, RETURN);
+}
+
+const FULL: u32 = 1;
+
+/// A machine whose site is a security mode wrapper, its caller's variable at
+/// `sp + 0x80` holding `mode`.
+fn reduced_security(mode: u32) -> M {
+    // `add x0, sp, #0x80`.
+    let mut machine = user([0x9102_03e0, bl(CALLER + 4, FUNCTION)], CBZ);
+    put(&mut machine, STACK + 0x80, &mode.to_le_bytes());
+    machine.update_sites.tables.reduced_security = Box::leak(Box::new([reduced_security::Site {
+        build: "test",
+        ending: ending(),
+    }]));
+    machine.set_update_sites(UpdateSites {
+        reduced_security: true,
+        ..Default::default()
+    });
+    machine
+}
+
+#[test]
+fn a_full_security_mode_becomes_reduced_in_the_callers_variable() {
+    let mode = |machine: &M| u32::from_le_bytes(read(machine, STACK + 0x80));
+    let mut machine = reduced_security(FULL);
+    assert_eq!(returned(&mut machine, 0), 0);
+    assert_eq!(mode(&machine), 2);
+    one_line(&mut machine, "a full security mode became reduced");
+    // Another mode, or a failure, stays as reported.
+    for (reported, result) in [(0, 0), (2, 0), (3, 0), (FULL, 22)] {
+        let mut machine = reduced_security(reported);
+        assert_eq!(returned(&mut machine, result), result);
+        assert_eq!(mode(&machine), reported);
+        assert!(machine.take_update_site_lines().is_empty());
+    }
+}
+
+#[test]
+fn a_security_mode_stays_for_a_caller_not_recognized() {
+    // `x0` from another register, and a call of another function.
+    for (at, word) in [
+        (CALLER, 0x9102_0100),
+        (CALLER + 4, bl(CALLER + 4, FUNCTION + 4)),
+    ] {
+        let mut machine = reduced_security(FULL);
+        put_words(&mut machine, at, &[word]);
+        assert_eq!(returned(&mut machine, 0), 0);
+        assert_eq!(read(&machine, STACK + 0x80), FULL.to_le_bytes());
+        one_line(&mut machine, "a caller of another shape");
+    }
+    // A variable the caller may not write is not written.
+    let mut machine = reduced_security(FULL);
+    machine.cpu.state.sp = BASE + 0x5000;
+    put(&mut machine, BASE + 0x5080, &FULL.to_le_bytes());
+    assert_eq!(returned(&mut machine, 0), 0);
+    assert_eq!(read(&machine, BASE + 0x5080), FULL.to_le_bytes());
+    one_line(&mut machine, "full security stayed");
+    let mut machine = reduced_security(FULL);
+    map(&mut machine, (CALLER - BASE) >> 12, None);
+    assert_eq!(returned(&mut machine, 0), 0);
+    one_line(&mut machine, "caller at +0xf0c cannot be read");
+}
+
+#[test]
+fn a_variable_of_the_frame_decodes_to_its_offset() {
+    use super::reduced_security::x0_from_sp;
+    assert_eq!(x0_from_sp(0x9100_33e0), Some(0xc));
+    assert_eq!(x0_from_sp(0x9100_03e0), Some(0), "mov x0, sp");
+    assert_eq!(x0_from_sp(0x9140_07e0), Some(0x1000), "#1, lsl #12");
+    // `add x1, sp`, `add sp, sp`, `add x0, x8` and `sub x0, sp`.
+    for word in [0x9100_23e1, 0x9101_43ff, 0x9100_3100, 0xd100_33e0] {
+        assert_eq!(x0_from_sp(word), None, "{word:#x}");
+    }
 }

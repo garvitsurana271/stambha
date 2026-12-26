@@ -99,8 +99,14 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 33] {
+fn forks() -> [Fork; 34] {
     [
+        Fork {
+            valid: &["--guest-reduced-security"],
+            set: |o, _| o.update_sites.reduced_security = true,
+            bad: &[],
+            duplicate: None,
+        },
         Fork {
             valid: &["--guest-eapfs"],
             set: |o, _| o.update_sites.eapfs = true,

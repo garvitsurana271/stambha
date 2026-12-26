@@ -123,11 +123,16 @@ pub struct Request<'a> {
     /// names when it holds none for the options' ECID: the ECID is an
     /// option of the USB that installed, and a USB made again has another.
     pub adopt_ecid: bool,
+    /// Which board's name to take the Cryptex1 ticket under, which is the
+    /// board the system starts as ([`TicketBoard`]).
+    pub board: TicketBoard,
     /// The start an update's ramdisk asks for when it is done
     /// (`post-upgrade`), which is of the system it installed. [`prepare`]
     /// sets it from the options' boot command.
     pub post_upgrade: bool,
 }
+
+pub use stela_formats::preboot::TicketBoard;
 
 /// The collection of `request`'s kexts, linked against `kernel`, and what
 /// admits it.
@@ -857,10 +862,15 @@ impl<R: ReadAt> Disk<'_, R> {
     }
 
     /// The machine's personalized Cryptex1 manifest.
-    fn cryptex1_manifest(&mut self, ecid: u64) -> Result<Option<Decoded>> {
-        let ticket =
-            preboot::cryptex1_ticket(self.container, &self.preboot, &self.set.volume_group, ecid)
-                .within(|| refuse!("the Cryptex1 manifest"))?;
+    fn cryptex1_manifest(&mut self, ecid: u64, board: TicketBoard) -> Result<Option<Decoded>> {
+        let ticket = preboot::cryptex1_ticket(
+            self.container,
+            &self.preboot,
+            &self.set.volume_group,
+            ecid,
+            board,
+        )
+        .within(|| refuse!("the Cryptex1 manifest"))?;
         Ok(ticket.map(|(path, bytes)| Decoded {
             source: Source {
                 component: "Cryptex1 manifest".into(),
@@ -1090,7 +1100,7 @@ pub fn prepare<R: ReadAt>(
     let firmware_version = disk.iboot_build()?;
     let mut ecid = options.ecid;
     let mut cryptex1_manifest = ecid
-        .map(|ecid| disk.cryptex1_manifest(ecid))
+        .map(|ecid| disk.cryptex1_manifest(ecid, request.board))
         .transpose()?
         .flatten();
     if cryptex1_manifest.is_none()
@@ -1098,7 +1108,7 @@ pub fn prepare<R: ReadAt>(
         && let [own] = disk.cryptex1_ecids()?[..]
     {
         ecid = Some(own);
-        cryptex1_manifest = disk.cryptex1_manifest(own)?;
+        cryptex1_manifest = disk.cryptex1_manifest(own, request.board)?;
     }
     let (product_version, product_build) = disk.system_version()?;
     let tree = DeviceTree::parse(&device_tree.bytes)?;

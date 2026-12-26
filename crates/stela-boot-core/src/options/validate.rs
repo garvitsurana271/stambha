@@ -136,6 +136,7 @@ fn boot_selection(options: &System) -> Result<(), Error> {
             || options.boot_nonce.is_some()
             || options.safe_boot
             || options.maintenance_write
+            || options.production_board
             || options.single_user
             || options.no_basesystem_pivot
             || options.bundle_repair

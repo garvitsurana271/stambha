@@ -723,6 +723,20 @@ fn an_updates_boot_nonce_round_trips_and_is_one_number_of_a_preboot_boot() {
 }
 
 #[test]
+fn the_production_board_is_a_choice_of_an_explicit_preboot_boot() {
+    let ordinary = round_trip(&format!("--system --preboot {DISK}"));
+    assert!(!ordinary.production_board);
+    assert!(!ordinary.to_string().contains(PRODUCTION_BOARD));
+    let production = round_trip(&format!("--system --preboot {DISK} {PRODUCTION_BOARD}"));
+    assert!(production.production_board);
+    assert!(production.to_string().contains(PRODUCTION_BOARD));
+    assert_eq!(
+        System::parse(&format!("--system {PRODUCTION_BOARD}")),
+        Err(Error::Constraint(Constraint::PrebootSelection))
+    );
+}
+
+#[test]
 fn setup_lines_parse_and_serialize_identically() {
     let preboot = format!(
         "--system --storage {DISK} --nor {DISK} --preboot {DISK} --ecid 0x0000000000001234 \

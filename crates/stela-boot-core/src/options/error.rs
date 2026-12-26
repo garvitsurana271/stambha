@@ -369,7 +369,7 @@ impl Constraint {
             Self::DevelopmentRestore => "--development-restore requires --install",
             Self::VerifyDependency => "--verify-on-read applies to --install and --restore-study",
             Self::PrebootSelection => {
-                "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --upgrade, --paired-recovery and --system-recovery \
+                "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --production-board, --upgrade, --paired-recovery and --system-recovery \
                  choose a --preboot boot"
             }
             Self::UpgradeSelection => "--upgrade is neither a safe-mode boot nor a recoveryOS",

@@ -142,6 +142,11 @@ fn from_disk(
             volume: options.boot_volume,
             kexts: &kexts,
             adopt_ecid,
+            board: if options.production_board {
+                installed::TicketBoard::Production
+            } else {
+                installed::TicketBoard::Installed
+            },
             ..installed::Request::default()
         };
         let mut defaults = defaults;
@@ -702,6 +707,19 @@ fn open_host(
         options.development_board = manifest
             .target
             .is_some_and(|target| target.device_class.ends_with("dev"));
+        // Only the installed system starts as another board.
+        if options.production_board && built.is_some() && !options.upgrade {
+            if options.development_board {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD unavailable: no copy apticket.<target>ap.<ECID>.im4m holds the \
+                     development board's ticket yet; the system starts as its development board\n"
+                ));
+            } else {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD the system starts as a production board\n"
+                ));
+            }
+        }
         // A bundle runs at the DRAM base it was prepared for, its SoC's.
         if options.bundle && !options.dram_explicit {
             let base = manifest.options.dram_base;

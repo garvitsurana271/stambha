@@ -194,6 +194,7 @@ impl ParseState<'_> {
             INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
             INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
+            PRODUCTION_BOARD => options.production_board = true,
             SINGLE_USER => options.single_user = true,
             NO_BASESYSTEM_PIVOT => options.no_basesystem_pivot = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,

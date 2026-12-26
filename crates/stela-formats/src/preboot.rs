@@ -359,17 +359,51 @@ pub fn local_policies<R: ReadAt>(
     Ok(policies)
 }
 
+/// Which board's name a machine's Cryptex1 ticket is taken under when it is
+/// there under more than one: restored names it after the board it installed
+/// as, and a copy may give the same ticket a production board's name so
+/// that the system can start as that board (libignition finds the ticket by
+/// the booted `hw.target`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TicketBoard {
+    /// A development board's name (`<target>dev`) first: the board a
+    /// development restore installed the system as, which it starts as.
+    #[default]
+    Installed,
+    /// A production board's name (`<target>ap`) first (`--production-board`).
+    Production,
+}
+
+impl TicketBoard {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Installed => "dev",
+            Self::Production => "ap",
+        }
+    }
+}
+
 /// The one of `names` that is the Cryptex1 ticket personalized for `ecid`,
 /// `apticket.<board>.<ECID>.im4m`. restored writes the ECID in upper-case
 /// hexadecimal without leading zeros (26A434 `ramrod_splat_write_personalized_ticket`
 /// names ECID 0xe9c9c9e095a32 `apticket.j775dev.E9C9C9E095A32.im4m`), and
-/// libignition looks for the same name.
+/// libignition looks for the same name. Of several boards' names, `board`'s
+/// comes first, then the first in byte order: never the directory's order.
 fn cryptex1_ticket_name<'a>(
-    mut names: impl Iterator<Item = &'a str>,
+    names: impl Iterator<Item = &'a str>,
     ecid: u64,
+    board: TicketBoard,
 ) -> Option<&'a str> {
     let suffix = format!(".{ecid:X}.im4m");
-    names.find(|name| name.starts_with("apticket.") && name.ends_with(&suffix))
+    let mut found: Vec<&str> = names
+        .filter(|name| name.starts_with("apticket.") && name.ends_with(&suffix))
+        .collect();
+    found.sort_unstable();
+    found
+        .iter()
+        .copied()
+        .find(|name| cryptex1_ticket_model(name).is_some_and(|m| m.ends_with(board.suffix())))
+        .or_else(|| found.first().copied())
 }
 
 /// The ECID a personalized Cryptex1 ticket's name carries
@@ -419,34 +453,63 @@ pub fn cryptex1_ticket_model(path: &str) -> Option<&str> {
 
 /// The machine's personalized Cryptex1 manifest and its path, from the volume
 /// group's `cryptex1/current`; `None` when the group has none.
+///
+/// A production board's name is taken only while it holds the development
+/// board's ticket byte for byte: it is a copy, and an update rewrites the
+/// ticket itself. Until the copy is there again, or when it cannot be read,
+/// the system starts as its development board.
 pub fn cryptex1_ticket<R: ReadAt>(
     container: &mut Container<R>,
     preboot: &Volume,
     group: &str,
     ecid: u64,
+    board: TicketBoard,
 ) -> Result<Option<(String, Vec<u8>)>> {
-    let path = format!("{group}/{CRYPTEX_CURRENT}");
+    let directory_path = format!("{group}/{CRYPTEX_CURRENT}");
     let device = &mut container.device;
-    let Ok(directory) = preboot.lookup(device, &path, true) else {
+    let Ok(directory) = preboot.lookup(device, &directory_path, true) else {
         return Ok(None);
     };
     let entries = preboot.entries(device, directory.oid)?;
-    let regular = entries
+    let names: Vec<&str> = entries
         .iter()
         .filter(|entry| entry.kind == FileKind::Regular)
-        .map(|entry| entry.name.as_str());
-    let Some(name) = cryptex1_ticket_name(regular, ecid) else {
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let ticket = take_cryptex1_ticket(&names, ecid, board, |name| {
+        let path = format!("{directory_path}/{name}");
+        let inode = preboot.lookup(device, &path, true)?;
+        if inode.size > LOCAL_POLICY_LIMIT {
+            return Err(PrebootError::Object(format!(
+                "{path} is larger than a manifest"
+            )));
+        }
+        Ok(preboot.read(device, &inode)?)
+    })?;
+    Ok(ticket.map(|(name, bytes)| (format!("{directory_path}/{name}"), bytes)))
+}
+
+/// [`cryptex1_ticket`]'s choice among a directory's files `names`, `read`
+/// giving the bytes of one.
+fn take_cryptex1_ticket<'a>(
+    names: &[&'a str],
+    ecid: u64,
+    board: TicketBoard,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Option<(&'a str, Vec<u8>)>> {
+    let named = |board| cryptex1_ticket_name(names.iter().copied(), ecid, board);
+    let Some(name) = named(board) else {
         return Ok(None);
     };
-    let path = format!("{path}/{name}");
-    let inode = preboot.lookup(device, &path, true)?;
-    if inode.size > LOCAL_POLICY_LIMIT {
-        return Err(PrebootError::Object(format!(
-            "{path} is larger than a manifest"
-        )));
-    }
-    let bytes = preboot.read(device, &inode)?;
-    Ok(Some((path, bytes)))
+    let original = named(TicketBoard::Installed)
+        .filter(|original| *original != name)
+        .filter(|original| cryptex1_ticket_model(original).is_some_and(|m| m.ends_with("dev")));
+    let Some(original) = original else {
+        return Ok(Some((name, read(name)?)));
+    };
+    let ticket = read(original)?;
+    let holds = read(name).is_ok_and(|copy| copy == ticket);
+    Ok(Some((if holds { name } else { original }, ticket)))
 }
 
 /// The boards the container's personalized Cryptex1 tickets are named for
@@ -775,6 +838,36 @@ mod tests {
     }
 
     #[test]
+    fn a_production_copy_is_started_from_only_while_it_matches_the_original() {
+        const DEV: &str = "apticket.j473dev.12.im4m";
+        const AP: &str = "apticket.j473ap.12.im4m";
+        let taken = |names: &[&str], board, copy: Option<&'static str>| {
+            let read = |name: &str| match (name, copy) {
+                (DEV, _) => Ok(b"ticket".to_vec()),
+                (AP, Some(copy)) => Ok(copy.as_bytes().to_vec()),
+                _ => Err(PrebootError::Object("unreadable".into())),
+            };
+            let ticket = take_cryptex1_ticket(names, 0x12, board, read).ok()?;
+            ticket.map(|(name, bytes)| (String::from(name), bytes))
+        };
+        let is = |name: &str, bytes: &str| Some((name.into(), bytes.as_bytes().to_vec()));
+        let (both, production) = ([AP, DEV], TicketBoard::Production);
+        assert_eq!(taken(&both, production, Some("ticket")), is(AP, "ticket"));
+        // An update rewrote the development board's ticket, or the copy cannot
+        // be read: the system starts as that board.
+        assert_eq!(taken(&both, production, Some("older")), is(DEV, "ticket"));
+        assert_eq!(taken(&both, production, None), is(DEV, "ticket"));
+        // Not asked for, the copy is not even read.
+        assert_eq!(
+            taken(&both, TicketBoard::Installed, None),
+            is(DEV, "ticket")
+        );
+        // A production install has its own ticket and no other.
+        assert_eq!(taken(&[AP], production, Some("own")), is(AP, "own"));
+        assert_eq!(taken(&[AP], production, None), None);
+    }
+
+    #[test]
     fn a_tickets_board_counts_for_the_machine_it_was_personalized_for() {
         let names = [
             "apticket.J473dev.12.im4m",
@@ -793,6 +886,40 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_copied_under_a_second_board_is_taken_under_the_board_asked_for() {
+        const ECID: u64 = 0x1234_5678_9abc_def0;
+        // restored's name and a copy's, in either directory order.
+        let names = [
+            "apticket.j473dev.123456789ABCDEF0.im4m",
+            "apticket.j473ap.123456789ABCDEF0.im4m",
+            "apticket.j473dev.im4m",
+        ];
+        let mut reversed = names;
+        reversed.reverse();
+        for order in [names, reversed] {
+            assert_eq!(
+                cryptex1_ticket_name(order.into_iter(), ECID, TicketBoard::Installed),
+                Some("apticket.j473dev.123456789ABCDEF0.im4m")
+            );
+            assert_eq!(
+                cryptex1_ticket_name(order.into_iter(), ECID, TicketBoard::Production),
+                Some("apticket.j473ap.123456789ABCDEF0.im4m")
+            );
+        }
+        // Without the asked-for board's name, the one there is.
+        let dev_only = ["apticket.j473dev.123456789ABCDEF0.im4m"];
+        assert_eq!(
+            cryptex1_ticket_name(dev_only.into_iter(), ECID, TicketBoard::Production),
+            Some("apticket.j473dev.123456789ABCDEF0.im4m")
+        );
+        let ap_only = ["apticket.j473ap.123456789ABCDEF0.im4m"];
+        assert_eq!(
+            cryptex1_ticket_name(ap_only.into_iter(), ECID, TicketBoard::Installed),
+            Some("apticket.j473ap.123456789ABCDEF0.im4m")
+        );
+    }
+
+    #[test]
     fn the_cryptex1_ticket_is_the_one_personalized_for_the_machine() {
         let names = [
             "apticket.j473dev.im4m",
@@ -801,10 +928,17 @@ mod tests {
             "os.dmg",
         ];
         assert_eq!(
-            cryptex1_ticket_name(names.into_iter(), 0xc118_e934_9665_abb9),
+            cryptex1_ticket_name(
+                names.into_iter(),
+                0xc118_e934_9665_abb9,
+                TicketBoard::Installed
+            ),
             Some("apticket.j473dev.C118E9349665ABB9.im4m")
         );
-        assert_eq!(cryptex1_ticket_name(names.into_iter(), 2), None);
+        assert_eq!(
+            cryptex1_ticket_name(names.into_iter(), 2, TicketBoard::Installed),
+            None
+        );
         // An ECID shorter than 16 digits is named without leading zeros.
         let names = [
             "apticket.j775dev.im4m",
@@ -812,7 +946,11 @@ mod tests {
             "apticket.j775dev.E9C9C9E095A32.im4m",
         ];
         assert_eq!(
-            cryptex1_ticket_name(names.into_iter(), 0xe_9c9c_9e09_5a32),
+            cryptex1_ticket_name(
+                names.into_iter(),
+                0xe_9c9c_9e09_5a32,
+                TicketBoard::Installed
+            ),
             Some("apticket.j775dev.E9C9C9E095A32.im4m")
         );
         assert_eq!(

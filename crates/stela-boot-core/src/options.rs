@@ -69,6 +69,9 @@ pub const DISPLAY_SIZE: &str = "--display-size";
 /// [`DISPLAY_SIZE`]'s value that keeps the monitor's own mode.
 pub const DISPLAY_SIZE_NATIVE: &str = "native";
 pub const MAINTENANCE_WRITE: &str = "--maintenance-write";
+/// Starts a development install as its target's production board
+/// ([`System::production_board`]).
+pub const PRODUCTION_BOARD: &str = "--production-board";
 /// The stick holds an undo journal for a macOS update in place
 /// (`stela_runtime::pc::undo_journal`), which a boot settles first.
 pub const UNDO_JOURNAL: &str = stela_loader::mount_interface::UNDO_JOURNAL_OPTION;
@@ -827,6 +830,14 @@ pub struct System {
     pub preboot: Option<Target>,
     /// Allow SIP-protected filesystem writes for this explicit maintenance boot.
     pub maintenance_write: bool,
+    /// Start a development install's system as its target's production
+    /// board (`…AP`) once the graphics kext keeps a copy of its Cryptex1
+    /// ticket under that board's name, beside restored's `…DEV` one
+    /// (`--production-board`): `hw.target`, which Software Update, MobileAsset
+    /// and macOS installers check, then names a board they support. Upgrades
+    /// and restores of the same disk stay on the development board, whose
+    /// FDR policy they need.
+    pub production_board: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
     /// Root the installed system from its own volume, without the kernel's
@@ -1211,6 +1222,7 @@ impl Default for System {
             boot_volume: None,
             safe_boot: false,
             maintenance_write: false,
+            production_board: false,
             single_user: false,
             no_basesystem_pivot: false,
             bundle_repair: false,
@@ -1904,6 +1916,7 @@ impl fmt::Display for System {
         line.value(boot_selection::BOOT_NONCE_OPTION, self.boot_nonce.map(Hex))?;
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
+        line.flag(PRODUCTION_BOARD, self.production_board)?;
         line.flag(SINGLE_USER, self.single_user)?;
         line.flag(NO_BASESYSTEM_PIVOT, self.no_basesystem_pivot)?;
         line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;

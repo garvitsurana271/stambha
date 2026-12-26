@@ -1,5 +1,6 @@
 use super::*;
 use crate::inline_key;
+use crate::sep::credentials::{Credentials, Unlinked, tests as acm};
 use alloc::string::String;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -61,9 +62,14 @@ fn send(
         bytes: &bytes,
         at: 0,
     };
-    keys.request(command, variant, &mut fields, &mut entropy(), &mut |note| {
-        notes.push(note)
-    })
+    keys.request(
+        command,
+        variant,
+        &mut fields,
+        &mut entropy(),
+        &mut Unlinked,
+        &mut |note| notes.push(note),
+    )
 }
 
 fn reply_fields(reply: &[u8]) -> Fields<'_> {
@@ -576,7 +582,14 @@ fn keychain(keys: &mut VolumeKeys, command: u8, class: u32, blob: &[u8]) -> Resu
     request.blob(blob);
     request.word(0x5a);
     let mut fields = reply_fields(&request.0);
-    keys.request(command, 0, &mut fields, &mut entropy(), &mut |_| {})
+    keys.request(
+        command,
+        0,
+        &mut fields,
+        &mut entropy(),
+        &mut Unlinked,
+        &mut |_| {},
+    )
 }
 
 #[test]
@@ -915,4 +928,88 @@ fn sidp_status_reports_nothing_provisioned_in_the_layout_libaks_decodes() {
         .blob(&[])
         .blob(&[]);
     assert!(send(&mut keys, SET_PROTECTION, 0, request, &mut notes).is_err());
+}
+
+/// UNWRAP_VEK that names an ACM context: `kind`, the secret and the blobs.
+fn unwrap_for(
+    keys: &mut VolumeKeys,
+    link: &mut Credentials,
+    (kind, secret, kek, vek): (u32, &[u8], &[u8], &[u8]),
+    acm: &[u8],
+) -> Result<Vec<u8>> {
+    let request = Request::new()
+        .word(kind)
+        .blob(secret)
+        .blob(kek)
+        .blob(vek)
+        .blob(acm);
+    let bytes = request.0.0;
+    let mut fields = reply_fields(&bytes);
+    keys.request(
+        UNWRAP_VEK,
+        0,
+        &mut fields,
+        &mut entropy(),
+        link,
+        &mut |_| {},
+    )
+}
+
+#[test]
+fn an_acm_authorized_unwrap_opens_with_its_contexts_passphrase_and_names_an_owner() {
+    let (mut keys, _) = keys(1);
+    let kek = new_kek(&mut keys, b"password");
+    let (vek, _) = new_vek(&mut keys, b"password", &kek);
+    let mut link = Credentials::default();
+    let mut random = acm::counter();
+    // The password typed into the context itself, and one a user keybag's
+    // verify proved for another context.
+    let (typed, _) = acm::create(&mut link, &mut random);
+    let input = acm::add_passphrase(&typed, b"password", 1);
+    assert_eq!(acm::ask(&mut link, &mut random, 5, &input).0, 0);
+    let (credited, _) = acm::create(&mut link, &mut random);
+    link.passcode_validated(&credited, b"password").unwrap();
+    assert!(link.owner_contexts().is_empty(), "a user is not an owner");
+    let verify = (VERIFIER_TYPE, &b""[..], &kek[..], &b""[..]);
+    let reply = unwrap_for(&mut keys, &mut link, verify, &typed).unwrap();
+    assert_eq!(reply, [0; 8], "an empty key and no wrapping");
+    assert_eq!(link.owner_contexts(), [typed]);
+    // An unwrap of the volume's own key answers it, and counts as well.
+    let whole = (KEK_TYPE, &b""[..], &kek[..], &vek[..]);
+    let reply = unwrap_for(&mut keys, &mut link, whole, &credited).unwrap();
+    assert!(!reply_fields(&reply).blob().unwrap().is_empty());
+    assert_eq!(link.owner_contexts(), [typed, credited]);
+    // A deleted context authorizes nothing any more.
+    acm::ask(&mut link, &mut random, 2, &typed);
+    assert_eq!(link.owner_contexts(), [credited]);
+}
+
+#[test]
+fn no_context_becomes_an_owners_without_the_passphrase_that_opens_the_kek() {
+    let (mut keys, _) = keys(1);
+    let kek = new_kek(&mut keys, b"password");
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let mut link = Credentials::default();
+    let mut random = acm::counter();
+    // Another user's password, proved for that user; nothing typed at all.
+    let (other, _) = acm::create(&mut link, &mut random);
+    link.passcode_validated(&other, b"another").unwrap();
+    let (empty, _) = acm::create(&mut link, &mut random);
+    let none = &b""[..];
+    let verify = (VERIFIER_TYPE, none, &kek[..], none);
+    for context in [&other[..], &empty[..], &[9; 16][..], &other[..15], b"acm"] {
+        assert!(unwrap_for(&mut keys, &mut link, verify, context).is_err());
+    }
+    // The right password does not help beside a secret, with no KEK (a
+    // system-protected key opens without one), or for another machine's KEK.
+    let (right, _) = acm::create(&mut link, &mut random);
+    link.passcode_validated(&right, b"password").unwrap();
+    let with_secret = (VERIFIER_TYPE, &b"password"[..], &kek[..], none);
+    let without_kek = (KEK_TYPE, none, none, &system[..]);
+    for request in [with_secret, without_kek] {
+        assert!(unwrap_for(&mut keys, &mut link, request, &right).is_err());
+    }
+    let (mut elsewhere, _) = self::keys(2);
+    assert!(unwrap_for(&mut elsewhere, &mut link, verify, &right).is_err());
+    assert!(link.owner_contexts().is_empty());
 }

@@ -21,7 +21,18 @@
 //!   blob. APFS unlocks with (secret, wrapped KEK, wrapped VEK)
 //!   (`_apfs_keybag_unlock_record_tag` 0x481ed30). `aks_fv_verify_user` is
 //!   the same call with type 0 and no VEK: it asks only whether the secret
-//!   opens the verifier, and gets an empty key back.
+//!   opens the verifier, and gets an empty key back. With ACM data and no
+//!   secret it is ACM-authorized: libaks's `aks_fv_*` through
+//!   `AppleKeyStoreUserClient::handle_filevault` and
+//!   `AppleKeyStore::fv_unwrap_vek_with_acm` (26B123 kernelcache
+//!   0xfffffe0009d56a44, 0xfffffe0009d73254), as Software Update's
+//!   volume-owner check sends. The ACM data is the context's 16-byte handle,
+//!   and the secret the passphrase that context stands for
+//!   ([`Link::proven_passphrase`]). When it opens the KEK, the context gains
+//!   PasscodeValidated2, by which BootPolicy knows a volume owner's request.
+//!   That the SEP's AppleKeyStore does this is inferred from the call and
+//!   from what BootPolicy looks for. Stambha keeps no list of a volume's
+//!   owners: a KEK this SEP wrapped stands for one.
 //! - SET_PROTECTION 0x47 (`__ipc_fv_set_protection` 0x2d5c62c, codec
 //!   0x2d46fa8): handle, parameters, operation, u64, three blobs -> blob.
 //!   APFS's `fv_set_protection` arguments x3..x5 are the three blobs. It
@@ -90,6 +101,7 @@
 //! and other types refuse. [`media`] serves the container media keys under
 //! the same root and inline engine.
 use super::super::Entropy;
+use super::super::credentials::{Handle, Link};
 use super::Fields;
 use super::dictionary::{dictionary, number, tagged};
 use crate::Result;
@@ -208,13 +220,15 @@ impl VolumeKeys {
     }
 
     /// Answer `command`'s `fields` with its reply fields. Degraded answers
-    /// are reported to `notes` once each.
+    /// are reported to `notes` once each. An ACM-authorized unwrap takes its
+    /// secret from `link` and credits the context there.
     pub(super) fn request(
         &mut self,
         command: u8,
         variant: u32,
         fields: &mut Fields<'_>,
         entropy: &mut dyn Entropy,
+        link: &mut dyn Link,
         notes: &mut dyn FnMut(String),
     ) -> Result<Vec<u8>> {
         if media::recognizes(command) {
@@ -287,12 +301,26 @@ impl VolumeKeys {
                 let secret = fields.blob()?;
                 let wrapped_kek = fields.blob()?;
                 let wrapped_vek = fields.blob()?;
-                if !fields.blob()?.is_empty() {
-                    return Err(refuse!(
-                        "SEP volume-key ACM-authorized unwrap is not modeled"
-                    ));
-                }
+                let acm = fields.blob()?;
                 fields.end()?;
+                let context: Option<Handle> = match acm {
+                    [] => None,
+                    _ => Some(acm.try_into().map_err(|_| {
+                        refuse!("SEP volume-key unwrap's ACM data is not a context handle")
+                    })?),
+                };
+                let proven = match &context {
+                    None => None,
+                    Some(_) if !secret.is_empty() || wrapped_kek.is_empty() => {
+                        return Err(refuse!(
+                            "SEP volume-key ACM-authorized unwrap carries a secret or no KEK"
+                        ));
+                    }
+                    Some(context) => Some(link.proven_passphrase(context).map_err(|_| {
+                        refuse!("SEP volume-key unwrap's ACM context holds no passphrase")
+                    })?),
+                };
+                let secret = proven.as_deref().map_or(secret, Vec::as_slice);
                 if kind == VERIFIER_TYPE && wrapped_vek.is_empty() {
                     self.open_kek(wrapped_kek, secret)?;
                     reply.blob(&[]);
@@ -300,6 +328,9 @@ impl VolumeKeys {
                 } else {
                     let vek = self.open_vek(wrapped_vek, secret, wrapped_kek)?;
                     self.inline_key(&mut reply, &vek)?;
+                }
+                if let Some(context) = &context {
+                    link.owner_validated(context, secret)?;
                 }
                 if variant == 1 {
                     reply.blob(&[]);

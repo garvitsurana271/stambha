@@ -61,7 +61,7 @@ mod system_key;
 mod volume_key;
 
 use super::{
-    credentials::{Handle, Link},
+    credentials::Link,
     endpoint::Service,
     message::Frame,
     observe::Journal,
@@ -516,6 +516,7 @@ impl KeyStore {
                     message.variant(),
                     &mut fields,
                     entropy,
+                    link,
                     &mut |note| diagnostics.record(note),
                 )
                 .map_err(refuse)?;
@@ -630,9 +631,9 @@ impl KeyStore {
 
 /// Give the ACM context a successful verify names its PasscodeValidated
 /// credential, before the verify is answered.
-fn grant(context: Option<Handle>, link: &mut dyn Link) -> Result<()> {
-    match context {
-        Some(context) => link.passcode_validated(&context),
+fn grant(granted: Option<keybag::Grant>, link: &mut dyn Link) -> Result<()> {
+    match granted {
+        Some(granted) => link.passcode_validated(&granted.context, &granted.passphrase),
         None => Ok(()),
     }
 }

@@ -207,8 +207,8 @@ pub(super) fn watch() -> (bool, Vec<u8>) {
 
 /// Whether `policy` is satisfied with or without a PasscodeValidated
 /// credential (`passcode`), and its requirement serialized for `version`.
-/// The admin flag would also accept PasscodeValidated2, which nothing here
-/// creates, so both policies answer alike.
+/// The admin flag would also accept PasscodeValidated2; here a context needs
+/// PasscodeValidated for either policy, so both answer alike.
 pub(super) fn device_owner(_policy: Policy, version: u8, passcode: bool) -> (bool, Vec<u8>) {
     let passcode_state = if passcode { SATISFIED } else { REQUIRED };
     let root_state = if passcode_state == SATISFIED {

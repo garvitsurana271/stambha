@@ -147,6 +147,13 @@ fn from_disk(
         options.ecid = ecid;
     }
     let files = result.unwrap_or_else(|error| {
+        // NVRAM's request for the update went as this start was chosen.
+        if options.upgrade {
+            output::fatal(format_args!(
+                "the macOS update was not started: {error}. The next start is of the macOS \
+                 that was there before, where the update must be prepared again"
+            ));
+        }
         output::fatal(format_args!(
             "no boot bundle could be built from the Preboot volume: {error}"
         ))

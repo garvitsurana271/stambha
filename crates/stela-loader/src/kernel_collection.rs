@@ -9,7 +9,10 @@
 use super::thread_state::{Arm64UnixThread, unix_thread};
 use crate::Result;
 use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
-use object::macho;
+use object::{
+    LittleEndian, macho,
+    read::macho::{MachHeader, Nlist},
+};
 use serde::Serialize;
 use stela_contracts::{refuse, require};
 
@@ -239,6 +242,62 @@ impl KernelCollection {
         self.fileset_entries.iter().find(|e| e.id == id)
     }
 
+    /// The value of the 32-bit variable `symbol` that image `id` of this
+    /// collection starts with, found by the image's own symbol table; `bytes`
+    /// is the collection's file. A name the table has several times is
+    /// refused, not guessed.
+    pub fn variable(&self, bytes: &[u8], id: &str, symbol: &str) -> Result<u32> {
+        const ENDIAN: LittleEndian = LittleEndian;
+        let entry = self
+            .fileset_entry(id)
+            .ok_or(refuse!("the kernel collection has no {id}", id))?;
+        let damaged = |error: object::read::Error| refuse!("{id}: {error}", id, %error);
+        let header = macho::MachHeader64::<LittleEndian>::parse(bytes, entry.file_offset)
+            .map_err(damaged)?;
+        let mut commands = header
+            .load_commands(ENDIAN, bytes, entry.file_offset)
+            .map_err(damaged)?;
+        let mut addresses = vec![];
+        while let Some(command) = commands.next().map_err(damaged)? {
+            let Some(table) = command.symtab().map_err(damaged)? else {
+                continue;
+            };
+            let symbols = table
+                .symbols::<macho::MachHeader64<LittleEndian>, _>(ENDIAN, bytes)
+                .map_err(damaged)?;
+            let start = table.stroff.get(ENDIAN) as usize;
+            let names = start
+                .checked_add(table.strsize.get(ENDIAN) as usize)
+                .and_then(|end| bytes.get(start..end))
+                .ok_or(refuse!("{id}: symbol names extend past the file", id))?;
+            addresses.extend(symbols.iter().filter_map(|entry| {
+                // The terminator is compared too: no longer name matches, and
+                // names without one are not searched for it.
+                let rest = names.get(entry.n_strx.get(ENDIAN) as usize..)?;
+                let rest = rest.strip_prefix(symbol.as_bytes())?;
+                (!entry.is_stab() && rest.first() == Some(&0)).then(|| entry.n_value.get(ENDIAN))
+            }));
+        }
+        let [address] = addresses[..] else {
+            return Err(refuse!(
+                "{id} has {count} symbols {symbol}, not one",
+                id,
+                count = addresses.len(),
+                symbol
+            )
+            .into());
+        };
+        let value = self.segment_containing(address).and_then(|segment| {
+            let within = address - segment.vm_address;
+            (within.checked_add(4)? <= segment.file_size)
+                .then(|| usize::try_from(segment.file_offset + within).ok())?
+        });
+        word(
+            bytes,
+            value.ok_or(refuse!("{symbol} lies outside the file", symbol))?,
+        )
+    }
+
     /// Bytes from the load base to the end of the highest segment.
     pub fn image_bytes(&self) -> u64 {
         self.vm_end - self.vm_base
@@ -448,6 +507,102 @@ pub(crate) mod tests {
             body[..out.len()].copy_from_slice(&out);
             body
         }
+    }
+
+    /// A collection of one kext `id` whose symbol table gives every name of
+    /// `symbols` the address of the same word, `value`.
+    pub(crate) fn kext_fixture(id: &str, symbols: &[&str], value: u32) -> Vec<u8> {
+        const KEXT: u64 = 0x4000;
+        const DATA: u64 = 0x8000;
+        const LINKEDIT: u64 = 0xc000;
+        let mut names = vec![0];
+        let mut table = vec![];
+        for symbol in symbols {
+            table.extend((names.len() as u32).to_le_bytes());
+            table.extend([macho::N_SECT, 1, 0, 0]);
+            table.extend((BASE + DATA + 8).to_le_bytes());
+            names.extend(symbol.as_bytes());
+            names.push(0);
+        }
+        let mut symtab = vec![];
+        for field in [
+            macho::LC_SYMTAB,
+            24,
+            LINKEDIT as u32,
+            symbols.len() as u32,
+            LINKEDIT as u32 + table.len() as u32,
+            names.len() as u32,
+        ] {
+            symtab.extend(field.to_le_bytes());
+        }
+        table.extend(names);
+        let kext = Builder::new(macho::MH_KEXT_BUNDLE).command(symtab);
+        let kext = Builder {
+            body: vec![0; KEXT as usize],
+            ..kext
+        };
+        let mut data = vec![0; 0x10];
+        data[8..12].copy_from_slice(&value.to_le_bytes());
+        Builder::new(macho::MH_FILESET)
+            .segment("__TEXT", 0x4000, &[0; 0x4000])
+            .segment("__TEXT_EXEC", 0x4000, &kext.build())
+            .segment("__DATA", 0x4000, &data)
+            .segment("__LINKEDIT", 0x4000, &table)
+            .fileset("com.apple.kernel", BASE)
+            .fileset(id, BASE + KEXT)
+            .thread(BASE + KEXT)
+            .build()
+    }
+
+    #[test]
+    fn a_kexts_variable_is_read_by_its_symbol() -> Result<()> {
+        let read = |bytes: &[u8], symbol: &str| {
+            KernelCollection::parse(bytes)?.variable(bytes, "com.example.kext", symbol)
+        };
+        let good = kext_fixture("com.example.kext", &["_other", "_link", "_link2"], 299);
+        assert_eq!(read(&good, "_link")?, 299);
+        let refused = |bytes: &[u8], symbol: &str, why: &str| {
+            let error = read(bytes, symbol).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        // Absent, a part of another's name, twice, and in no such kext.
+        refused(&good, "_none", "has 0 symbols");
+        refused(&good, "_lin", "has 0 symbols");
+        let twice = kext_fixture("com.example.kext", &["_link", "_link"], 299);
+        refused(&twice, "_link", "has 2 symbols");
+        let other = kext_fixture("com.example.other", &["_link"], 299);
+        refused(&other, "_link", "has no com.example.kext");
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_symbol_table_is_refused_and_never_read_past_the_file() -> Result<()> {
+        let good = kext_fixture("com.example.kext", &["_link"], 299);
+        let kext = 0x4000;
+        // Every field of the kext's header and symbol table command, and of
+        // its one symbol, set to values that point anywhere.
+        let fields = (kext..kext + 32 + 24).chain(0xc000..0xc010).step_by(4);
+        for at in fields {
+            for value in [0, 1, 7, 0x7fff_ffff, 0xffff_fff0, u32::MAX] {
+                let mut bad = good.clone();
+                bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                let collection = KernelCollection::parse(&bad)?;
+                // Whether it answers or refuses, it returns.
+                let _ = collection.variable(&bad, "com.example.kext", "_link");
+            }
+        }
+        // The address of the symbol, and the length of the names.
+        for (at, value) in [(0xc008, u32::MAX), (kext + 32 + 20, u32::MAX)] {
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let collection = KernelCollection::parse(&bad)?;
+            assert!(
+                collection
+                    .variable(&bad, "com.example.kext", "_link")
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn fileset_fixture() -> Vec<u8> {

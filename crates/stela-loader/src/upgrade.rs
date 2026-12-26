@@ -25,6 +25,7 @@ use crate::{
     boot_selection::{BootVolume, VolumeType, uuid_text},
     im4m, im4p,
     installed::{COMPONENT_LIMIT, KERNEL_LIMIT, plist_string},
+    kernel_collection::KernelCollection,
     local_policy::PolicyAuthority,
     root_selection::Root,
 };
@@ -218,20 +219,72 @@ fn inventory(root: &[Staged], firmware: Option<&[Staged]>) -> String {
     out
 }
 
+/// The kext whose `link_version__` the AP compares with the display
+/// coprocessor's, and that file-local variable's symbol. Release kernels keep
+/// it (26B123 and 26C62; [`builds::Build::dcp_link_version`]).
+const LINK_KEXT: &str = "com.apple.iokit.IOMobileGraphicsFamily-DCP";
+const LINK_VERSION: &str = "__ZL14link_version__";
+/// The step that refuses an update for its display link. iBoot has none: its
+/// coprocessor's firmware comes with the update.
+const LINK_STEP: &str = "dcp-link";
+
+/// The display coprocessor link version the update's kernel expects, when
+/// Stambha's display model speaks it. The kernel panics on any other ("link
+/// version mismatch"), after its ramdisk has begun, so an update of another
+/// is refused while the disk is still untouched. Only the version is
+/// compared: a kernel that kept it and changed the display's methods is not
+/// told apart.
+fn dcp_link(kernel: &[u8]) -> Result<u32, Failure> {
+    let refused = |why: String| {
+        let mut known: Vec<u32> = builds::RECOVERED
+            .iter()
+            .map(|build| build.dcp_link_version)
+            .collect();
+        known.dedup();
+        Failure {
+            result: IBEC_FAILURE,
+            step: LINK_STEP,
+            detail: format!("{why}; this Stambha knows {known:?}, and a newer one may know it"),
+        }
+    };
+    let version = KernelCollection::parse(kernel)
+        .and_then(|collection| collection.variable(kernel, LINK_KEXT, LINK_VERSION))
+        .map_err(|error| {
+            refused(format!(
+                "the update's display coprocessor link is not known ({error})"
+            ))
+        })?;
+    if !builds::RECOVERED
+        .iter()
+        .any(|build| build.dcp_link_version == version)
+    {
+        return Err(refused(format!(
+            "the update's display coprocessor link is version {version}"
+        )));
+    }
+    Ok(version)
+}
+
 /// The product version and build an update installs, from the
 /// `SystemVersion.plist` of its proposed Cryptex1
 /// ([`preboot::proposed_system_versions`]): the boot bundle admits a build,
 /// and picks its protocol values, by name. Without exactly one that names
-/// both, the newest tested build stands in and the second value says why, so
-/// that a staged update is not refused for what macOS wrote beside it.
-fn target_version(proposed: &[(String, Vec<u8>)]) -> ((String, String), Option<String>) {
+/// both, or when the build it names would be served another display link than
+/// `link`, its kernel's, the newest build of that link stands in and the
+/// second value says why, so that a staged update is not refused for what
+/// macOS wrote beside it.
+fn target_version(proposed: &[(String, Vec<u8>)], link: u32) -> ((String, String), Option<String>) {
     let stand_in = |why: String| {
-        let tested = builds::DEFAULT;
+        let known = builds::RECOVERED
+            .iter()
+            .find(|build| build.dcp_link_version == link)
+            .unwrap_or(builds::DEFAULT);
         (
-            (tested.version.to_string(), tested.build.to_string()),
+            (known.version.to_string(), known.build.to_string()),
             Some(format!(
-                "{why}; the update boots with the protocol values of {} ({})",
-                tested.build, tested.version
+                "{why}; the update boots with the protocol values of {} ({}), whose display \
+                 coprocessor link is its kernel's",
+                known.build, known.version
             )),
         )
     };
@@ -248,11 +301,19 @@ fn target_version(proposed: &[(String, Vec<u8>)]) -> ((String, String), Option<S
         let value = plist_string(text, key).ok().flatten();
         value.filter(|value| !value.is_empty())
     };
-    match (field("ProductVersion"), field("ProductBuildVersion")) {
-        (Some(version), Some(build)) => ((version, build), None),
-        _ => stand_in(format!(
+    let (Some(version), Some(build)) = (field("ProductVersion"), field("ProductBuildVersion"))
+    else {
+        return stand_in(format!(
             "{path} names no ProductVersion and ProductBuildVersion"
+        ));
+    };
+    match builds::find(&build) {
+        Ok(values) if values.dcp_link_version != link => stand_in(format!(
+            "{path} names {build}, which would be served link {}",
+            values.dcp_link_version
         )),
+        // A build of another macOS version is refused by the bundle.
+        _ => ((version, build), None),
     }
 }
 
@@ -709,6 +770,7 @@ pub fn prepare<R: ReadAt>(
             refuse!("{failure}", %failure)
         })?;
     }
+    let link = dcp_link(&kernel.bytes).map_err(|failure| refuse!("{failure}", %failure))?;
     let tree = DeviceTree::parse(&device_tree.bytes)
         .map_err(|error| refuse!("update DeviceTree: {error}", %error))?;
     let product_type = tree
@@ -737,7 +799,7 @@ pub fn prepare<R: ReadAt>(
         .any(|board| *board == format!("{target}dev"));
     // A Preboot volume that does not read names none either.
     let proposed = preboot::proposed_system_versions(reader.container).unwrap_or_default();
-    let ((product_version, product_build), version_gap) = target_version(&proposed);
+    let ((product_version, product_build), version_gap) = target_version(&proposed, link);
     let extra: Vec<Input> = trust_caches.iter().skip(1).map(Decoded::input).collect();
     let inputs = Inputs {
         target: Target {
@@ -1092,7 +1154,7 @@ mod tests {
         // Without a name the bundle refused "macOS build  is not supported".
         assert!(builds::find("").is_err());
         let ((version, build), gap) =
-            target_version(&[proposed(system_version("27.2.1", "26B131"))]);
+            target_version(&[proposed(system_version("27.2.1", "26B131"))], 213);
         assert_eq!(
             (version.as_str(), build.as_str(), gap),
             ("27.2.1", "26B131", None)
@@ -1100,13 +1162,13 @@ mod tests {
         // The bundle admits it with its nearest build's values.
         assert_eq!(builds::find(&build).unwrap().build, "26B123");
         // Another macOS version stays named, for the bundle to refuse.
-        let other = target_version(&[proposed(system_version("28.0", "27A100"))]);
+        let other = target_version(&[proposed(system_version("28.0", "27A100"))], 214);
         assert_eq!(other.0.1, "27A100");
         assert!(builds::find(&other.0.1).is_err());
     }
 
     #[test]
-    fn without_one_readable_proposed_cryptex1_the_newest_tested_build_stands_in() {
+    fn without_one_readable_proposed_cryptex1_the_kernels_link_picks_the_build() {
         let truncated = b"<plist><dict><key>ProductVersion</key><string>27.2".to_vec();
         for (files, why) in [
             (vec![], "0 readable proposed"),
@@ -1129,15 +1191,66 @@ mod tests {
             ),
             (vec![proposed(vec![0xff, 0xfe])], "is not UTF-8"),
         ] {
-            let ((version, build), gap) = target_version(&files);
-            assert_eq!(
-                (version.as_str(), build.as_str()),
-                (builds::DEFAULT.version, builds::DEFAULT.build)
-            );
-            let gap = gap.unwrap();
-            assert!(gap.contains(why), "{gap}");
-            assert!(gap.contains("protocol values of 26B123"), "{gap}");
+            for (link, stands_in) in [(214, "26C62"), (213, "26B123"), (211, "26A434")] {
+                let ((_, build), gap) = target_version(&files, link);
+                assert_eq!(build, stands_in);
+                assert_eq!(builds::find(&build).unwrap().dcp_link_version, link);
+                let gap = gap.unwrap();
+                assert!(gap.contains(why), "{gap}");
+                assert!(
+                    gap.contains(&format!("protocol values of {stands_in}")),
+                    "{gap}"
+                );
+            }
         }
+        // So does the link of a build whose nearest one has another.
+        let early = [proposed(system_version("27.3", "26C50"))];
+        let ((_, build), gap) = target_version(&early, 214);
+        assert_eq!(build, "26C62");
+        assert!(gap.unwrap().contains("names 26C50"));
+    }
+
+    #[test]
+    fn an_update_whose_kernel_expects_an_unknown_display_link_is_refused() {
+        use crate::kernel_collection::tests::kext_fixture;
+        for link in [211, 213, 214] {
+            let kernel = kext_fixture(LINK_KEXT, &[LINK_VERSION], link);
+            assert_eq!(dcp_link(&kernel).unwrap(), link);
+        }
+        for (kernel, why) in [
+            (
+                kext_fixture(LINK_KEXT, &[LINK_VERSION], 299),
+                "link is version 299; this Stambha knows [214, 213, 211]",
+            ),
+            (
+                kext_fixture(LINK_KEXT, &["_other"], 214),
+                "link is not known",
+            ),
+            (
+                kext_fixture("com.example.kext", &[LINK_VERSION], 214),
+                "link is not known",
+            ),
+            (b"not a kernelcache".to_vec(), "link is not known"),
+            (Vec::new(), "link is not known"),
+        ] {
+            let failure = dcp_link(&kernel).unwrap_err();
+            assert_eq!((failure.result, failure.step), (IBEC_FAILURE, LINK_STEP));
+            assert!(failure.detail.contains(why), "{}", failure.detail);
+            assert!(failure.detail.contains("this Stambha knows"));
+        }
+    }
+
+    /// The kernelcache of 26C62 itself (`~/re`, never in the repository).
+    #[test]
+    fn the_link_version_of_26c62s_kernelcache_is_the_recorded_one() {
+        let path = std::env::var_os("HOME")
+            .map(|home| std::path::Path::new(&home).join("re/kc-26C62/kernelcache.img"));
+        let Some(kernel) = path.and_then(|path| std::fs::read(path).ok()) else {
+            std::eprintln!("SKIPPED: ~/re/kc-26C62/kernelcache.img is absent");
+            return;
+        };
+        let expected = builds::find("26C62").unwrap().dcp_link_version;
+        assert_eq!(dcp_link(&kernel).unwrap(), expected);
     }
 
     #[test]

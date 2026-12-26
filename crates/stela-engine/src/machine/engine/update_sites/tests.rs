@@ -1,0 +1,382 @@
+//! The update sites on a machine at EL0 with 4 KiB stage-1 pages. Only
+//! made-up code and data: the sites here are each test's own.
+use super::super::tests::{BASE, FakeHost, machine};
+use super::code::{Fields, PACIBSP};
+use super::*;
+use crate::machine::exception::Pstate;
+
+type M = Machine<FakeHost, NoDevices>;
+
+/// The RAM the machine has, mapped by 4 KiB pages from BASE.
+const RAM: usize = 0x40000;
+const L1: u64 = BASE + 0x3d000;
+const L2: u64 = BASE + 0x3e000;
+const L3: u64 = BASE + 0x3f000;
+const VECTORS: u64 = BASE + 0x1000;
+/// Pages EL0 may read and write; the rest it may read and execute.
+const DATA: core::ops::Range<u64> = 0x20..0x3c;
+/// A site's function: 0x200 bytes across pages 7 and 8, its `retab` its last
+/// word.
+const FUNCTION: u64 = BASE + 0x7f00;
+const BYTES: u64 = 0x200;
+const SITE: u64 = FUNCTION + BYTES - 4;
+/// Its caller, and where that is returned to.
+const CALLER: u64 = BASE + 0x9000;
+const RETURN: u64 = CALLER + 8;
+const STACK: u64 = BASE + 0x2_4000;
+const NOP: u32 = 0xd503_201f;
+
+fn put(machine: &mut M, address: u64, bytes: &[u8]) {
+    let at = (address - BASE) as usize;
+    machine.host.ram[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+fn put_words(machine: &mut M, address: u64, words: &[u32]) {
+    put(machine, address, &bytes(words));
+}
+
+fn bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn read<const N: usize>(machine: &M, address: u64) -> [u8; N] {
+    let at = (address - BASE) as usize;
+    machine.host.ram[at..at + N].try_into().unwrap()
+}
+
+/// Page `page`'s stage-1 descriptor: mapped (`Some(access flag)`) or not.
+fn map(machine: &mut M, page: u64, mapped: Option<bool>) {
+    let access = if DATA.contains(&page) { 1 } else { 3 };
+    let descriptor = match mapped {
+        Some(flag) => (BASE + page * 0x1000) | u64::from(flag) << 10 | 3 << 8 | access << 6 | 0b11,
+        None => 0,
+    };
+    put(machine, L3 + page * 8, &descriptor.to_le_bytes());
+    machine.translations_changed();
+}
+
+/// `bl` at `from` to `to`.
+fn bl(from: u64, to: u64) -> u32 {
+    0x9400_0000 | (to.wrapping_sub(from) / 4) as u32 & 0x03ff_ffff
+}
+
+/// The function: `pacibsp`, a GOT load, numbered `movz`s, a call and an
+/// epilogue.
+fn function() -> Vec<u32> {
+    let count = (BYTES / 4) as usize;
+    let mut words: Vec<u32> = (0..count as u32).map(|at| 0xd280_0009 | at << 5).collect();
+    words[0] = PACIBSP;
+    words[1] = 0x9000_0008;
+    words[2] = 0xf940_0109;
+    words[count - 4] = 0x9400_0123;
+    words[count - 3] = 0xa8c1_7bfd;
+    words[count - 2] = 0xaa13_03e0;
+    words[count - 1] = RETAB;
+    words
+}
+
+/// The last 48 bytes of [`function`].
+fn ending() -> Ending {
+    let words = function();
+    Ending::of(&bytes(&words[words.len() - 12..]), Fields::Placed)
+}
+
+/// A machine at EL0 at the `retab` of [`function`], every page of its RAM
+/// mapped, `caller` before [`RETURN`] and `after` there. No option is on.
+fn user(caller: [u32; 2], after: u32) -> M {
+    let mut machine = machine(&[]);
+    machine.host.ram.resize(RAM, 0);
+    let table = |next: u64| (next | 0b11).to_le_bytes();
+    put(&mut machine, L1 + (BASE >> 30) * 8, &table(L2));
+    put(&mut machine, L2 + (BASE >> 21 & 0x1ff) * 8, &table(L3));
+    for page in 0..(RAM as u64 / 0x1000) {
+        map(&mut machine, page, Some(true));
+    }
+    const TCR: u64 = 25 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23 | 5 << 32;
+    let registers = &mut machine.cpu.registers;
+    registers.set(SystemRegister::TTBR0_EL1, 0, L1);
+    registers.set(SystemRegister::TCR_EL1, 0, TCR);
+    registers.set(SystemRegister::MAIR_EL1, 0, 0xff);
+    let sctlr = registers.get(SystemRegister::SCTLR_EL1, 0) | 1 | 1 << 2;
+    registers.set(SystemRegister::SCTLR_EL1, 0, sctlr);
+    registers.set(SystemRegister::VBAR_EL1, 0, VECTORS);
+    put_words(&mut machine, FUNCTION, &function());
+    put_words(&mut machine, CALLER, &[caller[0], caller[1], after]);
+    at_el(&mut machine, 0);
+    machine
+}
+
+/// Put the PE at `el` at the `retab`, about to return to [`RETURN`].
+fn at_el(machine: &mut M, el: u8) {
+    machine.cpu.set_pstate(Pstate {
+        sp: false,
+        daif: 0,
+        ..Pstate::reset(el)
+    });
+    machine.sync_regime();
+    machine.translations_changed();
+    machine.cpu.pc = SITE;
+    machine.cpu.state.sp = STACK;
+    machine.cpu.state.x[30] = RETURN;
+}
+
+/// The PAC exit of `word` at the PC, which every test maps at its own address.
+fn pac_exit(machine: &mut M, word: u32) {
+    let physical = machine.cpu.pc;
+    match machine.update_site(word, physical) {
+        Some(step) => step.unwrap(),
+        None => machine.pointer_authentication(word).unwrap(),
+    }
+}
+
+/// Complete the `retab` as its PAC exit does, `x0` set first, and give what
+/// `x0` is then: it returned to [`RETURN`] and changed nothing else.
+#[track_caller]
+fn returned(machine: &mut M, x0: u64) -> u64 {
+    machine.cpu.pc = SITE;
+    machine.cpu.state.x[0] = x0;
+    let before = machine.cpu.state.x;
+    pac_exit(machine, RETAB);
+    assert_eq!((machine.cpu.pc, machine.cpu.pstate.el), (RETURN, 0));
+    assert_eq!(machine.cpu.state.x[1..], before[1..]);
+    machine.cpu.state.x[0]
+}
+
+/// One line that has `text`, and no other.
+#[track_caller]
+fn one_line(machine: &mut M, text: &str) {
+    let lines = machine.take_update_site_lines();
+    assert!(lines.len() == 1 && lines[0].contains(text), "{lines:?}");
+}
+
+/// `tbnz w0, #0, …` and `cbz w0, …`.
+const TBNZ: u32 = 0x3700_0160;
+const CBZ: u32 = 0x3400_0160;
+
+/// A machine whose site is an eAPFS check called as the latch calls it, the
+/// option on.
+fn eapfs() -> M {
+    let mut machine = user([NOP, bl(CALLER + 4, FUNCTION)], TBNZ);
+    machine.update_sites.tables.eapfs = Box::leak(Box::new([eapfs::Site {
+        build: "test",
+        ending: ending(),
+    }]));
+    machine.set_update_sites(UpdateSites { eapfs: true });
+    machine
+}
+
+/// The block a fetch of `pc` runs, and its instructions.
+#[track_caller]
+fn fetched(machine: &mut M, pc: u64) -> (usize, u32) {
+    machine.cpu.pc = pc;
+    let Ok(Fetched::Block(index)) = machine.fetch_block(pc, false) else {
+        panic!("{pc:#x}: no block");
+    };
+    (index, machine.code.blocks[index].instructions.into())
+}
+
+#[test]
+fn no_block_runs_into_a_site_and_its_own_exits_to_the_engine() {
+    let before = SITE - 8;
+    let mut machine = eapfs();
+    machine.host.store = Some(super::super::stored::tests::MemoryStore::default());
+    let offers = |machine: &M| machine.host.store.as_ref().unwrap().offers.len();
+    assert_eq!(fetched(&mut machine, before).1, 2);
+    let (site, instructions) = fetched(&mut machine, SITE);
+    assert_eq!(instructions, 1);
+    assert!(machine.code.blocks[site].dynamic_site.is_none());
+    let exit = chain::direct_exit(GuestAddress(SITE), ExitKind::PointerAuthentication);
+    let code = super::super::tests::installed_code(&mut machine, site, 0, exit.len());
+    assert_eq!(code, exit);
+    // The page's bytes name neither block.
+    assert_eq!(offers(&machine), 0);
+    // Reached, the site acts and its `retab` returns.
+    machine.cpu.pc = SITE;
+    machine.cpu.state.x[0] = 0;
+    machine.host.exits.push(NativeExit::Exit {
+        next_pc: SITE,
+        kind: ExitKind::PointerAuthentication as u64,
+    });
+    let retired = machine.cpu.retired;
+    machine.step().unwrap();
+    assert_eq!((machine.cpu.pc, machine.cpu.state.x[0]), (RETURN, 1));
+    assert_eq!(machine.cpu.retired, retired + 1);
+    one_line(&mut machine, "the Data volume supports eAPFS");
+    // Another `retab` in the page completes in its own block, which is stored.
+    put_words(&mut machine, BASE + 0x8800, &[NOP, RETAB]);
+    let (other, instructions) = fetched(&mut machine, BASE + 0x8800);
+    assert_eq!(instructions, 2);
+    assert!(machine.code.blocks[other].dynamic_site.is_some());
+    assert_eq!(offers(&machine), 1);
+}
+
+#[test]
+fn with_the_options_off_a_site_is_any_other_code() {
+    let mut machine = eapfs();
+    machine.set_update_sites(UpdateSites::default());
+    let (block, instructions) = fetched(&mut machine, SITE - 8);
+    assert_eq!(instructions, 3);
+    assert!(machine.code.blocks[block].dynamic_site.is_some());
+    assert_eq!(returned(&mut machine, 0), 0);
+    assert!(machine.take_update_site_lines().is_empty());
+}
+
+#[test]
+fn no_superblock_runs_into_a_site() {
+    let mut machine = eapfs();
+    machine.set_tier2(Some(tier2::Tier2Options {
+        check: false,
+        threshold: 1,
+        check_every: 1,
+    }));
+    // `tbz w2, #0, 1f; add x5, x5, #1; b 2f; 1: add x7, x7, #1; 2:`, then the
+    // rest of the function, whose last word is the site.
+    let start = SITE - 11 * 4;
+    put_words(
+        &mut machine,
+        start - 16,
+        &[0x3600_0062, 0x9100_04a5, 0x1400_0002, 0x9100_04e7],
+    );
+    let promoted = |machine: &mut M, pc: u64| {
+        let (tier1, _) = fetched(machine, pc);
+        machine.tier2_heat(tier1, tier1, false);
+        machine.tier2_after_run();
+        let (index, instructions) = fetched(machine, pc);
+        (machine.code.blocks[index].tier2, instructions)
+    };
+    // The call three words before the site ends it already; without one it
+    // would reach the site.
+    put_words(&mut machine, SITE - 12, &[NOP]);
+    machine.update_sites.tables.eapfs = Box::leak(Box::new([eapfs::Site {
+        build: "test",
+        ending: Ending::of(&read::<48>(&machine, SITE - 44), Fields::Placed),
+    }]));
+    assert_eq!(promoted(&mut machine, start - 16), (true, 4 + 11));
+    assert_eq!(promoted(&mut machine, SITE), (false, 1));
+    // With the options off it does.
+    machine.set_update_sites(UpdateSites::default());
+    machine.translations_changed();
+    machine.invalidate_code_page(BASE + 0x8000);
+    assert_eq!(promoted(&mut machine, start - 16), (true, 4 + 12));
+}
+
+#[test]
+fn the_eapfs_check_answers_yes_to_the_latch_only() {
+    let mut machine = eapfs();
+    // The upper bits of `x0` are no part of the answer.
+    assert_eq!(returned(&mut machine, 0xbad0_0000_0000_0000), 1);
+    one_line(
+        &mut machine,
+        "the Data volume supports eAPFS (MacUpdateBrain",
+    );
+    // Once in the log, every time in the guest.
+    assert_eq!(returned(&mut machine, 0), 1);
+    assert!(machine.take_update_site_lines().is_empty());
+    // A yes of its own stays.
+    let mut machine = eapfs();
+    assert_eq!(returned(&mut machine, 1), 1);
+    assert!(machine.take_update_site_lines().is_empty());
+    // A caller that does not test the answer as the latch does, and one that
+    // called another function.
+    for (at, word) in [(RETURN, CBZ), (CALLER + 4, bl(CALLER + 4, FUNCTION + 4))] {
+        let mut machine = eapfs();
+        put_words(&mut machine, at, &[word]);
+        assert_eq!(returned(&mut machine, 0), 0);
+        one_line(&mut machine, "a caller of another shape at +0xf0c");
+    }
+}
+
+/// XNU may take the access flag of a page it wants back, whose code still
+/// runs from the ITLB.
+#[test]
+fn a_site_and_its_caller_are_known_with_their_access_flags_clear() {
+    let mut machine = eapfs();
+    for page in [SITE, CALLER] {
+        map(&mut machine, (page - BASE) >> 12, Some(false));
+    }
+    assert_eq!(returned(&mut machine, 0), 1);
+    one_line(&mut machine, "the Data volume supports eAPFS");
+    // Not mapped, the caller is not known, and the log says why.
+    let mut machine = eapfs();
+    map(&mut machine, (CALLER - BASE) >> 12, None);
+    assert_eq!(returned(&mut machine, 0), 0);
+    one_line(&mut machine, "at +0xf0c cannot be read");
+}
+
+#[test]
+fn a_site_is_known_wherever_in_the_guests_page_it_lies() {
+    let mut machine = eapfs();
+    let code = bytes(&function());
+    // Its `retab` first in a 4 KiB page, which is not first in its 16 KiB.
+    put(&mut machine, BASE + 0xb004 - BYTES, &code);
+    assert!(machine.is_update_site(BASE + 0xb000, RETAB));
+    // First in the 16 KiB: what is before it may be anywhere in RAM.
+    put(&mut machine, BASE + 0xc004 - BYTES, &code);
+    assert!(!machine.is_update_site(BASE + 0xc000, RETAB));
+}
+
+#[test]
+fn the_kernels_returns_are_no_sites() {
+    let mut machine = eapfs();
+    at_el(&mut machine, 1);
+    machine.cpu.state.x[0] = 0;
+    pac_exit(&mut machine, RETAB);
+    assert_eq!((machine.cpu.pc, machine.cpu.state.x[0]), (RETURN, 0));
+    assert!(machine.take_update_site_lines().is_empty());
+}
+
+#[test]
+fn a_boolean_is_tested_by_a_tbnz_of_bit_0_of_w0() {
+    assert!(eapfs::tests_result_bit(TBNZ));
+    // `tbz w0, #0`, `tbnz w0, #1`, `tbnz w1, #0`, `tbnz x0, #32`, `cbz w0`.
+    for word in [0x3600_0160, 0x3708_0160, 0x3700_0161, 0xb700_0160, CBZ] {
+        assert!(!eapfs::tests_result_bit(word), "{word:#x}");
+    }
+}
+
+/// XNU's EL0: under HCR_EL2.{E2H,TGE}, its aborts to EL2, returns signed with
+/// key B.
+fn signing(machine: &mut M) -> u64 {
+    const TCR: u64 = 25 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23 | 5 << 32;
+    let registers = &mut machine.cpu.registers;
+    registers.set(SystemRegister::TTBR0_EL2, 0, L1);
+    registers.set(SystemRegister::TCR_EL2, 0, TCR);
+    registers.set(SystemRegister::MAIR_EL2, 0, 0xff);
+    let enable = 1 | 1 << 2 | 1 << 31 | 1 << 30;
+    for register in [SystemRegister::SCTLR_EL2, SystemRegister::SCTLR_EL1] {
+        let value = registers.get(register, 0) | enable;
+        registers.set(register, 0, value);
+    }
+    registers.set(SystemRegister::VBAR_EL2, 0, VECTORS);
+    for (register, value) in [
+        (SystemRegister::APIBKeyLo_EL1, 0x0123_4567_89ab_cdef),
+        (SystemRegister::APIBKeyHi_EL1, 0xfedc_ba98_7654_3210),
+    ] {
+        let half = crate::machine::pointer_keys::Register::architectural(register).unwrap();
+        machine.cpu.apple.pointer_keys.write(half, value);
+    }
+    let hcr = 1 << crate::machine::cpu::HCR_API | 1 << 34 | 1 << 27;
+    machine.cpu.registers.set(SystemRegister::HCR_EL2, 0, hcr);
+    machine.derived_changed();
+    at_el(machine, 0);
+    let signed = machine
+        .pointer_context()
+        .unwrap()
+        .sign(stela_contracts::pauth::Key::Ib, RETURN, STACK)
+        .unwrap();
+    assert_ne!(signed, RETURN, "signed");
+    machine.cpu.state.x[30] = signed;
+    signed
+}
+
+#[test]
+fn a_sites_return_is_still_authenticated() {
+    let mut machine = eapfs();
+    let signed = signing(&mut machine);
+    assert_eq!(returned(&mut machine, 0), 1);
+    // Corrupted, it fails as it would without the site.
+    machine.cpu.pc = SITE;
+    machine.cpu.state.x[30] = signed ^ 1 << 50;
+    pac_exit(&mut machine, RETAB);
+    assert_ne!(machine.cpu.pc, RETURN);
+}

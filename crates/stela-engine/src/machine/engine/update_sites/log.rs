@@ -1,0 +1,73 @@
+//! What the update sites did, for the boot log.
+//!
+//! A site is reached a few times in an update, but its code may also end
+//! functions of other programs, so an event is kept as a kind and a number
+//! and only becomes text when it is reported. Each kind is reported once,
+//! with the first number it came with.
+use super::{String, Vec, eapfs, format};
+use core::fmt;
+
+/// An event, less its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The eAPFS check of site `.0` answered yes.
+    Eapfs(usize),
+    /// It answered no to a caller that is not the latch, this far from it.
+    EapfsCaller(usize),
+    /// It answered no to a caller that cannot be read.
+    EapfsUnread(usize),
+}
+
+/// A PE's events: those seen, and how many of them were reported.
+#[derive(Debug, Default)]
+pub(super) struct Log {
+    seen: Vec<(Kind, u64)>,
+    reported: usize,
+}
+
+impl Log {
+    pub(super) fn note(&mut self, kind: Kind, value: u64) {
+        if self.seen.iter().all(|&(seen, _)| seen != kind) {
+            self.seen.push((kind, value));
+        }
+    }
+
+    /// The events not reported yet, a line each.
+    pub(super) fn take(&mut self) -> Vec<String> {
+        let new = &self.seen[self.reported..];
+        self.reported = self.seen.len();
+        new.iter().map(|&(kind, value)| kind.line(value)).collect()
+    }
+}
+
+/// A signed distance in hex.
+struct Distance(u64);
+
+impl fmt::Display for Distance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let distance = self.0 as i64;
+        let sign = if distance < 0 { '-' } else { '+' };
+        write!(f, "{sign}{:#x}", distance.unsigned_abs())
+    }
+}
+
+impl Kind {
+    fn line(self, value: u64) -> String {
+        match self {
+            Self::Eapfs(site) => format!(
+                "eapfs: the Data volume supports eAPFS ({})",
+                eapfs::SITES[site].build
+            ),
+            Self::EapfsCaller(site) => format!(
+                "eapfs: did nothing, the check returned to a caller of another shape at {} ({})",
+                Distance(value),
+                eapfs::SITES[site].build
+            ),
+            Self::EapfsUnread(site) => format!(
+                "eapfs: did nothing, the check's caller at {} cannot be read ({})",
+                Distance(value),
+                eapfs::SITES[site].build
+            ),
+        }
+    }
+}

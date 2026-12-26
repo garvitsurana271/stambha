@@ -107,9 +107,11 @@ mod tags;
 pub mod tier2;
 mod tier2_check;
 mod unprivileged;
+mod update_sites;
 pub mod user_faults;
 mod watch;
 pub use budget::RunBudget;
+pub use update_sites::UpdateSites;
 
 use crate::{pauth, scalable::ScalableState};
 use alloc::string::ToString;
@@ -817,6 +819,8 @@ pub struct Machine<H: Host, D: Devices> {
     pub statistics: Statistics,
     /// The native routines it replaces signed functions with (`hle`).
     hle: hle::State,
+    /// The returns of macOS's updater the engine corrects ([`update_sites`]).
+    update_sites: update_sites::State,
     /// `--profile`'s phase timing, while it is on.
     step_timing: Option<step_timing::StepTiming>,
     /// Exits to the engine from compiled code (System, FP, PAC and AMX), by
@@ -1496,6 +1500,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             profile,
             statistics: Statistics::default(),
             hle: Default::default(),
+            update_sites: Default::default(),
             step_timing: None,
             exit_words: BTreeMap::new(),
             exit_pending: [PendingExits::default(); PENDING_EXITS],

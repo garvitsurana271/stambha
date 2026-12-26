@@ -581,6 +581,9 @@ pub const TIER2: &str = "--tier2";
 /// start, and a block whose end differs goes for good, tier 1's end
 /// standing. A debug mode, hand-written as [`TIER2`] is.
 pub const TIER2_CHECK: &str = "--tier2-check";
+/// A software update commits its Cryptex1 in its own ramdisk, as on a Mac whose
+/// Data volume supports eAPFS. Hand-written, for a boot that updates macOS.
+pub const GUEST_EAPFS: &str = "--guest-eapfs";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -1029,6 +1032,9 @@ pub struct System {
     pub tier2: Option<bool>,
     /// Check tier 2 ([`TIER2_CHECK`]), which runs it.
     pub tier2_check: bool,
+    /// The answers the engine corrects for a macOS software update
+    /// ([`GUEST_EAPFS`] and the others); none by default.
+    pub update_sites: stela_engine::machine::engine::UpdateSites,
     /// Preload the translation pack in the background ([`PACK_PRELOAD`]):
     /// `None` unless given, which does not preload ([`Self::pack_preload`]).
     pub pack_preload: Option<bool>,
@@ -1252,6 +1258,7 @@ impl Default for System {
             core_trial: false,
             tier2: None,
             tier2_check: false,
+            update_sites: Default::default(),
             pack_preload: None,
             host_cursor: None,
             store_esp: false,
@@ -1993,6 +2000,7 @@ impl fmt::Display for System {
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
+        line.flag(GUEST_EAPFS, self.update_sites.eapfs)?;
         line.value(
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),

@@ -99,8 +99,14 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 32] {
+fn forks() -> [Fork; 33] {
     [
+        Fork {
+            valid: &["--guest-eapfs"],
+            set: |o, _| o.update_sites.eapfs = true,
+            bad: &[],
+            duplicate: None,
+        },
         Fork {
             valid: &["--acpi-hardware"],
             set: |o, _| o.acpi_hardware = true,

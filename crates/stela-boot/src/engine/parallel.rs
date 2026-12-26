@@ -113,6 +113,8 @@ pub(crate) struct Settings {
     /// `--hle` and `--hle-off`: the functions native routines replace, as
     /// on the home machine.
     pub hle: stela_engine::hle::Config,
+    /// The update sites' options, as on the home machine.
+    pub update_sites: stela_engine::machine::engine::UpdateSites,
     /// `--tier2` and `--tier2-check`, as on the home machine.
     pub tier2: Option<stela_engine::machine::engine::tier2::Tier2Options>,
 }
@@ -151,6 +153,7 @@ pub(crate) fn spawn<H: Host>(
             share_aliases: settings.share_aliases,
             refill_cap: settings.refill_cap,
             hle: settings.hle.clone(),
+            update_sites: settings.update_sites,
             tier2: settings.tier2,
         };
         processor.spawn(Box::new(move |owner| pe.run(owner)), sender, tsc_hz)?;
@@ -179,6 +182,7 @@ struct Pe {
     share_aliases: bool,
     refill_cap: Option<usize>,
     hle: stela_engine::hle::Config,
+    update_sites: stela_engine::machine::engine::UpdateSites,
     tier2: Option<stela_engine::machine::engine::tier2::Tier2Options>,
 }
 
@@ -197,6 +201,7 @@ impl Pe {
             share_aliases,
             refill_cap,
             hle,
+            update_sites,
             tier2,
         } = self;
         // This core's driver calls keep the engine's TLB entries.
@@ -228,6 +233,7 @@ impl Pe {
             machine.set_refill_limits(pages, unhit);
         }
         machine.set_hle(hle);
+        machine.set_update_sites(update_sites);
         machine.set_tier2(tier2);
         if step_timing {
             host::pmu::start(pe);

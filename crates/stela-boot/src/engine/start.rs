@@ -1715,6 +1715,7 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         share_aliases: options.share_aliases(),
         refill_cap: options.refill_cap(),
         hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
+        update_sites: options.update_sites,
         tier2: super::tier2_options(options),
     };
     // The loader handle's last RAM copy preceded canonical registration; its

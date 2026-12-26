@@ -265,6 +265,27 @@ fn dcp_link(kernel: &[u8]) -> Result<u32, Failure> {
     Ok(version)
 }
 
+/// Whether a Cryptex1 ticket of this machine is named for `target`'s
+/// development board. A Preboot volume that does not read names none, and is
+/// no reason to refuse the update: `gaps` has why.
+fn runs_as_development<R: ReadAt>(
+    container: &mut Container<R>,
+    ecid: Option<u64>,
+    target: &str,
+    gaps: &mut Vec<String>,
+) -> bool {
+    match preboot::cryptex1_ticket_boards(container, ecid) {
+        Ok(boards) => boards.iter().any(|board| *board == format!("{target}dev")),
+        Err(error) => {
+            gaps.push(format!(
+                "the Cryptex1 tickets could not be read: {error}; the update runs as the \
+                 production board"
+            ));
+            false
+        }
+    }
+}
+
 /// The product version and build an update installs, from the
 /// `SystemVersion.plist` of its proposed Cryptex1
 /// ([`preboot::proposed_system_versions`]): the boot bundle admits a build,
@@ -793,13 +814,12 @@ pub fn prepare<R: ReadAt>(
     // left FDR unprovisioned. The name of this machine's Cryptex1 ticket
     // tells, even when a copy also names it after the production board.
     let target = target_type.to_ascii_lowercase();
-    let development = preboot::cryptex1_ticket_boards(reader.container, options.ecid)
-        .within(|| refuse!("the Cryptex1 tickets"))?
-        .iter()
-        .any(|board| *board == format!("{target}dev"));
+    let mut gaps = Vec::new();
+    let development = runs_as_development(reader.container, options.ecid, &target, &mut gaps);
     // A Preboot volume that does not read names none either.
     let proposed = preboot::proposed_system_versions(reader.container).unwrap_or_default();
     let ((product_version, product_build), version_gap) = target_version(&proposed, link);
+    gaps.extend(version_gap);
     let extra: Vec<Input> = trust_caches.iter().skip(1).map(Decoded::input).collect();
     let inputs = Inputs {
         target: Target {
@@ -850,7 +870,7 @@ pub fn prepare<R: ReadAt>(
         source: ramdisk.source,
     };
     let mut bundle = boot_bundle::prepare_owned(&inputs, owned, &options)?;
-    bundle.manifest.unresolved.extend(version_gap);
+    bundle.manifest.unresolved.extend(gaps);
     if manifest_bytes.is_none() {
         bundle
             .manifest
@@ -944,6 +964,9 @@ pub fn prepare_disk<R: ReadAt>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apfs_image::Image;
+    use crate::installed::tests::Memory;
+    use stela_formats::apfs::volume::APFS_VOL_ROLE_PREBOOT;
 
     fn staged(path: &str, kind: Option<&[u8; 4]>) -> Staged {
         Staged {
@@ -1208,6 +1231,36 @@ mod tests {
         let ((_, build), gap) = target_version(&early, 214);
         assert_eq!(build, "26C62");
         assert!(gap.unwrap().contains("names 26C50"));
+    }
+
+    #[test]
+    fn an_update_beside_a_preboot_volume_that_does_not_read_runs_as_the_production_board() {
+        let ticket = "group/cryptex1/current/apticket.j473dev.1A2B.im4m";
+        let runs = |damaged: bool| {
+            let mut image = Image::new();
+            let files = image.files(&[(ticket, b"ticket")], false);
+            image.volume(APFS_VOL_ROLE_PREBOOT, [0x11; 16], files, &[]);
+            let mut bytes = image.finish();
+            if damaged {
+                // The checksum of the tree this name is in no longer holds.
+                let name = b"apticket.j473dev";
+                let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+                bytes[at] ^= 1;
+            }
+            let mut container = Container::open(Memory(bytes), 0).unwrap();
+            let boards = preboot::cryptex1_ticket_boards(&mut container, None);
+            assert_eq!(boards.is_err(), damaged);
+            let mut gaps = Vec::new();
+            let development = runs_as_development(&mut container, None, "j473", &mut gaps);
+            (development, gaps.join("\n"))
+        };
+        assert_eq!(runs(false), (true, String::new()));
+        let (development, gaps) = runs(true);
+        assert!(!development);
+        assert!(
+            gaps.contains("the Cryptex1 tickets could not be read"),
+            "{gaps}"
+        );
     }
 
     #[test]

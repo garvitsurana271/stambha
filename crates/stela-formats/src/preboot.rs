@@ -440,6 +440,63 @@ pub fn cryptex1_ticket<R: ReadAt>(
     Ok(Some((path, bytes)))
 }
 
+/// The boards the container's personalized Cryptex1 tickets are named for
+/// (`apticket.<board>.<ECID>.im4m` in any volume group's `cryptex1/current`),
+/// lower case, sorted, each once: the board a restore installed the system
+/// as, and any a copy adds. With `ecid`, only that machine's tickets count
+/// when there are any: a group may keep another's, and a stick made again has
+/// another ECID than the one that installed. A group that cannot be read has none, and
+/// neither has a container without a Preboot volume.
+pub fn cryptex1_ticket_boards<R: ReadAt>(
+    container: &mut Container<R>,
+    ecid: Option<u64>,
+) -> Result<Vec<String>> {
+    let Ok(preboot) = container.volume_with_role(APFS_VOL_ROLE_PREBOOT) else {
+        return Ok(Vec::new());
+    };
+    let device = &mut container.device;
+    let root = preboot.entries(device, crate::apfs::volume::ROOT_DIR_INO_NUM)?;
+    let mut names = Vec::new();
+    for group in root
+        .iter()
+        .filter(|entry| entry.kind == FileKind::Directory)
+    {
+        let path = format!("{}/{CRYPTEX_CURRENT}", group.name);
+        let Ok(directory) = preboot.lookup(device, &path, true) else {
+            continue;
+        };
+        let Ok(entries) = preboot.entries(device, directory.oid) else {
+            continue;
+        };
+        let files = entries
+            .iter()
+            .filter(|entry| entry.kind == FileKind::Regular);
+        names.extend(files.map(|entry| entry.name.clone()));
+    }
+    Ok(personalized_boards(&names, ecid))
+}
+
+/// [`cryptex1_ticket_boards`] of the files `names`.
+fn personalized_boards(names: &[String], ecid: Option<u64>) -> Vec<String> {
+    let boards = |ecid: Option<u64>| -> Vec<String> {
+        let own = |name: &&String| {
+            cryptex1_ticket_ecid(name).is_some_and(|own| ecid.is_none_or(|ecid| ecid == own))
+        };
+        let models = names
+            .iter()
+            .filter(own)
+            .filter_map(|name| cryptex1_ticket_model(name));
+        models.map(str::to_ascii_lowercase).collect()
+    };
+    let mut found = boards(ecid);
+    if found.is_empty() {
+        found = boards(None);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// The SEP firmware image of the machine's iBootSystemContainer, with its
 /// path; `None` when `source` has no such partition or it has no image.
 pub fn sep_firmware<R: ReadAt>(source: &mut R) -> Result<Option<(String, Vec<u8>)>> {
@@ -616,6 +673,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tickets_board_counts_for_the_machine_it_was_personalized_for() {
+        let names = [
+            "apticket.J473dev.12.im4m",
+            "apticket.j473ap.13.im4m",
+            "apticket.j474dev.im4m",
+            "os.dmg",
+        ]
+        .map(String::from);
+        assert_eq!(personalized_boards(&names, Some(0x12)), ["j473dev"]);
+        assert_eq!(personalized_boards(&names, Some(0x13)), ["j473ap"]);
+        // A stick made again has another ECID, and no ticket at all is none.
+        for ecid in [None, Some(0x14)] {
+            assert_eq!(personalized_boards(&names, ecid), ["j473ap", "j473dev"]);
+        }
+        assert!(personalized_boards(&names[2..], None).is_empty());
+    }
+
+    #[test]
     fn the_cryptex1_ticket_is_the_one_personalized_for_the_machine() {
         let names = [
             "apticket.j473dev.im4m",
@@ -710,6 +785,8 @@ mod tests {
         // The fixture names its directory by neither file.
         assert_eq!(active(&mut container, &preboot, &set.volume_group)?, None);
         assert!(local_policies(&mut container, &preboot, &set.volume_group)?.is_empty());
+        // Nor does it have a Cryptex1 ticket under any board's name.
+        assert!(cryptex1_ticket_boards(&mut container, None)?.is_empty());
         // The fixture has a Preboot volume only.
         assert!(matches!(
             system_seal(&mut container, &set.volume_group, None),

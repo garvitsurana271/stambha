@@ -38,7 +38,7 @@ use {
     stela_formats::apfs, stela_formats::apfs::ApfsError, stela_formats::apfs::Container,
     stela_formats::apfs::FileKind, stela_formats::apfs::Volume,
     stela_formats::apfs::volume::ROOT_DIR_INO_NUM, stela_formats::img4,
-    stela_formats::payload::ReadAt, stela_formats::sha256,
+    stela_formats::payload::ReadAt, stela_formats::preboot, stela_formats::sha256,
 };
 
 /// The variant recorded for a bundle read from an Update volume.
@@ -687,11 +687,21 @@ pub fn prepare<R: ReadAt>(
         Some(im4m::Value::Integer(v)) => u32::try_from(*v).ok(),
         _ => None,
     };
+    // A development install's update runs as its development board: the
+    // update ramdisk's restored_update hides FDR failures only for a
+    // hw-model ending in DEV (26B131 0x10014b730), and a development restore
+    // left FDR unprovisioned. The name of this machine's Cryptex1 ticket
+    // tells, even when a copy also names it after the production board.
+    let target = target_type.to_ascii_lowercase();
+    let development = preboot::cryptex1_ticket_boards(reader.container, options.ecid)
+        .within(|| refuse!("the Cryptex1 tickets"))?
+        .iter()
+        .any(|board| *board == format!("{target}dev"));
     let extra: Vec<Input> = trust_caches.iter().skip(1).map(Decoded::input).collect();
     let inputs = Inputs {
         target: Target {
             product_type,
-            device_class: format!("{}ap", target_type.to_ascii_lowercase()),
+            device_class: format!("{target}{}", if development { "dev" } else { "ap" }),
             product_version: String::new(),
             product_build: String::new(),
             variant: UPDATE_VARIANT.into(),

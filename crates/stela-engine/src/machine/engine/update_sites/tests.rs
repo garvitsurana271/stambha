@@ -2,6 +2,7 @@
 //! made-up code and data: the sites here are each test's own.
 use super::super::tests::{BASE, FakeHost, machine};
 use super::code::{Fields, PACIBSP};
+use super::factory_data::{Clear, Function, PAGE_IN_CAP, PAGE_INS};
 use super::*;
 use crate::machine::exception::Pstate;
 
@@ -455,4 +456,198 @@ fn a_variable_of_the_frame_decodes_to_its_offset() {
     for word in [0x9100_23e1, 0x9101_43ff, 0x9100_3100, 0xd100_33e0] {
         assert_eq!(x0_from_sp(word), None, "{word:#x}");
     }
+}
+
+/// The site's function as one that fails without factory data, whose exact
+/// ending is known when `known`.
+fn failing(clear: Clear, known: bool) -> Function {
+    let words = function();
+    let tail = bytes(&words[words.len() - 12..]);
+    Function {
+        image: "test",
+        name: "_function",
+        bytes: BYTES as u16,
+        retab_at: BYTES as u16 - 4,
+        digest: super::code::digest(&bytes(&words), Fields::Placed),
+        tail: ending(),
+        known: match known {
+            true => Box::leak(Box::new([Ending::of(&tail, Fields::Exact)])),
+            false => &[],
+        },
+        clear,
+    }
+}
+
+fn factory_data(functions: Vec<Function>) -> M {
+    let mut machine = user([NOP, NOP], NOP);
+    machine.update_sites.tables.factory_data = Vec::leak(functions);
+    machine.set_update_sites(UpdateSites {
+        hide_fdr_failure: true,
+        ..Default::default()
+    });
+    machine
+}
+
+/// The page the function's entry is on.
+const ENTRY_PAGE: u64 = (FUNCTION - BASE) >> 12;
+
+#[test]
+fn a_function_without_factory_data_returns_no_error() {
+    for known in [true, false] {
+        let mut machine = factory_data(vec![failing(Clear::Result, known)]);
+        assert_eq!(returned(&mut machine, 0xbad), 0);
+        one_line(&mut machine, "returned no error");
+    }
+}
+
+#[test]
+fn an_error_passed_back_through_a_pointer_is_cleared_wherever_it_is() {
+    const OUT: Clear = Clear::OutError { offset: -0x90 };
+    let error = 0xdead_u64.to_le_bytes();
+    for known in [true, false] {
+        // The caller's frame, another's below it, and the heap.
+        for at in [STACK + 0x40, BASE + 0x2_0100, STACK + 0x1_4000] {
+            let mut machine = factory_data(vec![failing(OUT, known)]);
+            put(&mut machine, at, &error);
+            put(&mut machine, STACK - 0x90, &at.to_le_bytes());
+            assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+            assert_eq!(read(&machine, at), [0; 8], "{at:#x}");
+            one_line(&mut machine, "returned no error");
+        }
+        // No pointer: nothing is written.
+        let mut machine = factory_data(vec![failing(OUT, known)]);
+        let ram = machine.host.ram.clone();
+        assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+        assert!(machine.host.ram == ram);
+        // One that is not aligned, and one the caller may not write.
+        for at in [STACK + 0x44, BASE + 0x5000] {
+            let mut machine = factory_data(vec![failing(OUT, known)]);
+            put(&mut machine, STACK - 0x90, &at.to_le_bytes());
+            put(&mut machine, at, &error);
+            assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+            assert_eq!(read(&machine, at), error);
+            one_line(&mut machine, "cannot be read or written");
+        }
+        // Where the pointer was saved cannot be read.
+        let mut machine = factory_data(vec![failing(OUT, known)]);
+        machine.cpu.state.sp = STACK;
+        map(&mut machine, (STACK - 0x90 - BASE) >> 12, None);
+        assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+        one_line(&mut machine, "cannot be read or written");
+    }
+}
+
+#[test]
+fn a_function_that_only_ends_the_same_is_left_alone() {
+    // A word of its body, and its entry.
+    for (at, word) in [(0x40, 0xd280_1239), (0, NOP)] {
+        let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+        put_words(&mut machine, FUNCTION + at, &[word]);
+        assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+        one_line(&mut machine, "is another");
+    }
+    // It is not looked at again for a second, whatever is there then.
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    put_words(&mut machine, FUNCTION + 0x40, &[0xd280_1239]);
+    assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+    put_words(&mut machine, FUNCTION, &function());
+    assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+    machine.host.now += 2 * machine.profile.counter_frequency;
+    assert_eq!(returned(&mut machine, 0xbad), 0);
+    // Two functions of the table match it: neither acts.
+    let twice = || failing(Clear::Result, false);
+    let mut machine = factory_data(vec![twice(), twice()]);
+    assert_eq!(returned(&mut machine, 0xbad), 0xbad);
+    one_line(&mut machine, "two known functions");
+}
+
+#[test]
+fn a_known_ending_needs_no_page_but_its_own() {
+    let mut machine = factory_data(vec![failing(Clear::Result, true)]);
+    map(&mut machine, ENTRY_PAGE, None);
+    assert_eq!(returned(&mut machine, 0xbad), 0);
+}
+
+/// Come to the `retab` and give whether the guest took a data abort of the
+/// function's entry instead of returning, to return to the `retab` after.
+fn aborted(machine: &mut M) -> bool {
+    machine.cpu.state.x[0] = 0xbad;
+    pac_exit(machine, RETAB);
+    if machine.cpu.pc == RETURN {
+        return false;
+    }
+    assert_eq!(
+        (machine.cpu.pstate.el, machine.cpu.pc),
+        (1, VECTORS + 0x400)
+    );
+    assert_eq!(machine.cpu.read(SystemRegister::FAR_EL1), FUNCTION);
+    assert_eq!(machine.cpu.read(SystemRegister::ELR_EL1), SITE);
+    let syndrome = machine.cpu.read(SystemRegister::ESR_EL1);
+    assert_eq!(syndrome >> 26, 0x24, "a data abort from EL0");
+    assert_eq!(syndrome & 1 << 6, 0, "of a read");
+    assert_eq!(machine.cpu.state.x[0], 0xbad);
+    at_el(machine, 0);
+    true
+}
+
+#[test]
+fn a_reclaimed_page_is_paged_in_by_the_guest_and_the_site_acts() {
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    map(&mut machine, ENTRY_PAGE, None);
+    assert!(aborted(&mut machine));
+    one_line(&mut machine, "the guest pages in");
+    map(&mut machine, ENTRY_PAGE, Some(true));
+    assert_eq!(returned(&mut machine, 0xbad), 0);
+    one_line(&mut machine, "returned no error");
+    // One only marked to be reclaimed is still there to be read.
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    map(&mut machine, ENTRY_PAGE, Some(false));
+    assert_eq!(returned(&mut machine, 0xbad), 0);
+}
+
+#[test]
+fn a_page_that_never_comes_is_asked_for_a_few_times() {
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    map(&mut machine, ENTRY_PAGE, None);
+    for _ in 0..PAGE_INS {
+        assert!(aborted(&mut machine));
+    }
+    assert!(!aborted(&mut machine));
+    assert_eq!(machine.cpu.state.x[0], 0xbad, "the function's own answer");
+    assert!(machine.take_update_site_lines()[1].contains("too often"));
+    // Other calls, told by their stacks, have their own, up to a second's.
+    let mut given = u32::from(PAGE_INS);
+    for call in 1..=2 * u64::from(PAGE_IN_CAP) {
+        at_el(&mut machine, 0);
+        machine.cpu.state.sp = STACK - 0x100 * call;
+        given += u32::from(aborted(&mut machine));
+    }
+    assert_eq!(given, PAGE_IN_CAP);
+    machine.host.now += 2 * machine.profile.counter_frequency;
+    at_el(&mut machine, 0);
+    assert!(aborted(&mut machine), "a second later");
+}
+
+#[test]
+fn a_function_is_paged_in_only_where_that_is_safe() {
+    // Its error's pointer is below the stack pointer, which a page-in may
+    // overwrite.
+    let out = Clear::OutError { offset: -0x90 };
+    let mut machine = factory_data(vec![failing(out, false)]);
+    map(&mut machine, ENTRY_PAGE, None);
+    assert!(!aborted(&mut machine));
+    one_line(&mut machine, "the pointer to its error");
+    // Another function starts in what can be read.
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    map(&mut machine, ENTRY_PAGE, None);
+    put_words(&mut machine, BASE + 0x8010, &[PACIBSP]);
+    assert!(!aborted(&mut machine));
+    one_line(&mut machine, "another function");
+    // The page maps outside RAM: it does not fault.
+    let mut machine = factory_data(vec![failing(Clear::Result, false)]);
+    let outside = 0x40_0000_0000u64 | 1 << 10 | 3 << 8 | 3 << 6 | 0b11;
+    put(&mut machine, L3 + ENTRY_PAGE * 8, &outside.to_le_bytes());
+    machine.translations_changed();
+    assert!(!aborted(&mut machine));
+    one_line(&mut machine, "not one the guest pages in");
 }

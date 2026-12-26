@@ -32,6 +32,7 @@ use super::*;
 
 mod code;
 mod eapfs;
+mod factory_data;
 mod log;
 mod reduced_security;
 
@@ -45,6 +46,8 @@ pub struct UpdateSites {
     pub eapfs: bool,
     /// `--guest-reduced-security`: [`reduced_security`].
     pub reduced_security: bool,
+    /// `--guest-hide-fdr-failure`: [`factory_data`].
+    pub hide_fdr_failure: bool,
 }
 
 impl UpdateSites {
@@ -58,6 +61,7 @@ impl UpdateSites {
 struct Tables {
     eapfs: &'static [eapfs::Site],
     reduced_security: &'static [reduced_security::Site],
+    factory_data: &'static [factory_data::Function],
 }
 
 impl Default for Tables {
@@ -65,6 +69,7 @@ impl Default for Tables {
         Self {
             eapfs: eapfs::SITES,
             reduced_security: reduced_security::SITES,
+            factory_data: factory_data::FUNCTIONS,
         }
     }
 }
@@ -73,6 +78,7 @@ impl Default for Tables {
 enum RetabSite {
     Eapfs(usize),
     ReducedSecurity(usize),
+    FactoryData(factory_data::Site),
 }
 
 /// A PE's update sites.
@@ -83,6 +89,8 @@ pub(super) struct State {
     /// exit, which install would complete natively.
     pub(super) installing: bool,
     log: Log,
+    page_ins: factory_data::PageIns,
+    others: factory_data::Others,
     /// The code the sites are recognized by; a test has its own.
     tables: Tables,
 }
@@ -166,8 +174,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let reduced = || {
             reduced_security::site(tables.reduced_security, before).map(RetabSite::ReducedSecurity)
         };
+        let factory_data =
+            || factory_data::site(tables.factory_data, before).map(RetabSite::FactoryData);
         None.or_else(|| on.eapfs.then(eapfs).flatten())
             .or_else(|| on.reduced_security.then(reduced).flatten())
+            .or_else(|| on.hide_fdr_failure.then(factory_data).flatten())
     }
 
     /// The offset of the first site in `source`, the bytes at `physical`: a
@@ -249,6 +260,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     self.reduced_security_site(index);
                     None
                 }
+                RetabSite::FactoryData(site) => self.factory_data_site(site, physical),
             },
             _ => None,
         }

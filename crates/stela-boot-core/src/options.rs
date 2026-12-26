@@ -587,6 +587,10 @@ pub const GUEST_EAPFS: &str = "--guest-eapfs";
 /// A software update sees the Reduced Security a Stambha boot is, where macOS
 /// assumes Full. Hand-written, as [`GUEST_EAPFS`] is.
 pub const GUEST_REDUCED_SECURITY: &str = "--guest-reduced-security";
+/// A software update goes on without the factory data an install made here has
+/// not, as Apple's restore does on a development board. Hand-written, as
+/// [`GUEST_EAPFS`] is.
+pub const GUEST_HIDE_FDR_FAILURE: &str = "--guest-hide-fdr-failure";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -2005,6 +2009,7 @@ impl fmt::Display for System {
         line.flag(TIER2_CHECK, self.tier2_check)?;
         line.flag(GUEST_EAPFS, self.update_sites.eapfs)?;
         line.flag(GUEST_REDUCED_SECURITY, self.update_sites.reduced_security)?;
+        line.flag(GUEST_HIDE_FDR_FAILURE, self.update_sites.hide_fdr_failure)?;
         line.value(
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),

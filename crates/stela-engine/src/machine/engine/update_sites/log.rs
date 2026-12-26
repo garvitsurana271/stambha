@@ -4,6 +4,7 @@
 //! functions of other programs, so an event is kept as a kind and a number
 //! and only becomes text when it is reported. Each kind is reported once,
 //! with the first number it came with.
+use super::factory_data::{FUNCTIONS, Unread};
 use super::reduced_security;
 use super::{String, Vec, eapfs, format};
 use core::fmt;
@@ -25,6 +26,18 @@ pub(super) enum Kind {
     ReducedSecurityUnread(usize),
     /// The caller's variable cannot be written.
     ReducedSecurityKept(usize),
+    /// Function `.0` returned no error.
+    FactoryData(usize),
+    /// Function `.0`'s error stayed, at this address.
+    FactoryDataKept(usize),
+    /// Code that ends as one of the functions does is another one.
+    FactoryDataOther,
+    /// Two of the functions match one `retab`.
+    FactoryDataTwo,
+    /// The guest was asked to page in function `.0`, at this address.
+    FactoryDataPagedIn(usize),
+    /// Function `.0` could not be read, at this address.
+    FactoryDataUnread(usize, Unread),
 }
 
 /// A PE's events: those seen, and how many of them were reported.
@@ -58,6 +71,12 @@ impl fmt::Display for Distance {
         let sign = if distance < 0 { '-' } else { '+' };
         write!(f, "{sign}{:#x}", distance.unsigned_abs())
     }
+}
+
+/// A factory data function's name in the log.
+fn name(function: usize) -> String {
+    let function = &FUNCTIONS[function];
+    format!("{} {}", function.image, function.name)
 }
 
 impl Kind {
@@ -94,6 +113,28 @@ impl Kind {
                 "reduced security: did nothing, the mode went to a caller of another shape at {} ({})",
                 Distance(value),
                 reduced_security::SITES[site].build
+            ),
+            Self::FactoryData(function) => {
+                format!("factory data: {} returned no error", name(function))
+            }
+            Self::FactoryDataKept(function) => format!(
+                "factory data: {}'s error stayed, {value:#x} cannot be read or written",
+                name(function)
+            ),
+            Self::FactoryDataOther => {
+                "factory data: did nothing, a function that ends as a known one is another".into()
+            }
+            Self::FactoryDataTwo => {
+                "factory data: did nothing, two known functions match one return".into()
+            }
+            Self::FactoryDataPagedIn(function) => format!(
+                "factory data: the guest pages in {} at {value:#x}, to be recognized",
+                name(function)
+            ),
+            Self::FactoryDataUnread(function, unread) => format!(
+                "factory data: did nothing, what may be {} cannot be read at {value:#x}: {}",
+                name(function),
+                unread.why()
             ),
         }
     }

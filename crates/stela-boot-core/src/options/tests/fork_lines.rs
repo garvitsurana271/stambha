@@ -99,8 +99,14 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 34] {
+fn forks() -> [Fork; 35] {
     [
+        Fork {
+            valid: &["--guest-hide-fdr-failure"],
+            set: |o, _| o.update_sites.hide_fdr_failure = true,
+            bad: &[],
+            duplicate: None,
+        },
         Fork {
             valid: &["--guest-reduced-security"],
             set: |o, _| o.update_sites.reduced_security = true,

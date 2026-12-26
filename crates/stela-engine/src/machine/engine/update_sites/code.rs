@@ -53,6 +53,8 @@ const PAGE_OFFSET_KEPT: u32 = 0xffc0_03ff;
 /// Which bits of the code a digest keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fields {
+    /// Every one.
+    Exact,
     /// All but those the linker places ([`kept`]).
     Placed,
 }
@@ -102,6 +104,7 @@ impl Hasher {
 
     pub(super) fn word(&mut self, word: u32) {
         let kept = match self.fields {
+            Fields::Exact => u32::MAX,
             Fields::Placed => kept(self.previous, word),
         };
         self.sha.update((word & kept).to_le_bytes());
@@ -202,6 +205,7 @@ fn quick(code: &[u8], fields: Fields) -> u64 {
     (1..words.len())
         .flat_map(|at| {
             let kept = match fields {
+                Fields::Exact => u32::MAX,
                 Fields::Placed => kept(Some(word(at - 1)), word(at)),
             };
             (word(at) & kept).to_le_bytes()

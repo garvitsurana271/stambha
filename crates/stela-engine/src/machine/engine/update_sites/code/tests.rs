@@ -36,6 +36,8 @@ fn an_ending_is_the_same_wherever_the_linker_put_things() {
     assert_ne!(first, moved);
     let placed = Ending::of(&first, Fields::Placed);
     assert!(placed.ends(&first) && placed.ends(&moved));
+    let exact = Ending::of(&first, Fields::Exact);
+    assert!(exact.ends(&first) && !exact.ends(&moved));
 }
 
 #[test]

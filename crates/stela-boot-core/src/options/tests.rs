@@ -686,6 +686,31 @@ fn maintenance_writes_require_an_explicit_preboot_selection() {
 }
 
 #[test]
+fn an_updates_boot_nonce_round_trips_and_is_one_number_of_a_preboot_boot() {
+    let update = format!("--system --preboot {DISK} --upgrade");
+    assert_eq!(round_trip(&update).boot_nonce, None);
+    for generator in [0, 0xc228_4264_6043_de00, u64::MAX] {
+        let given = round_trip(&format!("{update} --boot-nonce {generator:#018x}"));
+        assert_eq!(given.boot_nonce, Some(generator));
+    }
+    for (line, error) in [
+        (format!("{update} --boot-nonce"), Error::MissingBootNonce),
+        (
+            format!("{update} --boot-nonce 0x1 --boot-nonce 0x1"),
+            Error::DuplicateBootNonce,
+        ),
+        (
+            "--system --boot-nonce 0x1".into(),
+            Error::Constraint(Constraint::PrebootSelection),
+        ),
+    ] {
+        assert_eq!(System::parse(&line).err(), Some(error), "{line}");
+    }
+    // Seventeen digits are more than the generator's eight bytes.
+    assert!(System::parse(&format!("{update} --boot-nonce 0x10000000000000000")).is_err());
+}
+
+#[test]
 fn setup_lines_parse_and_serialize_identically() {
     let preboot = format!(
         "--system --storage {DISK} --nor {DISK} --preboot {DISK} --ecid 0x0000000000001234 \

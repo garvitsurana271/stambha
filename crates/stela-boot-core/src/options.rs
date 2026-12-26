@@ -852,6 +852,9 @@ pub struct System {
     pub safe_boot: bool,
     /// The entry origin kept after NVRAM's one-shot command is consumed.
     pub boot_command: Option<BootCommand>,
+    /// NVRAM's AP nonce generator for an update's start (`--boot-nonce`),
+    /// published as `/chosen boot-nonce`.
+    pub boot_nonce: Option<u64>,
     /// NVRAM chose a staged macOS update (`--upgrade`): build from the
     /// Preboot disk's Update volume.
     pub upgrade: bool,
@@ -1208,6 +1211,7 @@ impl Default for System {
             intel_ccs: false,
             nvme_apst_off: false,
             boot_command: None,
+            boot_nonce: None,
             upgrade: false,
             recovery: None,
             storage: None,
@@ -1888,6 +1892,7 @@ impl fmt::Display for System {
             boot_selection::BOOT_COMMAND_OPTION,
             self.boot_command.map(|command| command as u8),
         )?;
+        line.value(boot_selection::BOOT_NONCE_OPTION, self.boot_nonce.map(Hex))?;
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
         line.flag(SINGLE_USER, self.single_user)?;

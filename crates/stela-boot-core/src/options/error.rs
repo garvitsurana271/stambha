@@ -129,6 +129,8 @@ pub enum Error {
     MissingBootCommand,
     BootCommandByte,
     DuplicateBootCommand,
+    MissingBootNonce,
+    DuplicateBootNonce,
     RecoverySelection,
     MissingDumpRange,
     DumpRange,
@@ -310,6 +312,8 @@ impl Error {
             Self::MissingBootCommand => "missing boot command",
             Self::BootCommandByte => "boot command is not a byte",
             Self::DuplicateBootCommand => "duplicate boot command",
+            Self::MissingBootNonce => "missing boot nonce generator",
+            Self::DuplicateBootNonce => "duplicate boot nonce generator",
             Self::RecoverySelection => {
                 "--paired-recovery and --system-recovery name one recoveryOS"
             }

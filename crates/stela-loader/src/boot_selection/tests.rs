@@ -208,6 +208,46 @@ fn upgrades_and_paired_recoveryos_on_disk_keep_the_preboot_disk() {
 }
 
 #[test]
+fn an_update_is_told_nvrams_ap_nonce_generator() {
+    let update = |nonce: Option<&[u8]>| {
+        let mut set = vec![(Partition::System, BOOT_COMMAND, &b"upgrade"[..])];
+        set.extend(nonce.map(|value| (Partition::System, BOOT_NONCE, value)));
+        route(CONFIG, Some(&select(&variables(&set)).unwrap())).unwrap()
+    };
+    for value in [&b"0xc22842646043de00"[..], b"0xC22842646043DE00\0"] {
+        let (options, log) = update(Some(value));
+        assert!(
+            options.ends_with("--upgrade --boot-nonce 0xc22842646043de00"),
+            "{options}"
+        );
+        assert!(!log.contains("generator"), "{log}");
+    }
+    // Whatever else NVRAM holds is not passed on, and the log says so.
+    let long = [b'0'; 4096];
+    for value in [
+        None,
+        Some(&b""[..]),
+        Some(b"0x"),
+        Some(b"0x1"),
+        Some(b"c22842646043de00"),
+        Some(b"0x+22842646043de00"),
+        Some(b"0xc22842646043de00 --upgrade"),
+        Some(b"0xc22842646043de0000"),
+        Some(b"\xff\xfe22842646043de00\0"),
+        Some(&long),
+    ] {
+        let (options, log) = update(value);
+        assert!(options.ends_with(UPGRADE_OPTION), "{options}");
+        assert!(log.contains("no com.apple.System.boot-nonce"), "{log}");
+    }
+    // Any other start is as before, and stela.cfg cannot name it.
+    let plain = variables(&[(Partition::System, BOOT_NONCE, b"0xc22842646043de00")]);
+    let (options, _) = route(CONFIG, Some(&select(&plain).unwrap())).unwrap();
+    assert!(!options.contains(BOOT_NONCE_OPTION), "{options}");
+    assert!(route("--system --preboot S:G --boot-nonce 0x1", None).is_err());
+}
+
+#[test]
 fn an_interrupted_restore_holds_the_machine_in_recovery_mode() {
     // restored clears auto-boot while it writes the disk.
     for vars in [

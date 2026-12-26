@@ -133,6 +133,7 @@ fn boot_selection(options: &System) -> Result<(), Error> {
     if options.preboot.is_none()
         && (options.boot_volume.is_some()
             || options.boot_command.is_some()
+            || options.boot_nonce.is_some()
             || options.safe_boot
             || options.maintenance_write
             || options.single_user

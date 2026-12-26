@@ -536,6 +536,12 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateBootCommand);
                 }
             }
+            boot_selection::BOOT_NONCE_OPTION => {
+                let generator = number(value().ok_or(Error::MissingBootNonce)?)?;
+                if options.boot_nonce.replace(generator).is_some() {
+                    return Err(Error::DuplicateBootNonce);
+                }
+            }
             boot_selection::UPGRADE_OPTION => options.upgrade = true,
             boot_selection::PAIRED_RECOVERY_OPTION | boot_selection::SYSTEM_RECOVERY_OPTION => {
                 let kind = if name == boot_selection::PAIRED_RECOVERY_OPTION {

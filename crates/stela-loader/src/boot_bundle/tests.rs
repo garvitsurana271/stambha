@@ -758,6 +758,7 @@ fn lays_out_sptm_regions_and_patch_slots() -> Result<()> {
         boot_cpu: Some("cpu0".into()),
         osenvironment: None,
         boot_command: None,
+        boot_nonce: None,
         root: None,
         ecid: None,
         timebase_frequency: 24_000_000,
@@ -1573,6 +1574,36 @@ fn an_installed_boot_publishes_its_sfr_manifest_hash_and_skips_another_boards() 
     let empty = prepare(&j473_inputs(None, Some(&[][..])), &options)?;
     assert!(gap(&empty, ""));
     assert!(!named(&empty));
+    Ok(())
+}
+
+#[test]
+fn an_updates_bundle_publishes_nvrams_boot_nonce_and_any_other_lists_it_as_missing() -> Result<()> {
+    let boot = |boot_nonce| {
+        let options = Options {
+            boot_nonce,
+            ..j473_options()
+        };
+        prepare(&j473_inputs(None, None), &options)
+    };
+    let missing = |bundle: &Bundle| {
+        let rows = &bundle.manifest.unresolved;
+        rows.iter().any(|row| row.starts_with("/chosen boot-nonce"))
+    };
+    let update = boot(Some(0xc228_4264_6043_de00))?;
+    let tree = prepared_tree(&update)?;
+    assert_eq!(
+        tree.property("/chosen", "boot-nonce").unwrap().value,
+        0xc228_4264_6043_de00u64.to_le_bytes()
+    );
+    assert!(!missing(&update));
+    let other = boot(None)?;
+    assert!(missing(&other));
+    // A bundle without a generator keeps the manifest it had before there
+    // was one.
+    let written = |bundle: &Bundle| serde_json::to_string(&bundle.manifest).unwrap();
+    assert!(written(&update).contains("\"boot_nonce\""));
+    assert!(!written(&other).contains("\"boot_nonce\""));
     Ok(())
 }
 

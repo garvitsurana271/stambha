@@ -1697,6 +1697,7 @@ fn no_system_option_reads_as_install_mode(line: &str) {
         ("--watch", "0x30,0x40".to_string()),
         (selection::BOOT_VOLUME_OPTION, "volume".to_string()),
         (selection::BOOT_COMMAND_OPTION, "1".to_string()),
+        (selection::BOOT_NONCE_OPTION, "0x1".to_string()),
         ("--dump", "0x50,0x60".to_string()),
         ("--break", "0x10".to_string()),
         ("--trace", "0x20".to_string()),

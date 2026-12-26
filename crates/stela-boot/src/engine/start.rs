@@ -66,6 +66,7 @@ fn from_disk(
     let mut defaults = boot_bundle::Options {
         ecid: options.ecid,
         boot_command: options.boot_command,
+        boot_nonce: options.boot_nonce,
         boot_args: format!(
             "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1 \
              bcom.feature.flags=0x4",

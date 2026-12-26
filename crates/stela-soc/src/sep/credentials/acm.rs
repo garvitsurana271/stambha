@@ -368,6 +368,9 @@ impl Link for Unlinked {
 
 struct Credential {
     kind: u32,
+    /// [`Credentials::now`] when it was given (+0x10 of its header); a volume
+    /// owner's, when the password behind it was.
+    given: u64,
     data: Zeroizing<Vec<u8>>,
     /// The passphrase a PasscodeValidated or a PasscodeValidated2 was given
     /// for, kept as long as the credential. No request reads it.
@@ -473,7 +476,8 @@ impl Credentials {
         context: &Handle,
         kind: u32,
         data: usize,
-        proven: Option<&[u8]>,
+        proven: &[u8],
+        given: u64,
     ) -> Result<()> {
         let set = self
             .sets
@@ -488,8 +492,9 @@ impl Credentials {
         }
         set.credentials.push(Credential {
             kind,
+            given,
             data: Zeroizing::new(vec![0; data]),
-            proven: proven.map(|passphrase| Zeroizing::new(passphrase.to_vec())),
+            proven: Some(Zeroizing::new(proven.to_vec())),
         });
         Ok(())
     }
@@ -877,12 +882,14 @@ impl Credentials {
         if scope != SCOPE_CONTEXT || handle == GLOBAL_HANDLE {
             return Err(self.global("credential scope other than the context"));
         }
+        let given = self.now;
         let set = self.find(&handle)?;
         if set.credentials.len() >= CREDENTIALS_PER_SET {
             set.credentials.remove(0);
         }
         set.credentials.push(Credential {
             kind,
+            given,
             data: Zeroizing::new(data.to_vec()),
             proven: None,
         });
@@ -1111,12 +1118,24 @@ impl Credentials {
         if request.handle == GLOBAL_HANDLE {
             return Err(BAD_PARAMETER.into());
         }
-        if request.parameters != 0 {
+        let named = policy == policy::Policy::Boot && request.names_owner()?;
+        if named {
+            self.report(String::from(
+                "BootPolicy for a named user and token is not modeled: it is not satisfied",
+            ));
+        } else if !request.parameters.is_empty()
+            || (policy == policy::Policy::Boot && request.maximum_age != 0)
+        {
             self.report(String::from(
                 "ACL parameters, such as credential age limits, are not evaluated",
             ));
         }
+        let now = self.now;
         let set = self.find(&request.handle)?;
+        let owner = set.credentials.iter().any(|credential| {
+            credential.kind == OWNER_VALIDATED
+                && now.saturating_sub(credential.given) <= policy::OWNER_AGE
+        });
         let passcode = set
             .credentials
             .iter()
@@ -1124,9 +1143,10 @@ impl Credentials {
         let (satisfied, requirement) = match policy {
             policy::Policy::Biometrics => policy::biometrics(version),
             policy::Policy::Watch => policy::watch(),
+            policy::Policy::Boot => policy::boot(owner && !named),
             _ => policy::device_owner(policy, version, passcode),
         };
-        if satisfied && !request.preflight {
+        if satisfied && !request.preflight && policy != policy::Policy::Boot {
             self.report(String::from(
                 "credential usage counts are not kept: a PasscodeValidated credential lasts as long as its context",
             ));
@@ -1137,8 +1157,9 @@ impl Credentials {
     }
 }
 
-impl Link for Credentials {
-    fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+impl Credentials {
+    /// [`Link::passphrase`] and when it was typed.
+    fn typed(&self, context: &Handle) -> Result<(Zeroizing<Vec<u8>>, u64)> {
         let set = self
             .sets
             .iter()
@@ -1151,9 +1172,8 @@ impl Link for Credentials {
             .find(|credential| credential.kind == PASSPHRASE_ENTERED)
         {
             let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
-            return Ok(Zeroizing::new(
-                credential.data[8..8 + length as usize].to_vec(),
-            ));
+            let passphrase = &credential.data[8..8 + length as usize];
+            return Ok((Zeroizing::new(passphrase.to_vec()), credential.given));
         }
         // The passphrase the password sheet sets as context data, or its
         // extractable password when it sets that alone.
@@ -1169,14 +1189,11 @@ impl Link for Credentials {
             .ok_or(refuse!(
                 "SEP keybag verify's ACM context holds no entered passphrase"
             ))?;
-        Ok(item.data.clone())
+        Ok((item.data.clone(), item.set_at))
     }
 
-    fn exists(&self, context: &Handle) -> bool {
-        *context != NULL_HANDLE && self.sets.iter().any(|set| set.handle == *context)
-    }
-
-    fn proven_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+    /// [`Link::proven_passphrase`] and when it was verified or typed.
+    fn stands_for(&self, context: &Handle) -> Result<(Zeroizing<Vec<u8>>, u64)> {
         // The latest of the two kinds: a password typed after a verify is
         // the one the context stands for now.
         let set = self.sets.iter().find(|set| set.handle == *context);
@@ -1184,8 +1201,22 @@ impl Link for Credentials {
             let mut latest = set.credentials.iter().rev();
             latest.find(|c| matches!(c.kind, PASSCODE_VALIDATED | PASSPHRASE_ENTERED))
         });
-        let proven = latest.and_then(|credential| credential.proven.clone());
-        proven.map_or_else(|| self.passphrase(context), Ok)
+        let proven = latest.and_then(|c| Some((c.proven.clone()?, c.given)));
+        proven.map_or_else(|| self.typed(context), Ok)
+    }
+}
+
+impl Link for Credentials {
+    fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.typed(context)?.0)
+    }
+
+    fn exists(&self, context: &Handle) -> bool {
+        *context != NULL_HANDLE && self.sets.iter().any(|set| set.handle == *context)
+    }
+
+    fn proven_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.stands_for(context)?.0)
     }
 
     fn passcode_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()> {
@@ -1205,14 +1236,23 @@ impl Link for Credentials {
             context,
             PASSCODE_VALIDATED,
             PASSCODE_VALIDATED_DATA,
-            Some(passphrase),
+            passphrase,
+            self.now,
         )
     }
 
     fn owner_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()> {
-        // Its data (a user's and a token's UUID) is not modeled: no request
-        // reads it back.
-        self.credit(context, OWNER_VALIDATED, 0, Some(passphrase))
+        // Its data (its flags, a user's and a token's UUID) is not modeled:
+        // no request reads it back, and a policy that compares the UUIDs is
+        // not satisfied by it.
+        //
+        // It is as old as the password the context stands for: an unwrap asks
+        // nobody for it again, so it cannot make BootPolicy's time start anew.
+        let given = match self.stands_for(context) {
+            Ok((known, given)) if known[..] == *passphrase => given,
+            _ => self.now,
+        };
+        self.credit(context, OWNER_VALIDATED, 0, passphrase, given)
     }
 }
 

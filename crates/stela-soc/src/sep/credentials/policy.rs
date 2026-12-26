@@ -43,10 +43,28 @@
 //! password sheet (System Settings' Screen Recording permission did on
 //! Pajerito79's 0.6.5 test 3), and refused, the sheet never took a password.
 //!
+//! BootPolicy (`_verifyBootPolicy` 0xfffffe000929b528) is what Software
+//! Update asks (LocalAuthentication's policy 1014, with interaction refused)
+//! once the user typed the password into its own sheet. It is a lone passcode
+//! requirement, its data flags given 0x30, state 2 when `findValidCredential`
+//! finds a valid PasscodeValidated2, whose flags must hold bit 4, a volume
+//! owner's, and not bit 0, no passcode. The credential may be
+//! [`OWNER_AGE`] old, a day in recoveryOS (environment variable 29), or as
+//! old as a shorter limit of a caller inside the SEP. Where
+//! the request names both a user (parameter 6) and a token (7), 16 bytes each
+//! or -3 (`_fillAclParameters` 0xfffffe000928bbac), the credential must name
+//! the same; Software Update names neither.
+//!
 //! **Model.** No biometry and no watch credential exist on this machine
 //! (environment variable 6 is 0, as `InitCredentialEngine` sets it), so
 //! those children stay 1 and only PasscodeValidated satisfies the root. The
-//! biometry child's 0xdd data bytes stay zero, as nothing is matched.
+//! biometry child's 0xdd data bytes stay zero, as nothing is matched. A
+//! volume owner's credential names no user or token, so a BootPolicy request
+//! that names them is not satisfied. A volume owner is anyone whose password
+//! opens a volume KEK this SEP wrapped (`super::super::keystore::volume_key`):
+//! no list of a volume's owners is kept. The credential is as old as the
+//! password behind it was verified or typed, not as the unwrap. recoveryOS's day is not modeled: there
+//! the password is asked for again.
 use super::acm::{BAD_PARAMETER, HANDLE_BYTES, Handle};
 use alloc::vec::Vec;
 
@@ -68,6 +86,13 @@ const DEFAULT_PLUS_EIGHT: u32 = 1;
 /// The data of a one-of-n node: threshold, count, ten child pointers.
 const K_OF_N_DATA: u32 = 0x58;
 const PASSCODE_FLAGS: u32 = 0x20;
+const BOOT_POLICY_FLAGS: u32 = 0x30;
+/// How old a volume owner's credential may be, in milliseconds.
+pub(super) const OWNER_AGE: u64 = 900_000;
+/// The parameters that name a credential's user and token.
+const USER: u32 = 6;
+const TOKEN: u32 = 7;
+const UUID_BYTES: usize = 16;
 const PASSCODE_DATA: u32 = 4;
 const BIOMETRY_DATA_V2: u32 = 0xdd;
 const BIOMETRY_DATA_V1: u32 = 0x9c;
@@ -76,7 +101,9 @@ pub(super) struct Request<'a> {
     pub handle: Handle,
     pub policy: &'a [u8],
     pub preflight: bool,
-    pub parameters: u32,
+    /// The most a credential of the global set may be old.
+    pub maximum_age: u32,
+    pub parameters: Vec<(u32, &'a [u8])>,
 }
 
 impl<'a> Request<'a> {
@@ -100,24 +127,35 @@ impl<'a> Request<'a> {
             return Err(BAD_PARAMETER);
         }
         let preflight = rest[length + 1] != 0;
+        let maximum_age = u32::from_le_bytes(rest[length + 2..fixed].try_into().expect("4 bytes"));
         Ok(Self {
             handle,
             policy,
             preflight,
-            parameters: parameters(&rest[fixed..])?,
+            maximum_age,
+            parameters: parameter_list(&rest[fixed..])?,
         })
+    }
+
+    /// Whether the request names the user and the token of the credential it
+    /// takes. One without the other names nothing.
+    pub fn names_owner(&self) -> Result<bool, i32> {
+        let named = |wanted: u32| {
+            let mut values = self.parameters.iter().filter(|(kind, _)| *kind == wanted);
+            match (values.next(), values.next()) {
+                (None, _) => Ok(false),
+                (Some((_, value)), None) if value.len() == UUID_BYTES => Ok(true),
+                _ => Err(BAD_PARAMETER),
+            }
+        };
+        Ok(named(USER)? & named(TOKEN)?)
     }
 }
 
-/// How many parameters `bytes` holds (`deserializeParameters`
-/// 0xfffffe00092d6824): nothing, or a u32 count below 11 and per parameter
-/// a u32 type, a u32 length and its bytes; what follows them is not read.
-pub(super) fn parameters(bytes: &[u8]) -> Result<u32, i32> {
-    Ok(parameter_list(bytes)?.len() as u32)
-}
-
-/// The parameters `bytes` holds, each its type and its bytes, as
-/// [`parameters`] reads them.
+/// The parameters `bytes` holds, each its type and its bytes
+/// (`deserializeParameters` 0xfffffe00092d6824): nothing, or a u32 count below
+/// 11 and per parameter a u32 type, a u32 length and its bytes; what follows
+/// them is not read.
 pub(super) fn parameter_list(mut bytes: &[u8]) -> Result<Vec<(u32, &[u8])>, i32> {
     let mut list = Vec::new();
     if bytes.is_empty() {
@@ -158,6 +196,8 @@ pub(super) enum Policy {
     Biometrics,
     /// `verifyPolicyDeviceOwnerAuthenticationWithWatch`'s.
     Watch,
+    /// `verifyBootPolicy`'s.
+    Boot,
 }
 
 impl Policy {
@@ -172,6 +212,7 @@ impl Policy {
             | b"UserIdentificationWithBiometrics"
             | b"DeviceOwnerAuthenticationWithBiometrics" => Some(Self::Biometrics),
             b"DeviceOwnerAuthenticationWithWatch" => Some(Self::Watch),
+            b"BootPolicy" => Some(Self::Boot),
             _ => None,
         }
     }
@@ -203,6 +244,16 @@ pub(super) fn watch() -> (bool, Vec<u8>) {
     let mut bytes = Vec::new();
     node(&mut bytes, WATCH, REQUIRED, 0);
     (false, bytes)
+}
+
+/// BootPolicy with or without a volume owner's valid credential (`owner`):
+/// a lone passcode leaf.
+pub(super) fn boot(owner: bool) -> (bool, Vec<u8>) {
+    let state = if owner { SATISFIED } else { REQUIRED };
+    let mut bytes = Vec::new();
+    node(&mut bytes, PASSCODE, state, PASSCODE_DATA);
+    bytes.extend_from_slice(&BOOT_POLICY_FLAGS.to_le_bytes());
+    (owner, bytes)
 }
 
 /// Whether `policy` is satisfied with or without a PasscodeValidated

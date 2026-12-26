@@ -24,7 +24,7 @@ use crate::{
     boot_policy::OsEnvironment,
     boot_selection::{BootVolume, VolumeType, uuid_text},
     im4m, im4p,
-    installed::{COMPONENT_LIMIT, KERNEL_LIMIT},
+    installed::{COMPONENT_LIMIT, KERNEL_LIMIT, plist_string},
     local_policy::PolicyAuthority,
     root_selection::Root,
 };
@@ -37,7 +37,7 @@ use stela_contracts::refuse;
 use {
     stela_formats::apfs, stela_formats::apfs::ApfsError, stela_formats::apfs::Container,
     stela_formats::apfs::FileKind, stela_formats::apfs::Volume,
-    stela_formats::apfs::volume::ROOT_DIR_INO_NUM, stela_formats::img4,
+    stela_formats::apfs::volume::ROOT_DIR_INO_NUM, stela_formats::builds, stela_formats::img4,
     stela_formats::payload::ReadAt, stela_formats::preboot, stela_formats::sha256,
 };
 
@@ -216,6 +216,44 @@ fn inventory(root: &[Staged], firmware: Option<&[Staged]>) -> String {
         }
     }
     out
+}
+
+/// The product version and build an update installs, from the
+/// `SystemVersion.plist` of its proposed Cryptex1
+/// ([`preboot::proposed_system_versions`]): the boot bundle admits a build,
+/// and picks its protocol values, by name. Without exactly one that names
+/// both, the newest tested build stands in and the second value says why, so
+/// that a staged update is not refused for what macOS wrote beside it.
+fn target_version(proposed: &[(String, Vec<u8>)]) -> ((String, String), Option<String>) {
+    let stand_in = |why: String| {
+        let tested = builds::DEFAULT;
+        (
+            (tested.version.to_string(), tested.build.to_string()),
+            Some(format!(
+                "{why}; the update boots with the protocol values of {} ({})",
+                tested.build, tested.version
+            )),
+        )
+    };
+    let [(path, bytes)] = proposed else {
+        return stand_in(format!(
+            "Preboot has {} readable proposed Cryptex1 SystemVersion.plist files, not one",
+            proposed.len()
+        ));
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return stand_in(format!("{path} is not UTF-8"));
+    };
+    let field = |key: &str| {
+        let value = plist_string(text, key).ok().flatten();
+        value.filter(|value| !value.is_empty())
+    };
+    match (field("ProductVersion"), field("ProductBuildVersion")) {
+        (Some(version), Some(build)) => ((version, build), None),
+        _ => stand_in(format!(
+            "{path} names no ProductVersion and ProductBuildVersion"
+        )),
+    }
 }
 
 /// The manifest tag an object was personalized under: its payload type.
@@ -697,13 +735,16 @@ pub fn prepare<R: ReadAt>(
         .within(|| refuse!("the Cryptex1 tickets"))?
         .iter()
         .any(|board| *board == format!("{target}dev"));
+    // A Preboot volume that does not read names none either.
+    let proposed = preboot::proposed_system_versions(reader.container).unwrap_or_default();
+    let ((product_version, product_build), version_gap) = target_version(&proposed);
     let extra: Vec<Input> = trust_caches.iter().skip(1).map(Decoded::input).collect();
     let inputs = Inputs {
         target: Target {
             product_type,
             device_class: format!("{target}{}", if development { "dev" } else { "ap" }),
-            product_version: String::new(),
-            product_build: String::new(),
+            product_version,
+            product_build,
             variant: UPDATE_VARIANT.into(),
             chip_id: id("CHIP"),
             board_id: id("BORD"),
@@ -747,6 +788,7 @@ pub fn prepare<R: ReadAt>(
         source: ramdisk.source,
     };
     let mut bundle = boot_bundle::prepare_owned(&inputs, owned, &options)?;
+    bundle.manifest.unresolved.extend(version_gap);
     if manifest_bytes.is_none() {
         bundle
             .manifest
@@ -1030,6 +1072,72 @@ mod tests {
         })
         .unwrap();
         assert_eq!((taken, set_aside), (usual, None));
+    }
+
+    fn system_version(version: &str, build: &str) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+             \t<key>ProductBuildVersion</key>\n\t<string>{build}</string>\n\
+             \t<key>ProductVersion</key>\n\t<string>{version}</string>\n</dict>\n</plist>\n"
+        )
+        .into_bytes()
+    }
+
+    fn proposed(bytes: Vec<u8>) -> (String, Vec<u8>) {
+        ("G/cryptex1/proposed/SystemVersion.plist".into(), bytes)
+    }
+
+    #[test]
+    fn an_update_boots_as_the_build_its_proposed_cryptex1_names() {
+        // Without a name the bundle refused "macOS build  is not supported".
+        assert!(builds::find("").is_err());
+        let ((version, build), gap) =
+            target_version(&[proposed(system_version("27.2.1", "26B131"))]);
+        assert_eq!(
+            (version.as_str(), build.as_str(), gap),
+            ("27.2.1", "26B131", None)
+        );
+        // The bundle admits it with its nearest build's values.
+        assert_eq!(builds::find(&build).unwrap().build, "26B123");
+        // Another macOS version stays named, for the bundle to refuse.
+        let other = target_version(&[proposed(system_version("28.0", "27A100"))]);
+        assert_eq!(other.0.1, "27A100");
+        assert!(builds::find(&other.0.1).is_err());
+    }
+
+    #[test]
+    fn without_one_readable_proposed_cryptex1_the_newest_tested_build_stands_in() {
+        let truncated = b"<plist><dict><key>ProductVersion</key><string>27.2".to_vec();
+        for (files, why) in [
+            (vec![], "0 readable proposed"),
+            (
+                vec![
+                    proposed(system_version("27.2.1", "26B131")),
+                    proposed(system_version("27.3", "26C62")),
+                ],
+                "2 readable proposed",
+            ),
+            (vec![proposed(Vec::new())], "names no ProductVersion"),
+            (
+                vec![proposed(b"bplist00".to_vec())],
+                "names no ProductVersion",
+            ),
+            (vec![proposed(truncated)], "names no ProductVersion"),
+            (
+                vec![proposed(system_version("27.2.1", ""))],
+                "names no ProductVersion",
+            ),
+            (vec![proposed(vec![0xff, 0xfe])], "is not UTF-8"),
+        ] {
+            let ((version, build), gap) = target_version(&files);
+            assert_eq!(
+                (version.as_str(), build.as_str()),
+                (builds::DEFAULT.version, builds::DEFAULT.build)
+            );
+            let gap = gap.unwrap();
+            assert!(gap.contains(why), "{gap}");
+            assert!(gap.contains("protocol values of 26B123"), "{gap}");
+        }
     }
 
     #[test]

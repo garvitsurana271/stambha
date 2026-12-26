@@ -42,6 +42,13 @@ pub const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plis
 pub const CRYPTEX_SYSTEM_VERSION: &str = "cryptex1/current/SystemVersion.plist";
 /// Where the volume group keeps its active Cryptex1.
 const CRYPTEX_CURRENT: &str = "cryptex1/current";
+/// The `SystemVersion.plist` of the Cryptex1 a prepared software update
+/// proposes, which the update installs (26B123 to 26B131:
+/// `ramrod_splat_cleanup` removes `<group>/cryptex1/proposed` when an apply
+/// is abandoned).
+const CRYPTEX_PROPOSED_SYSTEM_VERSION: &str = "cryptex1/proposed/SystemVersion.plist";
+/// The largest `SystemVersion.plist` this reads.
+const SYSTEM_VERSION_LIMIT: u64 = 64 * 1024;
 /// The SEP firmware on the iBootSystemContainer's iSCPreboot volume, which
 /// `seputil` loads at boot.
 const SEP_FIRMWARE: &str = "SFR/current/sep-firmware.img4";
@@ -497,6 +504,50 @@ fn personalized_boards(names: &[String], ecid: Option<u64>) -> Vec<String> {
     found
 }
 
+/// The `SystemVersion.plist` of every volume group's proposed Cryptex1, with
+/// its path: the version a prepared software update installs. Empty without a
+/// Preboot volume or a prepared update.
+pub fn proposed_system_versions<R: ReadAt>(
+    container: &mut Container<R>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    group_files(
+        container,
+        CRYPTEX_PROPOSED_SYSTEM_VERSION,
+        SYSTEM_VERSION_LIMIT,
+    )
+}
+
+/// The file at `path` under each System volume group's Preboot directory,
+/// with its full path. One that is absent, not a file, larger than `limit` or
+/// not read is left out.
+fn group_files<R: ReadAt>(
+    container: &mut Container<R>,
+    path: &str,
+    limit: u64,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let preboot = match container.volume_with_role(APFS_VOL_ROLE_PREBOOT) {
+        Err(ApfsError::NotFound(_)) => return Ok(Vec::new()),
+        volume => volume?,
+    };
+    let groups = system_groups(container)?;
+    let groups = volume_groups(container, &preboot, &groups)?;
+    let device = &mut container.device;
+    let mut found = Vec::new();
+    for group in groups {
+        let path = format!("{group}/{path}");
+        let Ok(inode) = preboot.lookup(device, &path, true) else {
+            continue;
+        };
+        if inode.kind != FileKind::Regular || inode.size.max(inode.logical_size()) > limit {
+            continue;
+        }
+        if let Ok(bytes) = preboot.read(device, &inode) {
+            found.push((path, bytes));
+        }
+    }
+    Ok(found)
+}
+
 /// The SEP firmware image of the machine's iBootSystemContainer, with its
 /// path; `None` when `source` has no such partition or it has no image.
 pub fn sep_firmware<R: ReadAt>(source: &mut R) -> Result<Option<(String, Vec<u8>)>> {
@@ -749,6 +800,30 @@ mod tests {
             isc_file(&mut main, "pattern.bin", SFR_MANIFEST_LIMIT)?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_volume_groups_file_is_read_up_to_its_limit() -> Result<()> {
+        let mut container = Container::open(fixture(), 0)?;
+        // The fixture has no prepared update.
+        assert!(proposed_system_versions(&mut container)?.is_empty());
+        let (_, sets) = candidates(&mut container)?;
+        let object = sets[0].require(b"krnl")?;
+        let group = &sets[0].volume_group;
+        let path = object.path.strip_prefix(&format!("{group}/")).unwrap();
+        let [(full, bytes)] = &group_files(&mut container, path, object.bytes)?[..] else {
+            panic!("one file");
+        };
+        assert_eq!((full, bytes.len() as u64), (&object.path, object.bytes));
+        // Too large, a directory, absent, or outside the group: left out.
+        assert!(group_files(&mut container, path, object.bytes - 1)?.is_empty());
+        for path in ["boot", "cryptex1", "", "boot/active/SystemVersion.plist"] {
+            assert!(
+                group_files(&mut container, path, u64::MAX)?.is_empty(),
+                "{path}"
+            );
+        }
         Ok(())
     }
 

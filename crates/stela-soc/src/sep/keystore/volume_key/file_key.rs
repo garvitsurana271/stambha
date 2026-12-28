@@ -133,19 +133,44 @@ pub(super) fn recognizes(command: u8) -> bool {
 /// A volume's loaded class keys.
 pub(super) struct ClassKeys {
     volume: [u8; UUID_BYTES],
+    /// The volume's owner, as its VEK names it ([`super::Vek::owner`]).
+    owner: Option<[u8; UUID_BYTES]>,
     root: Zeroizing<[u8; 32]>,
 }
 
 impl ClassKeys {
-    pub(super) fn new(volume: [u8; UUID_BYTES], vek: &[u8; KEY_BYTES]) -> Self {
+    pub(super) fn new(
+        volume: [u8; UUID_BYTES],
+        owner: Option<[u8; UUID_BYTES]>,
+        vek: &[u8; KEY_BYTES],
+    ) -> Self {
         Self {
             volume,
+            owner,
             root: derive(vek, CLASS_ROOT_DOMAIN, &volume),
         }
     }
 
     pub(super) fn volume(&self) -> [u8; UUID_BYTES] {
         self.volume
+    }
+
+    pub(super) fn owner(&self) -> Option<[u8; UUID_BYTES]> {
+        self.owner
+    }
+
+    /// `owner` owns the volume from now on, when these are the class keys of
+    /// `volume`'s `vek`. Anyone can have a new VEK made that names a loaded
+    /// volume, so its UUID alone does not prove it the volume's.
+    pub(super) fn bind_owner(
+        &mut self,
+        volume: [u8; UUID_BYTES],
+        vek: &[u8; KEY_BYTES],
+        owner: Option<[u8; UUID_BYTES]>,
+    ) {
+        if self.volume == volume && self.root == derive(vek, CLASS_ROOT_DOMAIN, &volume) {
+            self.owner = owner;
+        }
     }
 
     fn key(&self, class: u32) -> Zeroizing<[u8; 32]> {

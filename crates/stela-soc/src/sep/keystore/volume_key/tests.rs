@@ -1013,3 +1013,282 @@ fn no_context_becomes_an_owners_without_the_passphrase_that_opens_the_kek() {
     assert!(unwrap_for(&mut elsewhere, &mut link, verify, &right).is_err());
     assert!(link.owner_contexts().is_empty());
 }
+
+/// A user's verifier, as `aks_fv_new_verifier` makes it.
+fn new_verifier(keys: &mut VolumeKeys, user: &[u8], secret: &[u8]) -> Vec<u8> {
+    let request = Request::new().word(VERIFIER_TYPE).blob(secret).blob(user);
+    let reply = send(keys, NEW_KEK, 0, request, &mut Vec::new()).unwrap();
+    reply_fields(&reply).blob().unwrap().to_vec()
+}
+
+/// `vek` bound to the user of `verifier`, as opendirectoryd binds a
+/// volume's first user.
+fn bind(keys: &mut VolumeKeys, secret: &[u8], verifier: &[u8], vek: &[u8]) -> Vec<u8> {
+    let blobs = [secret, verifier, vek];
+    let reply = protect(keys, SET_USER_PROTECTION, blobs, &mut Vec::new()).unwrap();
+    reply_fields(&reply).blob().unwrap().to_vec()
+}
+
+fn owners_exist(keys: &mut VolumeKeys) -> bool {
+    match protect(keys, OWNERS_EXIST, [&[]; 3], &mut Vec::new()) {
+        // Success carries an output, which user space needs to see it.
+        Ok(reply) => {
+            assert_eq!(reply, [2, 0, 0, 0, 0x30, 0, 0, 0]);
+            true
+        }
+        Err(refusal) => {
+            assert!(refusal.to_string().contains("owners are not known"));
+            false
+        }
+    }
+}
+
+fn kek_state(keys: &mut VolumeKeys, kek: &[u8]) -> Result<Vec<u8>> {
+    let request = Request::new().blob(kek);
+    send(keys, GET_BLOB_STATE, 0, request, &mut Vec::new())
+}
+
+#[test]
+fn the_user_a_loaded_volume_is_bound_to_is_its_owner() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    // Nothing is loaded yet, so nothing is known.
+    assert!(!owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &verifier).is_err());
+
+    // At a start the volume opens by its system seal, or by its user's.
+    for blobs in [[&[][..], &[], &bound], [b"password", &verifier, &bound]] {
+        protect(&mut keys, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).unwrap();
+        assert!(owners_exist(&mut keys));
+        // The dictionary, byte for byte as `_decode_fv_blob_state` reads it.
+        let reply = kek_state(&mut keys, &verifier).unwrap();
+        let mut fields = reply_fields(&reply);
+        let mut expected = alloc::vec![0x31, 85];
+        expected.extend_from_slice(&[0x30, 7, 12, 1, b'f', 2, 2, 0x10, 0x00]);
+        expected.extend_from_slice(&[0x30, 22, 12, 2, b'i', b'd', 4, 16]);
+        expected.extend_from_slice(&USER);
+        expected.extend_from_slice(&[0x30, 23, 12, 3, b'k', b'i', b'd', 4, 16]);
+        expected.extend_from_slice(&USER);
+        expected.extend_from_slice(&[0x30, 7, 12, 2, b'k', b't', 2, 1, 2]);
+        expected.extend_from_slice(&[0x30, 7, 12, 2, b'k', b'v', 2, 1, 1]);
+        expected.extend_from_slice(&[0x30, 14, 12, 2, b's', b'r', 4, 8]);
+        expected.extend_from_slice(&[0; 8]);
+        expected[1] = (expected.len() - 2) as u8;
+        assert_eq!(fields.blob().unwrap(), expected);
+        fields.end().unwrap();
+        // The VEK's own state is unchanged by it.
+        let protection = (SYSTEM_PROTECTED | USER_PROTECTED) as u8;
+        let vek_state = state(&mut keys, &bound);
+        assert_eq!(vek_state[2..9], [0x30, 6, 12, 1, b'f', 2, 1]);
+        assert_eq!(vek_state[9], protection);
+    }
+    // What the answer rests on is reported once.
+    let mut notes = Vec::new();
+    for _ in 0..2 {
+        protect(&mut keys, OWNERS_EXIST, [&[]; 3], &mut notes).unwrap();
+    }
+    assert!(notes.is_empty());
+
+    // Unloading the volume, or dropping its state, forgets the owner.
+    for operation in [UNLOAD_CLASS_KEYS, REMOVE_VEK_STATE] {
+        load_class_keys(&mut keys, &bound);
+        assert!(owners_exist(&mut keys));
+        protect(&mut keys, operation, [&[], &[], &bound], &mut Vec::new()).unwrap();
+        assert!(!owners_exist(&mut keys));
+        assert!(kek_state(&mut keys, &verifier).is_err());
+    }
+}
+
+#[test]
+fn an_owner_answer_reports_what_it_rests_on_once() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    let mut notes = Vec::new();
+    assert!(protect(&mut keys, OWNERS_EXIST, [&[]; 3], &mut notes).is_err());
+    assert!(notes.is_empty());
+    load_class_keys(&mut keys, &bound);
+    for _ in 0..2 {
+        protect(&mut keys, OWNERS_EXIST, [&[]; 3], &mut notes).unwrap();
+    }
+    assert_eq!(notes, [DERIVED_OWNERS]);
+}
+
+#[test]
+fn a_loaded_volume_without_a_bound_user_has_no_owner() {
+    let (mut keys, _) = keys(1);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    // Bound to the device alone.
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    load_class_keys(&mut keys, &system);
+    assert!(!owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &verifier).is_err());
+    // Made under a KEK, with no system seal.
+    let (user_only, _) = new_vek(&mut keys, b"password", &verifier);
+    let blobs = [&b"password"[..], &verifier, &user_only];
+    protect(&mut keys, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).unwrap();
+    assert!(!owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &verifier).is_err());
+    // Protected by a password of the volume, not of a user.
+    let disk_user = new_verifier(&mut keys, &VOLUME, b"password");
+    let bound = bind(&mut keys, b"password", &disk_user, &system);
+    load_class_keys(&mut keys, &bound);
+    assert!(!owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &disk_user).is_err());
+}
+
+#[test]
+fn binding_a_user_to_a_loaded_volume_makes_that_user_its_owner() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    load_class_keys(&mut keys, &system);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    // A binding the secret does not open changes nothing.
+    let wrong = [&b"wrong"[..], &verifier, &system];
+    assert!(protect(&mut keys, SET_USER_PROTECTION, wrong, &mut Vec::new()).is_err());
+    assert!(!owners_exist(&mut keys));
+    bind(&mut keys, b"password", &verifier, &system);
+    assert!(owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &verifier).is_ok());
+    // Another user's verifier is no owner's.
+    let other = new_verifier(&mut keys, &[0x33; 16], b"password");
+    assert!(kek_state(&mut keys, &other).is_err());
+}
+
+#[test]
+fn only_a_binding_or_load_that_succeeds_changes_its_own_volumes_owner() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    load_class_keys(&mut keys, &system);
+    // A user bound to another volume, not loaded, does not own this one.
+    let request = Request::new().blob(&[]).blob(&[]).blob(&[0x44; 16]);
+    let reply = send(&mut keys, NEW_VEK, 0, request, &mut Vec::new()).unwrap();
+    let elsewhere = reply_fields(&reply).blob().unwrap().to_vec();
+    bind(&mut keys, b"password", &verifier, &elsewhere);
+    assert!(!owners_exist(&mut keys));
+    // Its owner stays known when a later load of the volume is refused.
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    assert!(owners_exist(&mut keys));
+    let mut forged = bound.clone();
+    forged[24] ^= 1;
+    let blobs = [&[][..], &[], &forged];
+    assert!(protect(&mut keys, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).is_err());
+    assert!(owners_exist(&mut keys));
+    assert!(kek_state(&mut keys, &verifier).is_ok());
+}
+
+#[test]
+fn binding_a_new_key_that_names_a_loaded_volume_leaves_its_owner() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    load_class_keys(&mut keys, &bound);
+    // Neither another user nor a "Disk User" needs the owner's password or
+    // the volume's key to bind a new VEK of the same UUID.
+    for user in [[0x66; 16], VOLUME] {
+        let (fresh, _) = new_vek(&mut keys, &[], &[]);
+        let other = new_verifier(&mut keys, &user, b"other");
+        bind(&mut keys, b"other", &other, &fresh);
+        assert!(owners_exist(&mut keys));
+        assert!(kek_state(&mut keys, &verifier).is_ok());
+        assert!(kek_state(&mut keys, &other).is_err());
+    }
+    // The loaded VEK, bound to another user, has that owner.
+    let other = new_verifier(&mut keys, &[0x66; 16], b"other");
+    bind(&mut keys, b"other", &other, &bound);
+    assert!(kek_state(&mut keys, &other).is_ok());
+    assert!(kek_state(&mut keys, &verifier).is_err());
+}
+
+#[test]
+fn a_foreign_or_changed_volume_names_no_owner() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    // Another machine's SEP does not load it, so it learns no owner.
+    let (mut other, _) = self::keys(2);
+    let blobs = [&[][..], &[], &bound];
+    assert!(protect(&mut other, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).is_err());
+    assert!(!owners_exist(&mut other));
+    assert!(kek_state(&mut other, &verifier).is_err());
+    // Nor does this one take a volume or user written into the header.
+    for index in [8, 24] {
+        let mut forged = bound.clone();
+        forged[index] ^= 1;
+        let blobs = [&[][..], &[], &forged];
+        assert!(protect(&mut keys, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).is_err());
+    }
+    // A user seal added to the flags alone is refused as well.
+    let mut forged = system.clone();
+    forged[4] |= USER_SEAL as u8;
+    forged[24..40].copy_from_slice(&USER);
+    let last = forged.len() - 1;
+    forged[last] = 1;
+    let blobs = [&[][..], &[], &forged];
+    assert!(protect(&mut keys, LOAD_CLASS_KEYS, blobs, &mut Vec::new()).is_err());
+    assert!(!owners_exist(&mut keys));
+}
+
+#[test]
+fn a_malformed_owner_query_refuses_while_an_owner_is_known() {
+    let (mut keys, _) = keys(1);
+    let (system, _) = new_vek(&mut keys, &[], &[]);
+    let verifier = new_verifier(&mut keys, &USER, b"password");
+    let bound = bind(&mut keys, b"password", &verifier, &system);
+    load_class_keys(&mut keys, &bound);
+    assert!(owners_exist(&mut keys));
+    let query = |value: u64, blobs: [&[u8]; 3]| {
+        Request::new()
+            .word(OWNERS_EXIST)
+            .lword(value)
+            .blob(blobs[0])
+            .blob(blobs[1])
+            .blob(blobs[2])
+    };
+    // libaks sends u64 0 and no blobs, and names no volume.
+    for request in [
+        query(1, [&[]; 3]),
+        query(0, [b"x", &[], &[]]),
+        query(0, [&[], &verifier, &[]]),
+        query(0, [&[], &[], &bound]),
+        query(0, [&[]; 3]).word(0),
+        Request::new().word(OWNERS_EXIST).lword(0),
+    ] {
+        assert!(send(&mut keys, SET_PROTECTION, 0, request, &mut Vec::new()).is_err());
+    }
+    let request = query(0, [&[]; 3]);
+    assert!(send(&mut keys, SET_PROTECTION, 1, request, &mut Vec::new()).is_err());
+    // A KEK cut short, of another format or type, or with bytes after it.
+    let mut magic = verifier.clone();
+    magic[0] ^= 1;
+    let mut kind = verifier.clone();
+    kind[4] ^= 1;
+    let long = [&verifier[..], &[0]].concat();
+    for bad in [&[][..], &verifier[1..], &magic, &kind, &long] {
+        assert!(kek_state(&mut keys, bad).is_err());
+    }
+    let request = Request::new().blob(&verifier).word(0);
+    assert!(send(&mut keys, GET_BLOB_STATE, 0, request, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn wide_numbers_are_the_shortest_positive_der_integers() {
+    for value in 0..=255 {
+        assert_eq!(wide_number(value.into()), number(value));
+    }
+    for (value, bytes) in [
+        (0x100, &[2, 2, 1, 0][..]),
+        (0x1000, &[2, 2, 0x10, 0]),
+        (0x7fff, &[2, 2, 0x7f, 0xff]),
+        (0x8000, &[2, 3, 0, 0x80, 0]),
+        (u32::MAX, &[2, 5, 0, 0xff, 0xff, 0xff, 0xff]),
+    ] {
+        assert_eq!(wide_number(value), bytes);
+    }
+}

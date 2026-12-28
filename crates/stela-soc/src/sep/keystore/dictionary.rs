@@ -12,6 +12,14 @@ pub(super) fn number(value: u8) -> Vec<u8> {
     }
 }
 
+/// [`number`] for a value that may not fit a byte: the shortest DER INTEGER
+/// that stays positive.
+pub(super) fn wide_number(value: u32) -> Vec<u8> {
+    let bits = u32::BITS - value.leading_zeros();
+    let bytes = u64::from(value).to_be_bytes();
+    tagged(2, &bytes[bytes.len() - (bits / 8 + 1) as usize..])
+}
+
 /// Only fixed-size, internally authored fields reach this encoder.
 pub(super) fn tagged(tag: u8, bytes: &[u8]) -> Vec<u8> {
     assert!(bytes.len() < 256);

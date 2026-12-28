@@ -56,7 +56,9 @@
 //! 0x12b88). The body is the file's length at 0, the file at 8, and the tag at
 //! 0x4008, 0x4010 bytes in all. A reply carries the value after the reply
 //! header, in 36, 40 and 80 bytes; result 0xe says the policy lacks the tag,
-//! which the caller does not treat as a failure (B 0x14128).
+//! which the caller does not treat as a failure (B 0x14128). A digest is also
+//! read from the system recoveryOS's policy, which Apple signed
+//! ([`super::system_policy`]).
 //!
 //! **Renewal.** A software update's finalize (26B123 `_unified_finalize`
 //! 0x1b7e95108) asks the SEP to rebind a policy it already holds to the
@@ -109,7 +111,8 @@
 //! authorization is creation's, so an empty ACM is accepted: the brain goes
 //! on without one when it was given none.
 use super::{
-    Denied, HEADER_BYTES, SUCCESS, delivered, nonces::PolicyNonces, not_supported, reply_header,
+    Authority, Denied, HEADER_BYTES, SUCCESS, delivered, nonces, not_supported, reply_header,
+    system_policy,
 };
 use crate::Result;
 use crate::sep::{
@@ -417,8 +420,14 @@ fn policy(
     })
 }
 
-/// The value of the tag `body` asks for in the policy file it shows.
-fn read(command: u32, body: &[u8], key: &PolicyKey) -> Result<Option<Vec<u8>>> {
+/// The value of the tag `body` asks for in the policy file it shows: this
+/// SEP's own, or for a digest one `system` reads.
+fn read(
+    command: u32,
+    body: &[u8],
+    key: &PolicyKey,
+    system: impl FnOnce(&[u8], [u8; 4]) -> Result<Option<[u8; DIGEST_BYTES]>>,
+) -> Result<Option<Vec<u8>>> {
     if body.len() != READ_BYTES {
         return Err(refuse!(
             "SEP LocalPolicy tag read is not libbootpolicy's size"
@@ -429,9 +438,23 @@ fn read(command: u32, body: &[u8], key: &PolicyKey) -> Result<Option<Vec<u8>>> {
     if length > FILE_BYTES {
         return Err(refuse!("SEP LocalPolicy tag read shows too long a file"));
     }
-    let policy = local_policy::verify(&body[FILE_AT..FILE_AT + length], key.public())
-        .map_err(|_| refuse!("SEP LocalPolicy tag read shows a policy that is not this SEP's"))?;
+    let file = &body[FILE_AT..FILE_AT + length];
     let tag = word(TAG_AT).to_be_bytes();
+    let policy = match local_policy::verify(file, key.public()) {
+        Ok(policy) => policy,
+        Err(_) if command == READ_DIGEST => {
+            let digest = system(file, tag).map_err(|cause| {
+                refuse!("SEP LocalPolicy tag read shows neither this SEP's policy nor Apple's")
+                    .because(cause)
+            })?;
+            return Ok(digest.map(|digest| digest.to_vec()));
+        }
+        Err(_) => {
+            return Err(refuse!(
+                "SEP LocalPolicy tag read shows a policy that is not this SEP's"
+            ));
+        }
+    };
     Ok(match command {
         READ_BOOLEAN => policy
             .boolean_tag(tag)
@@ -487,10 +510,10 @@ pub(super) fn request<B: Backend>(
     frame: Frame,
     payload: &mut dyn Payload,
     store: &Nonces<B>,
-    nonces: &PolicyNonces,
     kexts: Option<&Kexts>,
-    owners: &[[u8; 16]],
+    authority: &Authority<'_>,
 ) -> core::result::Result<Frame, Refusal> {
+    let owners = authority.owners;
     let unsupported =
         |reason: stela_contracts::Refusal| Refusal::answered(reason, not_supported(frame));
     let mut body = vec![0; frame.data as usize - HEADER_BYTES];
@@ -504,12 +527,16 @@ pub(super) fn request<B: Backend>(
             return Ok(reply);
         }
         if matches!(command, READ_BOOLEAN | READ_INTEGER | READ_DIGEST) {
-            return Ok(match read(command, &body, &key)? {
+            let system = |file: &[u8], tag| {
+                let nonces = nonces::recovery_digests(store)?;
+                system_policy::verify(file, authority.system_root, &nonces)?.digest_tag(tag)
+            };
+            return Ok(match read(command, &body, &key, system)? {
                 Some(value) => [&reply_header(SUCCESS)[..], &value].concat(),
                 None => reply_header(TAG_ABSENT).to_vec(),
             });
         }
-        let nonce = nonces.proposed_local(store)?;
+        let nonce = nonces::proposed_local(store)?;
         let committed =
             || crate::sep::policy::committed_digest(store, crate::sep::store::PolicyNonce::MacOs);
         if command == RENEW {

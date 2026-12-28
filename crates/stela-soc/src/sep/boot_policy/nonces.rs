@@ -152,6 +152,31 @@ fn stored<B: Backend>(store: &Nonces<B>, which: PolicyNonce) -> crate::Result<Op
     }
 }
 
+/// The digest of the local nonce update in progress, which a policy made
+/// during it binds as `lpnh`.
+pub(super) fn proposed_local<B: Backend>(
+    store: &Nonces<B>,
+) -> crate::Result<[u8; policy::DIGEST_BYTES]> {
+    let update = stored(store, PolicyNonce::MacOs)?.ok_or(refuse!(
+        "SEP LocalPolicy creation is outside a local policy nonce update"
+    ))?;
+    Ok(update.proposed_digest())
+}
+
+/// The digests a system recoveryOS policy of this machine can bind as
+/// `ronh`: the committed nonce's, and the live proposal's.
+pub(super) fn recovery_digests<B: Backend>(
+    store: &Nonces<B>,
+) -> crate::Result<alloc::vec::Vec<[u8; policy::DIGEST_BYTES]>> {
+    let committed = policy::committed_digest(store, PolicyNonce::Recovery)?;
+    // A stale proposal binds nothing, and leaves the committed policy as it is.
+    let proposed = stored(store, PolicyNonce::Recovery).ok().flatten();
+    Ok(committed
+        .into_iter()
+        .chain(proposed.map(|update| update.proposed_digest()))
+        .collect())
+}
+
 /// The proposals themselves are durable in the store; only the staged first
 /// recoveryOS nonce is kept here, for the boot that set it.
 #[derive(Default)]
@@ -166,18 +191,6 @@ impl PolicyNonces {
     /// whose recoveryOS LocalPolicy setup had Apple sign for its digest.
     pub(super) fn set_first_recovery(&mut self, nonce: [u8; POLICY_NONCE_BYTES]) {
         self.first_recovery = Some(Zeroizing::new(nonce));
-    }
-
-    /// The digest of the local nonce update in progress, which a policy made
-    /// during it binds as `lpnh`.
-    pub(super) fn proposed_local<B: Backend>(
-        &self,
-        store: &Nonces<B>,
-    ) -> crate::Result<[u8; policy::DIGEST_BYTES]> {
-        let update = stored(store, PolicyNonce::MacOs)?.ok_or(refuse!(
-            "SEP LocalPolicy creation is outside a local policy nonce update"
-        ))?;
-        Ok(update.proposed_digest())
     }
 
     pub(super) fn request<B: Backend>(

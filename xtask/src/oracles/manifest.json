@@ -1,5 +1,15 @@
 [
   {
+    "package": "stela-soc",
+    "test": "a_policy_apple_signed_passes_under_apples_root",
+    "source": "crates/stela-soc/src/sep/boot_policy/system_policy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_TEST_SYSTEM_POLICY"
+    ],
+    "reason": "requires a system recoveryOS LocalPolicy that Apple signed in STELA_TEST_SYSTEM_POLICY"
+  },
+  {
     "package": "stela-loader",
     "test": "approved_downloads_match_recipe_and_license_content_pins",
     "source": "crates/stela-loader/src/host_firmware/recipes/wireless_resource_tests.rs",

@@ -16,25 +16,35 @@
 //! 0x124-byte request with the ACM's u16 length at 0x20 and the ACM at 0x22,
 //! answered by a bare 32-byte header.
 //!
+//! **Measure the system recoveryOS**, command 0x51 (26C91
+//! `__create_system_recoveryos_sidp_measurements` +0x21c84), framed and
+//! answered the same: [13] its policy, [14] its fallback's or nothing, and
+//! [8], [12], [10], [11] and [5] as above. Finalize sends it for the current
+//! and the proposed policy of a system recoveryOS that the update replaces,
+//! and requires both to succeed. Apple signs these policies
+//! ([`super::system_policy`]); the SEP measures only this machine's.
+//!
 //! What a real SEP derives from these is not recovered. Stambha's keystore
 //! seals nothing to LocalPolicy measurements, so the SEP checks each request
 //! and its authorization and keeps nothing: the policies themselves remain
 //! the boot's to verify. Both require a non-empty ACM naming a context whose
 //! owner's passcode this SEP verified.
 use super::{
-    Denied, HEADER_BYTES, SUCCESS, delivered,
+    Authority, Denied, HEADER_BYTES, SUCCESS, delivered,
     local_policy::{ACM_BYTES, fields, integer},
-    not_supported, reply_header,
+    nonces, not_supported, reply_header, system_policy,
 };
 use crate::Result;
 use crate::sep::{
     message::Frame,
+    store::{Backend, Nonces},
     transaction::{Payload, Refusal},
 };
 use alloc::{vec, vec::Vec};
 use stela_contracts::refuse;
 
 pub(super) const MEASURE: u32 = 0x50;
+pub(super) const MEASURE_SYSTEM: u32 = 0x51;
 pub(super) const FINALIZE: u32 = 0x4d;
 const FINALIZE_BYTES: usize = 0x124;
 /// The measure reply: the header and an empty body's u32 length.
@@ -49,9 +59,11 @@ const POLICY: usize = 9;
 const MODE: usize = 10;
 const MODERN: usize = 11;
 const FILE: usize = 12;
+const SYSTEM_POLICY: usize = 13;
+const FALLBACK_POLICY: usize = 14;
 
 pub(super) fn accepts(command: u32) -> bool {
-    matches!(command, MEASURE | FINALIZE)
+    matches!(command, MEASURE | MEASURE_SYSTEM | FINALIZE)
 }
 
 /// A non-empty ACM naming an owner-verified context.
@@ -64,7 +76,13 @@ fn authorize(acm: &[u8], owners: &[[u8; 16]]) -> Result<(), Denied> {
     super::local_policy::authorize(acm, owners)
 }
 
-fn measure(body: &[u8], owners: &[[u8; 16]]) -> Result<(), Denied> {
+/// Check the measure `command`. `system` verifies a system recoveryOS policy.
+fn measure(
+    command: u32,
+    body: &[u8],
+    owners: &[[u8; 16]],
+    system: impl Fn(&[u8]) -> Result<()>,
+) -> Result<(), Denied> {
     let (length, encoded) = body
         .split_first_chunk::<4>()
         .ok_or(refuse!("SEP SiDP measure has no DER length"))?;
@@ -81,9 +99,17 @@ fn measure(body: &[u8], owners: &[[u8; 16]]) -> Result<(), Denied> {
         return Err(refuse!("SEP SiDP measure format is not modeled").into());
     }
     authorize(take(AUTHORIZATION)?, owners)?;
-    let policy = take(POLICY)?;
+    let (policy, fallback) = if command == MEASURE_SYSTEM {
+        (take(SYSTEM_POLICY)?, take(FALLBACK_POLICY)?)
+    } else {
+        (take(POLICY)?, &[][..])
+    };
     let file = take(FILE)?;
-    if policy.is_empty() || policy.len() > FILE_BYTES || file.len() > FILE_BYTES {
+    if policy.is_empty()
+        || [policy, fallback, file]
+            .iter()
+            .any(|f| f.len() > FILE_BYTES)
+    {
         return Err(refuse!("SEP SiDP measure carries an empty or too long file").into());
     }
     for flag in [MODE, MODERN] {
@@ -93,6 +119,12 @@ fn measure(body: &[u8], owners: &[[u8; 16]]) -> Result<(), Denied> {
     }
     if fields.iter().any(Option::is_some) {
         return Err(refuse!("SEP SiDP measure has an unmodeled field").into());
+    }
+    if command == MEASURE_SYSTEM {
+        system(policy)?;
+        if !fallback.is_empty() {
+            system(fallback)?;
+        }
     }
     Ok(())
 }
@@ -109,18 +141,24 @@ fn finalize(body: &[u8], owners: &[[u8; 16]]) -> Result<(), Denied> {
 }
 
 /// Check a measure or finalize and its authorization; keep nothing.
-pub(super) fn request(
+pub(super) fn request<B: Backend>(
     command: u32,
     frame: Frame,
     payload: &mut dyn Payload,
-    owners: &[[u8; 16]],
+    store: &Nonces<B>,
+    authority: &Authority<'_>,
 ) -> core::result::Result<Frame, Refusal> {
+    let owners = authority.owners;
     let unsupported =
         |reason: stela_contracts::Refusal| Refusal::answered(reason, not_supported(frame));
     let mut body = vec![0; frame.data as usize - HEADER_BYTES];
     payload.input(&mut body).map_err(unsupported)?;
-    let reply: Vec<u8> = if command == MEASURE {
-        measure(&body, owners).map_err(|denied| denied.answer(frame))?;
+    let reply: Vec<u8> = if command != FINALIZE {
+        let system = |policy: &[u8]| {
+            let nonces = nonces::recovery_digests(store)?;
+            system_policy::verify(policy, authority.system_root, &nonces).map(drop)
+        };
+        measure(command, &body, owners, system).map_err(|denied| denied.answer(frame))?;
         let mut reply = reply_header(SUCCESS).to_vec();
         reply.resize(MEASURE_REPLY_BYTES, 0);
         reply

@@ -50,7 +50,10 @@
 //! Finalize then hands the SEP its SiDP measurements and their finalize
 //! ([`sidp`], 0x50 and 0x4d) and has it renew the policies of the volume
 //! groups it is not updating for the proposed local nonce
-//! ([`local_policy`], 0x13).
+//! ([`local_policy`], 0x13). When the update replaces the system recoveryOS
+//! too, finalize also measures that one's current and proposed policies
+//! (0x51) and reads the proposed one's `nsih` (0x3d); these Apple signs
+//! ([`system_policy`]).
 //!
 //! Owner-bearing nonce bodies, remote nonce transactions, SIP flags
 //! and tags remain explicit refusals; restored logs the last two as
@@ -58,9 +61,14 @@
 //! whose failure restored logs as "proceeding anyways", and which skips the
 //! default LocalPolicy ([`local_policy`]).
 //! A frame or header outside the envelope gets a transport failure.
+//!
+//! Every refusal names its command and the result it answers, so that the
+//! log, which prints a refusal's text once per start, has a line for each
+//! command and reason.
 mod local_policy;
 mod nonces;
 mod sidp;
+mod system_policy;
 use super::{
     Entropy,
     endpoint::Service,
@@ -193,6 +201,14 @@ impl Denied {
     }
 }
 
+/// Whose word a LocalPolicy or SiDP request can rest on.
+struct Authority<'a> {
+    /// The ACM contexts the volume owner's passcode was verified for.
+    owners: &'a [[u8; 16]],
+    /// Who signs a system recoveryOS policy.
+    system_root: &'a system_policy::Root,
+}
+
 #[derive(Default)]
 pub struct BootPolicy {
     nonces: nonces::PolicyNonces,
@@ -203,6 +219,30 @@ pub struct BootPolicy {
     /// The booted OS the current OS type reports
     /// ([`BootPolicy::set_current_os`]).
     current_os: Option<stela_soc_data::sep::CurrentOs>,
+    system_root: system_policy::Root,
+}
+
+/// `refusal` with the command it refuses and how it is answered. The guest
+/// chooses the number, so only those libbootpolicy could send are named.
+fn named(command: u32, refusal: Refusal) -> Refusal {
+    let result = refusal
+        .answer
+        .as_ref()
+        .and_then(|answer| answer.output.get(4..8))
+        .map(|result| u32::from_le_bytes(result.try_into().unwrap()));
+    let what = match (command, result) {
+        (0x100.., _) => refuse!("SEP BootPolicy command above 255 is refused"),
+        (_, Some(result)) => refuse!(
+            "SEP BootPolicy command {command} is refused with result {result}",
+            command,
+            result
+        ),
+        (_, None) => refuse!("SEP BootPolicy command {command} gets no result", command),
+    };
+    Refusal {
+        reason: what.because(refusal.reason),
+        ..refusal
+    }
 }
 
 impl BootPolicy {
@@ -273,28 +313,37 @@ impl BootPolicy {
                 "SEP BootPolicy command header is not libbootpolicy's"
             )));
         }
+        self.command(word(4), frame, payload, store, entropy)
+            .map_err(|refusal| named(word(4), refusal))
+    }
+
+    /// Answer `command`, whose header has been read.
+    fn command<B: Backend>(
+        &mut self,
+        command: u32,
+        frame: Frame,
+        payload: &mut dyn Payload,
+        store: &mut Nonces<B>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Frame, Refusal> {
+        let length = frame.data as usize;
         let unsupported =
             |reason: stela_contracts::Refusal| Refusal::answered(reason, not_supported(frame));
-        if nonces::accepts(word(4)) {
-            return self.nonces.request(word(4), frame, payload, store, entropy);
+        let authority = Authority {
+            owners: &self.owner_contexts,
+            system_root: &self.system_root,
+        };
+        if nonces::accepts(command) {
+            return self.nonces.request(command, frame, payload, store, entropy);
         }
-        if local_policy::accepts(word(4)) {
+        if local_policy::accepts(command) {
             let kexts = self.kexts.as_ref();
-            let owners = &self.owner_contexts;
-            return local_policy::request(
-                word(4),
-                frame,
-                payload,
-                store,
-                &self.nonces,
-                kexts,
-                owners,
-            );
+            return local_policy::request(command, frame, payload, store, kexts, &authority);
         }
-        if sidp::accepts(word(4)) {
-            return sidp::request(word(4), frame, payload, &self.owner_contexts);
+        if sidp::accepts(command) {
+            return sidp::request(command, frame, payload, store, &authority);
         }
-        if word(4) == CURRENT_OS_TYPE && length == HEADER_BYTES {
+        if command == CURRENT_OS_TYPE && length == HEADER_BYTES {
             let os = self.current_os.ok_or(unsupported(refuse!(
                 "SEP BootPolicy OS type names an OS whose type is not recovered"
             )))?;
@@ -304,14 +353,14 @@ impl BootPolicy {
             payload.output(&reply).map_err(unsupported)?;
             return Ok(delivered(frame, OS_TYPE_REPLY_BYTES));
         }
-        if word(4) == LINKED_MANIFEST_TAGS && length == HEADER_BYTES {
+        if command == LINKED_MANIFEST_TAGS && length == HEADER_BYTES {
             // No pairs: a zero count and zeroed entries.
             let mut reply = [0; LINKED_MANIFEST_TAGS_REPLY_BYTES];
             reply[..HEADER_BYTES].copy_from_slice(&reply_header(SUCCESS));
             payload.output(&reply).map_err(unsupported)?;
             return Ok(delivered(frame, LINKED_MANIFEST_TAGS_REPLY_BYTES));
         }
-        if word(4) == CREATE_KCOS_TOKEN {
+        if command == CREATE_KCOS_TOKEN {
             return Err(unsupported(refuse!(
                 "SEP BootPolicy kcOS token is refused: Stambha cannot boot kcOS"
             )));

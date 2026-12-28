@@ -396,10 +396,7 @@ fn a_live_proposal_survives_a_power_cycle_and_commits_after_it() {
     let mut policy = BootPolicy::default();
     assert_eq!(success(&mut policy, &mut store, LOCAL.proposed), local);
     assert_eq!(success(&mut policy, &mut store, PROPOSED_DIGEST), recovery);
-    assert_eq!(
-        policy.nonces.proposed_local(&store).unwrap()[..],
-        local[HEADER_BYTES..]
-    );
+    assert_eq!(proposed_local(&store).unwrap()[..], local[HEADER_BYTES..]);
     success(&mut policy, &mut store, END);
     success(&mut policy, &mut store, STOP_INTERRUPTIBLE);
     success(&mut policy, &mut store, LOCAL.end);
@@ -506,7 +503,7 @@ fn a_proposal_from_before_its_nonces_last_commit_is_refused_and_spent() {
         .propose_made(PolicyNonce::MacOs, epoch - 1, [9; 32])
         .unwrap();
     let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
-    assert!(policy.nonces.proposed_local(&store).is_err());
+    assert!(proposed_local(&store).is_err());
     for op in [LOCAL.proposed, START_INTERRUPTIBLE, STOP_INTERRUPTIBLE] {
         let refused = ask(&mut policy, &mut store, &mut command(op)).unwrap_err();
         assert!(refused.answer.is_some());

@@ -1186,6 +1186,39 @@ impl Keybags {
         self.find(handle).ok().map(Bag::state)
     }
 
+    /// Conservatively require first unlock even for class 8. Session binding is by negative UID. A new
+    /// bag for the same UID must never be able to reopen an old reference.
+    pub(super) fn user_reference_root(
+        &self,
+        handle: i32,
+        kind: super::user_reference::Kind,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        if handle > -3 {
+            return Err(refuse!("SEP expected a bound user keybag"));
+        }
+        let bag = self.find(handle)?;
+        if bag.state() & BEEN_UNLOCKED == 0 {
+            return Err(refuse!("SEP user reference requires first unlock"));
+        }
+        Ok(mac(
+            &bag.device,
+            &[
+                match kind {
+                    super::user_reference::Kind::Kyber1024 => {
+                        b"Stela user reference class 8 type 10 v1"
+                    }
+                    super::user_reference::Kind::Symmetric => {
+                        b"Stela user reference class 10 type 0 v1"
+                    }
+                    super::user_reference::Kind::P256 => b"Stela user reference class 10 type 4 v1",
+                    super::user_reference::Kind::P384 => b"Stela user reference class 10 type 7 v1",
+                },
+                &handle.to_le_bytes(),
+                &bag.header.uuid,
+            ],
+        ))
+    }
+
     /// Unlock the bag at `handle` with `secret`: at once for a bag without
     /// a passcode, after the KEK derivation otherwise.
     fn unlock(&mut self, handle: i32, secret: &[u8], reply: Unlocked) -> Result<Outcome> {

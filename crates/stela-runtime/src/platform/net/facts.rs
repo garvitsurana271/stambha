@@ -1,14 +1,14 @@
 //! Counted facts about a bridged guest's traffic to Apple's services: name
 //! lookups and their answers, HTTPS connection attempts and resets, TLS
-//! handshakes and plaintext alerts, and the guest's clock against a time
-//! server's. A sign-in that fails while other traffic works then shows
+//! handshakes and plaintext alerts, and NTP requests and replies.
+//! A sign-in that fails while other traffic works then shows
 //! whether a name went unanswered, a server refused or reset connections,
-//! TLS stopped with an alert, or the guest's clock was off.
+//! TLS stopped with an alert, or no time server replied.
 //!
 //! The observer reads frame headers only, never changes or keeps a frame,
 //! and keeps no name, address or payload in its line: only counts, alert
-//! codes and the two clocks. Addresses of Apple's servers are kept in a
-//! small table, to count connections to them, and never logged. Apple's
+//! codes and the last time server's timestamp. A small table of Apple
+//! server addresses helps count connections and is never logged. Apple's
 //! services are told by a fixed list of their domains, matched against a
 //! lookup's question or a TLS client hello's server name.
 
@@ -76,9 +76,9 @@ pub struct Facts {
     /// with its count.
     server_alerts: Vec<(u8, u64)>,
     guest_alerts: Vec<(u8, u64)>,
-    /// The guest's clock in its last time request, and the server's in
-    /// the last reply, in Unix seconds.
-    guest_clock: Option<u64>,
+    ntp_requests: u64,
+    ntp_replies: u64,
+    /// Transmit time advertised by the last NTP reply, in Unix seconds.
     server_clock: Option<u64>,
     apple: Vec<[u8; 16]>,
     next_address: usize,
@@ -103,7 +103,9 @@ impl Facts {
                     self.apple_lookups.asked += u64::from(apple);
                     self.changed = true;
                 } else if destination == 123 && data.len() >= 48 && data[0] & 7 == 3 {
-                    self.guest_clock = ntp_seconds(&data[40..48]);
+                    // A client may randomize the entire transmit timestamp.
+                    // It says nothing reliable about the clock used for sign-in.
+                    self.ntp_requests += 1;
                     self.changed = true;
                 }
             }
@@ -151,7 +153,8 @@ impl Facts {
                 if source == 53 && data.len() >= 12 && data[2] & 0x80 != 0 {
                     self.reply(data);
                 } else if source == 123 && data.len() >= 48 && data[0] & 7 == 4 {
-                    self.server_clock = ntp_seconds(&data[40..48]);
+                    self.ntp_replies += 1;
+                    self.server_clock = ntp_server_seconds(data);
                     self.changed = true;
                 }
             }
@@ -210,21 +213,22 @@ impl Facts {
                 .collect::<Vec<_>>()
                 .join(","),
         };
-        let clock = |seconds: Option<u64>| match seconds {
+        let server_clock = match self.server_clock {
             Some(seconds) => format!("{seconds}"),
-            None => String::from("unseen"),
+            None if self.ntp_replies == 0 => String::from("unseen"),
+            None => String::from("unavailable"),
         };
         Some(format!(
             "dns {} apple_dns {} https {} apple_https {} tls_alerts server={} guest={} \
-             time_request_clock guest={} server={}",
+             ntp requests={} replies={} last_server_unix={server_clock}",
             lookups(self.lookups),
             lookups(self.apple_lookups),
             connections(self.connections),
             connections(self.apple_connections),
             alerts(&self.server_alerts),
             alerts(&self.guest_alerts),
-            clock(self.guest_clock),
-            clock(self.server_clock),
+            self.ntp_requests,
+            self.ntp_replies,
         ))
     }
 
@@ -440,16 +444,20 @@ fn is_apple(name: &[u8]) -> bool {
     })
 }
 
-/// An NTP timestamp's seconds as Unix seconds, none for a zero one. A
-/// value below 2^31 is in the era after 2036, as RFC 4330 reads it.
-fn ntp_seconds(timestamp: &[u8]) -> Option<u64> {
-    let seconds = u64::from(u32::from_be_bytes(timestamp.get(..4)?.try_into().ok()?));
+/// Ignore unsynchronized servers, control replies and unset timestamps.
+/// A value below 2^31 is in the era after 2036, as RFC 4330 reads it.
+fn ntp_server_seconds(data: &[u8]) -> Option<u64> {
+    let timestamp = data.get(40..44)?;
+    if data[0] >> 6 == 3 || !(1..=15).contains(&data[1]) {
+        return None;
+    }
+    let seconds = u64::from(u32::from_be_bytes(timestamp.try_into().ok()?));
     let seconds = match seconds {
         0 => return None,
         1..0x8000_0000 => seconds + (1 << 32),
         _ => seconds,
     };
-    Some(seconds - NTP_UNIX)
+    seconds.checked_sub(NTP_UNIX)
 }
 
 #[cfg(test)]

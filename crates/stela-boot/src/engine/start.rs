@@ -35,7 +35,8 @@ fn from_disk(
     partition: alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>,
     options: &mut Options,
     adopt_ecid: bool,
-    bluetooth: bool,
+    bluetooth: Option<stela_soc::machine::UsbBluetooth>,
+    ethernet: Option<[u8; 6]>,
     tsc_hz: u64,
 ) -> Vec<(String, Vec<u8>)> {
     crate::status::begin("Reading macOS's boot files from its disk");
@@ -69,7 +70,7 @@ fn from_disk(
         ),
         ..boot_bundle::Options::default()
     };
-    if bluetooth {
+    if bluetooth.is_some() {
         defaults
             .overlay
             .push(stela_formats::boot_bundle::schema::OverlayProperty {
@@ -118,6 +119,16 @@ fn from_disk(
             volume: options.boot_volume,
             kexts: &kexts,
             adopt_ecid,
+            j473: installed::J473Devices {
+                virtual_serials: true,
+                ethernet,
+                modeled_bt_hci: match bluetooth {
+                    Some(stela_soc::machine::UsbBluetooth::Model) => {
+                        Some(stela_soc::usb::hci::model::address)
+                    }
+                    _ => None,
+                },
+            },
             ..installed::Request::default()
         };
         let mut defaults = defaults;
@@ -615,7 +626,14 @@ fn open_host(
             partition,
             options,
             adopt_ecid,
-            devices.host_bluetooth.is_some(),
+            devices
+                .host_bluetooth
+                .as_ref()
+                .map(bluetooth::HostBluetooth::kind),
+            devices
+                .guest_network
+                .as_ref()
+                .map(|network| network.mac().0),
             handoff.tsc_hz,
         )
     });

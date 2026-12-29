@@ -274,6 +274,9 @@ impl SepOs {
             .services
             .as_mut()
             .ok_or(refuse!("SEP application service has no native handler"))?;
+        services
+            .credentials
+            .set_time(port.access.now / (crate::counter::FREQUENCY_HZ / 1000));
         let mut payload = Ool {
             buffers: self.buffers.iter().find(|b| b.service() == frame.service),
             port: &mut *port,

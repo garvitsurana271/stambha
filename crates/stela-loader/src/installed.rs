@@ -107,6 +107,65 @@ pub struct Request<'a> {
     /// names when it holds none for the options' ECID: the ECID is an
     /// option of the USB that installed, and a USB made again has another.
     pub adopt_ecid: bool,
+    /// Devices actually exposed by the firmware for this installed boot.
+    pub j473: J473Devices,
+}
+
+/// Board data for the J473 template. The virtual serials and modeled
+/// controller's address follow the installed ECID, even after adoption.
+#[derive(Clone, Copy, Default)]
+pub struct J473Devices {
+    /// Supply Stela inventory identifiers for missing factory serials.
+    pub virtual_serials: bool,
+    pub ethernet: Option<[u8; 6]>,
+    pub modeled_bt_hci: Option<fn(u64) -> [u8; 6]>,
+}
+
+impl J473Devices {
+    fn populate(self, target_type: &str, options: &mut Options) {
+        if !target_type.eq_ignore_ascii_case("J473") {
+            return;
+        }
+        let ecid = options.ecid.filter(|id| *id != 0);
+        if self.virtual_serials
+            && let Some(id) = ecid
+        {
+            // These are virtual inventory labels, not factory credentials.
+            // Keep them independent of the boot medium, NIC and OS version.
+            // J473's two 32-byte slots have room for the label and a NUL.
+            for (key, role) in [("SrNm", "VM"), ("MLB#", "MLB")] {
+                options.syscfg.entry(key.into()).or_insert_with(|| {
+                    let digest = sha256(format!("Stela/J473/{role}/{id:016x}").as_bytes());
+                    format!("STELA-{role}-{}", digest[..16].to_ascii_uppercase()).into_bytes()
+                });
+            }
+        }
+        let bluetooth = self.modeled_bt_hci.zip(ecid).map(|(address, id)| {
+            let mut bytes = address(id);
+            // HCI BD_ADDR is least significant octet first. The ADT
+            // macaddr and syscfg providers use network order.
+            bytes.reverse();
+            bytes
+        });
+        for (provider, key, value) in [
+            ("ethaddr", "EMac", self.ethernet),
+            ("btaddr", "BMac", bluetooth),
+        ] {
+            let Some(address) = value else { continue };
+            if address == [0; 6] || address[0] & 1 != 0 {
+                continue;
+            }
+            // Preserve explicit board data, including the fallback when
+            // only syscfg was supplied. Some J473 nodes use EMac alone.
+            if options.mac_addresses.contains_key(provider) || options.syscfg.contains_key(key) {
+                continue;
+            }
+            options
+                .mac_addresses
+                .insert(provider.into(), address.to_vec());
+            options.syscfg.insert(key.into(), address.to_vec());
+        }
+    }
 }
 
 /// The collection of `request`'s kexts, linked against `kernel`, and what
@@ -801,6 +860,7 @@ pub fn prepare<R: ReadAt>(
     };
     let mut options = options.placed_at(inputs.dram_base()?);
     options.ecid = ecid;
+    request.j473.populate(&target_type, &mut options);
     options.security.kexts = kexts;
     options.boot_command = Some(crate::handoff::installed_command(
         options.boot_command,
@@ -915,6 +975,102 @@ pub fn prepare_disk<R: ReadAt>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn j473_inventory_survives_reboot_and_is_scoped_to_the_machine() {
+        let devices = J473Devices {
+            virtual_serials: true,
+            ..Default::default()
+        };
+        let boot = |ecid| {
+            let mut options = Options {
+                ecid: Some(ecid),
+                ..Options::default()
+            };
+            devices.populate("J473", &mut options);
+            options.syscfg
+        };
+        let first = boot(42);
+        assert_eq!(first, boot(42));
+        let other = boot(43);
+        for (key, prefix) in [("SrNm", "STELA-VM-"), ("MLB#", "STELA-MLB-")] {
+            let value = &first[key];
+            assert!(value.starts_with(prefix.as_bytes()));
+            assert!(value.len() < 32 && !value.contains(&0));
+            assert_ne!(value, &other[key]);
+        }
+        assert_ne!(first["SrNm"], first["MLB#"]);
+        assert!(boot(0).is_empty());
+    }
+
+    #[test]
+    fn j473_inventory_respects_board_selection_and_explicit_configuration() {
+        let devices = J473Devices {
+            virtual_serials: true,
+            ..Default::default()
+        };
+        let mut options = Options::default();
+        devices.populate("J473", &mut options);
+        assert!(options.syscfg.is_empty());
+        options.ecid = Some(42);
+        devices.populate("J414s", &mut options);
+        J473Devices::default().populate("J473", &mut options);
+        assert!(options.syscfg.is_empty());
+        for (key, missing) in [("SrNm", "MLB#"), ("MLB#", "SrNm")] {
+            let mut custom = options.clone();
+            custom.syscfg.insert(key.into(), b"explicit".to_vec());
+            devices.populate("j473", &mut custom);
+            assert_eq!(custom.syscfg[key], b"explicit");
+            assert!(custom.syscfg[missing].starts_with(b"STELA-"));
+        }
+    }
+
+    #[test]
+    fn j473_uses_the_guests_ethernet_and_modeled_bluetooth_in_network_order() {
+        let devices = J473Devices {
+            virtual_serials: false,
+            ethernet: Some([2, 1, 2, 3, 4, 5]),
+            modeled_bt_hci: Some(|id| [id as u8, 4, 3, 2, 1, 6]),
+        };
+        let mut options = Options {
+            ecid: Some(19),
+            ..Options::default()
+        };
+        devices.populate("J414s", &mut options);
+        assert!(options.mac_addresses.is_empty() && options.syscfg.is_empty());
+        devices.populate("J473", &mut options);
+        assert_eq!(options.mac_addresses["ethaddr"], [2, 1, 2, 3, 4, 5]);
+        assert_eq!(options.mac_addresses["btaddr"], [6, 1, 2, 3, 4, 19]);
+        assert_eq!(options.syscfg["EMac"], options.mac_addresses["ethaddr"]);
+        assert_eq!(options.syscfg["BMac"], options.mac_addresses["btaddr"]);
+        assert_eq!((options.mac_addresses.len(), options.syscfg.len()), (2, 2));
+    }
+
+    #[test]
+    fn j473_does_not_invent_devices_or_mask_explicit_sources() {
+        let mut options = Options::default();
+        for ethernet in [None, Some([0; 6]), Some([1; 6])] {
+            J473Devices {
+                virtual_serials: false,
+                ethernet,
+                modeled_bt_hci: Some(|_| panic!("missing ECID")),
+            }
+            .populate("J473", &mut options);
+            assert!(options.mac_addresses.is_empty() && options.syscfg.is_empty());
+        }
+        options.ecid = Some(2);
+        options.syscfg.insert("EMac".into(), vec![4; 6]);
+        options.mac_addresses.insert("btaddr".into(), vec![8; 6]);
+        J473Devices {
+            virtual_serials: false,
+            ethernet: Some([2; 6]),
+            modeled_bt_hci: Some(|_| [6; 6]),
+        }
+        .populate("J473", &mut options);
+        assert_eq!(options.syscfg["EMac"], [4; 6]);
+        assert_eq!(options.mac_addresses["btaddr"], [8; 6]);
+        assert_eq!((options.mac_addresses.len(), options.syscfg.len()), (1, 1));
+    }
 
     #[test]
     fn reads_root_hash_records_as_apfs_prepare_cryptex_writes_them() {

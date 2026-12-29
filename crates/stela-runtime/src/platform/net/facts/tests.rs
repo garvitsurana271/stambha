@@ -97,6 +97,9 @@ fn client_hello(server: &str) -> Vec<u8> {
 fn ntp(mode: u8, seconds: u32) -> Vec<u8> {
     let mut data = vec![0; 48];
     data[0] = 0x20 | mode;
+    if mode == 4 {
+        data[1] = 2;
+    }
     data[40..44].copy_from_slice(&seconds.to_be_bytes());
     data
 }
@@ -167,7 +170,7 @@ fn apple_lookups_and_connections_are_counted_apart_without_names_or_addresses() 
         "dns asked=4 answered=2 empty=1 failed=1 apple_dns asked=2 answered=1 empty=0 failed=1 \
          https attempts=2 accepted=1 reset=1 tls_hello=0 server_hello=0 apple_https attempts=1 \
          accepted=1 reset=1 tls_hello=0 server_hello=0 tls_alerts server=none guest=none \
-         time_request_clock guest=unseen server=unseen"
+         ntp requests=0 replies=0 last_server_unix=unseen"
     );
     assert!(!line.contains("apple.com") && !line.contains("17.253"));
     assert_eq!(facts.line(), None);
@@ -216,21 +219,49 @@ fn a_client_hello_names_apple_servers_and_alerts_are_counted() {
     assert!(line.contains("tls_alerts server=42x1 guest=48x1"), "{line}");
 }
 
-/// The guest's clock in its time request and the server's in the reply,
-/// as Unix seconds, the era after 2036 included.
 #[test]
-fn time_requests_show_the_guest_and_server_clocks() {
+fn randomized_request_timestamps_are_not_guest_clocks() {
     let mut facts = Facts::default();
-    // 2026-11-17 and, for the guest, 2052 (past the NTP era's end).
-    let server = (1_794_900_000 + NTP_UNIX) as u32;
-    let guest = (2_600_000_000 + NTP_UNIX - (1 << 32)) as u32;
-    facts.outbound(&ipv4(17, GUEST, OTHER, &udp(123, 123, &ntp(3, guest))));
+    // Both a plausible but unrelated date and a value before the Unix epoch.
+    for field in [(1_736_979_033 + NTP_UNIX) as u32, 0x8000_0000] {
+        facts.outbound(&ipv4(17, GUEST, OTHER, &udp(50123, 123, &ntp(3, field))));
+    }
+    let line = facts.line().unwrap();
+    assert!(
+        line.ends_with("ntp requests=2 replies=0 last_server_unix=unseen"),
+        "{line}"
+    );
+    assert!(!line.contains("1736979033"));
+    assert_eq!(facts.line(), None);
+    let server = (1_798_314_744 + NTP_UNIX) as u32;
+    facts.inbound(&ipv4(17, OTHER, GUEST, &udp(123, 50123, &ntp(4, server))));
+    let line = facts.line().unwrap();
+    assert!(
+        line.ends_with("ntp requests=2 replies=1 last_server_unix=1798314744"),
+        "{line}"
+    );
+}
+
+#[test]
+fn server_times_handle_the_era_change_and_ignore_unusable_replies() {
+    let mut facts = Facts::default();
+    let server = (2_600_000_000 + NTP_UNIX - (1 << 32)) as u32;
     facts.inbound(&ipv4(17, OTHER, GUEST, &udp(123, 123, &ntp(4, server))));
     let line = facts.line().unwrap();
     assert!(
-        line.ends_with("time_request_clock guest=2600000000 server=1794900000"),
+        line.ends_with("ntp requests=0 replies=1 last_server_unix=2600000000"),
         "{line}"
     );
+
+    let mut unsynced = ntp(4, server);
+    unsynced[0] |= 0xc0;
+    let mut kiss_of_death = ntp(4, server);
+    kiss_of_death[1] = 0;
+    for data in [unsynced, kiss_of_death, ntp(4, 0), ntp(4, 0x8000_0000)] {
+        facts.inbound(&ipv4(17, OTHER, GUEST, &udp(123, 123, &data)));
+        let line = facts.line().unwrap();
+        assert!(line.ends_with("last_server_unix=unavailable"), "{line}");
+    }
 }
 
 /// Truncated and malformed frames are passed over, never read past.

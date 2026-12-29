@@ -25,7 +25,7 @@
 //! [`Processors::plan`]: stela_boot_core::aperture::Processors::plan
 use super::PROCESSORS;
 use crate::engine::interrupts::{
-    NATIVE_WAKE_VECTOR, NETWORK_VECTOR, SHOOTDOWN_VECTOR, SIGNAL_VECTOR, TIMER_VECTOR,
+    GPU_VECTOR, NATIVE_WAKE_VECTOR, NETWORK_VECTOR, SHOOTDOWN_VECTOR, SIGNAL_VECTOR, TIMER_VECTOR,
 };
 use core::{
     arch::{asm, x86_64::__cpuid_count},
@@ -71,6 +71,7 @@ const _: () = assert!(
     (TIMER_VECTOR >> 4) as u64 <= JOB_PRIORITY
         && (SIGNAL_VECTOR >> 4) as u64 <= JOB_PRIORITY
         && (NETWORK_VECTOR >> 4) as u64 <= JOB_PRIORITY
+        && (GPU_VECTOR >> 4) as u64 <= JOB_PRIORITY
         && 0x5f >> 4 <= JOB_PRIORITY
 );
 

@@ -15,7 +15,7 @@
 use super::*;
 use super::{
     aliases::{aliases, owned_table},
-    capture::LEAVES,
+    capture::{DIRECTORIES, LEAVES},
 };
 use crate::{
     engine::host::{HostOwner, MmioRoots, RootIdentity},
@@ -158,7 +158,7 @@ impl Size {
     fn slots(self) -> core::ops::Range<usize> {
         match self {
             Size::Page => 0..LEAVES * ENTRIES,
-            Size::Large => LEAVES..ENTRIES,
+            Size::Large => LEAVES..DIRECTORIES * ENTRIES,
         }
     }
     /// The size a request maps with: 2 MiB pages when it is 2 MiB aligned at
@@ -229,7 +229,9 @@ impl Platform {
             Size::Page => {
                 owned_table(wire, wire.leaves[index / ENTRIES])?.wrapping_add(index % ENTRIES)
             }
-            Size::Large => owned_table(wire, wire.directory)?.wrapping_add(index),
+            Size::Large => {
+                owned_table(wire, wire.directories[index / ENTRIES])?.wrapping_add(index % ENTRIES)
+            }
         })
     }
     fn address(&self, size: Size, index: usize) -> u64 {
@@ -564,10 +566,10 @@ impl Source {
         });
         let mut written = Vec::new();
         written
-            .try_reserve_exact(LEAVES + 1)
+            .try_reserve_exact(LEAVES + DIRECTORIES)
             .map_err(refused("MMIO aperture: room for the aperture's table list"))?;
         written.extend_from_slice(&wire.leaves);
-        written.push(wire.directory);
+        written.extend_from_slice(&wire.directories);
         for &table in &written {
             crate::native_memory::cache::verify_writeback(
                 crate::layout::physical(table),
@@ -587,32 +589,34 @@ impl Source {
         platform.check_context(space).map_err(named(
             "the boot processor's root does not share the aperture",
         ))?;
-        for root in catalog.roots() {
-            let mut table = *root;
-            for level in (2..wire.levels).rev() {
-                let slot = ((wire.virtual_base >> (12 + 9 * level)) & 511) as usize;
-                // SAFETY: an owned table page.
-                let entry = unsafe {
-                    owned_table(wire, table)
-                        .map_err(named("a root's aperture path leaves the capture's tables"))?
-                        .add(slot)
-                        .read_volatile()
-                };
-                if entry & (PRESENT | HUGE) != PRESENT {
+        for (index, &directory) in wire.directories.iter().enumerate() {
+            let base = wire.virtual_base + index as u64 * DIRECTORY_BYTES;
+            for root in catalog.roots() {
+                let mut table = *root;
+                for level in (2..wire.levels).rev() {
+                    let slot = ((base >> (12 + 9 * level)) & 511) as usize;
+                    // SAFETY: an owned table page.
+                    let entry = unsafe {
+                        owned_table(wire, table)
+                            .map_err(named("a root's aperture path leaves the capture's tables"))?
+                            .add(slot)
+                            .read_volatile()
+                    };
+                    if entry & (PRESENT | HUGE) != PRESENT {
+                        return Err(refuse(&alloc::format!(
+                            "root {root:#x} has entry {entry:#x} at level {level} of the aperture's path"
+                        )));
+                    }
+                    table = entry & ADDRESS;
+                }
+                if table != directory {
                     return Err(refuse(&alloc::format!(
-                        "root {root:#x} has entry {entry:#x} at level {level} of the aperture's path"
+                        "root {root:#x} reaches {table:#x}, not the aperture's directory {directory:#x}"
                     )));
                 }
-                table = entry & ADDRESS;
-            }
-            if table != wire.directory {
-                return Err(refuse(&alloc::format!(
-                    "root {root:#x} reaches {table:#x}, not the aperture's directory {:#x}",
-                    wire.directory
-                )));
             }
         }
-        let directory = owned_table(wire, wire.directory).map_err(named(
+        let directory = owned_table(wire, wire.directories[0]).map_err(named(
             "the aperture's directory is not a table page the capture owns",
         ))?;
         for (index, &leaf) in wire.leaves.iter().enumerate() {

@@ -89,7 +89,7 @@ impl Default for Sets {
 }
 
 /// The entries a [`Table`] holds.
-pub const ENTRIES: usize = 8;
+pub const ENTRIES: usize = 32;
 
 /// One TTBR0 value a native switch may write.
 #[repr(C)]
@@ -207,8 +207,9 @@ pub enum Cr3 {
 pub struct Places {
     /// The PE's [`Table`].
     pub table: Place,
-    /// `ChainControl::contexts` and `salts`.
+    /// `ChainControl::contexts`, `moves` and `salts`.
     pub contexts: Place,
+    pub moves: Place,
     pub salts: Place,
     /// The transition table's contexts generation.
     pub contexts_generation: Place,
@@ -260,27 +261,29 @@ pub fn switch_thunk(
     // The entry for the value, of the table's generation.
     asm.place(Rdx, places.table);
     asm.mov_load(Qword, R9, table(offset_of!(Table, generation)));
-    let mut hits = Vec::new();
-    for index in 0..ENTRIES {
-        let at = offset_of!(Table, entries) + index * size_of::<Entry>();
-        asm.alu_load(Alu::Cmp, Qword, Rax, table(at + offset_of!(Entry, value)));
-        let other = asm.jcc8(Cond::Ne);
-        asm.alu_load(
-            Alu::Cmp,
-            Qword,
-            R9,
-            table(at + offset_of!(Entry, generation)),
-        );
-        let old = asm.jcc8(Cond::Ne);
-        asm.lea(Qword, R8, table(at));
-        hits.push(asm.jmp());
-        asm.bind(other);
-        asm.bind(old);
-    }
+    asm.lea(Qword, R8, table(offset_of!(Table, entries)));
+    asm.lea(
+        Qword,
+        Rcx,
+        table(offset_of!(Table, entries) + ENTRIES * size_of::<Entry>()),
+    );
+    let search = asm.len();
+    asm.alu_load(Alu::Cmp, Qword, Rax, entry(offset_of!(Entry, value)));
+    let other = asm.jcc8(Cond::Ne);
+    asm.alu_load(
+        Alu::Cmp,
+        Qword,
+        R9,
+        entry(offset_of!(Entry, generation)),
+    );
+    let hit = asm.jcc8(Cond::E);
+    asm.bind(other);
+    asm.alu_imm8(Alu::Add, Qword, R8, size_of::<Entry>() as i8);
+    asm.alu(Alu::Cmp, Qword, R8, Rcx);
+    let next_entry = asm.jcc8(Cond::B);
+    asm.bind_back(next_entry, search);
     misses.push(asm.jmp());
-    for hit in hits {
-        asm.bind(hit);
-    }
+    asm.bind(hit);
     // Made in this state: the upper half's context is the entry's.
     asm.place(Rcx, places.contexts);
     asm.mov_load(Qword, Rcx, Mem::base(Rcx, 8));
@@ -359,6 +362,8 @@ pub fn switch_thunk(
     asm.place(Rcx, places.contexts);
     asm.mov_load(Qword, Rax, entry(offset_of!(Entry, lower)));
     asm.mov_store(Qword, Mem::base(Rcx, 0), Rax);
+    asm.place(Rcx, places.moves);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, 0), 1);
     asm.place(Rcx, places.salts);
     asm.mov_load(Dword, Rax, entry(offset_of!(Entry, salt)));
     asm.mov_store(Dword, Mem::base(Rcx, 0), Rax);

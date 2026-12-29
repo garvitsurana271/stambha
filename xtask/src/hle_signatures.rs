@@ -40,20 +40,32 @@ pub const CANDIDATES: [(Id, &[&str]); 5] = [
         Id::Memmove,
         &[
             "__platform_memmove",
+            "__platform_memmove$VARIANT$Base",
             "__platform_memcpy",
             "_platform_memmove",
             "_memmove",
             "_memcpy",
-            "_platform_memcpy",
+            "_bcopy",
         ],
     ),
     (
         Id::Bzero,
-        &["__platform_bzero", "_platform_bzero", "_bzero", "___bzero"],
+        &[
+            "__platform_bzero",
+            "__platform_bzero$VARIANT$Base",
+            "_platform_bzero",
+            "_bzero",
+            "___bzero",
+        ],
     ),
     (
         Id::Memset,
-        &["__platform_memset", "_platform_memset", "_memset"],
+        &[
+            "__platform_memset",
+            "__platform_memset$VARIANT$Base",
+            "_platform_memset",
+            "_memset",
+        ],
     ),
     (
         Id::Memcmp,
@@ -68,7 +80,11 @@ pub const CANDIDATES: [(Id, &[&str]); 5] = [
     ),
     (
         Id::Strlen,
-        &["__platform_strlen", "_platform_strlen", "_strlen"],
+        &[
+            "__platform_strlen",
+            "_platform_strlen",
+            "_strlen",
+        ],
     ),
 ];
 

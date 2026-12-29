@@ -188,6 +188,9 @@ pub struct Handoff {
     /// The ACPI PM timer's port (`firmware::pm_timer_port`), 0 without one,
     /// for the same reason.
     pub(crate) pm_timer_port: u16,
+    /// Direct-mapped BAR2 (command and allocation region) of the hosted Reims
+    /// PCI device when `--hosted-reims-base` is configured. Empty when absent.
+    pub(crate) hosted_reims_region: Region,
 }
 
 /// A read of the firmware's real-time clock: its time as UTC and its

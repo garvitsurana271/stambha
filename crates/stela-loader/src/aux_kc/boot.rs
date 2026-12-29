@@ -1,8 +1,8 @@
 //! The boot kernel collection an auxiliary collection links against: its
 //! identity, its base and the symbols each of its fileset entries defines.
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 
-use super::fit;
+use super::{fit, fixups::Signature};
 use crate::{Result, Within};
 use object::{
     LittleEndian as LE, macho,
@@ -14,6 +14,13 @@ use crate::kernel_collection::KernelCollection;
 
 /// The kernel's entry, which defines every `com.apple.kpi.*` interface.
 pub const KERNEL: &str = "com.apple.kernel";
+
+/// A virtual method in the boot collection, before XNU applies its fixup.
+#[derive(Clone, Copy)]
+pub(super) struct Method {
+    pub address: u64,
+    pub signature: Signature,
+}
 
 pub struct BootCollection<'a> {
     data: &'a [u8],
@@ -55,15 +62,13 @@ impl<'a> BootCollection<'a> {
         self.collection.fileset_entry(entry).is_some()
     }
 
-    /// The target of the pointer the collection holds at `address`, which
-    /// its chained fixups encode, or `None` for a null slot.
-    pub fn pointer(&self, address: u64) -> Result<Option<u64>> {
+    fn span(&self, address: u64, size: u64) -> Result<&'a [u8]> {
         let segment = self
             .collection
             .segment_containing(address)
             .ok_or_else(|| refuse!("{address:#x} lies outside the boot collection", address))?;
         require!(
-            address + 8 <= segment.vm_address + segment.file_size,
+            size <= segment.file_size.saturating_sub(address - segment.vm_address),
             "{address:#x} has no bytes in the boot collection",
             address
         );
@@ -71,15 +76,16 @@ impl<'a> BootCollection<'a> {
             segment.file_offset + (address - segment.vm_address),
             "a boot collection file offset",
         )?;
-        let raw = u64::from_le_bytes(
-            self.data
-                .get(offset..offset + 8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or(refuse!(
-                    "a boot collection pointer {address:#x} past the file",
-                    address
-                ))?,
-        );
+        let size: usize = fit(size, "a boot collection span size")?;
+        self.data
+            .get(offset..offset + size)
+            .ok_or_else(|| refuse!("a boot collection span {address:#x} past the file", address).into())
+    }
+
+    /// The target of the pointer the collection holds at `address`, which
+    /// its chained fixups encode, or `None` for a null slot.
+    pub fn pointer(&self, address: u64) -> Result<Option<u64>> {
+        let raw = u64::from_le_bytes(self.span(address, 8)?.try_into().unwrap());
         if raw == 0 {
             return Ok(None);
         }
@@ -89,6 +95,89 @@ impl<'a> BootCollection<'a> {
             address
         );
         Ok(Some(self.base() + (raw & 0x3fff_ffff)))
+    }
+
+    /// Read a named C++ vtable from its own fileset member, including methods
+    /// that are private to that member. This never adds them to its exports.
+    pub(super) fn methods(&self, entry: &str, name: &str) -> Result<Vec<Method>> {
+        let offset = self
+            .collection
+            .fileset_entry(entry)
+            .ok_or_else(|| refuse!("the boot collection has no {entry}", entry))?
+            .file_offset;
+        let header = macho::MachHeader64::<LE>::parse(self.data, offset)?;
+        let mut commands = header.load_commands(LE, self.data, offset)?;
+        while let Some(command) = commands.next()? {
+            let Some(symtab) = command.symtab()? else {
+                continue;
+            };
+            let table = symtab.symbols::<macho::MachHeader64<LE>, _>(LE, self.data)?;
+            let defined = |symbol: &&macho::Nlist64<LE>| {
+                symbol.n_type() & (macho::N_STAB | macho::N_TYPE) == macho::N_SECT
+            };
+            for symbol in table.iter().filter(defined) {
+                if symbol.name(LE, table.strings())? != name.as_bytes() {
+                    continue;
+                }
+                let start = symbol.n_value(LE);
+                let end = table
+                    .iter()
+                    .filter(defined)
+                    .filter(|candidate| candidate.n_sect() == symbol.n_sect())
+                    .map(|candidate| candidate.n_value(LE))
+                    .filter(|&address| address > start)
+                    .min()
+                    .ok_or(refuse!("no boundary for {entry}'s {name}", entry, name))?;
+                let size = end - start;
+                require!(
+                    (24..=32768).contains(&size) && size.is_multiple_of(8),
+                    "{entry}'s {name} has an invalid size {size}",
+                    entry, name, size
+                );
+                let words = self.span(start, size)?;
+                require!(
+                    words[..16] == [0; 16],
+                    "{entry}'s {name} has a nonzero C++ vtable header",
+                    entry, name
+                );
+                let methods = words[16..]
+                    .chunks_exact(8)
+                    .map(|word| u64::from_le_bytes(word.try_into().unwrap()));
+                let mut methods = methods.collect::<Vec<_>>();
+                while methods.last() == Some(&0) {
+                    methods.pop();
+                }
+                require!(!methods.is_empty(), "{entry}'s {name} has no methods", entry, name);
+                return methods
+                    .into_iter()
+                    .map(|word| {
+                        require!(
+                            word >> 63 == 1 && (word >> 30 & 3) == 0 && (word >> 48 & 7) == 1,
+                            "{entry}'s {name} does not contain only authenticated boot methods",
+                            entry, name
+                        );
+                        let address = self.base() + (word & 0x3fff_ffff);
+                        require!(
+                            self.collection.segment_containing(address).is_some_and(|segment| {
+                                segment.initial_protection & 4 != 0
+                                    && address - segment.vm_address < segment.file_size
+                            }),
+                            "{entry}'s {name} points outside boot code",
+                            entry, name
+                        );
+                        Ok(Method {
+                            address,
+                            signature: Signature {
+                                key: 0,
+                                address_diversity: true,
+                                diversity: (word >> 32) as u16,
+                            },
+                        })
+                    })
+                    .collect();
+            }
+        }
+        Err(refuse!("no {name} in {entry}", name, entry).into())
     }
 
     /// The external symbols `entry` defines, by name, at their unslid

@@ -174,6 +174,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             version,
             tcr: self.cpu.regime_tcr(),
         };
+        self.pointer.set_key_storage(self.pointer_key_storage());
         let stripping = self.pointer.revalidate(inputs);
         let trapped = self.pointer_authentication_trapped();
         let enables = self.pointer_key_enables();

@@ -26,6 +26,7 @@ const HUGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
 const APERTURE_OFFSET: u64 = 0x5_0000_0000;
 const ENTRIES: usize = 512;
+const DIRECTORY_BYTES: u64 = PAGE << 18;
 
 fn failed<T>(_: T) -> Error {
     Error::Unavailable

@@ -15,7 +15,7 @@ workspace = true
 default = ["std"]
 test-support = ["stela-compiler/test-support"]
 native-profile = ["stela-contracts/native-profile"]
-std = ["serde/std", "serde_json/std", "stela-compiler/std", "stela-contracts/std", "stela-formats/std", "dep:tempfile", "dep:libc"]
+std = ["serde/std", "serde_json/std", "stela-compiler/std", "stela-contracts/std", "stela-formats/std", "dep:tempfile", "dep:libc", "dep:windows-sys"]
 
 [dependencies]
 serde.workspace = true
@@ -31,6 +31,13 @@ stela-formats = { path = "../stela-formats", default-features = false }
 
 [build-dependencies]
 stela-fingerprint = { path = "../stela-fingerprint" }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 anyhow.workspace = true

@@ -19,6 +19,21 @@ pub fn place(ram: &mut [RamRange], base: u64) {
     }
 }
 
+/// Lay the DRAM ranges of `ram` out end to end from `base`, keeping any range
+/// whose host physical address equals `fixed_host` at its fixed guest address
+/// and keeping `ram` sorted by guest physical address.
+pub fn place_except_host(ram: &mut [RamRange], base: u64, fixed_host: Option<u64>) {
+    let mut guest = base;
+    for range in ram.iter_mut() {
+        if Some(range.host) == fixed_host {
+            continue;
+        }
+        range.guest = guest;
+        guest += range.bytes;
+    }
+    ram.sort_by_key(|range| range.guest);
+}
+
 /// The longest RAM run starting at `guest`, as (host physical, bytes).
 pub fn run(ram: &[RamRange], guest: u64) -> Option<(u64, u64)> {
     let index = ram.partition_point(|range| range.guest <= guest);

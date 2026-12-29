@@ -275,7 +275,7 @@ fn prepare(state: &mut GuestState) {
                 .cast::<u64>()
                 .write(pointer::tag(1, key as u8, 0));
         }
-        let ranges = [[false, true].map(|upper| pointer::cipher::Range::new(0, upper, false)); 2];
+        let ranges = [[false, true].map(|upper| pointer::cipher::Range::new(0, upper, false, false)); 2];
         anchors
             .add(3 << 16)
             .add(CIPHER as usize + core::mem::offset_of!(pointer::cipher::Cipher, ranges))

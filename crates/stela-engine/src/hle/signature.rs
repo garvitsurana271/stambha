@@ -32,6 +32,8 @@ const RET: u32 = 0xd65f_03c0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signature {
     id: Id,
+    lead: u16,
+    code_lead: bool,
     length: u16,
     exit: u16,
     prefix: u64,
@@ -76,73 +78,74 @@ pub enum Ineligible {
 }
 
 impl Signature {
-    /// The signature of `bytes`, the whole function, if it is eligible.
     pub fn of(id: Id, bytes: &[u8], exit: u16) -> Result<Self, Ineligible> {
-        eligible(bytes, exit)?;
+        Self::of_with_lead(id, bytes, 0, false, exit)
+    }
+
+    pub fn of_with_lead(
+        id: Id,
+        bytes: &[u8],
+        lead: u16,
+        code_lead: bool,
+        exit: u16,
+    ) -> Result<Self, Ineligible> {
+        eligible_window(bytes, lead, code_lead, exit)?;
         let length = bytes.len() as u32;
+        let entry_head = head(&bytes[usize::from(lead)..]);
         Ok(Self {
             id,
+            lead,
+            code_lead,
             length: length as u16,
             exit,
-            prefix: prefix_hash(head(bytes), length),
+            prefix: prefix_hash_at(entry_head, u32::from(lead), length),
             digest: digest(bytes),
         })
     }
 
-    /// A signature a generated table holds. Its function's bytes were
-    /// checked when it was generated; a length or exit no eligible function
-    /// has stops the build.
     pub const fn generated(id: Id, length: u16, exit: u16, prefix: u64, digest: [u8; 32]) -> Self {
+        Self::generated_with_lead(id, 0, false, length, exit, prefix, digest)
+    }
+
+    pub const fn generated_with_lead(
+        id: Id,
+        lead: u16,
+        code_lead: bool,
+        length: u16,
+        exit: u16,
+        prefix: u64,
+        digest: [u8; 32],
+    ) -> Self {
         let bytes = length as usize;
         assert!(
             bytes >= *LENGTHS.start() && bytes <= *LENGTHS.end() && bytes.is_multiple_of(4),
             "a signature's length is whole words of 32 bytes to a page"
         );
         assert!(
-            exit != 0 && exit < length && exit.is_multiple_of(4),
+            lead.is_multiple_of(4) && (lead as usize) + PREFIX_BYTES <= bytes,
+            "a signature's lead leaves at least its entry prefix inside the window"
+        );
+        assert!(
+            exit != 0 && (lead as usize) + (exit as usize) < bytes && exit.is_multiple_of(4),
             "a signature's exit is a word of its function past the entry"
         );
-        Self {
-            id,
-            length,
-            exit,
-            prefix,
-            digest,
-        }
+        Self { id, lead, code_lead, length, exit, prefix, digest }
     }
 
-    pub fn id(&self) -> Id {
-        self.id
-    }
+    pub fn id(&self) -> Id { self.id }
+    pub fn lead(&self) -> usize { usize::from(self.lead) }
+    pub fn code_lead(&self) -> bool { self.code_lead }
+    pub fn code_start(&self) -> usize { if self.code_lead { 0 } else { usize::from(self.lead) } }
+    pub fn length(&self) -> usize { usize::from(self.length) }
+    pub fn exit(&self) -> u64 { u64::from(self.exit) }
+    pub fn prefix(&self) -> u64 { self.prefix }
+    pub fn digest(&self) -> &[u8; 32] { &self.digest }
 
-    /// The function's bytes.
-    pub fn length(&self) -> usize {
-        usize::from(self.length)
-    }
-
-    /// The offset of its exit `ret` from the entry.
-    pub fn exit(&self) -> u64 {
-        u64::from(self.exit)
-    }
-
-    /// The hash of its first [`PREFIX_BYTES`] masked bytes ([`prefix_hash`]).
-    pub fn prefix(&self) -> u64 {
-        self.prefix
-    }
-
-    /// The SHA-256 of its masked words, little-endian.
-    pub fn digest(&self) -> &[u8; 32] {
-        &self.digest
-    }
-
-    /// Whether `function`, the bytes from an entry (at least the length;
-    /// those past it are not the function's), is this function.
-    pub fn matches(&self, function: &[u8]) -> bool {
-        let Some(function) = function.get(..self.length()) else {
-            return false;
-        };
-        prefix_hash(head(function), u32::from(self.length)) == self.prefix
-            && digest(function) == self.digest
+    pub fn matches(&self, window: &[u8]) -> bool {
+        let Some(window) = window.get(..self.length()) else { return false; };
+        let entry_head = head(&window[self.lead()..]);
+        prefix_hash_at(entry_head, u32::from(self.lead), u32::from(self.length)) == self.prefix
+            && digest(window) == self.digest
     }
 }
 
@@ -190,9 +193,29 @@ fn pc_relative(word: u32, offset: u32, length: u32) -> u32 {
         return branch(0x0007_ffe0, 14);
     }
     if word & 0x1f00_0000 == 0x1000_0000 {
+        if word & 0x8000_0000 == 0 {
+            let imm = (((word >> 5) & 0x7ffff) << 2) | ((word >> 29) & 3);
+            let delta = signed(imm, 21);
+            if (0..i64::from(length)).contains(&(i64::from(offset) + delta)) {
+                return 0;
+            }
+        }
         return 0x60ff_ffe0;
     }
     if word & 0x3b00_0000 == 0x1800_0000 {
+        let words = signed((word >> 5) & 0x7ffff, 19);
+        let target = i64::from(offset) + 4 * words;
+        let opc = (word >> 30) & 3;
+        let simd = (word >> 26) & 1 != 0;
+        let width = match (simd, opc) {
+            (true, 2) => 16i64,
+            (true, 1) | (false, 1) | (false, 2) => 8i64,
+            (true, 0) | (false, 0) => 4i64,
+            _ => i64::from(length) + 1,
+        };
+        if target >= 0 && target + width <= i64::from(length) {
+            return 0;
+        }
         return 0x00ff_ffe0;
     }
     0
@@ -213,25 +236,50 @@ pub fn mask_word(word: u32, offset: u32, length: u32) -> u32 {
 /// word that refuses it names the refusal, its classes checked in this
 /// order, and then its last word.
 pub fn eligible(bytes: &[u8], exit: u16) -> Result<(), Ineligible> {
+    eligible_window(bytes, 0, false, exit)
+}
+
+pub fn eligible_window(bytes: &[u8], lead: u16, code_lead: bool, exit: u16) -> Result<(), Ineligible> {
     if !bytes.len().is_multiple_of(4) || !LENGTHS.contains(&bytes.len()) {
         return Err(Ineligible::Length);
     }
+    let lead_u32 = u32::from(lead);
+    if !lead.is_multiple_of(4) || usize::from(lead) + PREFIX_BYTES > bytes.len() {
+        return Err(Ineligible::Length);
+    }
     let length = bytes.len() as u32;
-    let exit = u32::from(exit);
-    let ret = words(bytes).any(|(offset, word)| offset == exit && word == RET);
+    let exit_in_window = lead_u32 + u32::from(exit);
+    let ret = words(bytes).any(|(offset, word)| offset == exit_in_window && word == RET);
     if exit == 0 || !ret {
         return Err(Ineligible::Exit);
     }
+    let code_start = if code_lead { 0 } else { lead_u32 };
     let mut last = RET;
     for (offset, word) in words(bytes) {
+        if offset < code_start { continue; }
         refusal(word, offset, length)?;
+        if !code_lead && branch_target(word, offset).is_some_and(|t| t < i64::from(lead_u32)) {
+            return Err(Ineligible::Masked { offset });
+        }
         last = word;
     }
-    // Every `b` is inside by now: one out of the function was masked.
     if last != RET && last & 0xfc00_0000 != 0x1400_0000 {
         return Err(Ineligible::FallsThrough);
     }
     Ok(())
+}
+
+fn branch_target(word: u32, offset: u32) -> Option<i64> {
+    if word & 0x7c00_0000 == 0x1400_0000 {
+        return Some(i64::from(offset) + 4 * signed(word & 0x03ff_ffff, 26));
+    }
+    if word & 0xff00_0000 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+        return Some(i64::from(offset) + 4 * signed((word >> 5) & 0x7ffff, 19));
+    }
+    if word & 0x7e00_0000 == 0x3600_0000 {
+        return Some(i64::from(offset) + 4 * signed((word >> 5) & 0x3fff, 14));
+    }
+    None
 }
 
 fn refusal(word: u32, offset: u32, length: u32) -> Result<(), Ineligible> {
@@ -286,15 +334,18 @@ pub fn find<'a>(
 ) -> impl Iterator<Item = (usize, &'a Signature)> + 'a {
     table.iter().enumerate().filter(move |(_, signature)| {
         enabled & signature.id.bit() != 0
-            && prefix_hash(head, u32::from(signature.length)) == signature.prefix
+            && prefix_hash_at(head, u32::from(signature.lead), u32::from(signature.length))
+                == signature.prefix
     })
 }
 
-/// FNV-1a 64 over the 8 masked words of a function's first
-/// [`PREFIX_BYTES`], little-endian, for a function of `length` bytes.
 pub fn prefix_hash(head: &[u8; PREFIX_BYTES], length: u32) -> u64 {
+    prefix_hash_at(head, 0, length)
+}
+
+pub fn prefix_hash_at(head: &[u8; PREFIX_BYTES], lead: u32, length: u32) -> u64 {
     words(head).fold(0xcbf2_9ce4_8422_2325, |hash, (offset, word)| {
-        mask_word(word, offset, length)
+        mask_word(word, lead + offset, length)
             .to_le_bytes()
             .iter()
             .fold(hash, |hash, &byte| {

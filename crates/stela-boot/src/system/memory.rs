@@ -21,6 +21,7 @@ pub(super) struct EngineImage {
     pub ram: Vec<(usize, usize)>,
     pub screen: Option<Framebuffer>,
     pub apic: u64,
+    pub hosted_reims_region: Region,
     pub placement: Placement,
 }
 
@@ -66,7 +67,10 @@ pub(super) struct EngineMemory {
 }
 
 /// Copy and relocate the pristine image into the selected host window.
-pub(super) fn prepare_image(snapshot: &Snapshot) -> Result<EngineImage> {
+pub(super) fn prepare_image(
+    snapshot: &Snapshot,
+    hosted_reims_region: Region,
+) -> Result<EngineImage> {
     let image = firmware::Image::loaded()?;
     if image.start != snapshot.start || image.end - image.start != snapshot.bytes {
         return Err(refuse!("image layout changed after the snapshot"));
@@ -74,7 +78,26 @@ pub(super) fn prepare_image(snapshot: &Snapshot) -> Result<EngineImage> {
     let ram = firmware::ram()?;
     let screen = Framebuffer::for_engine()?;
     let apic_base = crate::apic::base_msr();
-    // The physmap reaches RAM, the framebuffer and the local APIC.
+    let hosted_reims_end = if hosted_reims_region.bytes != 0 {
+        let end = hosted_reims_region
+            .physical
+            .checked_add(hosted_reims_region.bytes)
+            .ok_or(refuse!("hosted Reims BAR2 extent overflows"))?;
+        if hosted_reims_region.physical == 0
+            || !hosted_reims_region.physical.is_multiple_of(tables::LARGE)
+            || !hosted_reims_region.bytes.is_multiple_of(tables::LARGE)
+            || ram
+                .iter()
+                .any(|&(start, end_ram)| (start as u64) < end && hosted_reims_region.physical < end_ram as u64)
+        {
+            return Err(refuse!("hosted Reims BAR2 overlaps RAM or is unaligned"));
+        }
+        Some(end)
+    } else {
+        None
+    };
+    // The physmap reaches RAM, the framebuffer, the local APIC, and any
+    // direct-mapped hosted Reims BAR2 region.
     let apic = apic_base & crate::apic::BASE_ADDRESS;
     let top = ram
         .iter()
@@ -86,6 +109,7 @@ pub(super) fn prepare_image(snapshot: &Snapshot) -> Result<EngineImage> {
                 .filter_map(|s| s.flip)
                 .map(|r| r as u64 + PAGE),
         )
+        .chain(hosted_reims_end)
         .chain(core::iter::once(apic + PAGE))
         .max()
         .unwrap_or(0);
@@ -122,6 +146,7 @@ pub(super) fn prepare_image(snapshot: &Snapshot) -> Result<EngineImage> {
         ram,
         screen,
         apic,
+        hosted_reims_region,
         placement,
     })
 }
@@ -380,6 +405,7 @@ pub(super) fn map(
         ram,
         screen,
         apic,
+        hosted_reims_region,
         ..
     } = image;
     let EngineMemory {
@@ -535,7 +561,7 @@ pub(super) fn map(
         code.bytes,
         PRESENT | tables::GLOBAL,
     )?;
-    // The physmap: all RAM, the framebuffer and the local APIC.
+    // The physmap: all RAM, any direct-mapped hosted Reims BAR2, the framebuffer and the local APIC.
     for &(start, end) in ram {
         let (start, end) = (start as u64, end as u64);
         tables::map_range(
@@ -544,6 +570,16 @@ pub(super) fn map(
             layout::physical(start),
             start,
             end - start,
+            data | tables::GLOBAL,
+        )?;
+    }
+    if hosted_reims_region.bytes != 0 {
+        tables::map_range(
+            frames,
+            root,
+            layout::physical(hosted_reims_region.physical),
+            hosted_reims_region.physical,
+            hosted_reims_region.bytes,
             data | tables::GLOBAL,
         )?;
     }

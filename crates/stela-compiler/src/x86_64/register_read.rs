@@ -436,11 +436,18 @@ pub fn stack_select_thunk(
     finish(code, miss, pc)
 }
 
-/// [`stored_write_thunk`] of half of a PAC key. A value that changes it clears
-/// the `words` tag words at `tags`, as a thread switch writes several halves
-/// and only the last leaves a key worth opening: the next PAC instruction
-/// exits and the engine reopens them under the whole keys.
-pub fn key_write_thunk(pc: GuestAddress, rt: u8, cell: Place, tags: Place, words: usize) -> Thunk {
+/// [`stored_write_thunk`] of half of a PAC key. A value that changes it
+/// writes the storage, zeroes only that key's `tag` word, and sets bit
+/// `key_bit` in `dirty` so the service can reopen that key in place without
+/// invalidating the others.
+pub fn key_write_thunk(
+    pc: GuestAddress,
+    rt: u8,
+    cell: Place,
+    tag: Place,
+    dirty: Place,
+    key_bit: u8,
+) -> Thunk {
     let (mut code, miss) = open(cell);
     let mut asm = Asm::new(&mut code);
     asm.mov_load(Size::Qword, Gpr::Rcx, Mem::base_disp8(Gpr::Rax, VALUE));
@@ -452,12 +459,11 @@ pub fn key_write_thunk(pc: GuestAddress, rt: u8, cell: Place, tags: Place, words
     asm.alu_load(Alu::Cmp, Size::Qword, Gpr::Rax, Mem::base(Gpr::Rcx, 0));
     let unchanged = asm.jcc(Cond::E);
     asm.mov_store(Size::Qword, Mem::base(Gpr::Rcx, 0), Gpr::Rax);
-    asm.place(Gpr::Rcx, tags);
+    asm.place(Gpr::Rcx, tag);
     asm.alu(Alu::Xor, Size::Dword, Gpr::Rax, Gpr::Rax);
-    for word in 0..words {
-        let at = Mem::base_disp8(Gpr::Rcx, (word * size_of::<u64>()) as i8);
-        asm.mov_store(Size::Qword, at, Gpr::Rax);
-    }
+    asm.mov_store(Size::Qword, Mem::base(Gpr::Rcx, 0), Gpr::Rax);
+    asm.place(Gpr::Rcx, dirty);
+    asm.alu_imm32(Alu::Or, Size::Qword, Mem::base(Gpr::Rcx, 0), 1 << key_bit);
     asm.bind(unchanged);
     finish(code, miss, pc)
 }
@@ -592,6 +598,11 @@ pub struct EventSpin {
     /// WFEs that found the register clear but an event stream edge since
     /// the engine's last sample ([`EventStream`]), and completed.
     pub streamed: u64,
+    /// Consecutive native monitor-spin completions with `exclusive_bytes != 0`
+    /// since the last non-held WFE or engine exit.
+    pub held_streak: u64,
+    /// Native monitor-spin completions with `exclusive_bytes != 0`.
+    pub held_completed: u64,
 }
 
 /// The event stream an [`event_wait_thunk`] samples: the first system
@@ -629,6 +640,10 @@ const SPIN_COUNTS: i8 = core::mem::offset_of!(EventSpin, counts) as i8;
 const SPIN_START: i8 = core::mem::offset_of!(EventSpin, start) as i8;
 const SPIN_TURNS: i8 = core::mem::offset_of!(EventSpin, turns) as i8;
 const SPIN_STREAMED: i8 = core::mem::offset_of!(EventSpin, streamed) as i8;
+const SPIN_HELD_STREAK: i8 = core::mem::offset_of!(EventSpin, held_streak) as i8;
+const SPIN_HELD_COMPLETED: i8 = core::mem::offset_of!(EventSpin, held_completed) as i8;
+const WFE_HELD_SPIN_MAX: i32 = 16;
+const WFE_HELD_PAUSE_ITERS: u32 = 8;
 const INTERRUPT_EPOCH: i8 =
     core::mem::offset_of!(super::chain::ChainControl, interrupt_epoch) as i8;
 const QUIET: i8 = core::mem::offset_of!(super::chain::ChainControl, quiet) as i8;
@@ -735,17 +750,43 @@ pub fn event_wait_thunk(pc: GuestAddress, places: EventWaitPlaces) -> Thunk {
         asm.jcc(Cond::Ne)
     };
     let notified = posted(&mut asm);
-    let bytes = frame_field(core::mem::offset_of!(GuestState, exclusive_bytes));
-    asm.alu_imm8(Alu::Cmp, Dword, bytes, 0);
-    let framed = asm.jcc(Cond::Ne);
     asm.place(Rax, places.monitor);
     asm.alu_imm8(Alu::Cmp, Qword, Mem::base(Rax, 0), 0);
     let monitored = asm.jcc(Cond::Ne);
+    let bytes = frame_field(core::mem::offset_of!(GuestState, exclusive_bytes));
+    asm.alu_imm8(Alu::Cmp, Dword, bytes, 0);
+    let unframed = asm.jcc(Cond::E);
+    // GuestState.exclusive_bytes != 0: bounded native monitor-spin with
+    // PAUSE backoff, exiting to Rust once the streak hits WFE_HELD_SPIN_MAX.
+    read_count(&mut asm, places.count);
+    asm.place(Rax, places.lines_until);
+    asm.alu_load(Alu::Cmp, Qword, Rdx, Mem::base(Rax, 0));
+    let held_due = asm.jcc(Cond::Ae);
+    asm.place(Rcx, places.spin);
+    asm.alu_imm8(
+        Alu::Cmp,
+        Qword,
+        spin(SPIN_HELD_STREAK),
+        WFE_HELD_SPIN_MAX as i8,
+    );
+    let framed = asm.jcc(Cond::Ae);
+    asm.alu_imm8(Alu::Add, Qword, spin(SPIN_HELD_STREAK), 1);
+    asm.alu_imm8(Alu::Add, Qword, spin(SPIN_HELD_COMPLETED), 1);
+    asm.mov_imm32(Rax, WFE_HELD_PAUSE_ITERS);
+    let pause_top = asm.len();
+    asm.pause();
+    asm.alu_imm8(Alu::Sub, Dword, Rax, 1);
+    let pause_again = asm.jcc8(Cond::Ne);
+    asm.bind_back(pause_again, pause_top);
+    let held_notified = posted(&mut asm);
+    let held_done = asm.jmp();
+    asm.bind(unframed);
     read_count(&mut asm, places.count);
     asm.place(Rax, places.lines_until);
     asm.alu_load(Alu::Cmp, Qword, Rdx, Mem::base(Rax, 0));
     let due = asm.jcc(Cond::Ae);
     asm.place(Rcx, places.spin);
+    asm.mov_rm_imm32(Qword, spin(SPIN_HELD_STREAK), 0);
     asm.mov_store(Qword, spin(SPIN_START), Rdx);
     asm.mov_rm_imm32(Qword, spin(SPIN_TURNS), WFE_SPIN_TURNS);
     let top = asm.len();
@@ -798,9 +839,20 @@ pub fn event_wait_thunk(pc: GuestAddress, places: EventWaitPlaces) -> Thunk {
     asm.bind(set);
     asm.bind(found);
     asm.bind(streamed);
+    asm.bind(held_done);
     finish_unless(
         code,
-        [closed, traps, interrupt, notified, due, missed, held],
+        [
+            closed,
+            traps,
+            interrupt,
+            notified,
+            held_due,
+            held_notified,
+            due,
+            missed,
+            held,
+        ],
         pc,
     )
 }
@@ -2089,37 +2141,62 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
     fn run(code: &[u8], state: &mut crate::GuestState) -> Exit {
         use core::ffi::c_void;
-        unsafe extern "C" {
-            fn mmap(
-                address: *mut c_void,
-                bytes: usize,
-                protection: i32,
-                flags: i32,
-                fd: i32,
-                offset: i64,
-            ) -> *mut c_void;
-            fn mprotect(address: *mut c_void, bytes: usize, protection: i32) -> i32;
-            fn munmap(address: *mut c_void, bytes: usize) -> i32;
-        }
-        #[cfg(target_os = "macos")]
-        const MAP_ANONYMOUS: i32 = 0x1000;
-        #[cfg(target_os = "linux")]
-        const MAP_ANONYMOUS: i32 = 0x20;
         const PAGE: usize = 4096;
         let code = super::super::pinned::entered(code);
-        // SAFETY: private anonymous memory, RX after the copy, unmapped after
-        // the call; the thunk touches only `state` and its cells, which
-        // outlive it.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         unsafe {
+            unsafe extern "C" {
+                fn mmap(
+                    address: *mut c_void,
+                    bytes: usize,
+                    protection: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut c_void;
+                fn mprotect(address: *mut c_void, bytes: usize, protection: i32) -> i32;
+                fn munmap(address: *mut c_void, bytes: usize) -> i32;
+            }
+            #[cfg(target_os = "macos")]
+            const MAP_ANONYMOUS: i32 = 0x1000;
+            #[cfg(target_os = "linux")]
+            const MAP_ANONYMOUS: i32 = 0x20;
             let page = mmap(core::ptr::null_mut(), PAGE, 3, 2 | MAP_ANONYMOUS, -1, 0);
             assert_ne!(page as usize, usize::MAX);
             core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
             assert_eq!(mprotect(page, PAGE, 5), 0);
-            let entry = |state: *mut crate::GuestState| -> Exit {
-                crate::x86_64::native::call::<Exit>(page as *const u8, state, 0, 0)
-            };
-            let exit = entry(state);
+            let exit = crate::x86_64::native::call::<Exit>(page as *const u8, state, 0, 0);
             assert_eq!(munmap(page, PAGE), 0);
+            exit
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            unsafe extern "system" {
+                fn VirtualAlloc(
+                    address: *const c_void,
+                    size: usize,
+                    alloc_type: u32,
+                    protect: u32,
+                ) -> *mut c_void;
+                fn VirtualProtect(
+                    address: *const c_void,
+                    size: usize,
+                    new_protect: u32,
+                    old_protect: *mut u32,
+                ) -> i32;
+                fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+            }
+            const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
+            const MEM_RELEASE: u32 = 0x8000;
+            const PAGE_READWRITE: u32 = 0x04;
+            const PAGE_EXECUTE_READ: u32 = 0x20;
+            let page = VirtualAlloc(core::ptr::null(), PAGE, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+            assert!(!page.is_null());
+            core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            let exit = crate::x86_64::native::call::<Exit>(page as *const u8, state, 0, 0);
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
             exit
         }
     }
@@ -2326,35 +2403,48 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
     #[test]
-    fn key_writes_close_the_tag_words_only_when_they_change_the_key() {
+    fn key_writes_close_only_the_written_key_and_mark_dirty() {
         use crate::GuestState;
+        #[repr(C)]
+        struct PointerState {
+            tags: [u64; 5],
+            dirty: u64,
+        }
         let mut key = alloc::boxed::Box::new(5u64);
         let target = &mut *key as *mut u64;
         let mut cell = alloc::boxed::Box::new(Cell {
             readable: 1,
             value: target as u64,
         });
-        let mut tags = alloc::boxed::Box::new([7u64; 3]);
+        let mut ptr = alloc::boxed::Box::new(PointerState {
+            tags: [7; 5],
+            dirty: 0,
+        });
         let mut state = GuestState::default();
         state.anchors[Anchor::Mirrors] = &*cell as *const Cell as u64;
-        state.anchors[Anchor::Pointer] = tags.as_mut_ptr() as u64;
-        let place = Place::new(Anchor::Pointer, 0);
-        let code = key_write_thunk(PC, 3, CELL, place, 2).code;
+        state.anchors[Anchor::Pointer] = &mut *ptr as *mut PointerState as u64;
+        let tag = Place::new(Anchor::Pointer, core::mem::offset_of!(PointerState, tags) + 8);
+        let dirty = Place::new(Anchor::Pointer, core::mem::offset_of!(PointerState, dirty));
+        let code = key_write_thunk(PC, 3, CELL, tag, dirty, 1).code;
         state.x[3] = 5;
         assert_eq!(run(&code, &mut state), NEXT);
-        assert_eq!(*tags, [7; 3]);
+        assert_eq!(ptr.tags, [7; 5]);
+        assert_eq!(ptr.dirty, 0);
         state.x[3] = 6;
         assert_eq!(run(&code, &mut state), NEXT);
         // SAFETY: the live key, between runs.
         assert_eq!(unsafe { target.read() }, 6);
-        assert_eq!(*tags, [0, 0, 7]);
-        tags[0] = 7;
+        assert_eq!(ptr.tags, [7, 0, 7, 7, 7]);
+        assert_eq!(ptr.dirty, 1 << 1);
+        ptr.tags[1] = 7;
+        ptr.dirty = 0;
         cell.readable = 0;
         state.x[3] = 8;
         assert_eq!(run(&code, &mut state), MISS);
         // SAFETY: as above.
         assert_eq!(unsafe { target.read() }, 6);
-        assert_eq!(tags[0], 7);
+        assert_eq!(ptr.tags[1], 7);
+        assert_eq!(ptr.dirty, 0);
     }
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
@@ -2940,13 +3030,21 @@ mod tests {
         assert_eq!(events.wait(), MISS);
         assert_eq!(events.waits.spin, quiet, "no spin");
         events.waits.lines_until = 101;
+        events.waits.monitor = 1;
         events.state.exclusive_bytes = 8;
         assert_eq!(events.wait(), MISS);
-        events.state.exclusive_bytes = 0;
-        events.waits.monitor = 1;
-        assert_eq!(events.wait(), MISS);
+        assert_eq!(events.waits.spin.held, 1);
         events.waits.monitor = 0;
+        for step in 0..WFE_HELD_SPIN_MAX {
+            assert_eq!(events.wait(), NEXT, "held spin step {step}");
+            assert_eq!(events.state.exclusive_bytes, 8);
+        }
+        assert_eq!(events.waits.spin.held_streak, WFE_HELD_SPIN_MAX as u64);
+        assert_eq!(events.waits.spin.held_completed, WFE_HELD_SPIN_MAX as u64);
+        assert_eq!(events.waits.spin.held, 1);
+        assert_eq!(events.wait(), MISS, "17th held WFE exits to Rust");
         assert_eq!((events.waits.spin.held, events.waits.spin.missed), (2, 0));
+        events.state.exclusive_bytes = 0;
         // A held count: the turns end the spin, none counted.
         assert_eq!(events.wait(), MISS);
         let spin = events.waits.spin;

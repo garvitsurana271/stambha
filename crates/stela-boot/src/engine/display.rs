@@ -347,6 +347,7 @@ fn take_screen() -> bool {
             return false;
         }
         DCP_PRESENTED.store(true, Ordering::Relaxed);
+        output::arguments(format_args!("DISPLAY first frame\n"));
     }
     true
 }

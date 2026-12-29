@@ -141,6 +141,61 @@ impl fmt::Display for AmxModel {
 pub const SINGLE_USER: &str = "--single-user";
 /// Keeps the newest presented frame at one logged address.
 pub const SCANOUT_MIRROR: &str = "--scanout-mirror";
+/// Verify the hosted Reims device through Stela's owned host PCI mappings.
+pub const PROBE_HOSTED_REIMS: &str = "--probe-hosted-reims";
+/// Place the hosted Reims apertures at the supplied ARM physical base.
+pub const HOSTED_REIMS_BASE: &str = "--hosted-reims-base";
+/// Wire hosted Reims completions to an ARM AIC vector.
+pub const HOSTED_REIMS_IRQ: &str = "--hosted-reims-irq";
+pub const HOSTED_REIMS_IRQ_MODE: &str = "--hosted-reims-irq-mode";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedReimsIrq {
+    Auto,
+    Vector(u32),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostedReimsIrqMode {
+    #[default]
+    Poll,
+    Event,
+}
+
+impl HostedReimsIrqMode {
+    const NAMES: [(&'static str, Self); 2] = [("poll", Self::Poll), ("event", Self::Event)];
+
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::NAMES
+            .iter()
+            .find(|(name, _)| *name == value)
+            .map(|(_, mode)| *mode)
+            .ok_or(Error::HostedReimsIrqMode)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(_, mode)| *mode == self)
+            .map(|(name, _)| *name)
+            .unwrap_or("poll")
+    }
+}
+
+impl fmt::Display for HostedReimsIrqMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl fmt::Display for HostedReimsIrq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => formatter.write_str("auto"),
+            Self::Vector(vector) => write!(formatter, "{vector}"),
+        }
+    }
+}
 pub const WIFI: &str = "--wifi";
 pub const WIFI_KEY: &str = "--wifi-key";
 pub const WIFI_COUNTRY: &str = "--wifi-country";
@@ -832,6 +887,10 @@ pub struct System {
     pub intel_ccs: bool,
     /// Keep the NVMe disks' APST off ([`NVME_APST_OFF`]).
     pub nvme_apst_off: bool,
+    pub probe_hosted_reims: bool,
+    pub hosted_reims_base: Option<u64>,
+    pub hosted_reims_irq: Option<HostedReimsIrq>,
+    pub hosted_reims_irq_mode: Option<HostedReimsIrqMode>,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -1191,6 +1250,10 @@ impl Default for System {
             gpu_strict_families: false,
             intel_ccs: false,
             nvme_apst_off: false,
+            probe_hosted_reims: false,
+            hosted_reims_base: None,
+            hosted_reims_irq: None,
+            hosted_reims_irq_mode: None,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1880,6 +1943,10 @@ impl fmt::Display for System {
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
         line.flag(NVME_APST_OFF, self.nvme_apst_off)?;
+        line.flag(PROBE_HOSTED_REIMS, self.probe_hosted_reims)?;
+        line.value(HOSTED_REIMS_BASE, self.hosted_reims_base.map(Hex))?;
+        line.value(HOSTED_REIMS_IRQ, self.hosted_reims_irq)?;
+        line.value(HOSTED_REIMS_IRQ_MODE, self.hosted_reims_irq_mode)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,

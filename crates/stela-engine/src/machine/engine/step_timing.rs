@@ -2023,7 +2023,7 @@ impl Levels {
 
     /// What native WFEs counted of their spins.
     pub(super) fn event_spins(&mut self, spin: stela_compiler::x86_64::register_read::EventSpin) {
-        self.wfe_spun += spin.completed;
+        self.wfe_spun += spin.completed + spin.held_completed;
         self.wfe_spin_missed += spin.missed;
         self.wfe_held += spin.held;
         self.wfe_spin_counts += spin.counts;

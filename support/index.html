@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Support Stambha</title>
+<meta name="description" content="Stambha is free. If you want to help, you can support it here.">
+<link rel="icon" href="stambha-icon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#1d1d1f;--soft:#6e6e73;--paper:#fff;--mist:#f5f5f7;--blue:#0071e3;--link:#0066cc;--off:#e8e8ed;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--ink:#f5f5f7;--soft:#a1a1a6;--paper:#000;--mist:#1d1d1f;--link:#2997ff;--off:#333336;color-scheme:dark}}
+*{box-sizing:border-box;margin:0}
+body{font:400 1.0625rem/1.47 -apple-system,BlinkMacSystemFont,Geist,system-ui,sans-serif;color:var(--ink);background:var(--paper);-webkit-font-smoothing:antialiased;text-align:center}
+h1,h2{font-weight:600;letter-spacing:-.035em;line-height:1.05;text-wrap:balance}
+a{color:var(--link);text-decoration:none}
+a:hover{text-decoration:underline}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.in{width:min(1024px,100% - 40px);margin-inline:auto}
+.top{padding:clamp(64px,10vw,120px) 0 clamp(48px,7vw,80px)}
+.top img{width:clamp(88px,11vw,120px);display:block;margin:0 auto 34px;filter:drop-shadow(0 14px 26px rgba(20,26,61,.24))}
+h1{font-size:clamp(3rem,9vw,6rem)}
+.top p{font-size:clamp(1.1875rem,2.4vw,1.6875rem);line-height:1.3;letter-spacing:-.015em;color:var(--soft);max-width:25em;margin:22px auto 0;text-wrap:balance}
+.ways{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.way{background:var(--mist);border-radius:28px;padding:52px 30px 46px;min-height:480px;display:flex;flex-direction:column;align-items:center}
+h2{font-size:clamp(2.25rem,4.4vw,3rem)}
+.way p{font-size:1.1875rem;line-height:1.38;color:var(--soft);margin-top:12px;text-wrap:balance}
+.art{flex:1;display:grid;place-items:center;padding:30px 0;width:100%}
+.cup{width:150px;height:150px}
+.btn{display:inline-block;border:0;border-radius:99px;background:var(--blue);color:#fff;font-family:inherit;font-size:1.0625rem;font-weight:500;line-height:1;padding:14px 24px;cursor:pointer}
+.btn:hover{background:#0077ed;text-decoration:none}
+.btn[aria-disabled=true]{background:var(--off);color:var(--soft);cursor:default}
+.say{padding:clamp(96px,14vw,170px) 0;font-size:clamp(1.875rem,5vw,3.5rem);font-weight:600;letter-spacing:-.035em;line-height:1.1;color:#86868b;text-wrap:balance}
+.say b{font-weight:600;color:var(--ink)}
+.free{padding-bottom:clamp(80px,11vw,130px)}
+.free p{font-size:1.3125rem;line-height:1.38;color:var(--soft);margin:14px auto 24px;max-width:24em;text-wrap:balance}
+.free nav{display:flex;flex-wrap:wrap;justify-content:center;gap:12px 34px;font-size:1.1875rem}
+.free nav a::after{content:"";display:inline-block;width:.42em;height:.42em;border:solid currentColor;border-width:.1em .1em 0 0;transform:rotate(45deg);margin-left:.34em;vertical-align:.09em}
+footer{background:var(--mist);color:var(--soft);font-size:.8125rem;padding:22px 20px 26px}
+@media(max-width:760px){.ways{grid-template-columns:1fr}.way{min-height:0;padding:44px 24px 38px}}
+</style>
+</head>
+<body>
+<main>
+<header class="top in">
+<img src="stambha-icon.svg" alt="Stambha">
+<h1>Support Stambha.</h1>
+<p>I'm Garvit, a student from India, and I build Stambha between exams. Your support helps me keep going.</p>
+</header>
+
+<div class="ways in" id="ways">
+<section class="way" id="upi" aria-labelledby="u">
+<h2 id="u">UPI</h2><p>For India. Once or monthly.</p>
+<div class="art"><svg class="cup" viewBox="0 0 150 150" fill="none" aria-hidden="true">
+<defs><linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#3C4DB4"/><stop offset="1" stop-color="#141A3D"/></linearGradient></defs>
+<circle cx="75" cy="75" r="58" fill="url(#r)"/><path d="M54 48h42M54 63h42M54 48h13c20 0 20 30 0 30H54l30 28" stroke="#FFD27A" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<a class="btn" id="india" aria-disabled="true">Coming soon</a>
+</section>
+<section class="way" aria-labelledby="k">
+<h2 id="k">Ko-fi</h2><p>For everywhere else. Once or monthly.</p>
+<div class="art"><svg class="cup" viewBox="0 0 150 150" fill="none" aria-hidden="true">
+<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FFD27A"/><stop offset="1" stop-color="#F07A28"/></linearGradient></defs>
+<path d="M108 66h9a17 17 0 0 1 0 34h-11" stroke="url(#g)" stroke-width="10"/><path d="M26 54h84v40a30 30 0 0 1-30 30H56a30 30 0 0 1-30-30z" fill="url(#g)"/>
+<path d="M54 38c-6-8 6-12 0-20M82 38c-6-8 6-12 0-20" stroke="#F0A04B" stroke-width="6" stroke-linecap="round" opacity=".55"/></svg></div>
+<a class="btn" id="kofi" aria-disabled="true">Give on Ko-fi</a>
+</section>
+</div>
+
+<p class="say in"><b>Stambha is free for everyone.</b> With or without your support, you get the same downloads and the same help.</p>
+
+<section class="free in" aria-labelledby="f"><h2 id="f">Help without paying.</h2>
+<p>A star helps people find Stambha. Your report helps the next PC.</p>
+<nav aria-label="Free ways to help"><a href="https://github.com/garvitsurana271/stambha">Star on GitHub</a><a href="https://discord.gg/M66z9fPJy5">Report your PC on Discord</a></nav>
+</section>
+</main>
+<footer>Stambha is an independent project and is not affiliated with Apple.</footer>
+<script>
+// Fill both in when the accounts are ready. Empty means the button stays off.
+const INDIA = '', KOFI = 'https://ko-fi.com/garvitsurana/tip'; // the Coffee & Toffee page, the Ko-fi page
+
+const $ = id => document.getElementById(id);
+for (const [id, href] of [['india', INDIA], ['kofi', KOFI]]) if (href) { $(id).href = href; $(id).removeAttribute('aria-disabled'); }
+if (INDIA) $('india').textContent = 'Give by UPI';
+// People outside India see Ko-fi first, and so does everyone while UPI is off. Both are always there.
+if (!INDIA || !/^Asia\/(Kolkata|Calcutta)$/.test(Intl.DateTimeFormat().resolvedOptions().timeZone)) $('ways').append($('upi'));
+</script>
+</body>
+</html>

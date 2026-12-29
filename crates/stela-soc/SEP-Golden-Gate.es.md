@@ -309,6 +309,135 @@ todas las llamadas posteriores de macOS. El experimento demuestra que
 el error ADI puede ocurrir sin los rechazos investigados. No identifica
 el control que falla ni demuestra una exigencia de certificación remota.
 
+## Relación entre el enrutamiento y la finalización de ADI
+
+Los días 26, 27 y 28 de diciembre de 2026 se contaron eventos de `akd` y `adid` en la
+VM de macOS 27.2.1 sobre Windows 11. El filtro separa mensajes de operación
+y errores anidados para no sumar varias veces un mismo fallo. Las ventanas
+están en hora local CET. Incluyen reintentos automáticos de varios clientes.
+
+| Imagen y ventana | Routing −45061 | HTTP 200 | HTTP 503 | Start correcto | End −43004 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inicial, 26 de 22:34:00 a 22:38:00 | 92 | 21 | 25 | 21 | 21 |
+| p256c, 27 de 02:34:38 a 02:37:51 | 38 | 12 | 7 | 12 | 12 |
+| ky4, 27 de 03:05:29 a 03:11:27, antes del intento | 42 | 13 | 8 | 13 | 13 |
+| ky4, 27 de 03:11:27 a 03:14:32, intento en App Store | 18 | 7 | 2 | 7 | 7 |
+| ky4, 27 de 03:14:33 a 03:21:30, después del intento | 12 | 2 | 4 | 2 | 2 |
+| ky4, 28 de 00:12:45 a 00:15:45, nuevo arranque sin pedir otro inicio | 14 | 5 | 2 | 5 | 5 |
+| ky4, 28 de 00:15:45 a 00:19:00, continuación | 60 | 17 | 13 | 17 | 17 |
+| **Total** | **276** | **77** | **61** | **77** | **77** |
+
+En los intervalos cortos se observaron dos mensajes `ADIGetIDMSRouting failed! Error: -45061` antes de cada respuesta de inicio. Esto describe
+el orden del registro. No permite atribuir los mensajes al mismo cliente,
+contar solicitudes de red de enrutamiento ni identificar reintentos del usuario.
+No se usan identificadores de transacción ni datos de cuenta.
+
+En la ventana de App Store del día 27, a las 03:11:38.541 y 03:11:39.107
+falló el enrutamiento. A las 03:12:25.950 llegó HTTP 200, a las 03:12:26.034
+se confirmó el inicio y a las 03:12:26.578 falló la finalización. Los 503
+llegaron a partir de las 03:14:10.370. En las líneas con un error subyacente
+de ADI, nueve menciones de `-45061` coincidieron con `AKAnisetteError -8025`
+y 22 de `-43004` con `-8004`. Esas menciones se excluyeron del recuento.
+
+El patrón es compatible con que falte un estado de aprovisionamiento utilizable.
+El fallo de enrutamiento precede tanto a respuestas 200 como a 503.
+La finalización falla incluso tras un inicio correcto. Los registros no
+indican qué comprobación falla ni prueban una denegación de certificación,
+un problema de DNS, la pérdida de un archivo o un defecto concreto de SEP.
+Se conservó la configuración de la VM, sin borrar datos de aprovisionamiento
+ni reemplazar autenticación o identidades.
+
+### Revisión de la comunidad
+
+Se revisaron los 200 commits más recientes de la rama principal hasta
+[`e574809a0`](https://github.com/garvitsurana271/stambha/commit/e574809a00fc263529fba430c65b85fd97c02cd8),
+el historial del SEP, títulos y descripciones de 125 PR y 64 incidencias,
+comentarios relevantes y las ramas y últimos 30 commits de la rama por
+defecto de 14 forks seleccionados entre los 90 visibles en la API.
+No se encontró un arreglo reproducible para los dos códigos en esa muestra.
+
+- El [mantenedor de Stambha](https://github.com/garvitsurana271/stambha/issues/142#issuecomment-7908952804)
+  confirmó el 21 de diciembre que el inicio de sesión seguía sin funcionar.
+- La [PR 127](https://github.com/garvitsurana271/stambha/pull/127) aborda
+  contraseñas locales y ya se había incorporado en `7fda0c6d9`. La
+  [PR 105](https://github.com/garvitsurana271/stambha/pull/105) trata
+  de las actualizaciones de macOS y BootPolicy.
+- [Reims-Go 326](https://github.com/Nwflower/Reims-Go/issues/326#issuecomment-7888377765)
+  menciona la atestación al hablar de ARM64. El comentario no documenta
+  el significado de `-43004` ni una traza que lo atribuya a esa causa.
+
+### Reproducción sin iniciar sesión
+
+Desde el repositorio en el invitado, ejecutar mientras macOS conserve
+el intervalo. El [script](../../guest/sep/adi.sh) usa el registro local y
+[awk](../../guest/sep/adi.awk). No guarda el registro ni envía peticiones.
+
+```sh
+bash guest/sep/adi.sh '2026-12-28 00:12:45' '2026-12-28 00:15:45'
+bash guest/sep/test-adi.sh
+```
+
+`afterRouting` cuenta respuestas 200 y 503, respectivamente, precedidas
+por al menos un fallo de enrutamiento desde la respuesta anterior.
+`twoRoutesBeforeResponse` exige exactamente dos. `triples` cuenta secuencias
+200, inicio correcto y finalización con −43004. `gaps` avisa de secuencias
+incompletas o intercaladas. Un cero no garantiza que macOS conserve todos
+los mensajes. Se comprobó la hora de cada línea en macOS con un filtro independiente y se aplicó el mismo intervalo semiabierto en awk.
+Al consultar el registro en vivo hasta las 00:15:45 se observaron líneas de las 00:19.
+El filtro adicional descarta los registros fuera de ventana.
+Esto corrige los recuentos iniciales de 90 y 36 fallos de enrutamiento, que pasan a 42 y 14.
+
+### Errores de identidad virtual en Golden Gate
+
+Se repitió el recuento en Terminal con log show y awk, sin leer argumentos
+privados. Se contaron entradas de nivel E de akd con categoría
+`[com.apple.AppleVirtualPlatform:Identity]` en formato compacto.
+
+| Intervalo local | HTTP 200 | HTTP 503 | Secuencias 200 → Start → −43004 con dos errores de identidad entre Start y End |
+| --- | ---: | ---: | ---: |
+| 27 dic 03:11:27–03:14:32 | 7 | 2 | 7 |
+| 28 dic 00:15:45–00:19:00 | 17 | 13 | 17 |
+
+En las 39 respuestas hubo cuatro entradas de identidad entre el segundo
+−45061 y la respuesta HTTP de inicio (`fourIdentityErrorsAfterRoutingPair`).
+Las 24 secuencias completas tuvieron otras dos (`identityErrorsPerTriple`).
+`outsideStartEnd` incluye las entradas previas a la respuesta y cualquier
+otra entrada fuera de un Start reconocido tras HTTP 200. La agrupación
+es temporal y puede mezclar clientes. Un 503 corta el flujo antes de End,
+por lo que no sirve de control de finalización correcta.
+
+En la muestra de las 03:12:26, akd registró ambas entradas a las .041,
+adid registró A6 y A7 a las .549 y akd registró el fallo de End a las .578.
+Los argumentos de AVPIdentity aparecen como privados. No hay un End
+correcto para comparar ni un código público que identifique la propiedad
+ausente. Tampoco se puede deducir un rechazo de certificación a partir
+del HTTP de inicio. [Apple documenta la identidad de VM para iCloud](https://developer.apple.com/documentation/virtualization/using-icloud-with-macos-virtual-machines)
+derivada del Secure Enclave del anfitrión Apple silicon. Esa descripción
+no identifica los requisitos de ADI para App Store en este PC.
+
+### Plataforma observada en Golden Gate 27.2.1 (26B131)
+
+Ejecutar `bash guest/sep/platform.sh` en el invitado. La prueba consulta el
+sistema actual, no el nombre del directorio de Reims-Go. Los recuentos
+de clases IOKit no identifican por sí solos el paquete que las implementa.
+
+* `kern.hv_vmm_present=1`, raíz J473DEV, un AppleARMPE activo y cero
+  AppleVirtualPlatformARMPE. AppleKeyStore, AppleCredentialManager, BootPolicy
+  y AppleSEPManager tienen una instancia activa cada uno.
+* `localIdentity 1` comprueba la composición de los campos de /chosen que
+  escribe stela-loader en apply_identity. No comprueba la procedencia de
+  la clave del anfitrión, la persistencia ni la aceptación en un servidor.
+* El Info.plist de AppleVirtualPlatform.kext requiere IOPlatformExpertDevice
+  con IONameMatch AppleVirtualPlatformARM para AppleVirtualPlatformARMPE.
+  El servicio activo indica AppleARM. El perfil Mac14,3 de Stambha arranca
+  con un controlador de plataforma distinto. Cambiar solo el nombre del
+  proveedor no implementaría los dispositivos que espera el controlador.
+* El registro JSON identifica AppleVirtualPlatform.framework y la plantilla
+  `AVPIdentity: %s:%d: %@`. Los argumentos permanecen privados. En
+  [otro sistema](https://github.com/actions/runner-images/issues/10925)
+  se publicó un error explícito de búsqueda de AppleVirtualPlatformARMPE.
+  La coincidencia de categoría no confirma que sea el mismo error aquí.
+
 ## Comprobaciones pendientes
 
 1. Probar la desencapsulación y el ciclo de vida de un elemento temporal del llavero desde macOS.

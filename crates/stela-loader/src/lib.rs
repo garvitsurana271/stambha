@@ -55,6 +55,7 @@ pub mod soc_variant;
 pub mod stela_gpu;
 mod thread_state;
 pub mod trust_cache;
+pub mod vma2;
 pub mod upgrade;
 #[cfg(feature = "std")]
 use object::{Object, ObjectSection};

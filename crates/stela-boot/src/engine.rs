@@ -148,6 +148,14 @@ impl core::ops::Deref for Options {
     }
 }
 
+#[cfg(feature = "vma2-boot")]
+impl Options {
+    fn virtual_mac(&self) -> bool {
+        !self.bundle && self.dram_base == stela_loader::vma2::BASE
+            && (self.dram_base..self.dram_base + stela_loader::vma2::BLOCK).contains(&self.load)
+    }
+}
+
 impl core::ops::DerefMut for Options {
     fn deref_mut(&mut self) -> &mut System {
         &mut self.system
@@ -396,6 +404,12 @@ fn guest_ram(handoff: &Handoff, options: &mut Options) -> Result<Vec<RamRange>> 
     output::arguments(format_args!(
         "GUEST DRAM backed={assigned:#x} reported={:#x} kept={:#x}\n",
         dram.reported, dram.kept
+    ));
+    let reserved = handoff.heap.bytes + handoff.code.bytes + handoff.pool.bytes;
+    output::arguments(format_args!(
+        "GUEST RESERVES heap={} code={} tables={} other={} bytes\n",
+        handoff.heap.bytes, handoff.code.bytes, handoff.pool.bytes,
+        dram.kept.saturating_sub(reserved)
     ));
     Ok(ranges)
 }
@@ -1514,6 +1528,12 @@ fn finish<H: Host>(
     let drained = machine.devices.with(Drained::take);
     write_guest_output(drained.guest, || true);
     unmodeled_report(machine, drained.unmodeled);
+    #[cfg(feature = "vma2-boot")]
+    if options.virtual_mac() {
+        output::arguments(format_args!(
+            "VMA2 avp-ctrr CPU lock={:x?}\n", machine.cpu.memory_lock[0]
+        ));
+    }
     // Machine answers are counted per access; coprocessor requests are
     // counted among the distinct reports only.
     output::arguments(format_args!(

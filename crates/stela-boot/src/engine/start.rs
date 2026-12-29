@@ -1375,6 +1375,14 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         speculation.faulting_data,
     ));
     let mut cpu = Cpu::of(profile.chip, entry, Pstate::reset(el));
+    #[cfg(feature = "vma2-boot")]
+    if options.virtual_mac() {
+        // Unlike a physical SPTM entry, the direct kernel uses AT S1E1R
+        // against its own tables. Enter the engine's VHE host regime now.
+        let hcr = cpu.read(Register::HCR_EL2);
+        cpu.registers.set(Register::HCR_EL2, 0, hcr | (1 << 34) | (1 << 27));
+        output::arguments(format_args!("VMA2 VHE host={}\n", cpu.in_host()));
+    }
     cpu.state.x[0] = x0;
     let now = stela_engine::machine::Host::counter(&mut bare);
     hardware_step("place-devices");
@@ -1601,6 +1609,20 @@ fn model_board(
     };
     let full_profile = match &board {
         Some(board) => board_profile(board, target, speculation),
+        #[cfg(feature = "vma2-boot")]
+        None if boot.options.virtual_mac() => {
+            let mut profile = test_profile(target,speculation);
+            profile.name="VirtualMac2,1";
+            use stela_engine::machine::registers::encodings::{MIDR_EL1, MPIDR_EL1};
+            // Virtual Apple implementer, architectural CPUID format, Aff0 0.
+            profile.fixed.extend([(MIDR_EL1, 0x610f_0000), (MPIDR_EL1, 0x8000_0000)]);
+            for (reg,value) in &mut profile.fixed {
+                if *reg == stela_engine::machine::registers::encodings::ID_AA64PFR0_EL1 {
+                    *value = (*value & !(15 << 24)) | (1 << 24);
+                }
+            }
+            profile
+        }
         None => test_profile(target, speculation),
     };
     let active_workers = started;
@@ -2101,6 +2123,28 @@ fn place_devices(
         options,
         native_processors,
     } = boot;
+    // The fallback raw test machine already owns a J473 AIC. Select the
+    // virtual board before that path installs any physical peripherals.
+    #[cfg(feature = "vma2-boot")]
+    if options.virtual_mac() {
+        let disk = placement.backing.unwrap_or_else(|| output::fatal("VMA2 requires --storage"));
+        let id = disk.identity();
+        let (blocks, size) = (id.blocks, id.block_size);
+        let mut devices = AppleDevices::new();
+        let keys = stela_engine::machine::pointer_keys::Bank::fresh(bundle::entropy)
+            .unwrap_or_else(|e| output::fatal(e));
+        let mut selectors = [0u8; 16];
+        bundle::entropy(&mut selectors).unwrap_or_else(|e| output::fatal(e));
+        let ids = [u64::from_le_bytes(selectors[..8].try_into().unwrap()),
+                   u64::from_le_bytes(selectors[8..].try_into().unwrap())];
+        let (base, bytes) = placement.read_only_region.unwrap_or_else(|| output::fatal("missing VMA2 CTRR"));
+        let limit = base.checked_add(bytes).unwrap_or_else(|| output::fatal("VMA2 CTRR overflow"));
+        devices.install_vma2(1, options.dram_base..options.dram_base + (8 << 30), disk, GuestConsole::default(), keys, ids, base..limit)
+            .unwrap_or_else(|e| output::fatal(format_args!("VMA2 device placement {e:?}")));
+        output::arguments(format_args!("VMA2 avp-ctrr prepared [{base:#x},{limit:#x})\n"));
+        output::arguments(format_args!("VMA2 GICv3 PSCI PL011 VirtIO root blocks={blocks} block={size}\n"));
+        return Placed { devices, restore_usb: None, cacheless_memory: false };
+    }
     let Placement {
         built,
         entry,

@@ -4,6 +4,8 @@
 //! The models own every register decision; this adapter only routes accesses
 //! and time, and turns each `MmioError` into an explicit refusal.
 mod buses;
+#[cfg(feature = "vma2-pcie")]
+mod vma2;
 mod call_gates;
 mod coprocessors;
 mod memory_control;
@@ -212,6 +214,8 @@ pub struct Range {
 pub struct AppleDevices {
     #[cfg(feature = "j473-pcie")]
     pcie: Option<(DeviceId, DeviceId)>,
+    #[cfg(feature = "vma2-pcie")]
+    vma2: Option<vma2::Board>,
     bus: Bus,
     latch: InterruptLatch,
     aic: Option<Controller>,
@@ -758,6 +762,8 @@ impl AppleDevices {
         Self {
             #[cfg(feature = "j473-pcie")]
             pcie: None,
+            #[cfg(feature = "vma2-pcie")]
+            vma2: None,
             bus: Bus::new(),
             latch: InterruptLatch::new(),
             aic: None,
@@ -1376,7 +1382,40 @@ impl Devices for AppleDevices {
     /// every PE's pins at once, so another PE's need no advance until a
     /// device changes or its deadline passes. A PE's FIQ from the fast IPIs
     /// is its IPI_SR, read live ([`Self::own_fiq`]).
+    #[cfg(feature = "vma2-pcie")]
+    fn initial_pointer_keys(&mut self, cpu: usize) -> Option<stela_engine::machine::pointer_keys::Bank> {
+        let board = self.vma2.as_ref()?;
+        (cpu < board.contexts.len()).then(|| board.keys.clone())
+    }
+
+    #[cfg(feature = "vma2-pcie")]
+    fn default_pointer_ids(&mut self, cpu: usize) -> Option<[u64; 2]> {
+        let board = self.vma2.as_ref()?;
+        (cpu < board.contexts.len()).then_some(board.ids)
+    }
+
+    #[cfg(feature = "vma2-pcie")]
+    fn psci(&mut self, _cpu: usize, args: [u64; 4]) -> Option<u64> {
+        self.vma2.as_mut()?.call(args, &mut self.starts, &mut self.reset)
+    }
+
+    #[cfg(feature = "vma2-pcie")]
+    fn start_context(&mut self, cpu: usize) -> Option<u64> {
+        self.vma2.as_mut()?.contexts.get_mut(cpu)?.take()
+    }
+
+    #[cfg(feature = "vma2-pcie")]
+    fn physical_icc(&mut self, cpu: usize, reg: Encoding, write: Option<u64>) -> Option<u64> {
+        let id = self.vma2.as_ref()?.gic;
+        self.bus.device_mut::<vma2::Gic>(id)?.register(cpu, reg, write)
+    }
+
     fn pins(&mut self, cpu: usize) -> Option<Lines> {
+        #[cfg(feature = "vma2-pcie")]
+        if let Some(board) = &self.vma2 {
+            let gic = self.bus.device::<vma2::Gic>(board.gic)?;
+            return Some(Lines { irq: gic.irq(cpu), fiq: gic.fiq(cpu) });
+        }
         if self.sleep.asleep {
             return Some(Lines::default());
         }
@@ -1490,6 +1529,10 @@ impl Devices for AppleDevices {
     }
 
     fn memory_lock(&self) -> stela_engine::machine::mmu::MemoryLocks {
+        #[cfg(feature = "vma2-pcie")]
+        if let Some(board) = &self.vma2 {
+            return [board.lock(&self.bus), None, None, None];
+        }
         let Some(device) = self.memory_controller else {
             return [None; stela_soc_data::amcc::GROUPS];
         };
@@ -1628,6 +1671,10 @@ impl Devices for AppleDevices {
                 .pair_mut::<crate::virtio_pci::bridge::j473::Controller, Dart>(id, dart)
                 .expect("mounted J473 PCIe DMA pair");
             ctrl.pump(iommu, memory, &mut Access::new(cpu, now, &mut self.latch));
+        }
+        #[cfg(feature = "vma2-pcie")]
+        if let Some(board) = &self.vma2 {
+            board.pump(&mut self.bus, memory, &mut Access::new(cpu, now, &mut self.latch))?;
         }
         let settled = self.settle(cpu, now, None);
         lap.end(&mut self.transfer_times, 8);

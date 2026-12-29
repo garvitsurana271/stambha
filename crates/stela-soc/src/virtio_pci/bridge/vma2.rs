@@ -3,6 +3,8 @@
 use super::super::{Function, live::Identity};
 use super::{Error, Result};
 use alloc::boxed::Box;
+pub mod gic;
+mod storage;
 use stela_contracts::{
     adt::Node,
     bus::{
@@ -11,6 +13,8 @@ use stela_contracts::{
     dma::Port,
     refuse,
 };
+use stela_drivers::block::BlockDevice;
+use storage::Disk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Platform {
@@ -75,7 +79,7 @@ impl Platform {
         (map == Self::GOLDEN_GATE).then_some(map)
     }
 
-    const GOLDEN_GATE: Self = Self {
+    pub const GOLDEN_GATE: Self = Self {
         distributor: 0x10000000,
         redistributors: 0x10010000,
         msi_frame: 0x1fff0000,
@@ -101,6 +105,7 @@ impl Platform {
                 platform: self,
                 endpoint,
                 identity: Identity(ecid),
+                disk: None,
                 pending: false,
             }),
             &[
@@ -115,24 +120,41 @@ pub struct Host {
     platform: Platform,
     endpoint: Function,
     identity: Identity,
+    disk: Option<Disk>,
     pending: bool,
 }
 impl Host {
+    pub fn attach(&mut self, device: Box<dyn BlockDevice>) -> Result<()> {
+        if self.disk.is_some() {
+            return Err(Error::State);
+        }
+        self.disk = Some(Disk::new(device)?);
+        Ok(())
+    }
+
+    pub fn disk_irq(&self) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.function.interrupt())
+    }
     /// Level of slot zero INTA, in GIC INTID space (not AIC numbering).
     pub fn intx(&self) -> (u32, bool) {
         (self.platform.interrupt_base, self.endpoint.interrupt())
     }
 
     pub fn service(&mut self, port: &mut Port<'_, '_>) -> Result<u16> {
+        let done = if let Some(disk) = &mut self.disk {
+            disk.service(port)?
+        } else {
+            0
+        };
         if !core::mem::take(&mut self.pending) {
-            return Ok(0);
+            return Ok(done);
         }
         let result = self.endpoint.service_dma(port, &mut self.identity);
         if result.is_err() {
             self.endpoint.common[20] |= 64;
             self.endpoint.isr |= 2;
         }
-        result
+        result.map(|n| n + done)
     }
 
     fn access(&mut self, pa: u64, width: Width, write: Option<u64>) -> Result<u64> {
@@ -152,6 +174,19 @@ impl Host {
         }
         if (map.ecam..map.mmio).contains(&pa) {
             let off = (pa - map.ecam) as usize;
+            if (0x8000..0x9000).contains(&off)
+                && let Some(disk) = &mut self.disk
+            {
+                let off = off - 0x8000;
+                if off >= 256 {
+                    return Ok(0);
+                }
+                if let Some(v) = write {
+                    disk.function.config_write(off, size, v as u32)?;
+                    return Ok(0);
+                }
+                return disk.function.config_read(off, size).map(u64::from);
+            }
             if off >= 4096 {
                 return Ok(width.mask());
             }
@@ -166,6 +201,11 @@ impl Host {
         }
         if !(map.mmio..map.mmio + map.bytes).contains(&pa) {
             return Err(Error::Access);
+        }
+        if let Some(disk) = &mut self.disk
+            && let Some(off) = disk.function.decode(pa - map.mmio + map.pci_base, size)
+        {
+            return disk.access(off, size, write);
         }
         let Some(off) = self.endpoint.decode(pa - map.mmio + map.pci_base, size) else {
             return Ok(width.mask());

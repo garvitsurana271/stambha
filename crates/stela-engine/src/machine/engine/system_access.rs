@@ -174,6 +174,35 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     pub(super) fn exception_instruction(&mut self, operation: ExceptionOperation) -> Step {
         let pc = self.cpu.pc;
+        // VMAPPLE_PAC_SET_INITIAL_STATE. Only the VMA2 board supplies a
+        // bank. Leave all other hypercalls and PAC enforcement unchanged.
+        if matches!(operation, ExceptionOperation::HypervisorCall { immediate: 0 })
+            && self.cpu.pstate.el == 2 && !self.cpu.hcr(HCR_HCD)
+            && self.cpu.state.x[0] == 0xc1000000
+            && let Some(keys) = self.devices.initial_pointer_keys(self.current)
+        {
+            self.cpu.apple.pointer_keys = keys;
+            self.cpu.state.x[0] = 0;
+            return self.next();
+        }
+        // VMAPPLE_PAC_GET_DEFAULT_KEYS. XNU saves x2 and x3 as opaque
+        // per-boot selectors. The CPU key bank remains private.
+        if matches!(operation, ExceptionOperation::HypervisorCall { immediate: 0 })
+            && self.cpu.pstate.el == 2 && !self.cpu.hcr(HCR_HCD)
+            && self.cpu.state.x[0] == 0xc1000001
+            && let Some(ids) = self.devices.default_pointer_ids(self.current)
+        {
+            self.cpu.state.x[2..4].copy_from_slice(&ids);
+            self.cpu.state.x[0] = 0;
+            return self.next();
+        }
+        if matches!(operation, ExceptionOperation::HypervisorCall { immediate: 0 })
+            && self.cpu.pstate.el != 0 && !self.cpu.hcr(HCR_HCD)
+            && let Some(result) = self.devices.psci(self.current, self.cpu.state.x[..4].try_into().unwrap())
+        {
+            self.cpu.state.x[0] = result;
+            return self.next();
+        }
         match operation {
             // HFGITR_EL2.SVC_EL1 and SVC_EL0 trap SVC from EL1, and from EL0
             // outside the host, to EL2 at the SVC itself (Arm
@@ -880,6 +909,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
             let exception = self.floating_point_exception(self.cpu.pc);
             self.take(exception);
             return Ok(());
+        }
+        if self.cpu.pstate.el != 0 && encoding.op0() == 3 && encoding.op1() == 0
+            && matches!((encoding.crn(),encoding.crm()), (12,8|11|12)|(4,6))
+        {
+            let write = (access.direction() == Direction::Write).then(|| match access.rt() {
+                31 => 0,
+                rt => self.cpu.state.x[usize::from(rt)],
+            });
+            if let Some(value) = self.devices.physical_icc(self.current, encoding, write) {
+                if write.is_none() && access.rt() != 31 {
+                    self.cpu.state.x[usize::from(access.rt())] = value;
+                }
+                return self.next();
+            }
         }
         // Apple's vGIC CPU interface answers the ICH_* and ICC_* encodings
         // before the generated accessors, which follow the profile's absent

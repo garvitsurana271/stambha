@@ -76,6 +76,20 @@ impl fmt::Debug for Bank {
 }
 
 impl Bank {
+    /// Create a complete virtual CPU bank from the host's per-boot CSPRNG.
+    /// Never serialize the words into the boot image or the DeviceTree.
+    pub fn fresh<E>(fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Self, E> {
+        let mut bytes = [0u8; KEY_COUNT * 16];
+        fill(&mut bytes)?;
+        let mut bank = Self::default();
+        for (pair, chunk) in bytes.chunks_exact(16).enumerate() {
+            for (word, octets) in chunk.chunks_exact(8).enumerate() {
+                bank.write(Register { pair, word }, u64::from_le_bytes(octets.try_into().unwrap()));
+            }
+        }
+        Ok(bank)
+    }
+
     pub(crate) fn read(&self, register: Register) -> Result<u64, &'static str> {
         self.known[register.pair][register.word]
             .then_some(self.words[register.pair][register.word])

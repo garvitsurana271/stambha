@@ -898,6 +898,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// PE `pe` leaves reset at `address`.
     pub(super) fn restart(&mut self, pe: usize, address: u64) -> Step {
         let mut cpu = Cpu::of(self.profile.chip, address, Pstate::reset(2));
+        if let Some(context) = self.devices.start_context(pe) {
+            cpu.state.x[0] = context;
+        }
         // Every PE has the registers of PE 0, the profile's missing ones
         // included.
         system::identify(&self.profile, pe, &mut cpu, &mut Vec::new());

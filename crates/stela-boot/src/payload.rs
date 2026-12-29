@@ -148,7 +148,8 @@ impl ReadAt for UefiFile {
     }
 }
 
-/// Read a diagnostic ADT only. Never substitute it for the boot bundle.
+/// Stage a separate VMA2 image before the physical board boot. This exercise
+/// checks the loader contract only, never executing unauthenticated input.
 #[cfg(feature = "vma2-probe")]
 pub fn probe_vma2(root: &mut Directory) -> Result<()> {
     use stela_soc::virtio_pci::bridge::{probe, vma2::Platform};
@@ -162,11 +163,37 @@ pub fn probe_vma2(root: &mut Directory) -> Result<()> {
     let map = Platform::parse(&tree).ok_or(refuse!("unsupported VMA2 DeviceTree"))?;
     output::arguments(format_args!(
         "STELA VMA2 isolated ECAM={:#x} GICD={:#x} PCI+VirtIO+INTx {:?}\n",
-        map.ecam, map.distributor, probe::vma2_round_trip(map)
+        map.ecam,
+        map.distributor,
+        probe::vma2_round_trip(map)
     ));
-    if let Err(e) = stela_soc_data::board::board(&tree) {
-        output::arguments(format_args!("STELA VMA2 raw ADT native board: {e:?}\n"));
+    fn component(root: &mut Directory, path: &str, kind: &str, bound: u64) -> Result<Vec<u8>> {
+        let mut file = open_file(root, path)?;
+        let length = file_size(&mut file)?;
+        if !(1..=bound).contains(&length) {
+            return Err(refuse!("unexpected VMA2 component length"));
+        }
+        let mut data = vec![0; length as usize];
+        UefiFile { file, length }.read_at(0, &mut data)?;
+        let (bytes, receipt) = stela_loader::im4p::decode_owned(data, bound)
+            .map_err(|_| refuse!("invalid VMA2 IM4P"))?;
+        if receipt.payload_type != kind {
+            return Err(refuse!("wrong VMA2 payload type"));
+        }
+        Ok(bytes)
     }
+    let trust = component(root, "/EFI/stela/vma2.tc", "trst", 4 << 20)?;
+    let kernel = component(root, "/EFI/stela/vma2.kc", "krnl", 128 << 20)?;
+    let boot = stela_loader::vma2::prepare(&tree, &kernel, &trust, 8 << 30, 8).map_err(|e| {
+        output::arguments(format_args!("STELA VMA2 staging: {e:?}\n"));
+        refuse!("VMA2 staging failed")
+    })?;
+    output::arguments(format_args!(
+        "STELA VMA2 staged bytes={} pc={:#x} x0={:#x} diagnostic only, continuing physical board\n",
+        boot.image.len(),
+        boot.pc,
+        boot.x0
+    ));
     Ok(())
 }
 

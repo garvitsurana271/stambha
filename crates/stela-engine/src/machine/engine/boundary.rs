@@ -638,6 +638,17 @@ pub enum ScalarRead {
 /// PE making the access, as [`CpuProfile::processors`] numbers it, and `now`
 /// is the system counter value (24 MHz ticks) of the access.
 pub trait Devices {
+    fn initial_pointer_keys(&mut self, _cpu: usize) -> Option<crate::machine::pointer_keys::Bank> {
+        None
+    }
+    fn default_pointer_ids(&mut self, _cpu: usize) -> Option<[u64; 2]> {
+        None
+    }
+    /// Only virtual boards with a PSCI conduit consume HVC #0.
+    fn psci(&mut self, _cpu: usize, _args: [u64; 4]) -> Option<u64> { None }
+    fn start_context(&mut self, _cpu: usize) -> Option<u64> { None }
+    /// Physical ICC registers on boards with an external GIC.
+    fn physical_icc(&mut self, _cpu: usize, _reg: Encoding, _write: Option<u64>) -> Option<u64> { None }
     /// The PE a read triggers a debug PC sample of, when this is a sampler.
     fn pc_sample_target(&self, _physical: u64, _bytes: u8) -> Option<usize> {
         None

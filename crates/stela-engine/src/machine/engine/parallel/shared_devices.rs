@@ -1347,6 +1347,23 @@ impl<D: Devices> Devices for SharedDevices<D> {
             .unwrap_or_else(|e| e.into_inner())
             .take()
     }
+    fn initial_pointer_keys(&mut self, cpu: usize) -> Option<crate::machine::pointer_keys::Bank> {
+        self.with(|devices| devices.initial_pointer_keys(cpu))
+    }
+    fn default_pointer_ids(&mut self, cpu: usize) -> Option<[u64; 2]> {
+        self.with(|devices| devices.default_pointer_ids(cpu))
+    }
+    fn psci(&mut self, cpu: usize, args: [u64; 4]) -> Option<u64> {
+        let now = self.board.now.load(Ordering::Acquire);
+        self.changing(Call::Other, cpu, now, |devices, _| devices.psci(cpu, args))
+    }
+    fn start_context(&mut self, cpu: usize) -> Option<u64> {
+        self.with(|devices| devices.start_context(cpu))
+    }
+    fn physical_icc(&mut self, cpu: usize, reg: Encoding, write: Option<u64>) -> Option<u64> {
+        let now = self.board.now.load(Ordering::Acquire);
+        self.changing(Call::Other, cpu, now, |devices, _| devices.physical_icc(cpu, reg, write))
+    }
     fn take_start(&mut self) -> Option<Start> {
         self.board.take_start()
     }

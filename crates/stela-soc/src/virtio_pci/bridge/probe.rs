@@ -211,6 +211,103 @@ fn j473_translated_identity_queue() {
     assert_eq!(identity_round_trip(), Ok(()));
 }
 
+#[test]
+fn vma2_disk_queue() {
+    use super::vma2::{Host, Platform};
+    use stela_contracts::{
+        bus::{Bus, Width::*},
+        dma::Physical,
+    };
+    use stela_drivers::block::RamDisk;
+    let map = Platform::GOLDEN_GATE;
+    let mut bus = Bus::new();
+    let id = map.install(&mut bus, None).unwrap();
+    let mut disk = RamDisk::new("root", 4, 4096);
+    disk.bytes[4096..8192].fill(0xa5);
+    bus.device_mut::<Host>(id)
+        .unwrap()
+        .attach(alloc::boxed::Box::new(disk))
+        .unwrap();
+    let mut ram = Scratch(vec![0; PAGE]);
+    let mut latch = InterruptLatch::new();
+    let a = &mut Access::new(0, 0, &mut latch);
+    let c = map.ecam + 0x8000;
+    let bar = map.mmio + 0x8000;
+    assert_eq!(bus.read(c, Word, a), Ok(0x1a00106b));
+    for (addr, w, v) in [
+        (c + 16, Word, map.pci_base + 0x8000),
+        (c + 4, Half, 6),
+        (bar + 20, Byte, 1),
+        (bar + 20, Byte, 3),
+        (bar + 8, Word, 1),
+        (bar + 12, Word, 1),
+        (bar + 20, Byte, 11),
+        (bar + 24, Half, 4),
+        (bar + 32, Double, RAM),
+        (bar + 40, Double, RAM + 64),
+        (bar + 48, Double, RAM + 128),
+        (bar + 28, Half, 1),
+        (bar + 20, Byte, 15),
+    ] {
+        bus.write(addr, w, v, a).unwrap();
+    }
+    assert_eq!(bus.read(bar + 0x300, Double, a), Ok(32));
+    assert_eq!(bus.read(bar + 0x33c, Word, a), Ok(1));
+    for (n, (op, sector, expected)) in [
+        (0u32, 8u64, 0),
+        (1, 16, 0),
+        (0, 16, 0),
+        (0, 32, 1),
+        (0, 1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (i, (off, len, flags)) in [
+            (256, 16u32, 1),
+            (512, 4096, if op == 1 { 1 } else { 3 }),
+            (5000, 1, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = i * 16;
+            ram.0[p..p + 8].copy_from_slice(&(RAM + off).to_le_bytes());
+            ram.0[p + 8..p + 12].copy_from_slice(&len.to_le_bytes());
+            ram.0[p + 12] = flags;
+            ram.0[p + 14] = (i + 1) as u8;
+        }
+        ram.0[256..260].copy_from_slice(&op.to_le_bytes());
+        ram.0[264..272].copy_from_slice(&sector.to_le_bytes());
+        ram.0[512..4608].fill(if op == 1 { 0x37 } else { 0 });
+        ram.0[5000] = 0xff;
+        ram.0[66] = (n + 1) as u8;
+        bus.write(bar + 256, Half, 0, a).unwrap();
+        let host = bus.device_mut::<Host>(id).unwrap();
+        assert_eq!(
+            host.service(&mut Port {
+                memory: &mut ram,
+                iommu: &mut Physical,
+                stream: 0,
+                access: a
+            }),
+            Ok(1)
+        );
+        assert!(host.disk_irq());
+        assert_eq!(bus.read(bar + 512, Byte, a), Ok(1));
+        assert!(!bus.device::<Host>(id).unwrap().disk_irq());
+        assert_eq!(ram.0[5000], expected);
+        assert_eq!(ram.0[130], (n + 1) as u8);
+        if expected == 0 && op == 0 {
+            assert!(
+                ram.0[512..4608]
+                    .iter()
+                    .all(|&b| b == if n == 0 { 0xa5 } else { 0x37 })
+            );
+        }
+    }
+}
+
 /// Direct VMA2 PCI transaction on a private bus. The DMA owner rejects
 /// every address outside the scratch page. No installed guest is modified.
 #[cfg(any(test, feature = "vma2-pcie"))]

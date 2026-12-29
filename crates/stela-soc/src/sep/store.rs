@@ -144,8 +144,8 @@ struct State {
     firmware: Option<[u8; HASH_BYTES]>,
     recovery_policy: Option<[u8; POLICY_NONCE_BYTES]>,
     macos_policy: Option<[u8; POLICY_NONCE_BYTES]>,
-    /// Counts, per policy nonce ([`PolicyNonce`] order), the commits and
-    /// resets of it and the erases, durably as the proposals they guard are
+    /// Counts, per policy nonce ([`PolicyNonce`] order), the commits of it and
+    /// the erases, durably as the proposals they guard are
     /// ([`Nonces::policy_epoch`]).
     policy_epochs: [u64; 2],
     /// Per policy nonce, the live proposal of an update in progress: durable,

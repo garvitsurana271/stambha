@@ -74,12 +74,19 @@ pub struct Range {
     /// under FEAT_PAuth2, which XORs the PAC into the field (all ones in
     /// the input), else zero.
     pub authenticated: u64,
+    /// Nonzero under FEAT_PAuth2 (`!classic`), enabling native signing of
+    /// non-canonical pointers.
+    pub enhanced: u64,
+    /// Nonzero when signing selects TnSZ by bit 63 rather than bit 55
+    /// (neither range ignores the top byte).
+    pub select_bit63: u64,
 }
 
 impl Range {
     /// The range whose extension mask is `extension` (it holds bit 55), the
-    /// upper one if `upper`, under the classic insertion if `classic`.
-    pub const fn new(extension: u64, upper: bool, classic: bool) -> Self {
+    /// upper one if `upper`, under the classic insertion if `classic`, and
+    /// selecting TnSZ by bit 63 when signing if `select_bit63`.
+    pub const fn new(extension: u64, upper: bool, classic: bool, select_bit63: bool) -> Self {
         let field = extension & !(1 << RANGE_BIT);
         Self {
             extension,
@@ -88,6 +95,8 @@ impl Range {
             field,
             signed: if upper && classic { field } else { 0 },
             authenticated: if upper && !classic { field } else { 0 },
+            enhanced: if !classic { 1 } else { 0 },
+            select_bit63: if select_bit63 { 1 } else { 0 },
         }
     }
 }
@@ -113,6 +122,8 @@ const CANONICAL: usize = core::mem::offset_of!(Range, canonical);
 const FIELD: usize = core::mem::offset_of!(Range, field);
 const SIGNED: usize = core::mem::offset_of!(Range, signed);
 const AUTHENTICATED: usize = core::mem::offset_of!(Range, authenticated);
+const ENHANCED: usize = core::mem::offset_of!(Range, enhanced);
+const SELECT_BIT63: usize = core::mem::offset_of!(Range, select_bit63);
 
 /// `operation` on XMM0 with ModRM.rm `rm`, a legacy SSE form.
 fn sse(asm: &mut Asm, opcode: &[u8], rm: impl Into<Rm>) {
@@ -183,13 +194,30 @@ pub(super) fn compute(asm: &mut Asm, form: super::Form, tags: Place, cipher: Pla
     let range = |field: usize| Mem::indexed(R8, R11, 1, at(domain + field));
     let mut misses = Vec::new();
     if form.kind != super::AUTHENTICATED {
-        // The cipher of the pointer itself, a canonical one's input.
-        rounds(asm, Rax, modifier, schedule);
         range_index(asm);
         asm.mov(Qword, R10, Rax);
         asm.alu_load(Alu::And, Qword, R10, range(EXTENSION));
         asm.alu_load(Alu::Cmp, Qword, R10, range(CANONICAL));
-        misses.push(asm.jcc(Cond::Ne));
+        let canonical = asm.jcc(Cond::E);
+        // Non-canonical signing: FEAT_PAuth2 (`enhanced != 0`) completes
+        // natively when TnSZ selects by bit 55 or when bit 63 matches bit 55.
+        asm.alu_imm8(Alu::Cmp, Qword, range(ENHANCED), 0);
+        misses.push(asm.jcc(Cond::E));
+        asm.alu_imm8(Alu::Cmp, Qword, range(SELECT_BIT63), 0);
+        let select_55 = asm.jcc(Cond::E);
+        asm.mov(Qword, R10, Rax);
+        asm.shift_imm(ShiftOp::Shl, Qword, R10, 8);
+        asm.alu(Alu::Xor, Qword, R10, Rax);
+        misses.push(asm.jcc(Cond::S));
+        asm.bind(select_55);
+        asm.mov(Qword, R9, Rax);
+        asm.alu_load(Alu::And, Qword, R9, range(KEPT));
+        asm.alu_load(Alu::Or, Qword, R9, range(CANONICAL));
+        let noncanonical_ready = asm.jmp8();
+        asm.bind(canonical);
+        asm.mov(Qword, R9, Rax);
+        asm.bind(noncanonical_ready);
+        rounds(asm, R9, modifier, schedule);
         // p ^ (pac & M) ^ signed.
         asm.movq_from_xmm(R9, 0);
         asm.alu_load(Alu::And, Qword, R9, range(FIELD));

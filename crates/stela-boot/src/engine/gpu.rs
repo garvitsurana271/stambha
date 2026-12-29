@@ -35,6 +35,20 @@ mod kext {
         "/../../target/guest/StelaGPU.kext.rs"
     ));
 }
+#[cfg(all(feature = "hosted-reims-kext", not(feature = "hosted-reims-graphics")))]
+mod hosted_reims_kext {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/guest/ReimsHostedDevice.kext.rs"
+    ));
+}
+#[cfg(feature = "hosted-reims-graphics")]
+mod hosted_reims_graphics {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/guest/ReimsGraphics.kext.rs"
+    ));
+}
 #[cfg(feature = "nvk")]
 mod refused;
 #[cfg(feature = "nvk")]
@@ -3615,17 +3629,36 @@ pub(super) fn no_metal_device() -> Option<&'static str> {
     Some("this stela.efi was built without GPU drivers (the `nvk` feature)")
 }
 
-/// The kexts a boot that gives the GPUs to nouveau links into its system.
-pub(super) fn kexts() -> Vec<stela_loader::aux_kc::Kext<'static>> {
+/// The GPU kexts this boot links into its system.
+pub(super) fn kexts(_hosted_reims: bool) -> Vec<stela_loader::aux_kc::Kext<'static>> {
+    #[allow(unused_mut)]
+    let mut bundles = Vec::new();
     #[cfg(feature = "nvk")]
-    return alloc::vec![stela_loader::aux_kc::Kext {
+    bundles.push(stela_loader::aux_kc::Kext {
         info: kext::INFO,
         objects: kext::OBJECTS.to_vec(),
         bundle_path: "/Library/Extensions/StelaGPU.kext".into(),
         trusted_code: kext::TRUSTED_CODE.to_vec(),
-    }];
-    #[cfg(not(feature = "nvk"))]
-    Vec::new()
+    });
+    #[cfg(all(feature = "hosted-reims-kext", not(feature = "hosted-reims-graphics")))]
+    if _hosted_reims {
+        bundles.push(stela_loader::aux_kc::Kext {
+            info: hosted_reims_kext::INFO,
+            objects: hosted_reims_kext::OBJECTS.to_vec(),
+            bundle_path: "/Library/Extensions/ReimsHostedDevice.kext".into(),
+            trusted_code: hosted_reims_kext::TRUSTED_CODE.to_vec(),
+        });
+    }
+    #[cfg(feature = "hosted-reims-graphics")]
+    if _hosted_reims {
+        bundles.push(stela_loader::aux_kc::Kext {
+            info: hosted_reims_graphics::INFO,
+            objects: hosted_reims_graphics::OBJECTS.to_vec(),
+            bundle_path: "/Library/Extensions/ReimsGraphics.kext".into(),
+            trusted_code: hosted_reims_graphics::TRUSTED_CODE.to_vec(),
+        });
+    }
+    bundles
 }
 
 /// Takes the display for the GPUs [`open`] bound, in the monitor's own mode

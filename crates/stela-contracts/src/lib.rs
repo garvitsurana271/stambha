@@ -19,6 +19,7 @@ pub mod masked;
 pub mod pauth;
 pub mod processor;
 pub mod refusal;
+pub mod reims_hosted;
 pub mod tag_storage;
 pub mod uuid;
 

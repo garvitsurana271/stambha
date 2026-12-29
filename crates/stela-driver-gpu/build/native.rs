@@ -354,12 +354,13 @@ impl Linux {
             common_environment.profile(&mut common_build, None, &[], None);
             let mut common_build = upstream_build(&common_build, Path::new("src/compat"));
             upstream_warnings(&mut common_build);
+            let registration = Path::new("src/compat").join("stela/registration.h");
             let common_profiles = COMMON
                 .iter()
                 .map(|spec| {
                     linux_capture::profile(
                         &common_build,
-                        Path::new("src/compat/stela/registration.h"),
+                        &registration,
                         *spec,
                         Path::new("../stela-linux"),
                     )

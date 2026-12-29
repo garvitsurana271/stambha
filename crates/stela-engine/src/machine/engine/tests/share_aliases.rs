@@ -229,3 +229,94 @@ fn a_fault_in_an_alias_recovers_at_the_aliass_pc() {
     assert_eq!(machine.cpu.read(SystemRegister::ELR_EL1), MOVED);
     assert_eq!(machine.statistics.share_aliases.shared_fetches, 1);
 }
+
+#[test]
+fn alias_table_prune_threshold_grows_geometrically_and_shrinks_after_eviction() {
+    let mut machine = two_mappings(true);
+    let owners = fetch_all(&mut machine, BASE);
+    let live_slot = owners[0] as u32;
+    let dead_slot = u32::MAX - 1;
+    let bound = super::super::share_aliases::TABLE_BOUND;
+
+    let mut table = machine.code.aliases.lock().unwrap();
+    // Seed a live table past TABLE_BOUND: one sweep runs and raises next_prune to 2 * live.
+    table.test_seed(bound + 100, live_slot);
+    assert!(table.prune_if_needed(&machine.code.blocks));
+    let (slots, owners_len, next_prune) = table.test_state();
+    assert!(slots >= bound + 100);
+    assert!(owners_len >= bound + 100);
+    assert_eq!(next_prune, slots * 2);
+    // Subsequent inserts below the doubled threshold do not trigger O(N) sweeps.
+    assert!(!table.prune_if_needed(&machine.code.blocks));
+
+    // When entries become dead and the threshold is reached again, dead slots
+    // are dropped and next_prune returns to TABLE_BOUND.
+    table.test_seed(next_prune, dead_slot);
+    assert!(table.prune_if_needed(&machine.code.blocks));
+    let (after_slots, _, after_next) = table.test_state();
+    assert!(after_slots < bound);
+    assert_eq!(after_next, bound);
+}
+
+#[test]
+fn shared_block_same_page_exit_to_unshared_target_settles_through_relative_tail() {
+    // B +0x10 at offset 0 (position independent) -> MRS X0, SCTLR_EL1 at offset 0x10 (not shared).
+    const B_PLUS_16: u32 = 0x1400_0004;
+    const MRS_X0_SCTLR_EL1: u32 = 0xd538_1000;
+    let mut machine = two_mappings(true);
+    machine.host.ram[..4].copy_from_slice(&B_PLUS_16.to_le_bytes());
+    machine.host.ram[0x10..0x14].copy_from_slice(&MRS_X0_SCTLR_EL1.to_le_bytes());
+
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("shared source block");
+    };
+    let Ok(Fetched::Block(target)) = machine.fetch_block(BASE + 0x10, false) else {
+        panic!("unshared target block");
+    };
+    assert!(machine.code.blocks[owner].marks.independent());
+    assert!(!machine.code.blocks[target].marks.shared());
+
+    // First link settles the exit through a relative lookup tail instead of
+    // leaving it unlinked forever.
+    assert!(machine.link(owner, BASE + 0x10, ExitKind::Direct));
+    let record = machine.code.blocks.record(owner);
+    assert!(record.linked(0));
+    assert!(!record.chained(0));
+
+    // Subsequent calls (from owner or an alias) see the exit already settled.
+    assert!(!machine.link(owner, BASE + 0x10, ExitKind::Direct));
+    let Ok(Fetched::Block(alias)) = machine.fetch_block(MOVED, false) else {
+        panic!("alias block");
+    };
+    assert!(machine.code.blocks[alias].marks.alias());
+    assert!(!machine.link(alias, MOVED + 0x10, ExitKind::Direct));
+}
+
+#[test]
+fn shared_block_handles_concurrently_retired_owner_via_ephemeral_alias() {
+    let mut machine = two_mappings(true);
+    let owners = fetch_all(&mut machine, BASE);
+    let owner = owners[0];
+    let expected_rows: Vec<u64> = row_pcs(&machine, owner)
+        .iter()
+        .map(|pc| pc + (MOVED - BASE))
+        .collect();
+
+    // Simulate another PE retiring the owner's arena part while this PE is
+    // still inside native execution: installed() is None, while get() and
+    // recovery() stay readable until this PE crosses its grace boundary.
+    machine.code.blocks.retire(owner);
+    assert!(machine.code.blocks.installed(owner).is_none());
+    assert!(machine.code.blocks.get(owner).is_some());
+
+    let alias = machine
+        .shared_block(owner, MOVED)
+        .expect("concurrently retired owner must not fatally stop the PE");
+    assert_ne!(alias, owner);
+    assert_eq!(machine.code.blocks[alias].pc, MOVED);
+    assert_eq!(row_pcs(&machine, alias), expected_rows);
+    assert_eq!(machine.statistics.share_aliases.failed, 0);
+
+    machine.release_ephemeral_alias();
+    assert!(!machine.code.blocks.record(alias).live());
+}

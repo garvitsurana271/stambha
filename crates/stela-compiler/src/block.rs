@@ -678,6 +678,7 @@ impl CompilationPlan {
                     options.memory_checks(),
                     options.native_system(),
                     parsed.region,
+                    options.position_independent(),
                 )
             } else {
                 (
@@ -714,6 +715,7 @@ impl CompilationPlan {
                     parsed.next_pc,
                     linked,
                     home,
+                    options.position_independent(),
                 ),
             };
             // Code moved after its exits were emitted: each patch point

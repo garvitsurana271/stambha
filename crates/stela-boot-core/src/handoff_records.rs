@@ -15,6 +15,39 @@ pub struct Region {
     pub bytes: u64,
 }
 
+impl Region {
+    /// Only the complete PCI aperture recorded by the loader is device memory.
+    /// A subrange, an overlap, or a missing BAR is never an exemption for RAM.
+    pub fn matches_reims_bar2(self, physical: u64, bytes: u64) -> bool {
+        self.bytes == stela_contracts::reims_hosted::REGION_BYTES
+            && self.physical != 0
+            && self.physical.is_multiple_of(self.bytes)
+            && self.physical.checked_add(self.bytes).is_some()
+            && self.physical == physical
+            && self.bytes == bytes
+    }
+}
+
+#[test]
+fn only_the_exact_loader_bar_is_device_memory() {
+    let bytes = stela_contracts::reims_hosted::REGION_BYTES;
+    let physical = 0x00c0_0000_0000;
+    let bar = Region { physical, bytes };
+    assert!(bar.matches_reims_bar2(physical, bytes));
+    assert!(!bar.matches_reims_bar2(physical + 4096, bytes));
+    assert!(!bar.matches_reims_bar2(physical, bytes - 4096));
+    assert!(!bar.matches_reims_bar2(physical, bytes + 4096));
+    assert!(!Region::default().matches_reims_bar2(0, 0));
+    assert!(!Region { physical: 0, bytes }.matches_reims_bar2(0, bytes));
+    assert!(
+        !Region {
+            physical,
+            bytes: 4096
+        }
+        .matches_reims_bar2(physical, 4096)
+    );
+}
+
 /// One file of a boot bundle, read by the loader.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

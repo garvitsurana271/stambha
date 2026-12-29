@@ -46,7 +46,21 @@ const USED: &str = "amdgpu ioctls:";
 const SHIM: &str = "src/amd/drm-shim/libamdgpu_noop_drm_shim.so";
 
 mod devices;
+#[cfg(target_os = "linux")]
 mod metal;
+#[cfg(not(target_os = "linux"))]
+mod metal {
+    use anyhow::{Result, bail};
+    use std::path::{Path, PathBuf};
+    pub const REFUSED: &str = "";
+    pub const LACKS: &str = "";
+    pub const LEFT_OUT: &str = "";
+    pub const OPENED: &str = "";
+    pub const CORPUS: &str = "";
+    pub fn run(_library: &Path, _linux: &Path, _corpus: &[PathBuf]) -> Result<()> {
+        bail!("radv metal is only supported on Linux")
+    }
+}
 pub use metal::run as metal;
 
 pub fn test(jobs: u16, corpus: &[PathBuf]) -> Result<()> {

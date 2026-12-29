@@ -42,6 +42,7 @@ mod power;
 #[cfg(feature = "native-acpi")]
 pub use power::{EmbeddedControllerInstallation, Power, install_embedded_controller};
 pub mod native;
+pub mod reims_hosted;
 #[cfg(any(test, feature = "native-acpi"))]
 mod platform;
 pub mod services;

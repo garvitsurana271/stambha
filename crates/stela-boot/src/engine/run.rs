@@ -941,6 +941,41 @@ fn write_times_report<H: Host>(machine: &Machine<H, parallel::Board>, tsc_hz: u6
 /// the event reads that claimed an IRQ or found none
 /// (`stela_soc::aic::AicCounts`): pins per rise is the fan-out, and the
 /// empty reads mostly the CPUs that lost the claim.
+fn reims_irq_report<H: Host>(machine: &Machine<H, parallel::Board>) {
+    let Some(stats) = machine
+        .devices
+        .with(|devices| devices.hosted_reims_irq_stats())
+    else {
+        return;
+    };
+    let hz = u128::from(stela_soc::counter::FREQUENCY_HZ);
+    let ticks_to_us = |ticks: u64| u128::from(ticks) * 1_000_000 / hz;
+    let ticks_to_ms = |ticks: u64| u128::from(ticks) * 1000 / hz;
+    let mode = if stats.event_driven { "event" } else { "poll" };
+    let ack_us_avg = if stats.ack_lat_samples == 0 {
+        0
+    } else {
+        ticks_to_us(stats.ack_lat_sum_ticks) / u128::from(stats.ack_lat_samples)
+    };
+    output::arguments(format_args!(
+        "REIMS IRQ mode={mode} seen={} polls={} msi={} fallback={} injects={} coalesced={}          reads={} acks={} stale={} ack_us_avg={ack_us_avg} ack_us_max={} first_inj_ms={}          first_ack_ms={} host_msi={}
+",
+        stats.seen,
+        stats.polls,
+        stats.msi_wakes,
+        stats.fallback_polls,
+        stats.injects,
+        stats.coalesced,
+        stats.token_reads,
+        stats.acks,
+        stats.stale_acks,
+        ticks_to_us(stats.ack_lat_max_ticks),
+        ticks_to_ms(stats.first_inject_ticks),
+        ticks_to_ms(stats.first_ack_ticks),
+        host::gpu_signals(),
+    ));
+}
+
 fn aic_counts_report<H: Host>(machine: &Machine<H, parallel::Board>) {
     let Some(counts) = machine.devices.with(|devices| devices.take_aic_counts()) else {
         return;
@@ -1089,6 +1124,9 @@ pub(super) fn run<H: Host>(
             // The GPUs' work waits for a boot PE that holds no lock, as the
             // service does, for a bounded time (`gpu::pump_due`).
             super::gpu::interrupt_window();
+            if host::take_gpu_signal() {
+                machine.poll_hosted_devices();
+            }
             let pump = super::gpu::pump_due(calm(machine, quiet));
             // The frames the DCP model presented reach the screen outside the
             // devices' lock its presents hold, from the other PEs while they
@@ -1171,6 +1209,7 @@ pub(super) fn run<H: Host>(
                     millis(hub.clock_lag().0),
                 ));
             }
+            reims_irq_report(machine);
             output::report_log_stores();
             return panicked.unwrap_or(stop);
         }
@@ -1896,6 +1935,7 @@ impl Heartbeat {
                 for state in machine.devices.with(|devices| devices.usb_diagnostics()) {
                     output::arguments(format_args!("USB {state}\n"));
                 }
+                reims_irq_report(machine);
                 // The SPI NOR's work on every PE since the last beat: an
                 // NVRAM sync runs through it inside XNU's halt/restart timer.
                 if let Some(nor) = machine
@@ -2243,6 +2283,7 @@ impl Heartbeat {
             // GEXIT's, SVC's and ERET's.
             let mut transitions =
                 String::from("PES TRANSITIONS genter/engine/gexit/engine/svc/engine/eret/engine");
+            let mut native_ttbr0 = String::from("PES NATIVE_TTBR0 hit/miss");
             // All PEs: why SVC, ERET, GENTER and GEXIT took the engine path.
             let mut transition_misses = [0u64; 36];
             // All PEs: why TTBR0 changes took the engine path.
@@ -2472,6 +2513,13 @@ impl Heartbeat {
                     &before.itlb_sources,
                 );
                 deltas(&mut transitions, pe, &now.transitions, &before.transitions);
+                let ttbr0_hits = now.contexts[1].saturating_sub(before.contexts[1]);
+                let ttbr0_misses = now
+                    .switch_misses
+                    .iter()
+                    .sum::<u64>()
+                    .saturating_sub(before.switch_misses.iter().sum::<u64>());
+                native_ttbr0.push_str(&format!(" {pe}:{ttbr0_hits}/{ttbr0_misses}"));
                 for (total, (now, before)) in transition_misses.iter_mut().zip(
                     now.transition_misses
                         .as_flattened()
@@ -2907,6 +2955,7 @@ impl Heartbeat {
                 engine_barriers: super::speculation::take_issued(),
             };
             output::arguments(format_args!("{}", prediction.line()));
+            output::arguments(format_args!("{native_ttbr0}\n"));
             let [fallthrough, direct, indirect, call, ret] = [0, 1, 2, 3, 4].map(|kind| {
                 branch_misses[kind * 8..kind * 8 + 8]
                     .iter()

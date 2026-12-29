@@ -540,6 +540,62 @@ fn intel_ccs_round_trips_and_is_off_unless_written() {
 }
 
 #[test]
+fn hosted_reims_probe_round_trips() {
+    assert!(!round_trip("--system").probe_hosted_reims);
+    assert!(round_trip(&format!("--system {PROBE_HOSTED_REIMS}")).probe_hosted_reims);
+}
+
+#[test]
+fn hosted_reims_guest_base_must_be_aligned_and_excludes_probe() {
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x200000000").hosted_reims_base,
+        Some(0x200000000)
+    );
+    for invalid in [
+        "--system --hosted-reims-base 0",
+        "--system --hosted-reims-base 0x200004000",
+        "--system --hosted-reims-base 0x200000000 --probe-hosted-reims",
+    ] {
+        assert_eq!(System::parse(invalid).unwrap_err(), Error::HostedReimsBase);
+    }
+}
+
+#[test]
+fn hosted_reims_irq_requires_a_guest_aperture() {
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq 740")
+            .hosted_reims_irq,
+        Some(HostedReimsIrq::Vector(740))
+    );
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto")
+            .hosted_reims_irq,
+        Some(HostedReimsIrq::Auto)
+    );
+    assert_eq!(
+        System::parse("--system --hosted-reims-irq 740").unwrap_err(),
+        Error::HostedReimsIrq
+    );
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode poll")
+            .hosted_reims_irq_mode,
+        Some(HostedReimsIrqMode::Poll)
+    );
+    assert_eq!(
+        round_trip("--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode event")
+            .hosted_reims_irq_mode,
+        Some(HostedReimsIrqMode::Event)
+    );
+    for invalid in [
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq-mode event",
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode bogus",
+        "--system --hosted-reims-base 0x300000000 --hosted-reims-irq auto --hosted-reims-irq-mode poll --hosted-reims-irq-mode event",
+    ] {
+        assert_eq!(System::parse(invalid).unwrap_err(), Error::HostedReimsIrqMode);
+    }
+}
+
+#[test]
 fn maintenance_writes_require_an_explicit_preboot_selection() {
     let ordinary = round_trip(&format!("--system --preboot {DISK}"));
     assert!(!ordinary.maintenance_write);

@@ -8,6 +8,17 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
     install(options)?;
     boot_selection(options)?;
     dram(options)?;
+    if options.hosted_reims_base.is_some_and(|base| {
+        options.probe_hosted_reims || stela_contracts::reims_hosted::Apertures::at(base).is_none()
+    }) {
+        return Err(Error::HostedReimsBase);
+    }
+    if options.hosted_reims_irq.is_some() && options.hosted_reims_base.is_none() {
+        return Err(Error::HostedReimsIrq);
+    }
+    if options.hosted_reims_irq_mode.is_some() && options.hosted_reims_irq.is_none() {
+        return Err(Error::HostedReimsIrqMode);
+    }
     if options.audio_own_hpet && options.audio_check.is_none() {
         return Err(Error::Constraint(Constraint::AudioHpetDependency));
     }

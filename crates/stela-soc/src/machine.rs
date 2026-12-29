@@ -230,6 +230,7 @@ pub struct AppleDevices {
     nor_touch: core::cell::Cell<bool>,
     /// StelaGPU's call gates (`gpu_gate`), a GPU's each.
     gpu_gates: Vec<DeviceId>,
+    hosted_reims_metrics: Option<Arc<stela_contracts::reims_hosted::IrqMetrics>>,
     storage_masters: Vec<(DeviceId, DeviceId)>,
     /// The GFX coprocessor's ASC and the `sgx` block whose UAT it masters
     /// memory through.
@@ -759,6 +760,7 @@ impl AppleDevices {
             nor_shared: None,
             nor_touch: Default::default(),
             gpu_gates: Vec::new(),
+            hosted_reims_metrics: None,
             sep_masters: Vec::new(),
             dcp_masters: Vec::new(),
             frame_presented: false,

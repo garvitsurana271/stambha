@@ -30,6 +30,10 @@ test = false
 [features]
 default = []
 diagnostics = ["stela-drivers/irq-diagnostics"]
+# Include the arm64e device driver built by cargo xtask guest.
+hosted-reims-kext = []
+# Include a prepared ReimsGraphics KEXT instead of the diagnostic driver.
+hosted-reims-graphics = []
 native-profile = ["stela-soc/native-profile", "stela-engine/native-profile"]
 # NVK, NIR and NAK in the image, from `cargo xtask gpu nvk`.
 nvk = ["dep:stela-mesa", "stela-drivers/metal-linked"]

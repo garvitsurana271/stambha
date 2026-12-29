@@ -5,6 +5,7 @@ pub use completion::HeldRamService;
 
 use super::super::publication;
 use super::*;
+use crate::machine::engine::{CodePartitions, GlobalSpan, HostClock, NativeView, OUTSIDE_KINDS};
 use crate::machine::{InstallError, NativeCode, NativeExit, Regime, mmu};
 use publication::{
     HostEffect, HostEffectCommand, HostEffectReceipt, WithPayload, WorkerId, WorkerServices,
@@ -317,6 +318,9 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     fn code_window(&self) -> Option<super::super::CodeWindow> {
         self.local.code_window()
     }
+    fn code_partitions(&self) -> Option<CodePartitions> {
+        self.local.code_partitions()
+    }
     fn serialize_code(&mut self) {
         // Every install or patch in the board's window ends here.
         self.native_entry();
@@ -361,6 +365,11 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     fn translation_helper(&self) -> Option<u64> {
         None
     }
+    fn share_lower_globals(&mut self, span: alloc::sync::Arc<GlobalSpan>) {
+        if !self.source_service() {
+            self.local.share_lower_globals(span);
+        }
+    }
     fn set_regime(&mut self, regime: &Regime) {
         if self.source_service() {
             self.effect(HostEffect::Regime(alloc::boxed::Box::new(*regime)));
@@ -380,6 +389,30 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     }
     fn pan_in_flags(&self) -> bool {
         self.local.pan_in_flags()
+    }
+    fn native_view(&mut self, from: &Regime, to: &Regime) -> Option<NativeView> {
+        if self.source_service() {
+            None
+        } else {
+            self.local.native_view(from, to)
+        }
+    }
+    fn native_sets(&mut self) -> Option<(u64, stela_compiler::x86_64::table_switch::Cr3)> {
+        if self.source_service() {
+            None
+        } else {
+            self.local.native_sets()
+        }
+    }
+    fn native_set(&mut self, controls: &mmu::Controls) -> Option<(u64, u64)> {
+        if self.source_service() {
+            None
+        } else {
+            self.local.native_set(controls)
+        }
+    }
+    fn isolates_predictions(&self) -> bool {
+        self.local.isolates_predictions()
     }
     fn code_invalidated(&mut self, page: Option<u64>) {
         if self.source_service() {
@@ -412,6 +445,15 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     }
     fn tsc_counter(&self) -> Option<(u64, u64)> {
         self.local.tsc_counter()
+    }
+    fn native_ticks(&self) -> u64 {
+        self.local.native_ticks()
+    }
+    fn outside(&self) -> [[u64; 2]; OUTSIDE_KINDS] {
+        self.local.outside()
+    }
+    fn clock(&self) -> HostClock {
+        self.local.clock()
     }
     fn profile_ticks(&mut self) -> u64 {
         self.local.profile_ticks()
@@ -532,6 +574,27 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         fn profile_ticks(&mut self) -> u64 {
             7
         }
+        fn native_ticks(&self) -> u64 {
+            11
+        }
+        fn outside(&self) -> [[u64; 2]; OUTSIDE_KINDS] {
+            [[3, 5]; OUTSIDE_KINDS]
+        }
+        fn clock(&self) -> HostClock {
+            HostClock {
+                samples: 13,
+                ..HostClock::default()
+            }
+        }
+        fn isolates_predictions(&self) -> bool {
+            true
+        }
+        fn native_sets(&mut self) -> Option<(u64, stela_compiler::x86_64::table_switch::Cr3)> {
+            Some((0x1234, stela_compiler::x86_64::table_switch::Cr3::Register))
+        }
+        fn native_set(&mut self, _: &mmu::Controls) -> Option<(u64, u64)> {
+            Some((2, 9))
+        }
         fn arm_timer(&mut self, _: Option<u64>) {}
         fn wait_for_interrupt(&mut self) {
             unreachable!()
@@ -543,6 +606,18 @@ pub(in crate::machine::engine::shared_memory) mod tests {
         let (.., ram) = super::super::policy::tests::fixture();
         let mut host = ServiceHost::new(Local, OneWorker(None), ram);
         assert_eq!(host.profile_ticks(), 7);
+    }
+
+    #[test]
+    fn the_wrapper_forwards_native_sets_prediction_and_timing() {
+        let (.., ram) = super::super::policy::tests::fixture();
+        let mut host = ServiceHost::new(Local, OneWorker(None), ram);
+        assert_eq!(host.native_ticks(), 11);
+        assert_eq!(host.outside(), [[3, 5]; OUTSIDE_KINDS]);
+        assert_eq!(host.clock().samples, 13);
+        assert!(host.isolates_predictions());
+        assert!(host.native_sets().is_some());
+        assert_eq!(host.native_set(&mmu::Controls::default()), Some((2, 9)));
     }
     pub(in crate::machine::engine::shared_memory) struct OneWorker(
         pub(in crate::machine::engine::shared_memory) Option<WorkerOwner>,

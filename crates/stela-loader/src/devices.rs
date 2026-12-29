@@ -525,6 +525,37 @@ pub fn hide_agx(tree: &mut DeviceTree) -> Vec<String> {
     hidden
 }
 
+/// Hides the board's DCP external display outputs (`dcpext`, its expert and
+/// pipe) when a hosted display driver (such as ReimsGraphics) owns the sole
+/// primary display, and marks `/product artwork-display-gamut` as sRGB so
+/// QuartzCore / SkyLight match the sRGB display attributes published by
+/// ReimsGraphics instead of selecting extended-range 2-plane XR10 surfaces.
+pub fn hide_external_outputs(tree: &mut DeviceTree) -> Vec<String> {
+    let mut hidden = Vec::new();
+    for profile in board::EXTERNAL_OUTPUTS {
+        for name in [profile.controller, profile.expert, profile.pipe] {
+            let path = format!("/arm-io/{name}");
+            if let Some(node) = tree.node_mut(&path) {
+                retire(node, &path, &mut hidden);
+            }
+        }
+    }
+    if let Some(product) = tree.node_mut("/product")
+        && product.property("artwork-display-gamut").is_some()
+    {
+        product
+            .set_property("artwork-display-gamut", b"sRGB\0".to_vec())
+            .expect("sRGB gamut property");
+    }
+    if let Some(defaults) = tree.node_mut(DEFAULTS) {
+        defaults
+            .set_property("vmm-present", 1u32.to_le_bytes().to_vec())
+            .expect("vmm-present property");
+    }
+    retire_hidden_service_identities(tree, &hidden);
+    hidden
+}
+
 /// Removes `compatible` from `node` and everything under it.
 fn retire(node: &mut Node, path: &str, hidden: &mut Vec<String>) {
     if node.property(COMPATIBLE).is_some() {

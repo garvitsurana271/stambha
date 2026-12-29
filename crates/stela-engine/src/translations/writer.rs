@@ -728,6 +728,9 @@ impl<'a> Writer<'a> {
     /// every segment was read, after its first segment came due and while
     /// translation does not press, enough segments or lists.
     fn full_merge_due(&self) -> bool {
+        if self.partial {
+            return false;
+        }
         let segments = self.count(SEGMENT_BLOB);
         self.refill_due()
             || segments >= MERGE_FULL

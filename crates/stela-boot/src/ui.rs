@@ -22,8 +22,33 @@ pub const RED: u32 = 0xe4574d;
 /// Page units the header takes at the top.
 pub const HEADER: usize = 88;
 const LOGO: usize = 32;
+#[cfg(feature = "hosted-reims-graphics")]
+const NAME: &str = "Reims";
+#[cfg(not(feature = "hosted-reims-graphics"))]
 const NAME: &str = "Stambha";
 pub use stela_boot_core::screen::scale;
+
+#[cfg(feature = "hosted-reims-graphics")]
+fn logo_pixel(x: u32, y: u32, side: u32) -> u32 {
+    const ICON_SIDE: usize = 64;
+    const ICON: &[u8; ICON_SIDE * ICON_SIDE * 4] = include_bytes!("reims-logo-64.rgba");
+
+    let sx = x as usize * ICON_SIDE / side as usize;
+    let sy = y as usize * ICON_SIDE / side as usize;
+    let offset = (sy * ICON_SIDE + sx) * 4;
+    let alpha = u32::from(ICON[offset + 3]);
+    (0..3).fold(0, |pixel, channel| {
+        let foreground = u32::from(ICON[offset + channel]);
+        let background = (BACKGROUND >> (16 - 8 * channel)) & 0xff;
+        let blended = (foreground * alpha + background * (255 - alpha) + 127) / 255;
+        (pixel << 8) | blended
+    })
+}
+
+#[cfg(not(feature = "hosted-reims-graphics"))]
+fn logo_pixel(x: u32, y: u32, side: u32) -> u32 {
+    stela_boot_core::screen::logo_pixel(x, y, side).unwrap_or(BACKGROUND)
+}
 
 /// A page drawn in memory and shown at once.
 pub struct Canvas {
@@ -157,12 +182,11 @@ impl Canvas {
                 let mut sum = [0u32; 3];
                 for sy in 0..SAMPLES {
                     for sx in 0..SAMPLES {
-                        let colour = stela_boot_core::screen::logo_pixel(
+                        let colour = logo_pixel(
                             (px * SAMPLES + sx) as u32,
                             (py * SAMPLES + sy) as u32,
                             (side * SAMPLES) as u32,
-                        )
-                        .unwrap_or(BACKGROUND);
+                        );
                         for (channel, total) in sum.iter_mut().enumerate() {
                             *total += (colour >> (16 - 8 * channel)) & 0xff;
                         }

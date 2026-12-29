@@ -169,6 +169,33 @@ impl ParseState<'_> {
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            PROBE_HOSTED_REIMS => options.probe_hosted_reims = true,
+            HOSTED_REIMS_BASE => {
+                let base = number(value().ok_or(Error::MissingNumericValue)?)?;
+                if options.hosted_reims_base.replace(base).is_some() {
+                    return Err(Error::HostedReimsBase);
+                }
+            }
+            HOSTED_REIMS_IRQ => {
+                let requested = value().ok_or(Error::HostedReimsIrq)?;
+                let irq = if requested == "auto" {
+                    HostedReimsIrq::Auto
+                } else {
+                    let vector = u32::try_from(number(requested)?)
+                        .map_err(|_| Error::HostedReimsIrq)?;
+                    HostedReimsIrq::Vector(vector)
+                };
+                if options.hosted_reims_irq.replace(irq).is_some() {
+                    return Err(Error::HostedReimsIrq);
+                }
+            }
+            HOSTED_REIMS_IRQ_MODE => {
+                let requested = value().ok_or(Error::HostedReimsIrqMode)?;
+                let mode = HostedReimsIrqMode::parse(requested)?;
+                if options.hosted_reims_irq_mode.replace(mode).is_some() {
+                    return Err(Error::HostedReimsIrqMode);
+                }
+            }
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
             "--native-shared-check" => flag(

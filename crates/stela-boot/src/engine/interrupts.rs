@@ -33,6 +33,8 @@ pub(crate) const SIGNAL_VECTOR: u8 = 0x62;
 /// Apart from [`SIGNAL_VECTOR`], so a disk does not look for completions
 /// each time a frame comes.
 pub(crate) const NETWORK_VECTOR: u8 = 0x63;
+/// Hosted Reims GPU MSI-X wake vector (`host::gpu_signal`).
+pub(crate) const GPU_VECTOR: u8 = 0x64;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const CODE_SELECTOR: u16 = 0x08;
 const DATA_SELECTOR: u16 = 0x10;
@@ -489,7 +491,7 @@ vectors!(
     64 none,
     80 none, 81 none, 82 none, 83 none, 84 none, 85 none, 86 none, 87 none,
     88 none, 89 none, 90 none, 91 none, 92 none, 93 none, 94 none, 95 none,
-    96 none, 97 none, 98 none, 99 none, 236 none, 251 none, 253 none, 255 none,
+    96 none, 97 none, 98 none, 99 none, 100 none, 236 none, 251 none, 253 none, 255 none,
 );
 
 /// Whether the table gives `vector` a stub, and so a gate: an interrupt on
@@ -510,6 +512,7 @@ const _: () = assert!(
         && has_stub(SHOOTDOWN_VECTOR)
         && has_stub(SIGNAL_VECTOR)
         && has_stub(NETWORK_VECTOR)
+        && has_stub(GPU_VECTOR)
         && has_stub(SPURIOUS_VECTOR)
 );
 // The timer's class is above every device and completion vector's, so none
@@ -520,6 +523,7 @@ const _: () = assert!(
     TIMER_VECTOR >> 4 > 0x5f >> 4
         && TIMER_VECTOR >> 4 > SIGNAL_VECTOR >> 4
         && TIMER_VECTOR >> 4 > NETWORK_VECTOR >> 4
+        && TIMER_VECTOR >> 4 > GPU_VECTOR >> 4
         && NATIVE_WAKE_VECTOR >> 4 > TIMER_VECTOR >> 4
         && SHOOTDOWN_VECTOR >> 4 > TIMER_VECTOR >> 4
         && TIMER_VECTOR < SPURIOUS_VECTOR
@@ -540,6 +544,7 @@ pub(crate) const ORDINARY_ENTRIES: () = {
         interrupt_image::ist(TIMER_VECTOR) == interrupt_image::ORDINARY_IST
             && interrupt_image::ist(SIGNAL_VECTOR) == interrupt_image::ORDINARY_IST
             && interrupt_image::ist(NETWORK_VECTOR) == interrupt_image::ORDINARY_IST
+            && interrupt_image::ist(GPU_VECTOR) == interrupt_image::ORDINARY_IST
             && interrupt_image::ist(SHOOTDOWN_VECTOR) == interrupt_image::ORDINARY_IST
             && interrupt_image::ist(NATIVE_WAKE_VECTOR) == interrupt_image::ORDINARY_IST
     );
@@ -790,6 +795,7 @@ pub(crate) extern "sysv64" fn interrupt(frame: &mut Frame, saved: &SavedState<'_
         SIGNAL_VECTOR => host::signal_interrupt(),
         SHOOTDOWN_VECTOR => host::shootdown_interrupt(),
         NETWORK_VECTOR => host::network_interrupt(),
+        GPU_VECTOR => host::gpu_interrupt(),
         SPURIOUS_VECTOR => host::spurious_interrupt(),
         vector @ 32.. => host::stray_interrupt(vector),
         _ => fatal(frame),

@@ -142,17 +142,19 @@ unsafe fn reserve_with_limit(
             .host
             .checked_add(range.bytes)
             .ok_or(refuse!("canonical guest RAM extent wraps"))?;
-        if range.bytes == 0
-            || !handoff.guest[..handoff.guest_count]
-                .iter()
-                .any(|reservation| {
-                    reservation.physical <= range.host
-                        && reservation
-                            .physical
-                            .checked_add(reservation.bytes)
-                            .is_some_and(|top| end <= top)
-                })
-        {
+        let in_guest = handoff.guest[..handoff.guest_count]
+            .iter()
+            .any(|reservation| {
+                reservation.physical <= range.host
+                    && reservation
+                        .physical
+                        .checked_add(reservation.bytes)
+                        .is_some_and(|top| end <= top)
+            });
+        let is_reims_region = handoff
+            .hosted_reims_region
+            .matches_reims_bar2(range.host, range.bytes);
+        if range.bytes == 0 || !(in_guest || is_reims_region) {
             return Err(refuse!(
                 "canonical guest RAM is outside actual loader ownership"
             ));
@@ -162,8 +164,15 @@ unsafe fn reserve_with_limit(
         let cpu = layout::physical(range.host);
         // SAFETY: exact loader reservation; no root/control migration
         // or native/host producer can race this pre-entry validation.
-        unsafe { crate::native_memory::qualify_reserved_writeback(cpu, range.host, bytes) }
-            .map_err(|_| refuse!("canonical guest RAM mapping/effective WB type is unqualified"))?;
+        unsafe {
+            crate::native_memory::qualify_guest_mapping(
+                cpu,
+                range.host,
+                bytes,
+                handoff.hosted_reims_region,
+            )
+        }
+        .map_err(|_| refuse!("canonical guest RAM mapping/effective WB type is unqualified"))?;
         registered.push(ReservedSystemRamRange {
             source_pa: range.guest,
             host_pa: range.host,
@@ -302,6 +311,7 @@ pub(crate) unsafe fn prepare_with_locks<'host, D: Devices>(
         sender,
         handoff.tsc_hz,
         Arc::clone(&ram),
+        handoff.hosted_reims_region,
         trace_artifacts,
     );
     let host = ServiceHost::new(owner.host(), transport, Arc::clone(&ram));

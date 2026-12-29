@@ -221,6 +221,36 @@ pub(crate) fn take_network_signal() -> bool {
         && NETWORK_SIGNALLED.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
+/// Hosted Reims MSI-X wakes sent to the BSP on `GPU_VECTOR`.
+static GPU_SIGNALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GPU_SIGNALLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn gpu_signal(id: u64) -> Option<stela_drivers::bus::irq::MsiMessage> {
+    (id < 255).then(|| stela_drivers::bus::irq::MsiMessage {
+        address: 0xfee0_0000 | id << 12,
+        data: u32::from(super::super::interrupts::GPU_VECTOR),
+    })
+}
+
+pub(crate) fn gpu_interrupt() {
+    GPU_SIGNALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    GPU_SIGNALLED.store(true, core::sync::atomic::Ordering::Release);
+    wake_interrupt();
+}
+
+pub(crate) fn gpu_signals() -> u64 {
+    GPU_SIGNALS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn gpu_signalled() -> bool {
+    GPU_SIGNALLED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn take_gpu_signal() -> bool {
+    GPU_SIGNALLED.load(core::sync::atomic::Ordering::Relaxed)
+        && GPU_SIGNALLED.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
+
 /// Doorbells a local APIC did not deliver since the last report: each may
 /// leave its processor asleep until its next wake.
 pub(super) static UNDELIVERED: core::sync::atomic::AtomicU64 =

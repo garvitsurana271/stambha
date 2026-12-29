@@ -605,6 +605,12 @@ pub(crate) unsafe fn start(
     }
     if memory_types.amd.is_some() {
         for range in ram {
+            if handoff
+                .hosted_reims_region
+                .matches_reims_bar2(range.host, range.bytes)
+            {
+                continue;
+            }
             memory_types
                 .writeback_ram(range.host, range.bytes)
                 .map_err(StartupFailure::Bootstrap)?;

@@ -169,6 +169,9 @@ pub struct Handoff {
     /// engine read its own copy of that static, never set, and started the
     /// GuC again after a boot whose GuC failed.
     pub(crate) intel_guc_earlier: Option<stela_boot_core::intel_guc::Record>,
+    /// Direct-mapped BAR2 (command and allocation region) of the hosted Reims
+    /// PCI device when `--hosted-reims-base` is configured. Empty when absent.
+    pub(crate) hosted_reims_region: Region,
 }
 
 /// A read of the firmware's real-time clock: its time as UTC and its

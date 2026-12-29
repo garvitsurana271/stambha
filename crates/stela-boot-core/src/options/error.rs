@@ -26,6 +26,9 @@ pub enum Error {
     AudioMode,
     DumpRegister,
     Number,
+    HostedReimsBase,
+    HostedReimsIrq,
+    HostedReimsIrqMode,
     UrlScheme,
     UrlPath,
     UrlHost,
@@ -190,6 +193,15 @@ impl Error {
             }
             Self::DumpRegister => "a dump register is x0 to x30",
             Self::Number => "invalid number in system options",
+            Self::HostedReimsBase => {
+                "--hosted-reims-base needs one nonzero 1 GiB aligned base and excludes --probe-hosted-reims"
+            }
+            Self::HostedReimsIrq => {
+                "--hosted-reims-irq needs auto or one AIC vector, with --hosted-reims-base"
+            }
+            Self::HostedReimsIrqMode => {
+                "--hosted-reims-irq-mode must be poll or event, with --hosted-reims-irq"
+            }
             Self::UrlScheme => "URL scheme must be http or https",
             Self::UrlPath => "URL without a path",
             Self::UrlHost => "URL without a host",

@@ -875,7 +875,7 @@ impl Host for BareHost<'_> {
         // service moves them now rather than at its next tick, about 4 ms
         // on. Taken either way, as a disk's due service moves them too.
         let frames = super::take_network_signal();
-        super::super::storage::signalled() || frames
+        super::super::storage::signalled() || frames || super::gpu_signalled()
     }
 
     fn report(&mut self, event: &stela_engine::machine::Event) {

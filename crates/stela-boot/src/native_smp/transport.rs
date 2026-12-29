@@ -28,6 +28,7 @@ pub(crate) struct FixedWorkers<'a> {
     sender: &'a Apic,
     tsc_hz: u64,
     ram: Arc<RegisteredSystemRam>,
+    bar2: crate::handoff::Region,
     // Diagnostics keep identities, never execution permission or live loans.
     trace_artifacts: bool,
     recent_artifacts: Vec<NativeRunIdentity>,
@@ -45,6 +46,7 @@ impl<'a> FixedWorkers<'a> {
         sender: &'a Apic,
         tsc_hz: u64,
         ram: Arc<RegisteredSystemRam>,
+        bar2: crate::handoff::Region,
         trace_artifacts: bool,
     ) -> Self {
         Self {
@@ -53,6 +55,7 @@ impl<'a> FixedWorkers<'a> {
             sender,
             tsc_hz,
             ram,
+            bar2,
             trace_artifacts,
             recent_artifacts: Vec::new(),
             next_artifact_slot: 0,
@@ -197,7 +200,13 @@ unsafe impl NativeTransport for FixedWorkers<'_> {
                 published
             } else {
                 self.processor(owner.binding())
-                    .initialize(owner, Arc::clone(&self.ram), self.sender, self.tsc_hz)
+                    .initialize(
+                        owner,
+                        Arc::clone(&self.ram),
+                        self.bar2,
+                        self.sender,
+                        self.tsc_hz,
+                    )
                     .unwrap_or_else(|_| fail("actual AP initialization refused"))
             };
             inventory

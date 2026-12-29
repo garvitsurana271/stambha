@@ -714,6 +714,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         // A block the run made hot, once its exit completed and linked.
         self.tier2_after_run();
+        self.release_ephemeral_alias();
         step
     }
 
@@ -965,12 +966,24 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.direct_exit = Some((index, record.incarnation(), next_pc, word));
             return false;
         };
-        // Shared code runs at every alias's page: it enters only code that
-        // does too.
+        let exit = block.successors[position];
+        // Shared code runs at every alias's page: it cannot chain directly
+        // into non-shared code (such as a region, PAC, system, or HLE block),
+        // so settle the exit through a relative lookup tail that resolves
+        // `page_base + offset` to each alias's own target block.
         if block.marks.independent() && !code.blocks[target].marks.shared() {
+            let point = match exit.slot {
+                0 => chain::direct_patch(exit.site),
+                slot => chain::slot_patch(exit.site - u64::from(slot)),
+            };
+            let offset = (next_pc & (FETCH_PAGE - 1)) as i32;
+            let mut table = code.cache_at(board::LockSite::Link);
+            if self.link_relative(&mut table, point, offset, retired, word) {
+                record.settle(position);
+                return true;
+            }
             return false;
         }
-        let exit = block.successors[position];
         let site = exit.site;
         let entry = code.blocks[target].code.0 as u64;
         // A slot's body runs in the block's own code, once: its patch

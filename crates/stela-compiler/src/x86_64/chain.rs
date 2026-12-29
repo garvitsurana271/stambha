@@ -426,12 +426,19 @@ pub struct ChainControl {
     pub reserved: u32,
     /// The host address of the board's retire epoch, which every step that
     /// retires blocks advances, or 0 with `frame_room` 0. A frame holds
-    /// the epoch of its push; a return takes it only while the epoch is
-    /// unchanged, as its continuation may lie in a block retired since.
+    /// the epoch of its push plus `moves`; a return takes it only while
+    /// that sum is unchanged, as its continuation may lie in a block
+    /// retired since or in other contexts.
     pub retire_epoch: u64,
     /// What paired frames did ([`PairCount`]): native code's counts, which
     /// only grow.
     pub pairs: [u64; PAIR_COUNTS],
+    /// Advanced by every native write of `contexts` (a transition's
+    /// commit or a native table switch), and never lowered: as the retire
+    /// epoch only grows too, their sum, which a paired frame holds, is
+    /// unchanged only while both are. The engine's own writes of `contexts`
+    /// come between native runs, which keep no frames.
+    pub moves: u64,
 }
 
 /// The counts of [`ChainControl::pairs`].
@@ -462,7 +469,7 @@ pub const DEFAULT_FRAME_BOUND: u32 = 64;
 /// block's word, the retire epoch and the lower and upper half's contexts
 /// ([`FrameWord`]). A multiple of 16, so code between blocks keeps its
 /// stack alignment.
-pub const FRAME_BYTES: usize = 48;
+pub const FRAME_BYTES: usize = 32;
 
 /// The words of a paired frame above its host return address, by their
 /// offset from RSP while the return address is on top.
@@ -470,17 +477,15 @@ pub const FRAME_BYTES: usize = 48;
 enum FrameWord {
     Address = 8,
     Block = 16,
-    Epoch = 24,
-    LowerContext = 32,
-    UpperContext = 40,
+    Key = 24,
 }
-const _: () = assert!(FrameWord::UpperContext as usize + 8 == FRAME_BYTES);
+const _: () = assert!(FrameWord::Key as usize + 8 == FRAME_BYTES);
 
 // Epoch and observed state are naturally aligned atomic-width words. Capture
 // and storage owners keep the mapped control alive for every embedded address.
 const _: () = assert!(core::mem::offset_of!(ChainControl, interrupt_epoch) == 64);
 const _: () = assert!(core::mem::offset_of!(ChainControl, observed_interrupt_epoch) == 72);
-const _: () = assert!(core::mem::size_of::<ChainControl>() == 184);
+const _: () = assert!(core::mem::size_of::<ChainControl>() == 192);
 // The gates read the quiet word with no displacement, on `block`'s line.
 const _: () = assert!(core::mem::offset_of!(ChainControl, quiet) == 0);
 
@@ -2618,6 +2623,15 @@ const OBSERVED_INTERRUPT_EPOCH: i32 =
 const FRAME_ROOM: i32 = core::mem::offset_of!(ChainControl, frame_room) as i32;
 const RETIRE_EPOCH: i32 = core::mem::offset_of!(ChainControl, retire_epoch) as i32;
 const PAIRS: i32 = core::mem::offset_of!(ChainControl, pairs) as i32;
+const MOVES: i32 = core::mem::offset_of!(ChainControl, moves) as i32;
+
+/// R8 = a paired frame's key now: the board's retire epoch plus the context
+/// moves ([`ChainControl::moves`]), RCX at the control.
+fn frame_key(asm: &mut crate::x86_64::asm::Asm) {
+    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
+    asm.mov_load(Qword, R8, Mem::base(R8, 0));
+    asm.alu_load(Alu::Add, Qword, R8, Mem::base(Rcx, MOVES));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Interruption {
@@ -3399,10 +3413,8 @@ pub(crate) fn paired_call(
     asm.alu(Alu::Sub, Qword, R8, Gpr::Rsp);
     asm.alu_load(Alu::Cmp, Dword, R8, Mem::base(Rcx, FRAME_ROOM));
     let refused = asm.jcc(Cond::Ae);
-    asm.push_rm(Mem::base(Rcx, CONTEXTS + 8));
-    asm.push_rm(Mem::base(Rcx, CONTEXTS));
-    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
-    asm.push_rm(Mem::base(R8, 0));
+    frame_key(asm);
+    asm.push(R8);
     asm.push_rm(Mem::base(Rcx, BLOCK));
     asm.guest_imm64(R8, return_address);
     asm.push(R8);
@@ -3463,15 +3475,9 @@ fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool)
     let mut misses = Vec::new();
     asm.alu_load(Alu::Cmp, Qword, Rax, frame(FrameWord::Address));
     misses.push(asm.jcc8(Cond::Ne));
-    asm.mov_load(Qword, R8, Mem::base(Rcx, RETIRE_EPOCH));
-    asm.mov_load(Qword, R8, Mem::base(R8, 0));
-    asm.alu_load(Alu::Cmp, Qword, R8, frame(FrameWord::Epoch));
+    frame_key(asm);
+    asm.alu_load(Alu::Cmp, Qword, R8, frame(FrameWord::Key));
     misses.push(asm.jcc8(Cond::Ne));
-    for (half, word) in [(0, FrameWord::LowerContext), (1, FrameWord::UpperContext)] {
-        asm.mov_load(Qword, R8, Mem::base(Rcx, CONTEXTS + 8 * half));
-        asm.alu_load(Alu::Cmp, Qword, R8, frame(word));
-        misses.push(asm.jcc8(Cond::Ne));
-    }
     // A transfer left and no interruption pending. A return spends none,
     // and counts the block's instructions.
     misses.push(stop_check(asm, Interruption::Quiet, false));

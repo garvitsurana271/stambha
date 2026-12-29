@@ -1294,3 +1294,49 @@ fn copy_rom(pci: &PciIo) -> Option<Range<u64>> {
     }
     Some(physical as u64..physical as u64 + length as u64)
 }
+
+/// The unique hosted Reims PCI function's 1 GiB BAR2 host range, observed
+/// before boot services exit so the loader can map it write-back in the
+/// physmap for direct guest RAM access.
+pub(crate) fn hosted_reims_region() -> Option<crate::handoff::Region> {
+    use stela_contracts::reims_hosted::REGION_BYTES;
+    use stela_drivers::probe::reims_hosted::{DEVICE, VENDOR};
+    let handles = boot::find_handles::<PciIo>().ok()?;
+    let mut found = None;
+    for handle in handles {
+        let Ok(mut io) = get_protocol::<PciIo>(handle) else {
+            continue;
+        };
+        let Ok(header) = io.read_header() else {
+            continue;
+        };
+        let vendor = u16::from_le_bytes([header[0], header[1]]);
+        let device = u16::from_le_bytes([header[2], header[3]]);
+        if vendor != VENDOR || device != DEVICE {
+            continue;
+        }
+        let Ok(regions) = io.bar_regions(2) else {
+            return None;
+        };
+        let [region] = regions.as_slice() else {
+            return None;
+        };
+        if region.resource_type != 0
+            || region.translation != 0
+            || region.host != region.pci
+            || region.host.start == 0
+            || !region.host.start.is_multiple_of(crate::tables::LARGE)
+            || region.host.end.checked_sub(region.host.start) != Some(REGION_BYTES)
+        {
+            return None;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(crate::handoff::Region {
+            physical: region.host.start,
+            bytes: REGION_BYTES,
+        });
+    }
+    found
+}

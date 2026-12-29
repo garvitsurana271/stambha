@@ -403,13 +403,21 @@ impl FileRead {
             reads: Vec::new(),
             failed: false,
         };
+        // Keep each NVMe read <= 64 KiB (within NVMe BOUNCE_BYTES = 128 KiB) so
+        // 512 KiB merge reads never fail with bounce-buffer overflow.
+        let max_chunk = (64 * 1024u64 / block).max(1) * block;
         for (lba, length, from) in ranges {
-            let command = Command::Read {
-                lba,
-                bytes: length as usize,
-            };
-            let tag = device.start_more(command).ok()?;
-            read.reads.push((tag, from));
+            let mut off = 0u64;
+            while off < length {
+                let chunk = (length - off).min(max_chunk);
+                let command = Command::Read {
+                    lba: lba + off / block,
+                    bytes: chunk as usize,
+                };
+                let tag = device.start_more(command).ok()?;
+                read.reads.push((tag, from + off as usize));
+                off += chunk;
+            }
         }
         Some(read)
     }

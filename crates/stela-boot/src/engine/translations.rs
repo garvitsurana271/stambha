@@ -2706,7 +2706,10 @@ impl WriterReads {
         }
         let depth = device.depth().clamp(1, MAX_FLIGHTS);
         let mut started = false;
-        while self.flights.len() < depth && device.room() {
+        // Serialize multi-chunk (> 64 KiB) merge reads so one 512 KiB piece
+        // (8 x 64 KiB = 128 bounce pages) never exhausts NVMe's 256-page bounce pool.
+        let max_inflight = depth.min(2);
+        while self.flights.len() < max_inflight && device.room() {
             let Some((id, offset, bytes)) = reads.take_asked() else {
                 break;
             };

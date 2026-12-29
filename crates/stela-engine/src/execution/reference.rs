@@ -134,26 +134,57 @@ const SIGNALS: [i32; 3] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL];
 /// The SA_SIGINFO handler each of [`SIGNALS`] had, zero for none.
 static PRIOR: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
 
+unsafe fn captured_vectors(context: &libc::mcontext_t) -> [[u64; 2]; 8] {
+    let mut vectors = [[0; 2]; 8];
+    #[cfg(not(target_env = "musl"))]
+    // SAFETY: Linux supplies the pointed-to floating-point state with this signal frame.
+    if let Some(fpregs) = unsafe { context.fpregs.as_ref() } {
+        for (vector, xmm) in vectors.iter_mut().zip(&fpregs._xmm[8..]) {
+            let [a, b, c, d] = xmm.element.map(u64::from);
+            *vector = [a | b << 32, c | d << 32];
+        }
+    }
+    #[cfg(target_env = "musl")]
+    {
+        // musl arch/x86_64/bits/signal.h defines fpregs immediately after
+        // gregs. libc exposes that part of mcontext_t as private storage.
+        #[repr(C)]
+        struct ContextPrefix {
+            gregs: [libc::greg_t; 23],
+            fpregs: *const libc::user_fpregs_struct,
+        }
+        const _: () = {
+            assert!(core::mem::offset_of!(libc::mcontext_t, gregs) == 0);
+            assert!(core::mem::size_of::<ContextPrefix>() <= core::mem::size_of::<libc::mcontext_t>());
+            assert!(core::mem::align_of::<ContextPrefix>() <= core::mem::align_of::<libc::mcontext_t>());
+        };
+        // SAFETY: this is the Linux x86-64 musl signal context and the C
+        // prefix matches its gregs and fpregs pointer.
+        let prefix = unsafe { &*(&raw const *context).cast::<ContextPrefix>() };
+        if let Some(fpregs) = unsafe { prefix.fpregs.as_ref() } {
+            for (vector, xmm) in vectors.iter_mut().zip(fpregs.xmm_space[32..].chunks_exact(4)) {
+                let [a, b, c, d] = <[u32; 4]>::try_from(xmm).unwrap().map(u64::from);
+                *vector = [a | b << 32, c | d << 32];
+            }
+        }
+    }
+    vectors
+}
+
 extern "C" fn fault_handler(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     let recovery = ACTIVE.with(Cell::get);
     // SAFETY: Linux supplies a valid ucontext for SA_SIGINFO. ACTIVE belongs to
     // this thread and is non-null only while its boxed Recovery and code live.
     unsafe {
         let frame = &mut *context.cast::<libc::ucontext_t>();
-        let registers = &mut frame.uc_mcontext.gregs;
-        let rip = registers[libc::REG_RIP as usize] as u64;
+        let rip = frame.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
         if let Some(recovery) = recovery.as_mut()
             && recovery.covers(rip)
             && recovery.recorded.is_none()
         {
+            let vectors = captured_vectors(&frame.uc_mcontext);
+            let registers = &mut frame.uc_mcontext.gregs;
             let get = |index: i32| registers[index as usize] as u64;
-            let mut vectors = [[0; 2]; 8];
-            if let Some(fpregs) = frame.uc_mcontext.fpregs.as_ref() {
-                for (vector, xmm) in vectors.iter_mut().zip(&fpregs._xmm[8..]) {
-                    let [a, b, c, d] = xmm.element.map(u64::from);
-                    *vector = [a | b << 32, c | d << 32];
-                }
-            }
             recovery.recorded = Some(HostFault {
                 rip,
                 address: get(libc::REG_CR2),

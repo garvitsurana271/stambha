@@ -11,6 +11,7 @@
 use crate::tools::{self, exec};
 use anyhow::{Context, Result, ensure};
 use std::{
+    env,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -49,12 +50,39 @@ pub fn run() -> Result<()> {
     fs::write(include.join("stela/bundle.h"), bundle_header(&bundle)?)?;
     fs::write(include.join("stela/app.h"), app_header(root)?)?;
     fs::write(include.join("stela/compression.h"), compression::header()?)?;
-    let kext = build_kext(&component, &output, &xnu, &include)?;
+    let kext = build_kext(&component, &output.join("StelaGPU.kext"), &xnu, &include)?;
     let code = stela_loader::plugin::code_hashes(&fs::read(bundle.join(BUNDLE_EXECUTABLE))?)?;
     fs::write(kext.join(TRUSTED_CODE_FILE), code.concat())?;
     embed_kext(&kext, &code, &output.join("StelaGPU.kext.rs"))?;
     stela_cli::gpu::Payload::write(&output)?;
     println!("StelaGPU kext: {}", kext.display());
+    let hosted = build_kext(
+        &root.join("guest/reims-hosted"),
+        &output.join("ReimsHostedDevice.kext"),
+        &xnu,
+        &include,
+    )?;
+    embed_kext(&hosted, &[], &output.join("ReimsHostedDevice.kext.rs"))?;
+    println!("ReimsHostedDevice kext: {}", hosted.display());
+    if let Some(bundle) = env::var_os("STELA_REIMS_GRAPHICS_KEXT") {
+        let bundle = std::path::absolute(bundle)?;
+        let trusted = bundle.join(TRUSTED_CODE_FILE);
+        let code = match fs::read(&trusted) {
+            Ok(bytes) => stela_loader::trust_cache::code_hashes(&bytes)
+                .with_context(|| format!("{}: invalid trusted code", trusted.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot read {}", trusted.display()));
+            }
+        };
+        embed_kext(&bundle, &code, &output.join("ReimsGraphics.kext.rs"))?;
+        println!(
+            "ReimsGraphics kext: {} ({} trusted code hashes)",
+            bundle.display(),
+            code.len()
+        );
+    }
     Ok(())
 }
 
@@ -198,13 +226,12 @@ fn selector_stub_flags(clang: &Path) -> &'static [&'static str] {
 
 /// Compiles each source of `<component>/kext` into `<output>/StelaGPU.kext`
 /// beside its `Info.plist`.
-fn build_kext(component: &Path, output: &Path, xnu: &Path, include: &Path) -> Result<PathBuf> {
+fn build_kext(component: &Path, bundle: &Path, xnu: &Path, include: &Path) -> Result<PathBuf> {
     let source = component.join("kext");
-    let bundle = output.join("StelaGPU.kext");
     if bundle.exists() {
-        fs::remove_dir_all(&bundle)?;
+        fs::remove_dir_all(bundle)?;
     }
-    fs::create_dir_all(&bundle)?;
+    fs::create_dir_all(bundle)?;
     let info = fs::read_to_string(source.join("Info.plist"))?;
     let (identifier, version) = identity(&info)?;
     fs::write(bundle.join("Info.plist"), &info)?;
@@ -229,7 +256,7 @@ fn build_kext(component: &Path, output: &Path, xnu: &Path, include: &Path) -> Re
         command.arg("-isystem").arg(include);
         exec(command.arg("-c").arg(&path).arg("-o").arg(&object))?;
     }
-    Ok(bundle)
+    Ok(bundle.to_path_buf())
 }
 
 /// `stela/bundle.h`: the Metal plugin `bundle` as the kext installs it, each
@@ -261,8 +288,10 @@ fn bundle_header(bundle: &Path) -> Result<String> {
         .map(|path| {
             let name = path
                 .strip_prefix(bundle)?
-                .to_str()
-                .context("a file name is not UTF-8")?;
+                .iter()
+                .map(|component| component.to_str().context("a file name is not UTF-8"))
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
             ensure!(
                 name.bytes()
                     .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'),
@@ -274,7 +303,7 @@ fn bundle_header(bundle: &Path) -> Result<String> {
             );
             let bytes = fs::read(&path)?;
             ensure!(!bytes.is_empty(), "{name} is empty");
-            Ok((name.to_owned(), bytes))
+            Ok((name, bytes))
         })
         .collect::<Result<_>>()?;
     files.sort();
@@ -344,11 +373,16 @@ fn embed_kext(kext: &Path, code: &[CodeHash], source: &Path) -> Result<()> {
         .collect::<Result<_>>()?;
     objects.retain(|path| path.extension().is_some_and(|extension| extension == "o"));
     objects.sort();
+    let info = kext.join("Info.plist");
+    ensure!(
+        info.is_file() && !objects.is_empty(),
+        "{} needs Info.plist and relocatable objects",
+        kext.display()
+    );
     let includes: String = objects
         .iter()
         .map(|path| format!("    include_bytes!({:?}),\n", path.display().to_string()))
         .collect();
-    let info = kext.join("Info.plist");
     fs::write(
         source,
         format!(

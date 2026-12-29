@@ -2224,9 +2224,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if index == THREAD_POINTER_WRITE {
             return register_read::thread_switch_thunk(pc, rt, cell, &THREAD_SWITCH);
         }
-        if pointer_key(register) {
-            let words = x86_64_pointer::TAG_WORDS;
-            return register_read::key_write_thunk(pc, rt, cell, pointer::TAGS, words);
+        if let Some(index) = pointer_key_index(register) {
+            let tag = Place::new(
+                Anchor::Pointer,
+                core::mem::offset_of!(pointer::PointerService, tags) + usize::from(index) * 8,
+            );
+            return register_read::key_write_thunk(
+                pc,
+                rt,
+                cell,
+                tag,
+                pointer::DIRTY_KEYS,
+                index,
+            );
         }
         register_read::stored_write_thunk(pc, rt, cell, written)
     }

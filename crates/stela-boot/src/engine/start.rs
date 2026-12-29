@@ -1390,6 +1390,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     #[cfg(feature = "nvk")]
     if let Some(assigned) = &mut assigned {
         hardware_step("describe-host");
+        crate::host_inventory::text("UpdateOptions", options.update_options());
         describe_host(&mut assigned.tree, gpu_gates.len(), canonical_ram.target());
     }
     #[cfg(feature = "nvk")]

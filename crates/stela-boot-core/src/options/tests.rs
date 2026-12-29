@@ -737,6 +737,29 @@ fn the_production_board_is_a_choice_of_an_explicit_preboot_boot() {
 }
 
 #[test]
+fn the_guest_is_told_which_software_update_options_its_boot_has() {
+    let every = [
+        PRODUCTION_BOARD,
+        GUEST_EAPFS,
+        GUEST_REDUCED_SECURITY,
+        GUEST_HIDE_FDR_FAILURE,
+        GUEST_LOCAL_POLICY_TRUST,
+    ];
+    let line = format!("--system --preboot {DISK} {}", every.join(" "));
+    let mut options = round_trip(&line);
+    assert_eq!(options.update_options(), every.join(" "));
+    // One value of the host record, whole.
+    assert!(options.update_options().len() <= stela_loader::stela_gpu::HOST_TEXT_BYTES);
+    // Asked for, and the system started as its development board all the same.
+    options.development_board = true;
+    assert_eq!(options.update_options(), every[1..].join(" "));
+    let one = round_trip(&format!("--system --preboot {DISK} {GUEST_EAPFS}"));
+    assert_eq!(one.update_options(), GUEST_EAPFS);
+    let none = round_trip(&format!("--system --preboot {DISK}"));
+    assert_eq!(none.update_options(), "none");
+}
+
+#[test]
 fn setup_lines_parse_and_serialize_identically() {
     let preboot = format!(
         "--system --storage {DISK} --nor {DISK} --preboot {DISK} --ecid 0x0000000000001234 \

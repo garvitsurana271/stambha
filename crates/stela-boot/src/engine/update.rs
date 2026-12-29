@@ -133,6 +133,9 @@ pub fn guard(backing: Disk, update_restore: bool, to: Option<&str>) -> Disk {
     }
     let target = journal().unwrap_or_else(|why| output::fatal(format_args!("{why}")));
     if trial {
+        // Stambha.app downloads no other update meanwhile: it would fill the
+        // journal, and be undone with a trial that ends early.
+        crate::host_inventory::text("UpdateTrial", "yes");
         let trial = Trial::resume(backing, target).unwrap_or_else(|error| {
             output::fatal(format_args!("the new macOS's first start: {error}"))
         });

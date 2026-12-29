@@ -1526,6 +1526,38 @@ impl System {
         self.asus_mode.unwrap_or_default()
     }
 
+    /// The options for a macOS software update that this boot has, as they
+    /// are written, for the guest's `StelaHost` (`UpdateOptions`): Stambha.app
+    /// names the ones that are missing before macOS downloads an update.
+    /// [`GUEST_REDUCED_SECURITY`] is the one an update can go through without.
+    /// `none` when there is none of them, so that this is not taken for a
+    /// `stela.efi` that does not say it.
+    /// [`PRODUCTION_BOARD`] is one only when the system did start as its
+    /// production board; the first boot with it has no Cryptex1 ticket for that
+    /// yet.
+    pub fn update_options(&self) -> String {
+        let sites = &self.update_sites;
+        let has = [
+            (
+                PRODUCTION_BOARD,
+                self.production_board && !self.development_board,
+            ),
+            (GUEST_EAPFS, sites.eapfs),
+            (GUEST_REDUCED_SECURITY, sites.reduced_security),
+            (GUEST_HIDE_FDR_FAILURE, sites.hide_fdr_failure),
+            (GUEST_LOCAL_POLICY_TRUST, sites.local_policy_trust),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect::<Vec<_>>()
+        .join(" ");
+        if has.is_empty() {
+            String::from("none")
+        } else {
+            has
+        }
+    }
+
     /// Whether the ITLB keeps its contexts across a TLBI of everything and
     /// verifies them ([`TLBI_KEEP`]), and whether every entry it keeps is
     /// walked in full as well ([`TLBI_VERIFY_CHECK`], only with the first):

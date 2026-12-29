@@ -15,6 +15,9 @@ workspace = true
 default = ["std"]
 # Fixtures the runtime's restore tests drive the USB session through.
 test-support = []
+virtio-pci-probe = []
+j473-pcie = []
+vma2-pcie = ["virtio-pci-probe"]
 # The emulated Magic Trackpad 2's device model, descriptors and report
 # encoder (usb::trackpad), which take GPL-2.0-only VoodooInput material:
 # stela.efi alone enables it (crates/stela-boot/Cargo.toml), never the

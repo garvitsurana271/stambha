@@ -682,6 +682,14 @@ impl Dart {
         Ok(target)
     }
 
+    #[cfg(any(test, feature = "j473-pcie"))]
+    pub(super) fn translates(&self, sid: usize) -> bool {
+        sid < self.streams && self.context(sid).is_ok_and(|s| {
+            self.stream_enabled(s) &&
+            self.tcr[s] & (TCR_TRANSLATE | TCR_BYPASS_DART) == TCR_TRANSLATE
+        })
+    }
+
     fn stream_enabled(&self, sid: usize) -> bool {
         self.enabled[sid / 32] >> (sid % 32) & 1 != 0
     }

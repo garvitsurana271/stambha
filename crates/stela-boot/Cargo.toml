@@ -34,6 +34,9 @@ diagnostics = ["stela-drivers/irq-diagnostics"]
 hosted-reims-kext = []
 # Include a prepared ReimsGraphics KEXT instead of the diagnostic driver.
 hosted-reims-graphics = []
+virtio-pci-probe = ["stela-soc/virtio-pci-probe"]
+j473-pcie = ["virtio-pci-probe", "stela-soc/j473-pcie"]
+vma2-probe = ["stela-soc/vma2-pcie"]
 native-profile = ["stela-soc/native-profile", "stela-engine/native-profile"]
 # NVK, NIR and NAK in the image, from `cargo xtask gpu nvk`.
 nvk = ["dep:stela-mesa", "stela-drivers/metal-linked"]

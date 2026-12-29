@@ -438,6 +438,289 @@ de clases IOKit no identifican por sí solos el paquete que las implementa.
   se publicó un error explícito de búsqueda de AppleVirtualPlatformARMPE.
   La coincidencia de categoría no confirma que sea el mismo error aquí.
 
+### Dependencias de AppleVirtualPlatform en 26B131
+
+Se consultaron las personalidades de IOKit con
+`plutil -p /System/Library/Extensions/AppleVirtualPlatform.kext/Contents/Info.plist`.
+Cada fila describe coincidencias de controladores de esta compilación.
+El manifiesto no especifica el protocolo de mensajes ni qué clases invoca ADI.
+
+| Clase | Proveedor o coincidencia | Instancias activas en J473DEV |
+| --- | --- | ---: |
+| AppleVirtualPlatformARMPE | IOPlatformExpertDevice, AppleVirtualPlatformARM | 0 |
+| AppleVirtualPlatformHostInfo | AppleVirtualPlatformARMPE | 0 |
+| AppleVirtualPlatformPCIE | AppleARMIODevice, pcie,vmapple1 | 0 |
+| AppleVirtIOPCITransport | IOPCIDevice | 0 |
+| AppleVirtualPlatformIdentityVirtioMessenger | AppleVirtIOTransport | 0 |
+| AppleVirtualPlatformIdentityService | AppleVirtualPlatformIdentityMessenger | 0 |
+| AppleVirtualPlatformProvisioningMessenger | AppleVirtIOTransport | 0 |
+| AppleVirtualPlatformProvisioningService | AppleVirtualPlatformProvisioningMessenger | 0 |
+
+El invitado tampoco registró IOPCIDevice ni AppleVirtIOTransport. El nodo
+apcie de IODeviceTree conservaba name, device_type y reg sin compatible.
+Esto concuerda con [hide_unmodeled](../stela-loader/src/devices.rs), que
+el cargador aplica antes de entregar el árbol al invitado. El controlador
+PCI del anfitrión x86 no proporciona por sí mismo un bus al SoC emulado.
+Conservar compatible sin implementar el controlador expondría registros
+sin respaldo a macOS. El perfil J473DEV sigue sin cambios.
+
+La ausencia de HostInfo y la de los servicios VirtIO son observaciones
+distintas. Ninguna demuestra qué generó los mensajes privados de AVPIdentity.
+La prueba de clases no valida transacciones, credenciales ni confianza remota.
+
+### Transporte de ensayo en stela-soc
+
+[virtio_pci](src/virtio_pci.rs) implementa el lado dispositivo de una
+función PCI moderna siguiendo un subconjunto de [Virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
+Incluye configuración PCI, BAR0, negociación VERSION_1, una cola dividida
+de hasta 64 entradas, notificación e INTx. Admite como máximo un segmento
+de lectura seguido de uno de escritura por petición. Los accesos DMA
+requieren una ventana ya traducida y exclusiva. El eco de prueba solo
+existe en los [tests](src/virtio_pci/tests.rs).
+
+El [puente de prueba](src/virtio_pci/bridge.rs) admite una función en
+00:00.0, configuración ECAM, acceso por BAR0 y una línea INTx dedicada.
+El puerto DMA de Stambha traduce una ventana exclusiva de 4096 bytes por
+flujo. El productor debe permanecer detenido durante la transferencia.
+El puente comprueba los permisos, publica el índice de completados al
+final y exige reiniciar el dispositivo si la operación falla.
+
+La opción de firmware `virtio-pci-probe` ejecuta una
+[autoprueba aislada](src/virtio_pci/bridge/probe.rs) tras inicializar el
+asignador. El modelo DART T8110 recorre dos niveles de tablas en el flujo
+1. La dirección de E/S 0x02004000 se traduce a 0x800008000 de la RAM de
+ensayo. El dispositivo recibe cuatro bytes y contesta otros cuatro. El
+ensayo comprueba el anillo de completados y los dos flancos en la entrada
+del registro de interrupciones de Stambha. La línea y las direcciones
+solo pertenecen al ensayo. No se toca la memoria de macOS.
+
+El perfil J473DEV aún no publica esta función en el árbol de dispositivos.
+Queda modelar el controlador de puerto de la placa, sus registros de
+energía y enlace, las ventanas salientes y el mapa de flujos y líneas
+reales. Las coincidencias del Info.plist no especifican las colas, los
+mensajes, los estados de error ni la autoridad que respalda cada servicio.
+No se anuncian servicios de identidad o aprovisionamiento a macOS.
+
+Para repetir el ensayo independiente desde la raíz en Windows:
+
+```powershell
+cargo test --locked --release -p stela-soc --lib virtio_pci
+cargo check --locked -p stela-soc --no-default-features --target x86_64-unknown-uefi
+cargo build --locked --release --manifest-path crates/stela-boot/Cargo.toml --target x86_64-unknown-uefi --features hosted-reims-graphics,virtio-pci-probe
+```
+
+En Windows 11 pasaron las siete pruebas de `virtio_pci`, incluido el
+rechazo de un flujo incorrecto y el bloqueo tras un fallo de DMA.
+El 28 de diciembre, la VM de Golden Gate arrancó con 8192 MiB y la
+imagen `stambha-pci-probe-v1.img`. Antes de Darwin 27.2.0 se registró
+`STELA PCI PROBE isolated ECAM+DART+VirtIO+INTx Ok(())`. Este resultado
+solo valida la ruta de ensayo en UEFI. No acredita enumeración PCI en
+IOKit, entrega de una IRQ a XNU ni cambios en el aprovisionamiento ADI.
+
+Tras iniciar sesión local en 27.2.1 (26B131), IOKit seguía mostrando
+cero instancias activas de IOPCIDevice y AppleVirtIOTransport. Entre
+01:43:00 y 01:46:38 del 28 de diciembre, akd registró tres respuestas
+de inicio HTTP 200, dos 503, tres finales con −43004 y ningún final
+correcto. Fue actividad en segundo plano. No se repitió el inicio de
+sesión del App Store ni se ensayó un canal de identidad operativo.
+
+### Ensayo de enumeración PCIe con J473DEV
+
+La opción de firmware `j473-pcie` activa la autoprueba anterior y un
+[controlador experimental](src/virtio_pci/bridge/j473.rs) en el bus de
+dispositivos de la máquina. En la compilación 26B131, la personalidad
+AppleT8112PCIe del invitado busca un AppleARMIODevice con IONameMatch
+`apcie,t8112`. Se repone esa propiedad en /arm-io/apcie solo al reconocer
+las bases de configuración, controlador y puerto 0 y los cuatro vectores.
+La opción está desactivada de forma predeterminada.
+
+El mapa sigue el árbol de Golden Gate y se contrastó con
+[t8112.dtsi](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/apple/t8112.dtsi)
+y [pcie-apple.c](https://github.com/torvalds/linux/blob/master/drivers/pci/controller/pcie-apple.c).
+El modelo ofrece una cabecera de puente sintética en el bus cero,
+una función de ensayo VirtIO 1af4:107f detrás del puerto 0 y una ventana
+de memoria de 32 bits desde 0x6c0000000 hacia 0xc0000000 en PCI. Los
+registros de ajuste sin semántica conocida conservan los bits escritos.
+No se simulan las características eléctricas del enlace.
+
+Hasta la imagen 10, la función permite comprobar la enumeración y los registros comunes.
+No hay backend de servicio ni cola conectada a la RAM del invitado.
+Las transacciones de datos por DART siguen limitadas al ensayo privado.
+El registro serie cuenta accesos por dirección y sentido sin contenido.
+
+La primera imagen se detuvo durante la colocación por solapamiento de
+regiones, antes de XNU. La segunda deja la región de tejido AXI a su
+modelo original y conserva los propietarios de los bancos auxiliares.
+El espacio ECAM y la ventana saliente requieren regiones libres.
+
+La segunda imagen inició AppleEmbeddedPCIE pero XNU agotó el tiempo
+de espera en el puerto wlan. El árbol original de 26B131 describe tres
+puentes y tres DART PCIe. Sus mappers carecen de reg y las funciones de
+los puentes solicitan SID dinámicos. La tercera imagen intentó activar
+esos mappers como estáticos y el validador del cargador rechazó la
+configuración antes de XNU. Se mantienen los tres DART y los puentes
+sin publicar los mappers de los periféricos ausentes. El puerto 0 pasa a
+activación automática porque su función de ensayo no tiene controlador WLAN.
+
+En la cuarta imagen, XNU inició los tres puentes y esperó en 0x680080000
+hasta agotar el tiempo. El reloj común del PHY requiere los mismos acuses
+que los carriles individuales, como documenta
+[m1n1](https://github.com/AsahiLinux/m1n1/blob/main/src/pcie.c).
+Tras implementarlos, la quinta imagen alcanzó ECAM. El controlador leyó
+0x69000006c y se detuvo en setMaximumLinkSpeed al obtener un límite cero.
+Se completaron los campos de velocidad de PCI Express para un enlace
+x1 Gen1, incluida la máscara de velocidades de Link Capabilities 2.
+
+Las imágenes 6 y 7 superaron la lectura de velocidad pero XNU agotó el
+tiempo de espera de apcie (60 s). En la séptima se implementaron la
+máscara directa, el estado pendiente con borrado al escribir un uno y
+la interrupción de cambio de enlace del puerto 0 hacia AIC 781. La prueba
+local comprueba la entrega al desactivar la máscara y la retirada tras
+el acuse. En la VM, la última lectura registrada fue 0x682010030, en
+el banco auxiliar del puerto 1. No se observó acceso a la función VirtIO.
+
+La octava imagen conserva el mapa físico de cuatro puertos y publica
+solo el puente 0 y su proveedor DART en el árbol preparado. Se retiran
+las ramas de USB y Ethernet sin pareja de enlace y sus referencias en
+el inventario de preparación. Las pruebas desde la quinta imagen usan
+capas QCOW2 independientes sobre system.raw con 8 GiB de RAM.
+
+Con la octava imagen, IOPCIConfigurator terminó con cinco puentes y un
+dispositivo. La traza incluye la lectura del identificador en 0x690100000
+(01:00.0), el recorrido de capacidades y el dimensionamiento de los BAR.
+Después AppleEmbeddedPCIE se detuvo con Invalid timeout mem offs
+(0x21e8, 0x21ec). En el árbol de 26B131, mem-io-timeout de wlan y
+bluetooth-pcie especifica exactamente ese intervalo de cuatro bytes,
+fuera de BAR0 de VirtIO (4096 bytes). La novena imagen conserva las
+rutas y referencias de las ranuras, omite ese intervalo específico de
+las radios y solo responde en ECAM por el puente con proveedor activo.
+
+La novena imagen terminó la configuración con dos puentes y un dispositivo,
+sin el error de intervalo. A los 60 s de espera en wlan se produjo un
+kernel panic. En la décima, el árbol describe una sola función pci1af4,107f
+en la dirección original de la función cero. De la ranura se conservan
+el tipo, la dirección y el formato de celdas. La función de prueba carece
+de los ajustes de energía, referencias DMA y rangos de espera de las radios.
+
+Resultado de la imagen 10 con Golden Gate 27.2.1 (26B131), 8 GiB y
+una capa temporal nueva. La consola serie mostró `apcie[0:pci1af4,107f]`,
+lecturas de ECAM en 0x690100000 y `PCI configuration end, bridges 2, devices 1`.
+Tras entrar en el escritorio se ejecutaron estas consultas locales.
+
+```sh
+sw_vers
+ioreg -r -c IOPCIDevice -d 1
+ioreg -r -c IOPCIDevice -d 1 -l | grep -E '"(vendor-id|device-id)"'
+```
+
+IORegistry mostró el puente 1234:4730 y la función 1af4:107f como
+`IOPCIDevice`, ambos `registered, matched, active, busy 0`. La lectura de
+vendor-id y device-id corroboró los identificadores independientemente
+del nombre del nodo. Esto valida la enumeración. Quedan fuera del ensayo
+el enlace de un controlador de servicio, la transferencia de datos con
+el invitado y el aprovisionamiento ADI.
+
+### Cola de identidad local en J473DEV (imagen 11)
+
+Con `j473-pcie`, la imagen 11 sustituye la función de ensayo 1af4:107f
+por la función PCI 106b:1a0c indicada en IOPCIPrimaryMatch e
+IOVirtIOPrimaryMatch de AppleVirtualPlatformIdentityVirtioMessenger
+y su transporte en 26B131. Aprovisionamiento tiene otra coincidencia,
+106b:1a11, que aquí no se publica. Los identificadores seleccionan
+controladores y no contienen credenciales.
+
+La [cola dividida](src/virtio_pci/live.rs) admite hasta 64 descriptores
+y 4096 bytes por sentido y petición. Se requiere una sola entrada RID2SID
+válida para el solicitante, bus mastering habilitado y traducción en el
+DART del puerto 0. La tabla y las señales INTx siguen el modelo de
+[pcie-apple.c](https://github.com/torvalds/linux/blob/master/drivers/pci/controller/pcie-apple.c).
+El dispositivo publica el índice de completados al final. Un fallo de DMA
+requiere restablecer la función. La autoprueba UEFI usa la misma ruta
+con memoria privada, una identidad de prueba y una respuesta fragmentada.
+
+El protocolo local de Stambha reconoce los ocho bytes 53 56 49 44 01 00
+00 00 y devuelve esa cabecera y 32 bytes de SHA-256 sobre el dominio
+`stambha/local-platform/v1` terminado en cero y el ECID virtual en little
+endian. Solo identifica instalaciones con ECID propio y distinto de cero.
+Clonar ese valor repite el identificador. No es secreto ni prueba posesión
+de claves. Una petición desconocida, un ECID ausente o un búfer insuficiente
+producen una respuesta de longitud cero. No se conoce una correspondencia
+de este mensaje local con el protocolo de Apple.
+
+En Windows pasaron las 13 pruebas de virtio_pci con j473-pcie. En la VM
+de 8 GiB con una capa QCOW2 nueva, el firmware indicó
+`STELA J473 isolated identity queue Ok(())`. Golden Gate llegó al escritorio.
+IORegistry mostró pci106b,1a0c con 4096 bytes asignados y sin transporte
+VirtIO asociado. No se observó tráfico de identidad del invitado.
+
+En el IPSW UniversalMac 27.2.1 26B131, BuildManifest.plist asigna
+kernelcache.release.mac14g a j473ap y kernelcache.release.vma2 a
+vma2macosap. Al enumerar LC_FILESET_ENTRY, mac14g tenía 349 entradas y
+carecía de com.apple.driver.AppleVirtIO y com.apple.driver.AppleVirtualPlatform.
+Ambos paquetes figuraban entre las 216 entradas de vma2. Los UUID de
+`sysctl kern.uuid` y de AppleT8112PCIe en `kmutil showloaded` coincidieron
+con los de mac14g. Los dos paquetes ausentes tampoco aparecían cargados
+en la VM, aunque sus manifiestos estaban en /System/Library/Extensions.
+
+El 28 de diciembre, entre las 17:21:45 y las 17:23:57 del invitado,
+las diez últimas líneas ADIProvisioningEnd de akd y adid en la consulta
+de ocho minutos incluían -43004. Son líneas de registro, no un recuento
+de intentos de inicio de sesión. No se atribuye el fallo a una condición
+de certificación ni a la falta del transporte solo por esta coincidencia.
+
+### VMA2 y PCI directo en Golden Gate (imagen 12)
+
+El BuildManifest de 26B131 describe vma2macosap con chip 0xFE00 y placa
+0x20. Su árbol declara VirtualMac2,1 y AppleVirtualPlatformARM, 32 nodos
+de CPU antes de la preparación, PSCI y un GICv3. No contiene el puerto
+apcie, los DART PCIe o el AIC de J473DEV. El [controlador VMA2](src/virtio_pci/bridge/vma2.rs)
+valida el árbol y traduce las direcciones de arm-io a direcciones físicas.
+Se contrastaron ECAM y el distribuidor con el
+[modelo VMApple de QEMU](https://github.com/qemu/qemu/blob/master/hw/vmapple/vmapple.c).
+La longitud de la ventana PCI se toma del árbol local de 26B131.
+
+| Recurso | Base física | Tamaño |
+|---|---:|---:|
+| Distribuidor GIC | 0x10000000 | 0x10000 |
+| Redistribuidores GIC | 0x10010000 | 0x400000 |
+| Marco MSI | 0x1fff0000 | 0x10000 |
+| ECAM | 0x40000000 | 0x10000000 |
+| Memoria PCI | 0x50000000 | 0x2fff0000 |
+
+Para repetir la prueba, extraer el contenido dtre descomprimido de
+`Firmware/all_flash/DeviceTree.vma2macosap.im4p` del IPSW local. En esta
+compilación el ADT ocupa 61212 bytes. Guardarlo en `EFI/stela/vma2.adt`
+del medio de ensayo, sin cambiar la ruta de arranque del sistema instalado.
+Asignar a `STELA_TEST_VMA2_ADT` la ruta local del ADT para que las pruebas
+usen también el árbol real además del sintético.
+
+```sh
+cargo test --locked --release -p stela-soc --lib virtio_pci --features j473-pcie,vma2-pcie
+cargo build --locked --release --manifest-path crates/stela-boot/Cargo.toml --target x86_64-unknown-uefi --features hosted-reims-graphics,j473-pcie,vma2-probe
+```
+
+Pasaron 16 pruebas. En la VM de 8 GiB, UEFI informó
+`STELA VMA2 isolated ECAM=0x40000000 GICD=0x10000000 PCI+VirtIO+INTx Ok(())`.
+La autoprueba enumera una función en 00:00.0, asigna BAR0, programa la
+cola mediante accesos de 64 bits, comprueba la respuesta local y observa
+la activación y retirada de INTA (INTID 64) en la salida del dispositivo.
+Solo usa un bus y RAM privados. No entrega la interrupción a una CPU.
+
+El lector de placas físicas `stela_soc_data::board::board` rechazó ese
+ADT original por falta de `/product/product-soc-name`. Su tipo Board
+también presupone UART Samsung, watchdog y AIC. Hace falta una ruta
+de arranque para el conjunto VMA2 que conecte GICv3, PSCI, PL011,
+almacenamiento virtual y la selección del núcleo correspondiente.
+El arranque posterior a la autoprueba sigue siendo J473DEV con mac14g.
+La imagen no sustituye el núcleo ni la identidad instalada.
+
+En el escritorio, `sysctl hw.model kern.uuid` confirmó Mac14,3 y el mismo
+UUID de mac14g. IORegistry contó cero instancias de AppleVirtIOTransport.
+La consulta de akd con `log show --last boot --info` encontró siete líneas
+ADIProvisioningEnd con -43004, de 17:45:12 a 17:45:44 el 28 de diciembre.
+No se introdujeron credenciales del App Store. El resultado corresponde
+a J473DEV y deja pendiente la comprobación bajo un núcleo VMA2.
+
 ## Comprobaciones pendientes
 
 1. Probar la desencapsulación y el ciclo de vida de un elemento temporal del llavero desde macOS.

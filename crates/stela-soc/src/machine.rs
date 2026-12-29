@@ -210,6 +210,8 @@ pub struct Range {
 }
 
 pub struct AppleDevices {
+    #[cfg(feature = "j473-pcie")]
+    pcie: Option<(DeviceId, DeviceId)>,
     bus: Bus,
     latch: InterruptLatch,
     aic: Option<Controller>,
@@ -729,6 +731,16 @@ pub struct DcpextDma {
 }
 
 impl AppleDevices {
+    #[cfg(feature = "j473-pcie")]
+    pub fn install_j473_pcie(&mut self, ecid: Option<u64>, log: fn(u64, bool)) -> Result<(), MapError> {
+        let (dart, _) = self.bus.route(0x6_8100_8000, stela_contracts::bus::Width::Word)
+            .map_err(|_| MapError::UnknownDevice)?;
+        self.bus.device::<Dart>(dart).ok_or(MapError::UnknownDevice)?;
+        let controller = crate::virtio_pci::bridge::j473::mount(&mut self.bus, log, Some(ecid))?;
+        self.pcie = Some((controller, dart));
+        Ok(())
+    }
+
     #[cfg(feature = "native-profile")]
     pub fn advance_statistics(&self) -> stela_contracts::bus::AdvanceStatistics {
         self.bus.advance_statistics()
@@ -744,6 +756,8 @@ impl AppleDevices {
     /// The mount validates it against the same roster passed to the engine.
     pub fn for_boot_processor(boot_processor: usize) -> Self {
         Self {
+            #[cfg(feature = "j473-pcie")]
+            pcie: None,
             bus: Bus::new(),
             latch: InterruptLatch::new(),
             aic: None,
@@ -1604,6 +1618,16 @@ impl Devices for AppleDevices {
                 _ => self.transfer_usb(cpu, memory, now),
             };
             lap.end(&mut self.transfer_times, index + 1);
+        }
+        #[cfg(feature = "j473-pcie")]
+        if let Some((id, dart)) = self.pcie
+            && self.bus.device::<crate::virtio_pci::bridge::j473::Controller>(id)
+                .is_some_and(|c| c.pending())
+        {
+            let (ctrl, iommu) = self.bus
+                .pair_mut::<crate::virtio_pci::bridge::j473::Controller, Dart>(id, dart)
+                .expect("mounted J473 PCIe DMA pair");
+            ctrl.pump(iommu, memory, &mut Access::new(cpu, now, &mut self.latch));
         }
         let settled = self.settle(cpu, now, None);
         lap.end(&mut self.transfer_times, 8);

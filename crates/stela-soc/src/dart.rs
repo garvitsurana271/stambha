@@ -99,6 +99,12 @@ impl Dart {
         self.profile
     }
 
+    /// Require translated PCIe DMA even if other masters allow bypass.
+    #[cfg(any(test, feature = "j473-pcie"))]
+    pub(crate) fn translates(&self, sid: usize) -> bool {
+        matches!(&self.model, Model::T8110(d) if d.translates(sid))
+    }
+
     /// Constructed incoming-SID capacity, independent of enable/configuration
     /// and lifecycle. Native masters validate their owner before mapping.
     pub fn stream_capacity(&self) -> usize {

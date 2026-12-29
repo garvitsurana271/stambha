@@ -300,6 +300,16 @@ fn main() -> Status {
         native_memory::initialize(heap.as_ptr() as usize, heap.as_ptr() as u64, heap_bytes, 0)
     };
     status::set_clock(firmware::tsc_hz());
+    #[cfg(feature = "virtio-pci-probe")]
+    output::arguments(format_args!(
+        "STELA PCI PROBE isolated ECAM+DART+VirtIO+INTx {:?}\n",
+        stela_soc::virtio_pci::bridge::probe::run()
+    ));
+    #[cfg(feature = "j473-pcie")]
+    output::arguments(format_args!(
+        "STELA J473 isolated identity queue {:?}\n",
+        stela_soc::virtio_pci::bridge::probe::identity_round_trip()
+    ));
     firmware::start_ticker();
     // A stop the USB's log cannot keep leaves its record in the firmware.
     stop_record::arm(stop_record::Services::capture(), None);
@@ -328,6 +338,10 @@ fn main() -> Status {
     status::done("");
     status::begin("Reading Stambha's settings");
     let (mut volume, mut firmware_root) = firmware::volume().unwrap_or_else(|e| output::fatal(e));
+    #[cfg(feature = "vma2-probe")]
+    if let Err(e) = payload::probe_vma2(&mut firmware_root) {
+        output::arguments(format_args!("STELA VMA2 probe unavailable: {e:?}\n"));
+    }
     let host_firmware =
         host_firmware::read(&mut firmware_root).unwrap_or_else(|e| output::fatal(e));
     drop(firmware_root);

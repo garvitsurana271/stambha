@@ -148,6 +148,28 @@ impl ReadAt for UefiFile {
     }
 }
 
+/// Read a diagnostic ADT only. Never substitute it for the boot bundle.
+#[cfg(feature = "vma2-probe")]
+pub fn probe_vma2(root: &mut Directory) -> Result<()> {
+    use stela_soc::virtio_pci::bridge::{probe, vma2::Platform};
+    let mut file = open_file(root, "/EFI/stela/vma2.adt")?;
+    let length = file_size(&mut file)?;
+    if !(1..=262144).contains(&length) {
+        return Err(refuse!("unexpected VMA2 DeviceTree length"));
+    }
+    let mut tree = vec![0; length as usize];
+    UefiFile { file, length }.read_at(0, &mut tree)?;
+    let map = Platform::parse(&tree).ok_or(refuse!("unsupported VMA2 DeviceTree"))?;
+    output::arguments(format_args!(
+        "STELA VMA2 isolated ECAM={:#x} GICD={:#x} PCI+VirtIO+INTx {:?}\n",
+        map.ecam, map.distributor, probe::vma2_round_trip(map)
+    ));
+    if let Err(e) = stela_soc_data::board::board(&tree) {
+        output::arguments(format_args!("STELA VMA2 raw ADT native board: {e:?}\n"));
+    }
+    Ok(())
+}
+
 enum Store {
     Split {
         root: Directory,

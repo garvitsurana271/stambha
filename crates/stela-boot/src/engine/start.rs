@@ -1245,8 +1245,89 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         }
         (apertures, vector)
     });
+    #[cfg(feature = "j473-pcie")]
+    let pcie = assigned.as_mut().is_some_and(|assigned| {
+        let tree = &mut assigned.tree;
+        let path = "/arm-io/apcie";
+        let Some(reg) = tree.property(path, "reg") else {
+            return false;
+        };
+        let Some(irqs) = tree.property(path, "interrupts") else {
+            return false;
+        };
+        if !stela_soc::virtio_pci::bridge::j473::matches(&reg.value, &irqs.value)
+            || tree.property(path, "compatible").is_some()
+            || tree.property("/", "model").and_then(|v| v.as_str()) != Some("Mac14,3")
+        {
+            output::arguments(format_args!("J473 PCIe skipped: incompatible map\n"));
+            return false;
+        }
+        // The populated bridge calls function-dart_self even before ECAM
+        // discovery. Keep its provider. Unlike fixed DMA clients, the
+        // original PCI children have no mapper reg/SID and use request_sid.
+        // They are not endpoints on this experimental bus.
+        // This precedes board parsing so the DART models are actually mounted.
+        let providers = [
+            (path, "apcie,t8112"),
+            ("/arm-io/apcie/pci-bridge0", "apcie-bridge"),
+            ("/arm-io/dart-apcie0", "dart,t8110"),
+        ];
+        if providers.iter().any(|(node, compatible)| {
+            tree.node(node).is_none() || tree.property(node, "compatible")
+                .is_some_and(|p| p.as_str() != Some(*compatible))
+        }) {
+            output::arguments(format_args!("J473 PCIe skipped: provider mismatch\n"));
+            return false;
+        }
+        for (node, compatible) in providers {
+            let mut value = compatible.as_bytes().to_vec();
+            value.push(0);
+            tree.set_property(node, "compatible", value)
+                .unwrap_or_else(|e| output::fatal(e));
+            hidden_devices.retain(|p| p != node);
+        }
+        // Keep the four hardware register banks and interrupt specifiers,
+        // but do not start built-in USB and Ethernet links with no peer.
+        if let Some(controller) = tree.node_mut(path) {
+            controller.children.retain(|child| {
+                !matches!(child.name(), Some("pci-bridge1" | "pci-bridge2"))
+            });
+            // Admission resolves each preparation entry in the projected tree.
+            hidden_devices.retain(|entry| {
+                let path = entry.split(' ').next().unwrap_or_default();
+                ![
+                    "/arm-io/apcie/pci-bridge1",
+                    "/arm-io/apcie/pci-bridge2",
+                    "/arm-io/apcie/pci-bridge0/wlan",
+                    "/arm-io/apcie/pci-bridge0/bluetooth-pcie",
+                ]
+                    .iter()
+                    .any(|removed| path == *removed || path.strip_prefix(*removed)
+                        .is_some_and(|suffix| suffix.starts_with('/')))
+            });
+        }
+        // The replacement endpoint is not powered by the WLAN driver.
+        if let Some(port) = tree.node_mut("/arm-io/apcie/pci-bridge0") {
+            port.remove_property("manual-enable");
+            port.remove_property("manual-enable-s2r");
+            // Preserve only the function address and PCI cell layout. Neither
+            // radio's DMA mapper nor its BAR+0x21e8 timeout applies to VirtIO.
+            port.children.retain(|child| child.name() != Some("bluetooth-pcie"));
+            if let Some(slot) = port.child_mut("wlan") {
+                slot.properties.retain(|p| matches!(
+                    p.name(),
+                    "name" | "device_type" | "AAPL,unit-string" | "#address-cells" | "#size-cells"
+                ));
+                slot.set_property("name", b"pci106b,1a0c\0".to_vec())
+                    .unwrap_or_else(|e| output::fatal(e));
+            }
+        }
+        true
+    });
     let projected_bytes = assigned.as_ref().map(|assigned| assigned.tree.serialize());
-    if reims.is_some_and(|(_, vector)| vector.is_some())
+    #[cfg(not(feature = "j473-pcie"))]
+    let pcie = false;
+    if (pcie || reims.is_some_and(|(_, vector)| vector.is_some()))
         && let (Some(previous), Some(bytes)) = (&board, &projected_bytes)
     {
         let described = board::board(bytes).unwrap_or_else(|error| output::fatal(error));
@@ -1326,6 +1407,13 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         loaded_source.as_ref(),
         tree,
     );
+    #[cfg(feature = "j473-pcie")]
+    if pcie {
+        devices.install_j473_pcie(options.ecid, |pa, write| {
+            output::arguments(format_args!("APCIE {} {pa:#x}\n", if write { "W" } else { "R" }));
+        }).unwrap_or_else(|e| output::fatal(format_args!("J473 PCIe placement {e:?}")));
+        output::arguments(format_args!("J473 PCIe ECAM 0x690000000 port0 VirtIO local identity\n"));
+    }
     if let Some((mut transport, (apertures, vector))) = hosted_reims.zip(reims) {
         let fixed_reims_host = direct_reims_region.then_some(handoff.hosted_reims_region.physical);
         let dram_ranges: alloc::vec::Vec<(u64, u64, u64)> = worker_ram

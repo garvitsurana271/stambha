@@ -23,6 +23,7 @@ pub type Result<T, E = Refusal> = core::result::Result<T, E>;
 
 pub mod machine;
 pub mod usb;
+pub mod virtio_pci;
 
 pub mod aes;
 pub mod agx;

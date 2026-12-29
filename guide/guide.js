@@ -69,7 +69,7 @@ const skip = document.createElement('a'); skip.className = 'skip'; skip.href = '
 const foot = document.createElement('footer');
 foot.className = 'foot';
 foot.innerHTML = `<span class="deva" lang="sa">स्तम्भ</span>
-<nav aria-label="More">${STAGES.map((s, i) => `<a href="${s.href}">${i + 1}. ${s.name}</a>`).join('')}<a href="help.html">Something went wrong?</a><a href="update.html">Update Stambha</a><a href="reference.html">Reference</a><a href="${DISCORD}">Discord</a><a href="https://github.com/garvitsurana271/stambha">GitHub</a></nav>
+<nav aria-label="More">${STAGES.map((s, i) => `<a href="${s.href}">${i + 1}. ${s.name}</a>`).join('')}<a href="help.html">Something went wrong?</a><a href="update.html">Update Stambha</a><a href="reference.html">Reference</a><a href="${DISCORD}">Discord</a><a href="https://github.com/garvitsurana271/stambha">GitHub</a><a href="../support/">Support</a></nav>
 <span>Free and open source. Contains no Apple software. Experimental: back up what you care about.</span>`;
 body.append(foot);
 

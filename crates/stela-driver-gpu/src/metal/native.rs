@@ -17,7 +17,9 @@
 //! submission, and stay there.
 mod blocks;
 mod deferral;
-pub use deferral::take_turn_work as take_pipeline_turn_work;
+pub use deferral::{
+    IN_TURN_CALL_MICROS, set_in_turn_budget, take_turn_work as take_pipeline_turn_work,
+};
 mod device_generated;
 mod memory;
 mod objects;

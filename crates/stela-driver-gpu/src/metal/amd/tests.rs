@@ -106,9 +106,9 @@ fn a_gfx12_gpu_addresses_128_byte_rows_in_place() {
 }
 
 #[test]
-fn a_gfx11_gpu_keeps_its_256_byte_rows() {
-    // The existing RAPHAEL (GC 10.3.6, GFX11) expectation: unchanged by the
-    // GFX12 row-pitch alignment.
+fn a_gfx10_gpu_keeps_its_256_byte_rows() {
+    // Raphael is GC 10.3.6, so GFX10: before the generation whose rows align
+    // to 128 bytes.
     let platform = admit_named(
         &radv(PhysicalDeviceType::DiscreteGpu),
         RAPHAEL,

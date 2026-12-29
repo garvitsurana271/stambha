@@ -3,7 +3,7 @@ use super::rearrange::lane_constant;
 use super::{
     Host, commit, packed, read_vector, rearrange::constant, shifts::logical_shift, shuffle,
 };
-use crate::x86_64::asm::{Code, vector_extensions};
+use crate::x86_64::asm::{Code, Rm, vector_extensions};
 use crate::{
     TargetCpu,
     aarch64::simd::reductions::{BitCount, Combine, Kind, Operand, Shape},
@@ -223,7 +223,48 @@ fn unsigned_word_extremum(code: &mut Code, maximum: bool, lane: u8, bytes: u8, t
     }
 }
 
-fn across(code: &mut Code, operation: Combine, mut lane: u8, mut bytes: u8, target: TargetCpu) {
+/// The unsigned sum of the bytes in XMM0 into its low quadword, by PSADBW
+/// against zero: the exact sum of each eight bytes, at most 2040, in one
+/// instruction of every x86-64 host. The high quadword is left for the
+/// caller to clear.
+fn unsigned_byte_sum(code: &mut Code, bytes: u8) {
+    const SCRATCH: u8 = 1;
+    /// PSHUFD's control for the high quadword in both halves.
+    const HIGH_QWORD: u8 = 0xee;
+    packed(code, Host::Xor, SCRATCH, SCRATCH);
+    code.asm().psadbw(0, Rm::Xmm(SCRATCH));
+    // The 8-byte form has no part in what the high half of the source holds.
+    if bytes == VECTOR_BYTES {
+        shuffle(code, SCRATCH, 0, HIGH_QWORD);
+        packed(code, Host::AddQword, 0, SCRATCH);
+    }
+}
+
+/// Reduce the lanes of XMM0 to one, zero-extended to the whole register.
+fn across(code: &mut Code, operation: Combine, lane: u8, bytes: u8, target: TargetCpu) {
+    match (operation, lane) {
+        (Combine::Add, 1) => {
+            unsigned_byte_sum(code, bytes);
+            // ADDV's sum wraps at its lane.
+            keep_low_lane(code, lane);
+        }
+        (Combine::LongAdd { signed: false }, 1) => {
+            unsigned_byte_sum(code, bytes);
+            // The sum, at most 4080, fits UADDLV's halfword as it is.
+            packed(code, Host::MoveQword, 0, 0);
+        }
+        _ => across_by_halves(code, operation, lane, bytes, target),
+    }
+}
+
+/// [`across`] for any lanes: halve the vector onto itself until one is left.
+fn across_by_halves(
+    code: &mut Code,
+    operation: Combine,
+    mut lane: u8,
+    mut bytes: u8,
+    target: TargetCpu,
+) {
     if let Combine::LongAdd { signed } = operation {
         long_sum_inputs(code, lane, bytes, signed);
         lane *= 2;
@@ -248,7 +289,11 @@ fn across(code: &mut Code, operation: Combine, mut lane: u8, mut bytes: u8, targ
             stride /= 2;
         }
     }
-    // The low lane alone: shifting it to the top and back clears the rest.
+    keep_low_lane(code, lane);
+}
+
+/// Clear all but the low lane of XMM0, by shifting it to the top and back.
+fn keep_low_lane(code: &mut Code, lane: u8) {
     let clear = VECTOR_BYTES - lane;
     Shift::LeftBytes.emit(code, 0, clear);
     Shift::RightBytes.emit(code, 0, clear);
@@ -566,6 +611,113 @@ mod tests {
                             [expected.unwrap(), 0],
                             "{target:?} {maximum} {lane_bytes} {bytes} {value:x?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+    /// ADDV and UADDLV of bytes give Arm's sum and the bits of the lane by
+    /// lane reduction they replace, in fewer instructions, whatever the high
+    /// half of an 8-byte form's source holds.
+    #[test]
+    fn byte_sums_across_lanes_match_arm_and_the_reduction_by_halves() {
+        use crate::context::ExecutionContext;
+        use crate::x86_64::asm::vector_extensions::execution::Native;
+        const SOURCE: u8 = 1;
+        const FPSR: u32 = 0x0800_001f;
+        const NZCV: u32 = 0xa000_0000;
+        let mut inputs = alloc::vec![
+            [0, 0],
+            [u64::MAX, u64::MAX],
+            [u64::MAX, 0],
+            [0, u64::MAX],
+            [0x8080_8080_8080_8080; 2],
+            [0x7f7f_7f7f_7f7f_7f7f; 2],
+        ];
+        // Every byte value alone in every lane, so no lane is lost or
+        // counted twice.
+        for lane in 0..16u32 {
+            for value in 0..=u8::MAX {
+                let mut input = [0u64; 2];
+                input[(lane / 8) as usize] = u64::from(value) << (lane % 8 * 8);
+                inputs.push(input);
+            }
+        }
+        // Every sum from 0 to 4080, across both the lane and the halves.
+        for sum in 0..=16 * 255usize {
+            let bytes: [u8; 16] =
+                core::array::from_fn(|i| sum.saturating_sub(i * 255).min(255) as u8);
+            inputs.push([
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            ]);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        inputs.extend((0..100_000).map(|_| [random(), random()]));
+        for target in [TargetCpu::Baseline, TargetCpu::detect()] {
+            for operation in [Combine::Add, Combine::LongAdd { signed: false }] {
+                for bytes in [8u8, 16] {
+                    for destination in [SOURCE, 2] {
+                        let operand = Operand {
+                            kind: Kind::Combine {
+                                operation,
+                                shape: Shape::Across,
+                            },
+                            destination,
+                            left: SOURCE,
+                            right: SOURCE,
+                            bytes,
+                            lane_bytes: 1,
+                        };
+                        let mut code = Code::new();
+                        emit(&mut code, &operand, target);
+                        let mut by_halves = Code::new();
+                        read_vector(&mut by_halves, SOURCE, 0);
+                        across_by_halves(&mut by_halves, operation, 1, bytes, target);
+                        commit(&mut by_halves, destination, 0);
+                        assert!(code.instructions() < by_halves.instructions());
+                        assert!(code.len() < by_halves.len());
+                        code.asm().ret();
+                        by_halves.asm().ret();
+                        let [code, by_halves] = [Native::new(&code), Native::new(&by_halves)];
+                        for &input in &inputs {
+                            let sum: u64 = input
+                                .iter()
+                                .flat_map(|half| half.to_le_bytes())
+                                .take(usize::from(bytes))
+                                .map(u64::from)
+                                .sum();
+                            let expected = if operation == Combine::Add {
+                                sum & 0xff
+                            } else {
+                                sum
+                            };
+                            for native in [&code, &by_halves] {
+                                let mut state = GuestState {
+                                    fpsr: FPSR,
+                                    nzcv: NZCV,
+                                    ..GuestState::default()
+                                };
+                                state.v[2] = [u64::MAX; 2];
+                                state.v[usize::from(SOURCE)] = input;
+                                native.run(&mut state, &mut ExecutionContext::default());
+                                assert_eq!(
+                                    state.v[usize::from(destination)],
+                                    [expected, 0],
+                                    "{target:?} {operation:?} {bytes} {destination} {input:x?}"
+                                );
+                                assert_eq!((state.fpsr, state.nzcv), (FPSR, NZCV));
+                                if destination != SOURCE {
+                                    assert_eq!(state.v[usize::from(SOURCE)], input);
+                                }
+                            }
+                        }
                     }
                 }
             }

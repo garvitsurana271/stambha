@@ -287,6 +287,8 @@ fn native_table_switches_match_the_engine_path() {
                 "EL{el} sets={sets}"
             );
             assert_eq!(native.statistics.native_table_switches, 9);
+            // Each failed the paired frames pushed before it.
+            assert_eq!(native.chain.snapshot().moves, 9);
             if let Some(sets) = &native.host.sets {
                 assert_eq!(sets.followed, 9, "the host followed every switch");
             }

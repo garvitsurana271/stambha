@@ -100,21 +100,27 @@ pub(super) fn address_offset(
     }
     super::address_checks(code, checks, bytes, access);
     if granule && bytes != BYTE_BYTES {
-        let mut asm = code.asm();
         if !aligned_sp {
-            asm.mov(Size::Dword, Gpr::Rcx, Gpr::Rax);
-            asm.alu_imm8(Alu::And, Size::Dword, Gpr::Rcx, ATOMIC_GRANULE_MASK as i8);
-            asm.alu_byte_imm(Alu::Cmp, Gpr::Rcx, ATOMIC_GRANULE_BYTES - bytes);
-            let within = asm.jcc8(Cond::Be);
-            asm.guest_check();
-            asm.bind(within);
+            granule_check(code, bytes);
         } else if displacement.rem_euclid(i32::from(ATOMIC_GRANULE_BYTES))
             > i32::from(ATOMIC_GRANULE_BYTES - bytes)
         {
-            asm.guest_check();
+            code.asm().guest_check();
         }
     }
     code.asm().mov(Size::Qword, Gpr::Rdx, Gpr::Rax);
+}
+
+/// Fail unless the access at RAX lies inside its aligned 16-byte granule.
+/// ECX is scratch.
+pub(super) fn granule_check(code: &mut Code, bytes: u8) {
+    let mut asm = code.asm();
+    asm.mov(Size::Dword, Gpr::Rcx, Gpr::Rax);
+    asm.alu_imm8(Alu::And, Size::Dword, Gpr::Rcx, ATOMIC_GRANULE_MASK as i8);
+    asm.alu_byte_imm(Alu::Cmp, Gpr::Rcx, ATOMIC_GRANULE_BYTES - bytes);
+    let within = asm.jcc8(Cond::Be);
+    asm.guest_check();
+    asm.bind(within);
 }
 
 /// The guest `register` at `bytes`, zero-extended, into `destination`.

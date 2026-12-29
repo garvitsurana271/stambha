@@ -55,6 +55,21 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So does the fork's `--hybrid-scanout on|off`, a hand-written opt-in that
 /// composes an integrated GPU's panel on the discrete GPU: no line setup
 /// writes holds it.
+/// So does the fork's `--early-flip on|off`, a hand-written opt-in that
+/// asks for a composed frame's flip before the monitor's next blank: no
+/// line setup writes holds it.
+/// So does the fork's `--vblank-hold on|off`, a hand-written opt-in that
+/// keeps the monitor's vblank interrupt on across short pauses: no line
+/// setup writes holds it.
+/// So does the fork's `--hold-swaps on|off`, a hand-written opt-in that
+/// keeps a ready swap queued until the flip of the frame composed before it
+/// is taken: no line setup writes holds it.
+/// So does the fork's `--pace-flips on|off`, a hand-written opt-in that
+/// spaces out repeats of a flip the display engine was too busy to take: no
+/// line setup writes holds it.
+/// So does the fork's `--prompt-jobs on|off`, a hand-written opt-in that
+/// lets a busy guest CPU start a shader compilation while none sleeps: no
+/// line setup writes holds it.
 /// So do the fork's `--acpi-hardware` and `--no-acpi-hardware`,
 /// hand-written options that turn the host's ACPI hardware mode on or off
 /// where a laptop runs it by default: no line setup writes holds them.
@@ -92,6 +107,12 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--no-cpu-balanced`, a hand-written option that keeps
 /// a low-power Intel laptop's cores at full speed: no line setup writes holds it.
+/// So does the fork's `--realtek-link-per-run`, a hand-written opt-in that
+/// reads a Realtek wired adapter's link once per run of received frames: no
+/// line setup writes holds it.
+/// So does the fork's `--skip-late-nvidia`, a hand-written opt-in that reads
+/// no NVIDIA firmware on a desktop whose AMD graphics card answers: no line
+/// setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.

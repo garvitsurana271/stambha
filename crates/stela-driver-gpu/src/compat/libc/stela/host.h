@@ -27,6 +27,9 @@ unsigned int stela_libc_core(void);
 /* Nonzero when the boot keeps Intel's CCS aux compression on (`--intel-ccs`);
  * ANV otherwise runs with INTEL_DEBUG=noccs. */
 int stela_libc_intel_ccs(void);
+/* Nonzero when the boot keeps RADV's color compression on (`--radv-dcc`);
+ * RADV otherwise runs with RADV_DEBUG=nodcc. */
+int stela_libc_radv_dcc(void);
 #define STELA_LIBC_PROCESSORS 256
 #define STELA_LIBC_THREADS 16
 #define STELA_LIBC_CORES (STELA_LIBC_PROCESSORS + STELA_LIBC_THREADS)

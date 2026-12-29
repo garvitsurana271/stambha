@@ -32,6 +32,7 @@ mod debug;
 mod die;
 
 mod host;
+pub use host::TIME_BY_LOOKS;
 mod namespace;
 mod prp;
 mod tunables;

@@ -55,6 +55,132 @@ fn link_power_policy_follows_port_and_device_features() {
     assert_eq!(fixture.disk.lpm.policy, LPM_MED_POWER_WITH_DIPM);
 }
 
+/// IDENTIFY data of an NCQ disk of this model, which starts link power
+/// saving itself too.
+fn samsung_page(model: &str) -> [u8; 512] {
+    let mut page = identify_page("S1", 1024);
+    let mut text = model.as_bytes().to_vec();
+    text.resize(2 * IDENTIFY_MODEL.len(), b' ');
+    for pair in text.chunks_mut(2) {
+        pair.swap(0, 1);
+    }
+    page[2 * IDENTIFY_MODEL.start..2 * IDENTIFY_MODEL.end].copy_from_slice(&text);
+    for (word, value) in [(76, 1u16 << 8 | 0x6), (78, SATA_FEATURE_DIPM)] {
+        page[2 * word..2 * word + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    page
+}
+
+#[test]
+fn a_samsung_870_keeps_its_link_at_full_power_behind_amd_and_ati_controllers_alone() {
+    // Reference: libata ata_dev_config_lpm, ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD.
+    const VENDOR_ASMEDIA: u16 = 0x1b21;
+    let configure = |model: &str, vendor: u16| {
+        let page = samsung_page(model);
+        let found = identify(&page).unwrap();
+        assert!(found.dipm);
+        let (mut fixture, _clock) = recovering(page);
+        fixture.disk.ncq.host = true;
+        fixture.disk.vendor = vendor;
+        fixture.disk.lpm = Lpm {
+            hipm: true,
+            dipm: true,
+            ..Lpm::new(CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL, 0, 0)
+        };
+        let link = Link::new(&[]);
+        // As firmware may leave it.
+        link.registers.borrow_mut()[PORT_COMMAND / 4] |= COMMAND_AGGRESSIVE_LPM;
+        block_on(fixture.disk.configure(&link, &found)).unwrap();
+        block_on(fixture.disk.configure_lpm(&link, DEVICE_TRIES)).unwrap();
+        let saving = link.read32(PORT_COMMAND) & COMMAND_AGGRESSIVE_LPM != 0;
+        let control = link.writes_to(PORT_SATA_CONTROL).pop().unwrap();
+        let named = fixture.disk.full_power_for_host();
+        assert_eq!(named, fixture.disk.lpm.policy == LPM_MAX_POWER);
+        // A port without link power management is no news.
+        fixture.disk.lpm.allowed = false;
+        assert!(!fixture.disk.full_power_for_host());
+        (fixture.disk.lpm.policy, saving, control)
+    };
+    let full = (LPM_MAX_POWER, false, SATA_CONTROL_POWER);
+    let saving = (LPM_MED_POWER_WITH_DIPM, true, SATA_CONTROL_NO_DEVICE_SLEEP);
+    for model in [
+        "Samsung SSD 860 EVO 1TB",
+        "Samsung SSD 870 QVO 1TB",
+        "SAMSUNG MZ7LH960HAJR",
+    ] {
+        assert_eq!(configure(model, VENDOR_AMD), full, "{model}");
+        assert_eq!(configure(model, VENDOR_ATI), full, "{model}");
+        assert_eq!(configure(model, INTEL), saving, "{model}");
+        assert_eq!(configure(model, VENDOR_ASMEDIA), saving, "{model}");
+    }
+    // Another disk saves power behind an AMD controller.
+    assert_eq!(configure("Samsung SSD 850 EVO", VENDOR_AMD), saving);
+}
+
+#[test]
+fn a_samsung_870_takes_no_queued_commands_behind_an_ati_controller_alone() {
+    // Reference: libata ata_dev_config_ncq, ATA_QUIRK_NO_NCQ_ON_ATI.
+    let queues = |model: &str, vendor: u16| {
+        let found = identify(&samsung_page(model)).unwrap();
+        assert!(found.ncq);
+        let (mut fixture, _clock) = recovering(samsung_page(model));
+        fixture.disk.ncq.host = true;
+        fixture.disk.vendor = vendor;
+        block_on(fixture.disk.configure(&Link::new(&[]), &found)).unwrap();
+        fixture.disk.ncq.enabled()
+    };
+    for model in [
+        "Samsung SSD 860 EVO 1TB",
+        "Samsung SSD 870 QVO 1TB",
+        "SAMSUNG MZ7LH960HAJR",
+    ] {
+        assert!(!queues(model, VENDOR_ATI), "{model}");
+        assert!(queues(model, VENDOR_AMD), "{model}");
+        assert!(queues(model, INTEL), "{model}");
+    }
+    assert!(queues("Samsung SSD 850 EVO", VENDOR_ATI));
+}
+
+#[test]
+fn a_started_port_knows_its_controllers_vendor() {
+    for (vendor, full_power) in [(VENDOR_AMD, true), (VENDOR_ATI, true), (INTEL, false)] {
+        let _clock = crate::test_clock::virtualize();
+        let mut registers = Box::new([0u32; 32]);
+        registers[PORT_SATA_STATUS / 4] = DEVICE_PRESENT;
+        registers[PORT_SIGNATURE / 4] = SIGNATURE_ATA;
+        let mut memory = vec![0u64; 32768];
+        let start = memory.as_mut_ptr() as u64;
+        // SAFETY: the model's registers and memory outlive the port and its
+        // disk; there is no physical device.
+        let (port, mut dma) = unsafe {
+            (
+                Mmio::new(registers.as_mut_ptr() as u64, size_of_val(&registers[..])),
+                RegionAllocator::new(start..start + (memory.len() * 8) as u64),
+            )
+        };
+        let started = Disk::start(
+            port,
+            Controller {
+                vendor,
+                capabilities: CAP_64BIT | CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL,
+                capabilities_2: 0,
+            },
+            Clock {
+                ticks_per_microsecond: 1,
+            },
+            &mut dma,
+            Control::model(Rc::new(MinimumModel::default())),
+        );
+        // Nothing answers IDENTIFY: the refusal keeps the disk as built.
+        let Err(mut refusal) = started else {
+            panic!("a silent port must refuse");
+        };
+        let disk = refusal._kept.get_mut().disk.as_mut().expect("a built disk");
+        disk.quirks = quirks::NO_LPM_ON_ATI_AND_AMD;
+        assert_eq!(disk.full_power_for_host(), full_power, "{vendor:x}");
+    }
+}
+
 #[test]
 fn devslp_uses_reported_timing_and_port_capabilities() {
     // Reference: ata_dev_config_devslp and ahci_set_aggressive_devslp.

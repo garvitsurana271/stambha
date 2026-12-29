@@ -16,6 +16,7 @@
 extern crate std;
 
 use super::*;
+use alloc::vec::Vec;
 use std::time::Instant;
 use stela_compiler::{
     GuestAddress, GuestState, TargetCpu,
@@ -311,5 +312,62 @@ fn pac_costs() {
             &mut state,
             &prepare,
         );
+    }
+}
+
+/// What the service costs to open with changed keys, with as many inputs
+/// kept as it keeps, run by hand as [`pac_costs`] is. A thread switch
+/// changes a process's two keys, a move to another regime can change all
+/// five. `KEY CHANGE` lines give nanoseconds per opening, the median and
+/// the lowest and highest tenth of the batches. A cycle over more inputs
+/// than are kept finds none of them again.
+///
+/// This host's `memmove` moves with vectors and the image's does not, so
+/// time a list that is shifted with the image's preloaded.
+#[test]
+#[ignore = "manual: opt-in"]
+fn key_change_costs() {
+    const BATCH: usize = 300;
+    const BATCHES: usize = 400;
+    let tcr = 17 | 25 << 16 | 1 << 37 | 1 << 51;
+    let base = super::tests::inputs(pauth::Version::Faulting, tcr);
+    let changed = |number: u64, every: bool| {
+        let mut inputs = base;
+        for (index, key) in inputs.keys.iter_mut().enumerate() {
+            if every || index == 1 || index == 3 {
+                *key = Some([
+                    (number + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    number ^ (index as u64) << 32,
+                ]);
+            }
+        }
+        inputs
+    };
+    for (what, every) in [("two keys", false), ("five keys", true)] {
+        for cycle in [2, 64, 300] {
+            let mut service = Box::new(PointerService::new());
+            for number in 0..2 * POINTER_INPUTS_SEEN as u64 {
+                service.open(changed(1000 + number, true));
+            }
+            let sequence: Vec<PointerInputs> =
+                (0..cycle).map(|number| changed(number, every)).collect();
+            let mut next = sequence.iter().cycle();
+            let mut batches: Vec<f64> = (0..BATCHES)
+                .map(|_| {
+                    let started = Instant::now();
+                    for inputs in next.by_ref().take(BATCH) {
+                        service.revalidate(core::hint::black_box(*inputs));
+                    }
+                    started.elapsed().as_nanos() as f64 / BATCH as f64
+                })
+                .collect();
+            batches.sort_by(f64::total_cmp);
+            std::println!(
+                "KEY CHANGE {what}, {cycle} in turn: {:.0} ns ({:.0}..{:.0})",
+                batches[BATCHES / 2],
+                batches[BATCHES / 10],
+                batches[BATCHES * 9 / 10],
+            );
+        }
     }
 }

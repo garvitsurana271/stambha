@@ -1390,6 +1390,13 @@ fn run_machine<H: Host>(
         }
     }
     machine.set_step_timing(options.profile);
+    machine.set_loop_counts(options.profile_loops);
+    if options.profile_loops {
+        output::arguments(format_args!(
+            "PROFILE LOOPS on (--profile-loops): self-loops count their entries and iterations, \
+             and no translation saved without the option is used\n"
+        ));
+    }
     let (tlbi_keep, tlbi_verify_check) = options.tlbi_keep();
     machine.set_tlbi_keep(tlbi_keep, tlbi_verify_check);
     if tlbi_keep {
@@ -1407,6 +1414,12 @@ fn run_machine<H: Host>(
             "TLBI KEEP off: --tlbi-verify-check does nothing without --tlbi-keep on\n"
         ));
     }
+    if let Some(window) = options.shadow_window {
+        output::arguments(format_args!(
+            "SHADOW WINDOW {window} KiB (--shadow-window): one shadow fault maps the leaves of \
+             the aligned {window} KiB around it\n"
+        ));
+    }
     machine.set_share_aliases(options.share_aliases());
     if options.share_aliases() {
         output::arguments(format_args!(
@@ -1422,6 +1435,14 @@ fn run_machine<H: Host>(
         output::arguments(format_args!(
             "REFILL CAP {pages} (--refill-cap): a TLBI of everything walks again at most \
              {pages} pages of each forgotten context's key\n"
+        ));
+    }
+    machine.set_refill_learning(options.refill_learn());
+    if options.refill_learn() {
+        output::arguments(format_args!(
+            "REFILL LEARN on (--refill-learn on): after a TLBI of everything a page that missed \
+             as soon as it was left out is walked again up to 15 times in a row; compare PES \
+             ITLBSRC fills_lower/fills_upper/refilled\n"
         ));
     }
     let hle = stela_engine::hle::Config::boot(options.hle, &options.hle_off);
@@ -1450,6 +1471,7 @@ fn run_machine<H: Host>(
         output::arguments(format_args!(
             "PROFILE on: each heartbeat reports the engine's time by phase and exit kind\n"
         ));
+        gpu::profile_steps();
         #[cfg(feature = "nvk")]
         gpu::gate::profile_passes();
     }
@@ -1698,9 +1720,14 @@ fn finish<H: Host>(
             if machine.step_timing().is_none() && machine.hle_enabled() {
                 run::hle_report(machine);
             }
-            // The run is over: its blocks' memory goes to proving the new
-            // ones.
-            machine.discard_every_block();
+            // The other PEs leave guest code and the translation stores
+            // before those are written.
+            let end = machine.discard_every_block();
+            for (pe, state) in &end.late {
+                output::arguments(format_args!(
+                    "STOP PE {pe} did not park within the wait: {state}\n"
+                ));
+            }
             let started = output::now();
             #[cfg(feature = "nvk")]
             pipelines::write();
@@ -1719,10 +1746,12 @@ fn finish<H: Host>(
                 _ => 0,
             };
             output::arguments(format_args!(
-                "STOP TIMES service_ms={} report_ms={} pipelines_ms={pipelines} \
-                 translations_ms={translations} hold_ms={}\n",
+                "STOP TIMES service_ms={} report_ms={} discard_ms={} park_ms={} \
+                 pipelines_ms={pipelines} translations_ms={translations} hold_ms={}\n",
                 times.service,
                 times.report,
+                end.discard / (host::COUNTER_HZ / 1000),
+                end.wait / (host::COUNTER_HZ / 1000),
                 hold * 1000
             ));
             match reset.transition {

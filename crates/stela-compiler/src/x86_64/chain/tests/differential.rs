@@ -539,6 +539,13 @@ fn differential(seed: u64, seen: &mut alloc::collections::BTreeSet<(usize, u8, u
         let held = LookupTable::cell_slot(&table.cells, number).load();
         let dispatcher = new.0 as u64 + (PROBES + DISPATCHER_BYTES * btype as usize) as u64;
         let at = new.0 as u64 + 3;
+        // The entry a cell tail was linked with: the cell's, one since
+        // replaced, or none.
+        let linked = match rng.below(4) {
+            0 => None,
+            1 => Some(blocks.0 as u64 + 64 * rng.below(BLOCKS as u64)),
+            _ => Some(held.entry),
+        };
         let fresh = match path {
             Path::Table => {
                 let mut code = Code::new();
@@ -549,7 +556,8 @@ fn differential(seed: u64, seen: &mut alloc::collections::BTreeSet<(usize, u8, u
                 .unwrap()
                 .to_vec(),
             Path::Cell => {
-                rax_cell_tail(at, cell, kind, RAN, dispatcher + CELL_PROBE_ENTRY as u64).unwrap()
+                let probe = dispatcher + CELL_PROBE_ENTRY as u64;
+                rax_cell_tail(at, cell, kind, RAN, probe, linked).unwrap()
             }
             Path::Stamping => rax_cell_tail(
                 at,
@@ -557,6 +565,7 @@ fn differential(seed: u64, seen: &mut alloc::collections::BTreeSet<(usize, u8, u
                 kind,
                 RAN,
                 dispatcher + STAMPING_PROBE_ENTRY as u64,
+                linked,
             )
             .unwrap(),
             // As the engine relinks a hot exit: a stamped tail of the entry
@@ -588,6 +597,7 @@ fn differential(seed: u64, seen: &mut alloc::collections::BTreeSet<(usize, u8, u
                 kind,
                 RAN,
                 dispatcher + CELL_PROBE_ENTRY as u64,
+                linked,
             )
             .unwrap()
             .to_vec(),

@@ -10,8 +10,6 @@ use core::cell::Cell;
 
 const TRB_BYTES: usize = 16;
 const RING_ENTRIES: usize = 256;
-const TRANSFER_EVENT_TRB: u32 = 32;
-const SHORT_PACKET_COMPLETION: u32 = 13;
 const RESET_ENDPOINT_COMMAND: u32 = 14;
 const KEYBOARD_PROFILE: &[u8] = &[
     5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2,
@@ -248,25 +246,10 @@ fn input_interfaces_that_arrive_after_boot_are_started() {
 }
 // Avoid colliding with the parent HID protocol constants.
 fn deliver(peer: &Rc<RefCell<model::CancelModel>>, dci: u8, bytes: &[u8]) {
-    let mut peer = peer.borrow_mut();
-    let (ticket, buffer, length) = peer.active[usize::from(dci)]
-        .take()
-        .expect("actual native IN TD armed");
-    assert!(bytes.len() <= length);
-    // SAFETY: only the peer owns this submitted DMA until this completion.
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len());
-    }
-    peer.event(
-        ticket,
-        SHORT_PACKET_COMPLETION,
-        TRANSFER_EVENT_TRB,
-        dci,
-        length - bytes.len(),
-    );
+    peer.borrow_mut().complete(usize::from(dci), bytes);
 }
 fn feed(input: &mut UsbInput, peer: &Rc<RefCell<model::CancelModel>>, bytes: &[u8]) -> Poll {
-    if input.queued.is_none() {
+    if input.queued.is_empty() {
         input.poll_hid();
     }
     deliver(peer, input.endpoint.dci(), bytes);
@@ -733,8 +716,7 @@ fn output_status_failure_is_not_a_protocol_ack_or_an_automatic_retry() {
     assert_eq!(input.state(), State::Running);
     assert!(!input.failed());
     let physical = input.buffer.physical();
-    let ticket = input.queued;
-    assert!(ticket.is_some());
+    assert!(!input.queued.is_empty());
     peer.borrow_mut().stall_control = None;
     input.stop_hid().unwrap();
     input.restart().unwrap();
@@ -750,7 +732,7 @@ fn output_status_failure_is_not_a_protocol_ack_or_an_automatic_retry() {
         "earlier actual STALL wins over later short-OUT error"
     );
     assert_eq!(input.buffer.physical(), physical);
-    assert!(input.queued.is_some());
+    assert!(!input.queued.is_empty());
     peer.borrow_mut().short_control_out = false;
     input.stop_hid().unwrap();
     input.restart().unwrap();

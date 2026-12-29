@@ -732,12 +732,12 @@ pub(super) mod tests {
     use super::*;
     use stela_contracts::Chip;
 
-    const GENTER_WORD: u32 = 0x0020_1423;
-    const ENTER: u64 = BASE + 0x9000;
+    pub(in crate::machine::engine) const GENTER_WORD: u32 = 0x0020_1423;
+    pub(in crate::machine::engine) const ENTER: u64 = BASE + 0x9000;
 
     /// A machine at EL2 with SPRR and EL2's GXF enabled and GXF_ENTER_EL2
     /// at [`ENTER`].
-    fn gxf2() -> Machine<FakeHost, NoDevices> {
+    pub(in crate::machine::engine) fn gxf2() -> Machine<FakeHost, NoDevices> {
         let mut machine = machine_on(Chip::AppleM2, &[]);
         machine.cpu.pstate = Pstate::reset(2);
         machine.cpu.apple.sprr_config |= mmu::SPRR_CONFIG_EN;
@@ -750,8 +750,8 @@ pub(super) mod tests {
     /// Run `code` on the host on the machine's frame, entered and left as
     /// `Machine::execute` enters and leaves native code; the exit's PC and
     /// kind.
-    pub(in crate::machine::engine) fn run_native(
-        machine: &mut Machine<FakeHost, NoDevices>,
+    pub(in crate::machine::engine) fn run_native<H: Host>(
+        machine: &mut Machine<H, NoDevices>,
         code: &[u8],
     ) -> (u64, u64) {
         enter_native(machine);
@@ -774,7 +774,7 @@ pub(super) mod tests {
     }
 
     /// What `Machine::execute` sets up before native code runs.
-    pub(in crate::machine::engine) fn enter_native(machine: &mut Machine<FakeHost, NoDevices>) {
+    pub(in crate::machine::engine) fn enter_native<H: Host>(machine: &mut Machine<H, NoDevices>) {
         machine.cpu.state.daif = u32::from(machine.cpu.pstate.daif);
         machine.mirrors.selected = u64::from(machine.cpu.pstate.sp);
         machine.mirrors.monitor = u64::from(machine.cpu.monitor.is_some());
@@ -790,8 +790,8 @@ pub(super) mod tests {
 
     /// Run `code` on the host on the machine's frame as it stands, within
     /// a native run [`enter_native`] began; the exit's PC and kind.
-    pub(in crate::machine::engine) fn call_native(
-        machine: &mut Machine<FakeHost, NoDevices>,
+    pub(in crate::machine::engine) fn call_native<H: Host>(
+        machine: &mut Machine<H, NoDevices>,
         code: &[u8],
     ) -> (u64, u64) {
         use core::ffi::c_void;

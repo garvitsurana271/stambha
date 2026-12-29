@@ -1314,6 +1314,19 @@ stela_metal_deserialize(const void *data, size_t size, const struct stela_metal_
    return shader;
 }
 
+/* A value serializes to 10.6 to 11.9 bytes in shaders of 700 to 26000
+ * values, and what every shader holds, its info and variables, to 1 to 2 KiB
+ * (GLSL shaders through spirv_to_nir). ralloc_total_size counts whole slabs
+ * instead: 131 KiB for a shader that serializes to 2. */
+size_t
+stela_metal_serialized_estimate(const nir_shader *shader)
+{
+   size_t bytes = 1024u + shader->constant_data_size;
+   nir_foreach_function_impl(impl, shader)
+      bytes += 11u * (size_t)impl->ssa_alloc;
+   return bytes;
+}
+
 /* The buffer slots def's address derives from, one bit each: loads of a
  * stage table's buffer addresses (metal_abi.h) at constant offsets, through
  * address arithmetic and selections. */

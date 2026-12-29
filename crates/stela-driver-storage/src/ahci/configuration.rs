@@ -11,26 +11,14 @@ impl Disk {
     #[cfg(test)]
     pub(super) fn start(
         port: Mmio,
-        capabilities: u32,
-        capabilities_2: u32,
+        controller: Controller,
         clock: Clock,
         dma: &mut dyn DmaAllocator,
         minimum: Rc<Control>,
     ) -> Result<Option<Self>, PortRefusal> {
-        let link = Self::link_ports(&[&port], capabilities, clock, &minimum).remove(0);
+        let link = Self::link_ports(&[&port], controller.capabilities, clock, &minimum).remove(0);
         match link {
-            Ok(Some(link)) => Self::configure_port(
-                port,
-                link,
-                HostTraits {
-                    vendor: 0,
-                    capabilities,
-                    capabilities_2,
-                },
-                clock,
-                dma,
-                minimum,
-            ),
+            Ok(Some(link)) => Self::configure_port(port, link, controller, clock, dma, minimum),
             Ok(None) => Ok(None),
             Err(error) => Err(PortRefusal::unstarted(error, minimum, port)),
         }
@@ -133,16 +121,16 @@ impl Disk {
     pub(super) fn configure_port(
         port: Mmio,
         link: Link,
-        host: HostTraits,
+        controller: Controller,
         clock: Clock,
         dma: &mut dyn DmaAllocator,
         minimum: Rc<Control>,
     ) -> Result<Option<Self>, PortRefusal> {
-        let HostTraits {
+        let Controller {
             vendor,
             capabilities,
             capabilities_2,
-        } = host;
+        } = controller;
         let mut kept = crate::Retained::new(alloc::boxed::Box::new(minimum::PortBuild {
             owner: minimum,
             port,
@@ -155,10 +143,7 @@ impl Disk {
             let port = kept.port;
             let minimum = kept.owner.clone();
             minimum.ready()?;
-            let lpm = Lpm {
-                vendor,
-                ..Lpm::new(capabilities, capabilities_2, link.command)
-            };
+            let lpm = Lpm::new(capabilities, capabilities_2, link.command);
             let speed_limit = link.speed_limit;
             port.write32(PORT_SATA_ERROR, u32::MAX);
             kept.get_mut().commands =
@@ -256,6 +241,7 @@ impl Disk {
                 log_dma: false,
                 no_dma_log: false,
                 quirks: 0,
+                vendor,
                 devslp: false,
                 slots: DmaResource::new(Vec::new(), minimum.clone(), retain.clone()),
                 pool: DmaResource::new(Pool::default(), minimum.clone(), retain.clone()),
@@ -377,7 +363,8 @@ impl Disk {
     /// What Linux `ata_dev_configure`, which `ata_dev_revalidate` reruns,
     /// asks of the disk. The quirk table's entry accumulates; a 1.5 Gbps
     /// limit on a faster link asks for another reset. `ata_dev_config_ncq`
-    /// enables first-party DMA auto-activation; a failure other than the
+    /// leaves NCQ off for a disk whose quirk says so, for some only behind an
+    /// ATI controller, and enables first-party DMA auto-activation; a failure other than the
     /// device's refusal marks it broken and fails the configuration.
     /// `ata_dev_config_lpm` forces max_power for broken LPM and turns DIPM
     /// off on a host without it, as Software Settings Preservation may have
@@ -400,7 +387,9 @@ impl Disk {
                 return Err(AGAIN);
             }
         }
-        let ncq = found.ncq && self.quirks & quirks::NONCQ == 0;
+        let ncq = found.ncq
+            && self.quirks & quirks::NONCQ == 0
+            && !(self.quirks & quirks::NO_NCQ_ON_ATI != 0 && self.vendor == VENDOR_ATI);
         self.ncq.device = self.ncq.host && ncq;
         self.ncq.depth = found.queue_depth;
         self.ncq.autosense = found.ncq_autosense;
@@ -425,11 +414,11 @@ impl Disk {
                 return Err(failure.error);
             }
         }
-        // WD_BROKEN_LPM covers 1.5 Gbps-only disks, NO_LPM_ON_ATI_AND_AMD
-        // Samsung's 860, 870 and MZ7LH on ATI's and AMD's hosts.
+        // WD_BROKEN_LPM covers 1.5 Gbps-only disks. ata_dev_config_lpm checks
+        // NO_LPM_ON_ATI_AND_AMD against the controller's vendor.
         if self.quirks & quirks::NOLPM != 0
             || self.quirks & quirks::WD_BROKEN_LPM != 0 && found.sata_speeds == 0x2
-            || self.quirks & quirks::NO_LPM_ON_ATI_AND_AMD != 0 && self.lpm.ati_or_amd()
+            || self.broken_on_host()
         {
             self.lpm.broken = true;
         }
@@ -458,6 +447,20 @@ impl Disk {
                 .await;
         }
         Ok(())
+    }
+
+    /// Whether the disk's quirk turns link power management off behind this
+    /// controller: libata's `ata_dev_check_adapter` for the PCI vendors ATI
+    /// and AMD.
+    pub(super) fn broken_on_host(&self) -> bool {
+        self.quirks & quirks::NO_LPM_ON_ATI_AND_AMD != 0
+            && matches!(self.vendor, VENDOR_ATI | VENDOR_AMD)
+    }
+
+    /// Whether that quirk alone keeps the link at full power: an external or
+    /// hotplug port has no link power management to turn off.
+    pub(super) fn full_power_for_host(&self) -> bool {
+        self.lpm.allowed && self.broken_on_host()
     }
 
     /// Linux `ata_read_log_page` for one page into the table's log area:

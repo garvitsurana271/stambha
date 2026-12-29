@@ -27,6 +27,7 @@ fn xts_batches_match_scalar_block_transforms() {
         let mut tweak = [0; BLOCK];
         tweak[..8].copy_from_slice(&unit.to_le_bytes());
         tweak_cipher.encrypt_block(GenericArray::from_mut_slice(&mut tweak));
+        let first = tweak;
         for chunk in scalar.as_chunks_mut::<BLOCK>().0 {
             for (byte, mask) in chunk.iter_mut().zip(tweak) {
                 *byte ^= mask;
@@ -41,6 +42,12 @@ fn xts_batches_match_scalar_block_transforms() {
         xts(&data_cipher, &tweak_cipher, unit, &mut batched, true);
         assert_eq!(batched, scalar, "unit={unit}");
         xts(&data_cipher, &tweak_cipher, unit, &mut batched, false);
+        assert_eq!(batched, plain);
+        // The fallback for hosts without AES instructions agrees with both.
+        let blocks = batched.as_chunks_mut().0;
+        xts_portable(&data_cipher, &first, blocks, true);
+        assert_eq!(batched, scalar, "portable unit={unit}");
+        xts_portable(&data_cipher, &first, batched.as_chunks_mut().0, false);
         assert_eq!(batched, plain);
     }
 }
@@ -59,6 +66,29 @@ fn aes_128_xts_matches_the_openssl_known_answer() {
     assert_eq!(data[..32], expected);
     key().transform(1, &mut data, false).unwrap();
     assert_eq!(data[..32], plaintext);
+}
+
+#[test]
+fn whole_data_units_match_openssl() {
+    // SHA-256 of a 4 KiB unit OpenSSL's EVP_aes_128_xts encrypted under key1
+    // = 00..0f, key2 = 10..1f, so that every batch of the unit is checked.
+    for (unit, expected) in [
+        (
+            1,
+            "daef8b4851532fec23166982f3c7b2effb3e05b9d9f0ef3094ef918349c39ac0",
+        ),
+        (
+            u64::MAX,
+            "73b5a90d02c70881013ce6a139af9fcc96b892cb9c56f534a52a43c296590b6f",
+        ),
+    ] {
+        let mut data = unit_bytes(3);
+        key().transform(unit, &mut data, true).unwrap();
+        let digest = <Sha256 as stela_crypto::digest::Digest>::digest(&data);
+        assert_eq!(hex::encode(digest), expected, "unit={unit}");
+        key().transform(unit, &mut data, false).unwrap();
+        assert_eq!(data, unit_bytes(3));
+    }
 }
 
 #[test]
@@ -154,5 +184,40 @@ fn compact_sealing_keeps_an_eight_byte_tag_with_the_same_binding() {
             open_compact(&[1; 32], b"a", b"aad", &bad).is_err(),
             "byte {index}"
         );
+    }
+}
+
+/// Host micro-benchmark: what [`InlineKey::transform`] costs for the sizes
+/// macOS sends, key expansion included as in every command. Each figure is
+/// the median of 21 samples of 8 MiB. `cargo test --release -p stela-soc
+/// --lib xts_throughput -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual: opt-in"]
+fn xts_throughput() {
+    const SAMPLE: usize = 8 << 20;
+    let key = key();
+    for size in [4 << 10, 128 << 10, 1 << 20] {
+        let mut data: Vec<u8> = (0..size).map(|i| (i * 71) as u8).collect();
+        for encrypt in [true, false] {
+            let mut samples: Vec<u128> = (0..21)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    for unit in 0..SAMPLE / size {
+                        key.transform(unit as u64, core::hint::black_box(&mut data), encrypt)
+                            .unwrap();
+                    }
+                    started.elapsed().as_nanos()
+                })
+                .collect();
+            samples.sort_unstable();
+            let nanos = samples[samples.len() / 2] as f64;
+            std::println!(
+                "xts {} {:>4} KiB: {:>9.0} ns each, {:.2} GB/s",
+                if encrypt { "encrypt" } else { "decrypt" },
+                size >> 10,
+                nanos * size as f64 / SAMPLE as f64,
+                SAMPLE as f64 / nanos,
+            );
+        }
     }
 }

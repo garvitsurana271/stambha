@@ -115,6 +115,13 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+int radv_dcc;
+
+int stela_libc_radv_dcc(void)
+{
+	return radv_dcc;
+}
+
 /* One host processor: a thread runs through at its start. */
 int stela_libc_thread_start(void (*body)(void *), void *argument, unsigned int core)
 {

@@ -10,6 +10,8 @@ _Noreturn void leave(int status);
 
 extern size_t live_blocks;
 extern unsigned int current_core;
+/* Whether the boot keeps RADV's color compression on. */
+extern int radv_dcc;
 extern unsigned int waits, wakes;
 /* What a wait changes, as another processor would. */
 extern volatile unsigned int *waited_word;

@@ -33,7 +33,8 @@ pub(in crate::engine) use stela_drivers::gpu::metal::deferred::Taker;
 use stela_drivers::gpu::metal::{
     compiler::{self, AirCompiler},
     deferred::{
-        ASIDE_AFTER_MILLIS, BACKGROUND_AFTER_MILLIS, busy_pause_after_slice, busy_pause_millis,
+        ASIDE_AFTER_MILLIS, BACKGROUND_AFTER_MILLIS, busy_after_millis, busy_pause_after_slice,
+        busy_pause_millis,
     },
     device::{lifecycle::QuiesceStatus, pass_times},
     error::Error,
@@ -175,6 +176,15 @@ impl core::fmt::Display for Unheld {
 /// ([`busy_pause_millis`]).
 static NEXT_BUSY_JOB: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a busy processor starts a job soon while no other sleeps
+/// (`--prompt-jobs on`, [`busy_after_millis`]).
+static PROMPT_JOBS: AtomicBool = AtomicBool::new(false);
+
+/// `--prompt-jobs`, chosen before any job is queued.
+pub(in crate::engine) fn set_prompt_jobs(on: bool) {
+    PROMPT_JOBS.store(on, Ordering::Relaxed);
+}
+
 /// How long a frontend call waits for the turn before it is answered
 /// `Pending` and made again (`SharedService::set_wait_bound`): its PE takes
 /// no guest interrupt while it waits, and XNU panics when a thread cannot be
@@ -243,13 +253,21 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     if taker == Taker::Busy && now < NEXT_BUSY_JOB.load(Ordering::Relaxed) {
         return false;
     }
-    let older = millis * taker.after_millis();
     let resume_after = millis * taker.resume_after_millis();
     let mut ran = None;
     for service in shared().iter() {
         if !service.jobs_waiting() {
             continue;
         }
+        // Looked up only with a job waiting, so that a look that finds none
+        // stays one load, and each time, as processors fall asleep and wake.
+        let after = match taker {
+            Taker::Busy => {
+                busy_after_millis(PROMPT_JOBS.load(Ordering::Relaxed), super::idle_core_sleeps)
+            }
+            _ => taker.after_millis(),
+        };
+        let older = millis * after;
         let run = || {
             if taker == Taker::Boot {
                 service.run_job(older, resume_after)
@@ -480,6 +498,11 @@ fn report(reason: &str) {
 /// answering, since the pump last looked ([`report`], [`driver_line`]).
 static LOSS_DUE: AtomicBool = AtomicBool::new(false);
 
+/// Whether a GPU loss check is pending for the next pump look.
+pub(super) fn loss_due() -> bool {
+    LOSS_DUE.load(Ordering::Acquire)
+}
+
 /// The kernel drivers' lines that a GPU stopped answering, each GPU's
 /// first, for the reason of a stop that follows.
 static SILENT: SilentLines<4, 320> = SilentLines::new();
@@ -660,7 +683,8 @@ fn report_peaks() {
 /// sleeps waiting for an interrupt is called to start it now. A sleeping PE
 /// wakes only for its guest or the host's service, so a queued job waited
 /// for the next PE that stopped to wait, or 20 ms for a busy one
-/// (`Taker::Busy`), while the guest's call slept and asked again.
+/// (`Taker::Busy`; 1 ms with none asleep and `--prompt-jobs on`), while the
+/// guest's call slept and asked again.
 fn job_waiting() {
     super::call_idle_core();
 }
@@ -1586,6 +1610,17 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
     let Some(chip) = client::query(index as u32, bound.stack.kernel.chip) else {
         return refuse("no chipset reported");
     };
+    if bound.stack.kernel.driver == "amdgpu" {
+        // Before RADV makes its instance, which reads the choice.
+        let every = &gpu.start.bound;
+        let decision = client::RADV_DCC.decide(
+            (index, chip),
+            (0..every.len()).filter(|&index| every[index].stack.kernel.driver == "amdgpu"),
+            file_kept,
+            |index| client::query(index as u32, every[index].stack.kernel.chip),
+        );
+        output::arguments(format_args!("{}\n", decision.line()));
+    }
     let Some(stack) = Stack::map(gpu.window, STACK_BYTES) else {
         return refuse("no memory for its service");
     };
@@ -1699,6 +1734,7 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
             );
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
             service.set_library_budget(gpu.tsc_hz / 1_000_000 * LIBRARY_MICROS);
+            native::set_in_turn_budget(gpu.tsc_hz / 1_000_000 * native::IN_TURN_CALL_MICROS);
             if let Some(compiling) = Stack::map(gpu.window, STACK_BYTES) {
                 if let Some(free) = COMPILE_STACKS
                     .iter()

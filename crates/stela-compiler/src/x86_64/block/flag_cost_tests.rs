@@ -342,13 +342,92 @@ fn time_compare_loop() {
     );
 }
 
+/// The host time of one row of a multi-precision multiply and add, whose
+/// carries pass over the MUL and UMULH between them, so each ADCS reads C
+/// from the frame: `cargo test --release -p stela-compiler --lib
+/// time_carry_row -- --ignored --nocapture`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+#[ignore = "manual: opt-in"]
+fn time_carry_row() {
+    use crate::{GuestState, state::Limit, x86_64::pinned};
+    const WORDS: [u32; 11] = [
+        0x9b03_7c46, // 0: mul x6,x2,x3
+        0xab06_0021, // 4: adds x1,x1,x6
+        0x9bc3_7c46, // 8: umulh x6,x2,x3
+        0xba06_0084, // c: adcs x4,x4,x6
+        0x9b05_7c46, // 10: mul x6,x2,x5
+        0xba06_0108, // 14: adcs x8,x8,x6
+        0x9bc5_7c46, // 18: umulh x6,x2,x5
+        0xba06_0129, // 1c: adcs x9,x9,x6
+        0x9a1f_014a, // 20: adc x10,x10,xzr
+        0xd100_0400, // 24: sub x0,x0,#1
+        0xb5ff_fec0, // 28: cbnz x0,0
+    ];
+    const ROWS: u64 = 1 << 16;
+    let source: Vec<u8> = WORDS.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let options = super::host_cost::options(crate::TargetCpu::detect()).with_native_system(
+        crate::x86_64::NativeSystem {
+            exclusive: true,
+            self_loops: true,
+            ..crate::x86_64::NativeSystem::NONE
+        },
+    );
+    let compiled =
+        crate::block::CompilationPlan::new(&source, crate::GuestAddress(0x1000), &options)
+            .and_then(|plan| plan.compile())
+            .unwrap();
+    assert!(compiled.self_loop);
+    let entry = Mapped::new(&pinned::entered(&compiled.native.x86_64_code));
+    // The sums the rows must end with, kept as one 256-bit accumulator.
+    let (left, low, high) = (u64::MAX - 58, 0xfedc_ba98_7654_3211u64, u64::MAX / 3);
+    let mut sums = [0u64; 5];
+    for _ in 0..ROWS {
+        let products = [
+            u128::from(left) * u128::from(low),
+            u128::from(left) * u128::from(high),
+        ];
+        let mut carry = false;
+        for (sum, addend) in sums.iter_mut().zip([
+            products[0] as u64,
+            (products[0] >> 64) as u64,
+            products[1] as u64,
+            (products[1] >> 64) as u64,
+            0,
+        ]) {
+            let wide = u128::from(*sum) + u128::from(addend) + u128::from(carry);
+            *sum = wide as u64;
+            carry = wide >> 64 != 0;
+        }
+    }
+    let mut control = crate::x86_64::chain::ChainControl::default();
+    let mut best = f64::MAX;
+    for _ in 0..200 {
+        let mut state = GuestState {
+            lower_limit: Limit(u64::MAX),
+            ..GuestState::default()
+        };
+        state.anchors[crate::Anchor::Control] = (&raw mut control) as u64;
+        state.x[0] = ROWS;
+        [state.x[2], state.x[3], state.x[5]] = [left, low, high];
+        let start = std::time::Instant::now();
+        while state.x[0] != 0 {
+            entry.run(&mut state);
+        }
+        let nanoseconds = start.elapsed().as_nanos() as f64 / ROWS as f64;
+        assert_eq!([1, 4, 8, 9, 10].map(|register| state.x[register]), sums);
+        best = best.min(nanoseconds);
+    }
+    std::eprintln!("carry row: {best:.3} ns per row of four carries");
+}
+
 /// Code mapped once, executable, for repeated runs.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-struct Mapped(*mut core::ffi::c_void);
+pub(super) struct Mapped(*mut core::ffi::c_void);
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 impl Mapped {
-    fn new(code: &[u8]) -> Self {
+    pub(super) fn new(code: &[u8]) -> Self {
         unsafe extern "C" {
             fn mmap(
                 address: *mut core::ffi::c_void,
@@ -373,7 +452,7 @@ impl Mapped {
         }
     }
 
-    fn run(&self, state: &mut crate::GuestState) -> u64 {
+    pub(super) fn run(&self, state: &mut crate::GuestState) -> u64 {
         // SAFETY: the mapping holds an entered block and a RET.
         unsafe {
             let entry: unsafe extern "sysv64" fn(*mut crate::GuestState) -> u64 =

@@ -19,15 +19,15 @@ impl UsbInput {
         &self.report_descriptor
     }
 
-    /// Stop/Set-Dequeue must acknowledge before discarding an outstanding TD.
-    /// A failed stop keeps the old ticket, DMA and first error. This is endpoint
+    /// Stop/Set-Dequeue must acknowledge before discarding the outstanding TDs.
+    /// A failed stop keeps the old tickets, DMA and first error. This is endpoint
     /// lifecycle, not device/platform suspend or USB remote-wakeup management.
     pub fn stop(&mut self) -> Result<Vec<Input>, BlockError> {
         Ok(self.stop_hid()?.inputs)
     }
 
     /// Complete lifecycle result for richer HID consumers. Stop events are
-    /// emitted only after hardware acknowledges abandonment of its old TD.
+    /// emitted only after hardware acknowledges abandonment of its old TDs.
     pub fn stop_hid(&mut self) -> Result<Poll, BlockError> {
         self.invalidate_touch();
         self.invalidate_receiver(receiver::Error::Stopped);
@@ -49,7 +49,7 @@ impl UsbInput {
             self.fault(error.clone(), cause);
             return Err(error);
         }
-        self.queued = None;
+        self.queued.clear();
         self.retry = None;
         self.state = State::Stopped;
         let (releases, events) = self.translator.release();

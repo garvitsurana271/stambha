@@ -522,6 +522,79 @@ fn the_block_layer_sends_only_the_flushes_a_device_needs() {
 }
 
 #[test]
+fn a_write_in_pieces_becomes_the_commands_of_the_same_write_whole() {
+    let data: Vec<u8> = (0..5 * 512).map(|at| (at / 3) as u8).collect();
+    // Pieces at the device's limit, past it, short of it and unlimited.
+    for (limit, size) in [(1024, 1024), (512, 1024), (0, 2560), (1000, 512)] {
+        let mut uncached = RamDisk::new("p", 64, 512).identity;
+        uncached.features.max_transfer = limit;
+        for identity in [cached(true, limit), cached(false, limit), uncached] {
+            for durable in [false, true] {
+                let whole = Request::Write {
+                    lba: 2,
+                    data: data.clone(),
+                    durable,
+                };
+                let pieces = Request::WritePieces {
+                    lba: 2,
+                    pieces: data.chunks(size).map(<[u8]>::to_vec).collect(),
+                    durable,
+                };
+                assert_eq!(pieces.plan(&identity), whole.plan(&identity));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_piece_the_device_takes_whole_is_not_copied() {
+    let pieces = vec![vec![1; 1024], vec![2; 1024], vec![3; 512]];
+    let given: Vec<_> = pieces.iter().map(|piece| piece.as_ptr()).collect();
+    let request = Request::WritePieces {
+        lba: 0,
+        pieces,
+        durable: false,
+    };
+    let plan = request.plan(&cached(false, 1024)).unwrap();
+    let sent: Vec<_> = plan
+        .iter()
+        .map(|(_, command)| match command {
+            Command::Write { data, .. } => data.as_ptr(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(sent, given);
+}
+
+#[test]
+fn a_write_whose_last_piece_does_not_fit_sends_nothing() {
+    let mut identity = cached(false, 1024);
+    let plan = |lba, last, identity: &Identity| {
+        Request::WritePieces {
+            lba,
+            pieces: vec![vec![1; 1024], vec![2; last]],
+            durable: false,
+        }
+        .plan(identity)
+    };
+    assert!(plan(60, 1024, &identity).is_ok());
+    assert!(matches!(
+        plan(61, 1024, &identity),
+        Err(BlockError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        plan(u64::MAX - 1, 1024, &identity),
+        Err(BlockError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        plan(0, 100, &identity),
+        Err(BlockError::Misaligned { .. })
+    ));
+    identity.read_only = true;
+    assert_eq!(plan(0, 1024, &identity), Err(BlockError::ReadOnly));
+}
+
+#[test]
 fn a_submission_runs_its_writes_together_and_its_flush_after_them() {
     let mut ram = RamDisk::new("s", 64, 512);
     ram.identity = cached(false, 512);

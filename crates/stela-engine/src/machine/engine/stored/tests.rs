@@ -321,6 +321,36 @@ fn a_stored_block_of_the_same_page_bytes_is_installed_without_compiling() {
     );
 }
 
+/// The context of a block holds all that shapes its compilation, and the
+/// counters of self-loops do; the timing of the step loop does not.
+#[test]
+fn a_profiled_machine_finds_the_blocks_another_stored_unless_it_counts_loops() {
+    // adr x0, #8; add x0, x0, #1; svc #0
+    let words = [0x1000_0040, 0x9100_0400, 0xd400_0001];
+    let mut first = machine(&words);
+    first.host.store = Some(MemoryStore::default());
+    assert!(first.fetch_block(BASE, false).is_ok());
+    let offer = first.host.store.as_mut().unwrap().offers.pop().unwrap();
+    let mut record = Record::new(translations::translator_id(), offer.key);
+    record.insert(offer.entry().unwrap());
+    let record = Arc::new(record);
+    for (loop_counts, compiled, stored) in [(false, 0, 1), (true, 1, 0)] {
+        let mut store = MemoryStore::default();
+        store.records.insert(offer.key, Arc::clone(&record));
+        let mut profiled = machine(&words);
+        profiled.host.store = Some(store);
+        profiled.set_step_timing(true);
+        profiled.set_loop_counts(loop_counts);
+        assert!(profiled.fetch_block(BASE, false).is_ok());
+        assert_eq!(
+            (profiled.statistics.compiled, profiled.statistics.stored),
+            (compiled, stored),
+            "loop counts {loop_counts}"
+        );
+        assert_eq!(profiled.statistics.record_misses, [compiled, 0]);
+    }
+}
+
 #[test]
 fn a_block_longer_than_the_first_window_compiles_and_is_stored_whole() {
     // 40 × add x0, x0, #1; svc #0

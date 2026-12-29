@@ -16,7 +16,7 @@ use super::{
     tunables,
 };
 use crate::Result;
-use crate::inline_key::InlineKey;
+use crate::inline_key::{DATA_UNIT_BYTES, InlineKey};
 use alloc::{sync::Arc, vec, vec::Vec};
 use stela_contracts::refuse;
 use stela_drivers::block::{BlockError, Finished, Request};
@@ -835,17 +835,34 @@ impl Ans {
                 self.host(key, request, wait, port)
             }
             WRITE => {
-                let mut data = vec![0; bytes];
-                prps.read(port, &mut data)?;
-                if let Some(key) = &inline {
-                    key.transform(unit, &mut data, true)?;
-                }
+                // Gathered in the host disk's commands, each encrypted while
+                // it is still in the cache: this runs under the devices'
+                // lock, which every PE's device access waits for.
+                let piece = self.medium.device.write_piece(bytes);
+                let mut gather = prps.gather();
+                let mut next = |offset: usize| {
+                    let mut data = gather.next(port, piece.min(bytes - offset))?;
+                    if let Some(key) = &inline {
+                        let units = (offset / DATA_UNIT_BYTES) as u64;
+                        key.transform(unit.wrapping_add(units), &mut data, true)?;
+                    }
+                    Ok(data)
+                };
                 // Force Unit Access: this write completes durably whatever
                 // the cache. A read returns the same bytes either way.
-                let request = Request::Write {
-                    lba: address,
-                    data,
-                    durable: self.write_through() || controls & FORCE_UNIT_ACCESS != 0,
+                let durable = self.write_through() || controls & FORCE_UNIT_ACCESS != 0;
+                let request = if piece == bytes {
+                    Request::Write {
+                        lba: address,
+                        data: next(0)?,
+                        durable,
+                    }
+                } else {
+                    Request::WritePieces {
+                        lba: address,
+                        pieces: (0..bytes).step_by(piece).map(next).collect::<Result<_>>()?,
+                        durable,
+                    }
                 };
                 self.host(key, Some(request), Wait::Write { nsid, lba, blocks }, port)
             }

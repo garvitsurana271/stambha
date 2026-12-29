@@ -194,7 +194,8 @@ impl LoaderTables {
     }
     /// # Safety
     /// Same HostOwner/shared-window scope as check_shared_root; caller
-    /// revalidates CPU, current root, IF/geometry before and after observation.
+    /// validates CPU, current root, IF/geometry before the observation, and
+    /// again after it unless it kept IF clear from that validation on.
     pub(crate) unsafe fn observe_shared(
         &self,
         address: u64,

@@ -417,6 +417,7 @@ fn controller(
             outstanding: None,
             finished: Vec::new(),
             location: String::from("stream model"),
+            function: None,
         },
         model,
     )

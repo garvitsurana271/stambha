@@ -166,6 +166,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // recorded: what a TLBI ALL or a process switch leaves.
         if !single && let Some(id) = variant_id {
             let key = self.block_key(physical, id);
+            // Read once the page is taken: its line comes meanwhile.
+            self.code.table.prefetch(pc, key);
             self.numbered_leaf(pc, key, physical, current, &mut numbers);
             let table = &self.code.table;
             let target = table.find(table.slot(pc, key), pc, key);
@@ -315,7 +317,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     #[cold]
     fn refill_hit(&mut self, page: u64, context: u64) {
-        if self.refill_marks.remove(&(context, page)).is_some() {
+        if self.refill_marks.remove(context, page) {
             self.statistics.itlb_sources[ItlbSource::RefillHits as usize] += 1;
             self.log_fill(page, context);
         }
@@ -340,7 +342,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             *word |= 1 << (set % 64);
         }
         let unhit = u8::try_from(unhit + 1).unwrap_or(u8::MAX);
-        self.refill_marks.insert((context, page), unhit);
+        self.refill_marks.insert(context, page, unhit);
     }
 
     /// After a TLBI of everything, walk again at most `pages` pages of each
@@ -352,6 +354,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
             pages: pages.min(FILL_LOG),
             unhit,
         };
+    }
+
+    /// Whether each page's own misses set how many refills in a row it
+    /// takes unreached, past the limit all share ([`refill_learn`]).
+    /// Nothing learnt before stays.
+    pub fn set_refill_learning(&mut self, on: bool) {
+        self.refill_learned = refill_learn::Learned::new(on);
     }
 
     /// [`Self::set_refill_limits`]'s pages and refills in a row.
@@ -426,7 +435,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 global: walk.global,
                 record,
             };
-            self.take_leaf_pages(pc, physical, leaf, current, numbers);
+            self.take_leaf_pages(pc, physical, leaf, &current, numbers);
         }
     }
 
@@ -446,16 +455,40 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if touched {
             return (variant, self.known_variant(variant));
         }
+        (variant, self.kept_variant_number(&variant, numbers))
+    }
+
+    /// [`Self::numbered_page_variant`]'s number alone.
+    fn page_variant_number(
+        &self,
+        current: &Variant,
+        physical: u64,
+        numbers: &mut PageNumbers,
+    ) -> Option<VariantId> {
+        if self.page_keeps_variant(current, physical) {
+            self.kept_variant_number(current, numbers)
+        } else {
+            self.known_variant(self.page_variant(*current, physical))
+        }
+    }
+
+    /// The number of `variant`, the fetch's in its page guard, in a page
+    /// whose sets leave it alone.
+    fn kept_variant_number(
+        &self,
+        variant: &Variant,
+        numbers: &mut PageNumbers,
+    ) -> Option<VariantId> {
         let number = &mut numbers[usize::from(variant.guarded_page)];
         if number.is_none() {
-            *number = self.known_variant(variant);
+            *number = self.known_variant(*variant);
         }
         debug_assert_eq!(
             *number,
-            self.known_variant(variant),
+            self.known_variant(*variant),
             "numbers of another variant"
         );
-        (variant, *number)
+        *number
     }
 
     /// Give the ITLB the other 4 KiB pages of the [`LEAF_FILL`] granule
@@ -479,7 +512,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             global,
             record,
         }: Leaf,
-        current: Variant,
+        current: &Variant,
         numbers: &mut PageNumbers,
     ) {
         let span = size.min(LEAF_FILL);
@@ -497,7 +530,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 continue;
             }
             let other_frame = frame.wrapping_add(other).wrapping_sub(page);
-            let (_, Some(id)) = self.numbered_page_variant(current, other_frame, numbers) else {
+            let Some(id) = self.page_variant_number(current, other_frame, numbers) else {
                 continue;
             };
             let key = self.block_key(other_frame, id);
@@ -558,6 +591,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // Finder still `context` misses).
         if !held_page && matches!(taken, Taken::Fetch) {
             self.log_fill(page, context);
+            self.refill_learned.missed(page, context);
         }
         if !held_page && shared && half == 0 {
             self.statistics.itlb_sources[ItlbSource::SharedFills as usize] += 1;
@@ -843,12 +877,18 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // The refilled entries no fetch reached: of a context that goes now
         // or went before, unhit; of the other half's live ones, kept.
         let mut unhit = 0;
-        for ((context, page), refilled) in core::mem::take(&mut self.refill_marks) {
+        // By context and page where a key's list may run out of room, which
+        // decides the pages it leaves out; else in any order, as each list
+        // is sorted below.
+        let longest = lists.iter().map(|(_, pages)| pages.len()).max();
+        let ordered = longest.unwrap_or(0) + self.refill_marks.len() > limits.pages;
+        let mut end = |context: u64, page: u64, refilled: u8| {
             match spaces.live(context) {
                 Some(space) => {
                     unhit += 1;
-                    if refilled >= limits.unhit {
-                        continue;
+                    if refilled >= self.refill_learned.limit(page, context, limits.unhit) {
+                        self.refill_learned.left_out(page, context);
+                        return false;
                     }
                     let list = match lists.iter().position(|(key, _)| *key == space.key) {
                         Some(list) => list,
@@ -862,16 +902,21 @@ impl<H: Host, D: Devices> Machine<H, D> {
                         pages.push(page | u64::from(refilled));
                     }
                 }
-                None if other.live(context).is_some() => {
-                    self.refill_marks.insert((context, page), refilled);
-                }
+                None if other.live(context).is_some() => return true,
                 None => unhit += 1,
+            }
+            false
+        };
+        if !self.refill_marks.is_empty() {
+            match ordered {
+                true => self.refill_marks.sort_and_retain(&mut end),
+                false => self.refill_marks.retain(&mut end),
             }
         }
         self.statistics.itlb_sources[ItlbSource::RefillUnhit as usize] += unhit;
         if !self.refill_mark_sets.is_empty() {
             self.refill_mark_sets.fill(0);
-            for &(context, page) in self.refill_marks.keys() {
+            for (context, page) in self.refill_marks.iter() {
                 let set = self.itlb.page_slot(page, context) / 2;
                 if let Some(word) = self.refill_mark_sets.get_mut(set / 64) {
                     *word |= 1 << (set % 64);
@@ -972,6 +1017,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
     pub(super) fn refill_pages(&mut self, el: u8, context: Variant, numbers: &mut PageNumbers) {
         let generation = self.translation_generation;
         let mut quiet = QuietWalk::new(&self.cpu);
+        // The fetch's variant in each page's guard.
+        let mut current = context;
         if !self.refills.is_empty() {
             self.statistics.itlb_sources[ItlbSource::RefillBatches as usize] += 1;
         }
@@ -990,11 +1037,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.chain.set_contexts(contexts);
                 return;
             }
-            let current = Variant {
-                guarded_page: walk.guarded,
-                ..context
-            };
-            if let (_, Some(id)) = self.numbered_page_variant(current, walk.physical, numbers) {
+            current.guarded_page = walk.guarded;
+            if let Some(id) = self.page_variant_number(&current, walk.physical, numbers) {
                 let key = self.block_key(walk.physical, id);
                 self.take_page(
                     pc,
@@ -1010,7 +1054,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 global: walk.global,
                 record: walk.record,
             };
-            self.take_leaf_pages(pc, walk.physical, leaf, current, numbers);
+            self.take_leaf_pages(pc, walk.physical, leaf, &current, numbers);
         }
     }
 
@@ -1018,23 +1062,57 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// `half` in `context`, by its address space (TTBR0's value in the
     /// lower half): whether it had before, in whatever context.
     fn note_itlb_seen(&mut self, half: usize, page: u64, context: u64) -> bool {
-        let table = self.spaces[half]
-            .live(context)
-            .map_or(0, |space| space.key.ttbr0);
+        let bit = self.itlb_seen_bit(half, page, context);
         // A quarter full, it starts over: false answers stay under 25%.
         if self.itlb_seen.is_empty() || self.itlb_seen_bits >= ITLB_SEEN_BITS / 4 {
             self.itlb_seen.clear();
             self.itlb_seen.resize(ITLB_SEEN_BITS / 64, 0);
             self.itlb_seen_bits = 0;
         }
-        let mixed =
-            ((page / FETCH_PAGE) ^ table.rotate_left(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let bit = (mixed >> (64 - ITLB_SEEN_BITS.trailing_zeros())) as usize;
         let word = &mut self.itlb_seen[bit / 64];
         let seen = *word >> (bit % 64) & 1 != 0;
         *word |= 1 << (bit % 64);
         self.itlb_seen_bits += usize::from(!seen);
         seen
+    }
+
+    /// The bit of [`Self::itlb_seen`] of the page `page` of `half` in the
+    /// address space of `context`.
+    fn itlb_seen_bit(&self, half: usize, page: u64, context: u64) -> usize {
+        let table = self.spaces[half]
+            .live(context)
+            .map_or(0, |space| space.key.ttbr0);
+        let mixed =
+            ((page / FETCH_PAGE) ^ table.rotate_left(23)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> (64 - ITLB_SEEN_BITS.trailing_zeros())) as usize
+    }
+
+    /// The fetch at `pc` comes next and the ITLB lacks its page
+    /// ([`Self::lookup_miss`]): have the host bring what that fetch reads
+    /// and marks of the page into its caches, while the run loop does what
+    /// comes before it. Each is a line of a table far larger than the first
+    /// caches, which the guest code run since the page's last fetch put
+    /// out, and the fetch would wait for one after another: the fetch
+    /// cache's entry, the marks of the page's leaf, and what the ITLB
+    /// remembers of the page it lacks. A guess at the fetch, in the
+    /// contexts of the run that ended: a wrong one costs the lines alone.
+    pub(super) fn prefetch_walk(&self, pc: u64) {
+        let half = chain::half(pc);
+        let page = pc & !(FETCH_PAGE - 1);
+        let slot = (page / FETCH_PAGE) as usize % FETCH_CACHE;
+        chain::prefetch(&self.fetch[slot]);
+        self.prefetch_fetched(half, pc);
+        let contexts = self.chain.contexts();
+        // A lower-half page may be the upper context's (`itlb_context`).
+        for &context in &contexts[half..] {
+            if let Some(ghost) = self.itlb_ghosts.get(itlb_ghost_slot(page, context)) {
+                chain::prefetch(ghost);
+            }
+            let bit = self.itlb_seen_bit(half, page, context);
+            if let Some(word) = self.itlb_seen.get(bit / 64) {
+                chain::prefetch(word);
+            }
+        }
     }
 
     /// Compile the block at `pc`, unless its first instruction is a
@@ -1689,9 +1767,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // PAC thunk of one that ends with its PAC exit has one too. Only
         // side exits follow a terminal's, and of the direct exits only a
         // terminal that has one precedes them: what a thunk completes has
-        // none, whatever a side exit just before it leaves unrun.
+        // none, whatever a side exit just before it leaves unrun. A paired
+        // call's continuation lies before the call's own exit.
         let terminal_end = direct_exits
             .iter()
+            .filter(|exit| !exit.is_continuation())
             .map(|exit| exit.offset - chain::link_slot(Some(pc), exit.target, exit.kind))
             .min()
             .unwrap_or(chain::without_failures(code_bytes).len());
@@ -1937,7 +2017,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             spans.push((start as u32, exit.offset as u32, Link));
             let end = exit.offset + chain::DIRECT_EXIT_BYTES;
             spans.push((exit.offset as u32, end as u32, Exit));
-            terminal_end = terminal_end.min(start);
+            if !exit.is_continuation() {
+                terminal_end = terminal_end.min(start);
+            }
         }
         // RET, BR and BLR end their terminal with an exit to RAX; a block
         // whose exits are not linked ends with its direct exit.

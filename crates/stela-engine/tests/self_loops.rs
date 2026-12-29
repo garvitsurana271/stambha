@@ -687,10 +687,10 @@ fn an_endless_loop_with_a_join_counts_each_path_within_its_bound() -> Result<()>
     Ok(())
 }
 
-/// The engine counts the self-loops it compiles, and while it profiles,
+/// The engine counts the self-loops it compiles, and when asked to,
 /// their entries and what their iterations retired past each entry's first.
 #[test]
-fn self_loops_are_counted_and_entries_only_while_profiling() -> Result<()> {
+fn self_loops_are_counted_and_entries_only_when_asked_for() -> Result<()> {
     let data = Mapping::new()?;
     let code = Mapping::new()?;
     // add x5,x5,#1; add x6,x6,#1; cbz xzr, back to the first add.
@@ -699,16 +699,17 @@ fn self_loops_are_counted_and_entries_only_while_profiling() -> Result<()> {
         0x9100_04c6,
         0xb400_0000 | ((-2i32 as u32 & 0x7ffff) << 5) | 31,
     ];
-    for profiling in [false, true] {
+    for (profiling, counting) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut machine = machine(&code, &data, &words, TargetCpu::detect())?;
         machine.set_step_timing(profiling);
+        machine.set_loop_counts(counting);
         machine.cpu.pc = code.0;
         let retired = machine.cpu.retired;
         machine.run(machine.statistics.blocks + 1000);
         let retired = machine.cpu.retired - retired;
         let [formed, entries, iterated] = machine.counts().loops;
         ensure!(formed == 1, "one loop block compiled: {formed}");
-        if profiling {
+        if counting {
             // Each entry retires one iteration of 3 past what it iterated.
             ensure!(entries > 0 && iterated > 0, "{entries} entries, {iterated}");
             ensure!(

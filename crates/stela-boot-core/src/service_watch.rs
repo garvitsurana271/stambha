@@ -5,6 +5,7 @@
 //! longest time of each part. [`SlowParts`] decides when one part's time
 //! is worth a line of its own, so that the line can carry where inside the
 //! part the time went ([`Split`]) without a line for every slow turn.
+use crate::input_pace::IDLE_MILLIS;
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -169,6 +170,28 @@ impl<const N: usize> HostSteps<N> {
 pub fn starved(now: u64, since: u64, limit: u64) -> bool {
     let waited = now.wrapping_sub(since) as i64;
     waited >= 0 && waited as u64 >= limit
+}
+
+/// How long the host may go unserved before the boot PE serves it between
+/// two slices of guest code: a PE's wait returns to its run loop at least
+/// this often, so with any PE idle it is served first.
+const STARVED_MILLIS: u64 = 50;
+/// The same with a device's request (bytes for the host, a presented frame)
+/// that no PE is asleep to take.
+const REQUESTED_MILLIS: u64 = 2;
+
+/// How many milliseconds the host may go unserved while every PE runs guest
+/// code: none with a shutdown `stopping` the guest, else
+/// [`REQUESTED_MILLIS`] with a device's request, else [`IDLE_MILLIS`] with
+/// host `inputs`, as nothing but a turn looks at a keyboard or mouse and
+/// that is how often an idle one is due, else [`STARVED_MILLIS`].
+pub const fn unserved_millis(stopping: bool, requested: bool, inputs: bool) -> u64 {
+    match (stopping, requested, inputs) {
+        (true, _, _) => 0,
+        (_, true, _) => REQUESTED_MILLIS,
+        (_, _, true) => IDLE_MILLIS,
+        _ => STARVED_MILLIS,
+    }
 }
 
 /// Why a service turn ended before its last part ([`Turn`]).
@@ -553,6 +576,29 @@ mod tests {
         assert!(starved(1_100, 1_000, 100));
         assert!(!starved(990, 1_000, 100), "a lagging core's counter");
         assert!(starved(5, u64::MAX - 200, 100), "across the counter's wrap");
+    }
+
+    #[test]
+    fn a_busy_guests_host_inputs_are_due_after_eight_milliseconds() {
+        assert_eq!(unserved_millis(false, false, true), 8);
+    }
+
+    #[test]
+    fn a_pc_without_host_inputs_is_served_every_fifty_milliseconds() {
+        assert_eq!(unserved_millis(false, false, false), 50);
+    }
+
+    #[test]
+    fn a_devices_request_waits_two_milliseconds_with_or_without_inputs() {
+        assert_eq!(unserved_millis(false, true, false), 2);
+        assert_eq!(unserved_millis(false, true, true), 2);
+    }
+
+    #[test]
+    fn a_pending_shutdown_is_due_at_once() {
+        for (requested, inputs) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(unserved_millis(true, requested, inputs), 0);
+        }
     }
 
     #[test]

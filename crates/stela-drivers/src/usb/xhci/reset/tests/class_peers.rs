@@ -65,18 +65,18 @@ impl Hardware {
         let actual = read::<u32>(output);
         assert!(matches!(actual & 7, ENDPOINT_RUNNING | ENDPOINT_STOPPED));
         put(output, actual & !7 | ENDPOINT_RUNNING);
-        assert!(
-            self.pending
-                .insert(
-                    (slot, dci, stream),
-                    Td {
-                        trb,
-                        buffer,
-                        length: (status & 0x1ffff) as usize
-                    }
-                )
-                .is_none()
-        );
+        let key = (slot, dci, stream);
+        let td = Td {
+            trb,
+            buffer,
+            length: (status & 0x1ffff) as usize,
+        };
+        if self.class_peer == Some(Kind::Hid) && self.pending.contains_key(&key) {
+            // A HID interface keeps several TDs queued: they run in order.
+            self.backlog.push((key, td));
+            return;
+        }
+        assert!(self.pending.insert(key, td).is_none());
     }
     /// Complete only a queued TD from this original hardware peer.
     pub(crate) fn complete_forwarded(&mut self, slot: u8, dci: u8, payload: &[u8]) {
@@ -92,6 +92,14 @@ impl Hardware {
             .pending
             .remove(&(slot, dci, 0))
             .expect("no actual class TD queued");
+        if let Some(next) = self
+            .backlog
+            .iter()
+            .position(|(key, _)| *key == (slot, dci, 0))
+        {
+            let (key, next) = self.backlog.remove(next);
+            self.pending.insert(key, next);
+        }
         assert!(payload.len() <= td.length);
         copy(td.buffer, payload);
         self.event(

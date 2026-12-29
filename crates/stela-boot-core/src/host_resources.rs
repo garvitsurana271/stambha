@@ -3,7 +3,7 @@
 //! relocation. Only immutable bytes in reserved LOADER_DATA pages cross it.
 use crate::Result;
 use crate::handoff_records::Region;
-use alloc::{format, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 use stela_contracts::refuse;
 use stela_crypto::digest::Digest;
@@ -434,6 +434,22 @@ pub fn report(error: manifest::Error, log: fn(fmt::Arguments<'_>)) -> &'static s
     DAMAGED_FIRMWARE
 }
 
+/// The one of a directory's `names` that is `part`, as UEFI's FAT driver
+/// compares names, without case; `None` without one. A second name that
+/// differs only in case is refused, on a file system that keeps both.
+pub fn find_name<'a>(names: &'a [String], part: &str) -> Result<Option<&'a str>> {
+    let mut found = None;
+    for name in names {
+        if name.eq_ignore_ascii_case(part) {
+            if found.is_some() {
+                return Err(refuse!("ambiguous host firmware path case aliases"));
+            }
+            found = Some(name.as_str());
+        }
+    }
+    Ok(found)
+}
+
 /// The first volume's bundle that reads, in the volumes' order: each
 /// volume answers `None` without a bundle, else its bundle or why it cannot
 /// be read. A volume that cannot be read goes to `passed` and the search
@@ -461,6 +477,19 @@ pub fn first_bundle<P, T, E>(
 mod tests {
     use super::*;
     use stela_drivers::net::wifi::intel::platform::Variable;
+
+    #[test]
+    fn a_listed_name_is_found_without_case_and_only_its_own_alias_is_refused() {
+        let names: Vec<String> = ["bundle.json", "AB01.BIN", "cd02.bin", "Cd02.bin"]
+            .map(String::from)
+            .into();
+        assert_eq!(find_name(&names, "ab01.bin"), Ok(Some("AB01.BIN")));
+        assert_eq!(find_name(&names, "ab01"), Ok(None));
+        assert_eq!(find_name(&[], "ab01.bin"), Ok(None));
+        // Two names differ only in case: that file is refused, no other.
+        assert!(find_name(&names, "cd02.bin").is_err());
+        assert_eq!(find_name(&names, "bundle.json"), Ok(Some("bundle.json")));
+    }
 
     #[test]
     fn a_refused_firmware_file_stops_the_boot_with_the_repair_to_run() {

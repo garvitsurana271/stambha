@@ -81,12 +81,26 @@ impl<H: Host, D: Devices> Machine<H, D> {
     }
 
     /// Time the step loop's phases and exits from now on ([`step_timing`]).
+    /// The code compiled stays the same, so a profiled machine finds the
+    /// translations another one stored.
     pub fn set_step_timing(&mut self, on: bool) {
         self.step_timing = on.then(step_timing::StepTiming::default);
         let pe = self.processor();
         self.pointer.census = on.then(|| Box::new(pointer::census::Census::new(pe)));
-        // Self-loops count their entries only while timing is on.
+    }
+
+    /// Have the self-loops compiled from now on count their entries and
+    /// iterations (`NativeSystem::loop_counts`), off unless set. It changes
+    /// every block's context, with a loop or without one: such a machine
+    /// finds no translation that one without the counts stored.
+    pub fn set_loop_counts(&mut self, on: bool) {
+        self.loop_counts = on;
         self.native_system = None;
+    }
+
+    /// Whether self-loops count their entries ([`Self::set_loop_counts`]).
+    pub fn loop_counts(&self) -> bool {
+        self.loop_counts
     }
 
     /// The step loop's timing so far, while it is on.

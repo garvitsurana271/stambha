@@ -541,12 +541,18 @@ impl Adapter {
     /// link loss, not only while it is silent: an Intel PCH MAC (I219),
     /// which a 0.6.2 tester ran with its link up and lossy, slow traffic,
     /// so its line never printed. The Intel 3165's radio, new here, too: its
-    /// line tells a send queue that stopped from an AP that fell silent.
+    /// line tells a send queue that stopped from an AP that fell silent; and a
+    /// Realtek chip up to 1 Gbit/s ([`Realtek::states_while_up`]), whose line
+    /// alone tells that the receive ring ran out (`descriptors_empty`) or the
+    /// chip's FIFO overflowed (`fifo_overflow`): a download that loses frames
+    /// because the host read the ring too late looked like a slow network.
+    /// `--realtek-link-per-run` acts on those chips alone.
     pub fn states_while_up(&self) -> bool {
         match self {
             Self::Pch(_) => true,
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi7000(_) => true,
+            Self::Realtek(device) => device.states_while_up(),
             _ => false,
         }
     }
@@ -787,6 +793,7 @@ impl Link for Adapter {
     fn retarget(&mut self, message: crate::bus::irq::MsiMessage) -> bool {
         match self {
             Self::Virtio(device) => device.retarget(message),
+            Self::Realtek(device) => device.retarget(message),
             _ => false,
         }
     }
@@ -3205,6 +3212,12 @@ pub unsafe fn probe_observed(
                             .warnings
                             .push((address, Warning::Message(ahci::REMAPPED_NVME)));
                     }
+                    devices
+                        .warnings
+                        .extend(attached.full_power.iter().map(|location| {
+                            let text = alloc::format!("{location}: {}", ahci::FULL_POWER);
+                            (address, Warning::Text(text))
+                        }));
                     devices.ahci_hosts.push(attached.host);
                     devices.device_failures.extend(
                         attached

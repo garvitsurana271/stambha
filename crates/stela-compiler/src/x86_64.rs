@@ -135,6 +135,8 @@ pub mod modeled {
         crate::TargetCpu::detect()
     }
 }
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod barrier_tests;
 #[cfg(target_arch = "x86_64")]
 pub mod block_entry;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
@@ -215,8 +217,9 @@ pub struct NativeSystem {
     #[serde(default)]
     pub self_loops: bool,
     /// Self-loops count their entries and iterations in the PE's chain
-    /// control (`chain::ChainControl::loop_entries`): only while the engine
-    /// profiles.
+    /// control (`chain::ChainControl::loop_entries`): only when the engine is
+    /// asked to (`--profile-loops`), as it is part of every block's stored
+    /// context.
     #[serde(default)]
     pub loop_counts: bool,
     /// A block runs on past the branches it would end at, to a terminal
@@ -1399,7 +1402,7 @@ pub(crate) fn emit_instruction(
         }
         Operation::FloatingPointRegister(operand) => fp_register::emit(code, &operand),
         Operation::Simd(operand) => simd::emit_for_target(code, &operand, target, checks),
-        Operation::Bitfield(operand) => bitfield::emit(code, &operand),
+        Operation::Bitfield(operand) => bitfield::emit(code, &operand, target),
         Operation::PcRelative(operand) => pc_relative::emit(code, &operand),
         Operation::ConditionalSelect(operand) => conditional_select::emit(code, &operand, false),
         Operation::ConditionalCompare(operand) => {

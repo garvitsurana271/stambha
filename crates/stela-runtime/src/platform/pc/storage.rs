@@ -450,6 +450,19 @@ pub const PATIENCE: Patience = Patience {
     poll_us: 50_000,
 };
 
+/// The bound for partitions the boot goes on without, the translation store
+/// and the boot log ([`wait_for_optional`]): 5 s without news, 10 s in all.
+/// Both are a judgement, not a measurement. In the one boot logged without
+/// them, a device, most likely the stick, was reported on another port 3.5 s
+/// after they were looked up; when it connected is not known, only that it
+/// was no later. Below [`PATIENCE`], as a boot without them is slower, not
+/// stopped, and one whose stick was pulled out pays the 5 s.
+pub const OPTIONAL_PATIENCE: Patience = Patience {
+    quiet_us: 5_000_000,
+    total_us: 10_000_000,
+    poll_us: 50_000,
+};
+
 /// What one look at the USB hosts brought: disks that arrived, and whether
 /// anything else changed (a device added, removed or failed).
 #[derive(Default)]
@@ -500,6 +513,102 @@ pub fn wait_for_named(
         look,
         pause,
     )
+}
+
+/// How [`wait_for_optional`] ended.
+pub struct OptionalWait {
+    /// The wait, over the optional partitions `devices` did not hold.
+    pub waited: Waited,
+    /// Each optional partition that cannot be opened now, by its index, and
+    /// why: it never arrived, or it did and is refused.
+    pub refused: Vec<(usize, StorageError)>,
+    /// The disks that arrived with none of them, not added to `devices`.
+    pub unrelated: Vec<Box<dyn BlockDevice>>,
+    /// The disks that arrived with one and were not added either, as a disk
+    /// or partition this boot had already found would have become ambiguous.
+    pub copies: Vec<Box<dyn BlockDevice>>,
+}
+
+/// Wait, by [`OPTIONAL_PATIENCE`], for those of `optional` that no disk of
+/// `devices` holds, once every one of `required` was found. Nothing is
+/// looked at, and no time passes, when `devices` holds them all or none is
+/// named; one that is there and refused, as a store on an EFI system
+/// partition is, is not waited for either.
+///
+/// Only the disks that hold one of them join `devices`, where they are
+/// opened or refused as if they had been there from the start: two with one
+/// GUID are both there to be refused. Any other disk is kept out, as the
+/// boot had all it needs without it, and in `devices` it would become a USB
+/// disk of the guest's (`--external-disks`).
+///
+/// None joins when one of `required`, of `usb_disks` (the disks the guest
+/// is given whole, by [`DiskKey`]) or of `optional` that was found would no
+/// longer be found on the same disk, as with a copy of that disk: a late
+/// disk never takes from a boot what it had.
+pub fn wait_for_optional(
+    devices: &mut Vec<Box<dyn BlockDevice>>,
+    required: &[Named],
+    usb_disks: &[String],
+    optional: &[Named],
+    now_us: &mut dyn FnMut() -> u64,
+    look: &mut dyn FnMut() -> Arrival,
+    pause: &mut dyn FnMut(u64),
+) -> OptionalWait {
+    let absent: Vec<Named> = optional
+        .iter()
+        .filter(|named| missing(devices, core::slice::from_ref(*named)).is_some())
+        .cloned()
+        .collect();
+    let mut late = Vec::new();
+    let waited = wait_for_named(&mut late, &absent, OPTIONAL_PATIENCE, now_us, look, pause);
+    let (mut holders, mut unrelated) = (Vec::new(), Vec::new());
+    for mut disk in late {
+        let holds = absent.iter().any(|named| {
+            missing(
+                core::slice::from_mut(&mut disk),
+                core::slice::from_ref(named),
+            )
+            .is_none()
+        });
+        if holds {
+            holders.push(disk);
+        } else {
+            unrelated.push(disk);
+        }
+    }
+    let mut copies = Vec::new();
+    if !holders.is_empty() {
+        let places = |devices: &mut [Box<dyn BlockDevice>]| -> Vec<Option<usize>> {
+            let mut places: Vec<_> = required
+                .iter()
+                .chain(optional)
+                .map(|named| locate(devices, named).ok().map(|(index, _)| index))
+                .collect();
+            places.extend(usb_disks.iter().map(|serial| find(devices, serial).ok()));
+            places
+        };
+        let before = places(devices);
+        let count = devices.len();
+        devices.append(&mut holders);
+        let kept = before
+            .iter()
+            .zip(places(devices))
+            .all(|(before, after)| before.is_none() || *before == after);
+        if !kept {
+            copies = devices.split_off(count);
+        }
+    }
+    let refused = optional
+        .iter()
+        .enumerate()
+        .filter_map(|(at, named)| locate(devices, named).err().map(|error| (at, error)))
+        .collect();
+    OptionalWait {
+        waited,
+        refused,
+        unrelated,
+        copies,
+    }
 }
 
 /// What [`wait_for`] asks after each arrival: what is still missing among
@@ -821,19 +930,257 @@ mod tests {
             named,
             PATIENCE,
             &mut || late.borrow().now,
-            &mut || {
-                let mut late = late.borrow_mut();
-                let news = late
-                    .news_every_us
-                    .is_some_and(|every| late.now % every < PATIENCE.poll_us);
-                let disks = match late.arrives_us {
-                    Some(at) if late.now >= at => late.stick.take().into_iter().collect(),
-                    _ => Vec::new(),
-                };
-                Arrival { disks, news }
-            },
+            &mut || look_late(late),
             &mut |us| late.borrow_mut().now += us,
         )
+    }
+
+    fn look_late(late: &core::cell::RefCell<Late>) -> Arrival {
+        let mut late = late.borrow_mut();
+        let news = late
+            .news_every_us
+            .is_some_and(|every| late.now % every < PATIENCE.poll_us);
+        let disks = match late.arrives_us {
+            Some(at) if late.now >= at => late.stick.take().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        Arrival { disks, news }
+    }
+
+    /// [`wait_for_optional`] on [`Late`]'s clock from 0, the stick arriving
+    /// at `arrives_us`, and the time when it ended.
+    fn wait_late_optional(
+        devices: &mut Vec<Box<dyn BlockDevice>>,
+        usb_disks: &[String],
+        optional: &[Named],
+        (arrives_us, news_every_us): (Option<u64>, Option<u64>),
+        stick: Option<Box<dyn BlockDevice>>,
+    ) -> (OptionalWait, u64) {
+        let late = core::cell::RefCell::new(Late {
+            now: 0,
+            arrives_us,
+            news_every_us,
+            stick,
+        });
+        let wait = wait_for_optional(
+            devices,
+            &needed(),
+            usb_disks,
+            optional,
+            &mut || late.borrow().now,
+            &mut || look_late(&late),
+            &mut |us| late.borrow_mut().now += us,
+        );
+        let now = late.borrow().now;
+        (wait, now)
+    }
+
+    const STORE: &str = "CCCCCCCC-0000-0000-0000-000000000003";
+    const LOG: &str = "CCCCCCCC-0000-0000-0000-000000000004";
+
+    fn needed() -> [Named; 1] {
+        [Named::Disk(target(&alloc::format!("disk-a:{TARGET}")))]
+    }
+
+    /// The store and the log, as a boot names them.
+    fn store_and_log() -> [Named; 2] {
+        [
+            Named::store(STORE.parse().unwrap(), false),
+            Named::Host(LOG.parse().unwrap()),
+        ]
+    }
+
+    fn stick_with_store_and_log() -> Box<dyn BlockDevice> {
+        let data: Guid = table::DATA.parse().unwrap();
+        Box::new(table::formatted(
+            "stick",
+            &[
+                table::partition(data, STORE, 40, 139),
+                table::partition(Guid::ESP, LOG, 140, 199),
+            ],
+        ))
+    }
+
+    #[test]
+    fn a_store_and_a_log_whose_stick_arrives_late_are_waited_for_and_opened() {
+        let mut devices = disks();
+        let (wait, _) = wait_late_optional(
+            &mut devices,
+            &[],
+            &store_and_log(),
+            (Some(3_500_000), None),
+            Some(stick_with_store_and_log()),
+        );
+        assert_eq!(wait.waited.missing, None);
+        assert!((3_500_000..3_600_000).contains(&wait.waited.waited_us));
+        assert!(wait.refused.is_empty() && wait.unrelated.is_empty() && wait.copies.is_empty());
+        let named = [&needed()[..], &store_and_log()[..]].concat();
+        assert_eq!(open_shared(&mut devices, &named).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_stick_that_never_brings_the_store_ends_the_wait_at_its_short_bounds() {
+        let quiet = OPTIONAL_PATIENCE.quiet_us;
+        let total = OPTIONAL_PATIENCE.total_us;
+        assert!(quiet < PATIENCE.quiet_us && total < PATIENCE.total_us);
+        // No news at all, then a port whose reset fails every second.
+        for (news, bound) in [(None, quiet), (Some(1_000_000), total)] {
+            let mut devices = disks();
+            let (wait, _) =
+                wait_late_optional(&mut devices, &[], &store_and_log(), (None, news), None);
+            assert!(wait.waited.missing.is_some());
+            assert_eq!(wait.refused.len(), 2);
+            assert!((bound..bound + 100_000).contains(&wait.waited.waited_us));
+            // The boot goes on with what it needs.
+            assert_eq!(devices.len(), 3);
+            assert!(open_shared(&mut devices, &needed()).is_ok());
+        }
+    }
+
+    #[test]
+    fn no_store_or_log_is_waited_for_when_both_are_there_or_none_is_named() {
+        let mut there = disks();
+        there.push(stick_with_store_and_log());
+        for (mut devices, optional) in [(there, &store_and_log()[..]), (disks(), &[][..])] {
+            let (wait, now) = wait_late_optional(&mut devices, &[], optional, (None, None), None);
+            assert_eq!((wait.waited.missing, wait.waited.looks, now), (None, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_store_refused_on_an_efi_system_partition_is_not_waited_for() {
+        let mut devices = disks();
+        // The log's partition is an EFI system partition: a store there is
+        // opened only with `--store-esp`.
+        devices.push(stick_with_store_and_log());
+        let store = Named::store(LOG.parse().unwrap(), false);
+        let (wait, now) = wait_late_optional(&mut devices, &[], &[store], (None, None), None);
+        assert_eq!((wait.waited.looks, now), (0, 0));
+    }
+
+    #[test]
+    fn a_late_disk_without_the_store_or_the_log_is_put_aside() {
+        let mut devices = disks();
+        let (wait, _) = wait_late_optional(
+            &mut devices,
+            &[],
+            &store_and_log(),
+            (Some(1_000_000), None),
+            Some(stick("DDDDDDDD-0000-0000-0000-000000000009")),
+        );
+        assert_eq!((wait.unrelated.len(), wait.copies.len()), (1, 0));
+        assert_eq!(devices.len(), 3);
+    }
+
+    /// The store alone, on a disk reporting `serial`, in a partition of
+    /// `type_guid`.
+    fn store_on(serial: &str, type_guid: Guid) -> Box<dyn BlockDevice> {
+        Box::new(table::formatted(
+            serial,
+            &[table::partition(type_guid, STORE, 40, 139)],
+        ))
+    }
+
+    #[test]
+    fn a_late_store_that_is_refused_says_why() {
+        let guid: Guid = STORE.parse().unwrap();
+        let mut devices = disks();
+        let (wait, _) = wait_late_optional(
+            &mut devices,
+            &[],
+            &store_and_log()[..1],
+            (Some(1_000_000), None),
+            Some(store_on("esp", Guid::ESP)),
+        );
+        assert_eq!(wait.refused, [(0, StorageError::SystemPartition(guid))]);
+    }
+
+    #[test]
+    fn a_late_stick_and_its_clone_are_both_refused() {
+        let guid: Guid = STORE.parse().unwrap();
+        let data: Guid = table::DATA.parse().unwrap();
+        let mut devices = disks();
+        let mut now = 0;
+        let mut sticks = Some(vec![store_on("stick", data), store_on("clone", data)]);
+        let wait = wait_for_optional(
+            &mut devices,
+            &needed(),
+            &[],
+            &store_and_log()[..1],
+            &mut || 0,
+            &mut || Arrival {
+                disks: sticks.take().unwrap_or_default(),
+                news: false,
+            },
+            &mut |us| now += us,
+        );
+        assert_eq!(wait.waited.looks, 1);
+        let refused = (0, StorageError::AmbiguousPartition(guid));
+        assert_eq!(wait.refused, core::slice::from_ref(&refused));
+        // The open that follows leaves the store out for the same reason.
+        let opened = open_shared(&mut devices, &store_and_log()[..1]);
+        assert_eq!(opened.err(), Some(refused));
+    }
+
+    #[test]
+    fn a_late_stick_that_would_make_a_disk_already_found_ambiguous_is_put_aside() {
+        let data: Guid = table::DATA.parse().unwrap();
+        // It reports the serial of the disk macOS is on, then of the disk
+        // `--usb-disk` gives the guest.
+        for serial in ["disk-a", "blank"] {
+            let mut devices = disks();
+            let (wait, _) = wait_late_optional(
+                &mut devices,
+                &[String::from("blank")],
+                &store_and_log()[..1],
+                (Some(1_000_000), None),
+                Some(store_on(serial, data)),
+            );
+            assert_eq!((wait.unrelated.len(), wait.copies.len()), (0, 1));
+            assert_eq!(wait.refused.len(), 1);
+            assert!(take(&mut devices, "blank").is_ok());
+            assert!(open_shared(&mut devices, &needed()).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_late_stick_with_the_log_and_a_copy_of_the_store_leaves_the_store_found() {
+        let data: Guid = table::DATA.parse().unwrap();
+        let mut devices = disks();
+        devices.push(store_on("store", data));
+        let (wait, _) = wait_late_optional(
+            &mut devices,
+            &[],
+            &store_and_log(),
+            (Some(1_000_000), None),
+            Some(stick_with_store_and_log()),
+        );
+        assert_eq!(wait.copies.len(), 1);
+        // The log alone stays missing.
+        assert!(matches!(
+            wait.refused[..],
+            [(1, StorageError::NoPartition(_))]
+        ));
+        assert!(open_shared(&mut devices, &store_and_log()[..1]).is_ok());
+    }
+
+    #[test]
+    fn a_late_disk_with_the_serial_of_a_disk_found_by_its_partition_does_not_replace_it() {
+        let data: Guid = table::DATA.parse().unwrap();
+        // The driver reports another serial than the firmware did, so the
+        // needed disk was found by its partition's GUID.
+        let layout = [table::partition(data, TARGET, 100, 199)];
+        let mut devices: Vec<Box<dyn BlockDevice>> =
+            vec![Box::new(table::formatted("as-driven", &layout))];
+        let (wait, _) = wait_late_optional(
+            &mut devices,
+            &[],
+            &store_and_log()[..1],
+            (Some(1_000_000), None),
+            Some(store_on("disk-a", data)),
+        );
+        assert_eq!(wait.copies.len(), 1);
+        assert!(open_shared(&mut devices, &needed()).is_ok());
     }
 
     #[test]

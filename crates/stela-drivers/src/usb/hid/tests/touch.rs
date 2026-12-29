@@ -203,14 +203,14 @@ fn descriptor_feature_ack_and_dma_reports_assemble_without_changing_raw_events()
         &([0xa1, GET_REPORT, 2, 3, 4, 0, 2, 0], vec![2, 3])
     );
     assert!(input.poll_touch_hid().hid.reports.is_empty());
-    let original = input.queued.unwrap();
+    let original = *input.queued.front().unwrap();
     input.buffer.bytes_mut().fill(0xa5);
     let first = packet(70, true, 2, 65535);
     let second = packet(91, false, 0, 65535);
     let a = feed(&mut input, &peer, first.clone());
     assert!(a.frames.is_empty());
     assert!(a.discarded.is_empty());
-    assert_ne!(input.queued, Some(original));
+    assert!(!input.queued.contains(&original));
     assert_eq!(&input.buffer.bytes()[..first.len()], first.as_slice());
     let ReceivedReport::Data(raw) = &a.hid.reports[0] else {
         panic!("genuine DMA report")
@@ -320,11 +320,10 @@ fn truncation_and_acknowledged_stop_restart_cannot_finish_old_hybrid_frame() {
             .frames
             .is_empty()
     );
-    let queued = input.queued;
-    assert!(queued.is_some());
+    assert!(!input.queued.is_empty());
     input.stop_hid().unwrap();
     assert_eq!(input.state(), State::Stopped);
-    assert!(input.queued.is_none());
+    assert!(input.queued.is_empty());
     assert!(input.poll_touch_hid().frames.is_empty());
     input.restart().unwrap();
     assert_eq!(

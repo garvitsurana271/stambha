@@ -121,7 +121,7 @@ fn numbered_keyboard() -> (
 fn poll_to_failure(input: &mut UsbInput) {
     for _ in 0..16 {
         assert!(input.poll().is_empty());
-        if input.retry.is_some() && input.queued.is_none() {
+        if input.retry.is_some() && input.queued.is_empty() {
             return;
         }
     }
@@ -147,12 +147,11 @@ fn two_failures_seconds_apart_on_an_idle_keyboard_keep_it_running() {
     assert!(input.take_first_error().is_none(), "reported once");
     crate::test_clock::advance(clock, 20_000);
     assert!(input.poll().is_empty());
-    assert!(input.queued.is_some(), "the retry waits for a report");
+    assert!(!input.queued.is_empty(), "the retry waits for a report");
     // Nothing is typed for three seconds, then one more error.
     crate::test_clock::advance(clock, 3_000_000);
-    hardware.borrow_mut().transaction_errors[3] = 1;
     // The waiting transfer fails when the device answers it.
-    hardware.borrow_mut().transfer(3);
+    hardware.borrow_mut().fail_waiting(3, 4);
     poll_to_failure(&mut input);
     assert!(!input.failed());
     assert_eq!(input.state(), State::Running);
@@ -192,7 +191,7 @@ fn an_endpoint_that_fails_for_a_second_is_retried_slowly_and_recovers() {
     // No transfer goes out before the slow retry is due.
     crate::test_clock::advance(clock, 500_000);
     assert!(input.poll().is_empty());
-    assert!(input.queued.is_none());
+    assert!(input.queued.is_empty());
     hardware.borrow_mut().transaction_errors[3] = 0;
     crate::test_clock::advance(clock, 600_000);
     assert!(input.poll().is_empty());
@@ -456,8 +455,8 @@ fn real_descriptor_fetch_initialization_input_control_and_restart() {
             .any(|(request, _)| request[1] == SET_PROTOCOL)
     );
     assert!(input.poll_hid().reports.is_empty()); // Queued TD remains NAKed.
-    let ticket = input.queued;
-    assert!(ticket.is_some());
+    let ticket = input.queued.clone();
+    assert!(!ticket.is_empty());
     assert!(input.poll_hid().reports.is_empty());
     assert_eq!(input.queued, ticket);
     hardware.borrow_mut().push_event(vec![2, 0xff, 5, 0x80]);
@@ -499,7 +498,7 @@ fn real_descriptor_fetch_initialization_input_control_and_restart() {
     );
     assert!(input.stop().unwrap().is_empty());
     assert_eq!(input.state(), State::Stopped);
-    assert!(input.queued.is_none());
+    assert!(input.queued.is_empty());
     assert!(hardware.borrow().seen.contains(&xhci::STOP_ENDPOINT));
     assert!(hardware.borrow().seen.contains(&xhci::SET_DEQUEUE));
     assert!(input.poll_hid().reports.is_empty());
@@ -528,7 +527,7 @@ fn unresolved_stop_keeps_ticket_buffer_first_error_and_refuses_control_or_restar
     .unwrap()
     .unwrap();
     input.poll_hid();
-    let ticket = input.queued;
+    let ticket = input.queued.clone();
     let buffer = input.buffer.physical();
     hardware.borrow_mut().fail = Some((xhci::STOP_ENDPOINT, 19));
     assert!(input.stop().is_err());
@@ -905,7 +904,7 @@ fn retired_identity_refuses_old_hid_control_poll_and_restart_without_dma_mutatio
     .unwrap()
     .unwrap();
     input.poll_hid();
-    let ticket = input.queued;
+    let ticket = input.queued.clone();
     let memory = input.buffer.bytes().to_vec();
     shared.borrow_mut().quarantine_slot(1);
     let commands = hardware.borrow().seen.clone();
@@ -923,6 +922,7 @@ fn retired_identity_refuses_old_hid_control_poll_and_restart_without_dma_mutatio
 }
 
 mod delimiter;
+mod queued;
 mod sparse;
 pub(super) mod touch;
 

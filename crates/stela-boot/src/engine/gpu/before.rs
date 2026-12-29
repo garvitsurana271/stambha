@@ -529,7 +529,8 @@ fn lacks(name: &str, missing: &[(String, &str)], files: usize) -> ServiceError {
                 "the files read for such a GPU did not fit the firmware handoff"
             } else {
                 "the firmware showed a GPU of this family Stambha drives or no PCI port with \
-                 nothing below it, so none was expected"
+                 nothing below it, or stela.cfg gives --skip-late-nvidia on a desktop with an \
+                 AMD graphics card, so none was expected"
             };
             output::arguments(format_args!(
                 "GPU {name}: the USB's firmware bundle holds {count} of this chip's {files} files \

@@ -1367,6 +1367,15 @@ pub(crate) mod execution {
                 )
             }
         }
+        /// Run the function at `offset`, which returns by its own RET: many
+        /// small emissions share one mapping.
+        pub(crate) fn run_at(&self, offset: usize, state: &mut GuestState) -> u64 {
+            assert!(offset < self.bytes);
+            // SAFETY: as for [`Self::run`], for the function at `offset`.
+            unsafe {
+                crate::x86_64::native::call::<u64>(self.page.cast::<u8>().add(offset), state, 0, 0)
+            }
+        }
     }
     impl Drop for Native {
         fn drop(&mut self) {

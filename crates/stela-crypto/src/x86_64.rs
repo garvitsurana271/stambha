@@ -626,6 +626,245 @@ pub(super) unsafe extern "sysv64" fn aes_decrypt(
     );
 }
 
+/// AES-XTS over whole blocks in place: `schedule`, first tweak, data, block
+/// count, rounds. One loop doubles the tweak, whitens and runs eight blocks,
+/// where the block kernels leave the masks to integer code and save their
+/// registers for every eight blocks.
+///
+/// XMM9 is the next block's tweak. XMM12 holds its bit 127 at the top of
+/// dwords 0-1 and its bit 63 at the top of dwords 2-3. Shifting XMM12 left by
+/// one gives the same two bits of the following tweak: beyond its shift, a
+/// doubling changes only bits 0-7 and 64, and those do not climb to bit 63 or
+/// 127 within a batch of eight.
+///
+/// The eight masks live in an aligned frame and are wiped before the return.
+/// Restoring the caller's registers overwrites the key-derived state in them.
+/// `data` only ever takes finished blocks.
+macro_rules! xts_kernel {
+    ($name:ident, $round:literal, $last:literal) => {
+        #[unsafe(naked)]
+        pub(super) unsafe extern "sysv64" fn $name(
+            _: *const u8,
+            _: *const u8,
+            _: *mut u8,
+            _: usize,
+            _: usize,
+        ) {
+            naked_asm!(
+                "test rcx, rcx",
+                "jz 9f",
+                "mov r11, rsp",
+                "sub rsp, 336",
+                "and rsp, -16",
+                "movdqu [rsp + 128], xmm0",
+                "movdqu [rsp + 144], xmm1",
+                "movdqu [rsp + 160], xmm2",
+                "movdqu [rsp + 176], xmm3",
+                "movdqu [rsp + 192], xmm4",
+                "movdqu [rsp + 208], xmm5",
+                "movdqu [rsp + 224], xmm6",
+                "movdqu [rsp + 240], xmm7",
+                "movdqu [rsp + 256], xmm8",
+                "movdqu [rsp + 272], xmm9",
+                "movdqu [rsp + 288], xmm10",
+                "movdqu [rsp + 304], xmm11",
+                "movdqu [rsp + 320], xmm12",
+                "movdqu xmm9, [rsi]",
+                // The reduction 0x87 in the low half, the carry in the high.
+                "mov eax, 0x87",
+                "movq xmm10, rax",
+                "mov eax, 1",
+                "movq xmm11, rax",
+                "punpcklqdq xmm10, xmm11",
+                "2:",
+                "cmp rcx, 8",
+                "jb 5f",
+                "movdqu xmm8, [rdi]",
+                "pshufd xmm12, xmm9, 0x5f",
+                "movdqu xmm0, [rdx + 0]",
+                "pxor xmm0, xmm8",
+                "pxor xmm0, xmm9",
+                "movdqa [rsp + 0], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm1, [rdx + 16]",
+                "pxor xmm1, xmm8",
+                "pxor xmm1, xmm9",
+                "movdqa [rsp + 16], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm2, [rdx + 32]",
+                "pxor xmm2, xmm8",
+                "pxor xmm2, xmm9",
+                "movdqa [rsp + 32], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm3, [rdx + 48]",
+                "pxor xmm3, xmm8",
+                "pxor xmm3, xmm9",
+                "movdqa [rsp + 48], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm4, [rdx + 64]",
+                "pxor xmm4, xmm8",
+                "pxor xmm4, xmm9",
+                "movdqa [rsp + 64], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm5, [rdx + 80]",
+                "pxor xmm5, xmm8",
+                "pxor xmm5, xmm9",
+                "movdqa [rsp + 80], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm6, [rdx + 96]",
+                "pxor xmm6, xmm8",
+                "pxor xmm6, xmm9",
+                "movdqa [rsp + 96], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "movdqu xmm7, [rdx + 112]",
+                "pxor xmm7, xmm8",
+                "pxor xmm7, xmm9",
+                "movdqa [rsp + 112], xmm9",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "lea r9, [rdi + 16]",
+                "lea r10, [r8 - 1]",
+                "3:",
+                "movdqu xmm8, [r9]",
+                concat!($round, " xmm0, xmm8"),
+                concat!($round, " xmm1, xmm8"),
+                concat!($round, " xmm2, xmm8"),
+                concat!($round, " xmm3, xmm8"),
+                concat!($round, " xmm4, xmm8"),
+                concat!($round, " xmm5, xmm8"),
+                concat!($round, " xmm6, xmm8"),
+                concat!($round, " xmm7, xmm8"),
+                "add r9, 16",
+                "dec r10",
+                "jnz 3b",
+                "movdqu xmm8, [r9]",
+                concat!($last, " xmm0, xmm8"),
+                "pxor xmm0, [rsp + 0]",
+                "movdqu [rdx + 0], xmm0",
+                concat!($last, " xmm1, xmm8"),
+                "pxor xmm1, [rsp + 16]",
+                "movdqu [rdx + 16], xmm1",
+                concat!($last, " xmm2, xmm8"),
+                "pxor xmm2, [rsp + 32]",
+                "movdqu [rdx + 32], xmm2",
+                concat!($last, " xmm3, xmm8"),
+                "pxor xmm3, [rsp + 48]",
+                "movdqu [rdx + 48], xmm3",
+                concat!($last, " xmm4, xmm8"),
+                "pxor xmm4, [rsp + 64]",
+                "movdqu [rdx + 64], xmm4",
+                concat!($last, " xmm5, xmm8"),
+                "pxor xmm5, [rsp + 80]",
+                "movdqu [rdx + 80], xmm5",
+                concat!($last, " xmm6, xmm8"),
+                "pxor xmm6, [rsp + 96]",
+                "movdqu [rdx + 96], xmm6",
+                concat!($last, " xmm7, xmm8"),
+                "pxor xmm7, [rsp + 112]",
+                "movdqu [rdx + 112], xmm7",
+                "add rdx, 128",
+                "sub rcx, 8",
+                "jnz 2b",
+                "jmp 8f",
+                "5:",
+                "movdqu xmm8, [rdi]",
+                "movdqu xmm0, [rdx]",
+                "pxor xmm0, xmm8",
+                "pxor xmm0, xmm9",
+                "lea r9, [rdi + 16]",
+                "lea r10, [r8 - 1]",
+                "7:",
+                "movdqu xmm8, [r9]",
+                concat!($round, " xmm0, xmm8"),
+                "add r9, 16",
+                "dec r10",
+                "jnz 7b",
+                "movdqu xmm8, [r9]",
+                concat!($last, " xmm0, xmm8"),
+                "pxor xmm0, xmm9",
+                "movdqu [rdx], xmm0",
+                "pshufd xmm12, xmm9, 0x5f",
+                "movdqa xmm11, xmm12",
+                "paddd xmm12, xmm12",
+                "psrad xmm11, 31",
+                "pand xmm11, xmm10",
+                "paddq xmm9, xmm9",
+                "pxor xmm9, xmm11",
+                "add rdx, 16",
+                "dec rcx",
+                "jnz 5b",
+                "8:",
+                "pxor xmm0, xmm0",
+                "movdqa [rsp + 0], xmm0",
+                "movdqa [rsp + 16], xmm0",
+                "movdqa [rsp + 32], xmm0",
+                "movdqa [rsp + 48], xmm0",
+                "movdqa [rsp + 64], xmm0",
+                "movdqa [rsp + 80], xmm0",
+                "movdqa [rsp + 96], xmm0",
+                "movdqa [rsp + 112], xmm0",
+                "movdqu xmm0, [rsp + 128]",
+                "movdqu xmm1, [rsp + 144]",
+                "movdqu xmm2, [rsp + 160]",
+                "movdqu xmm3, [rsp + 176]",
+                "movdqu xmm4, [rsp + 192]",
+                "movdqu xmm5, [rsp + 208]",
+                "movdqu xmm6, [rsp + 224]",
+                "movdqu xmm7, [rsp + 240]",
+                "movdqu xmm8, [rsp + 256]",
+                "movdqu xmm9, [rsp + 272]",
+                "movdqu xmm10, [rsp + 288]",
+                "movdqu xmm11, [rsp + 304]",
+                "movdqu xmm12, [rsp + 320]",
+                "mov rsp, r11",
+                "9:",
+                "ret",
+            );
+        }
+    };
+}
+xts_kernel!(xts_encrypt, "aesenc", "aesenclast");
+xts_kernel!(xts_decrypt, "aesdec", "aesdeclast");
+
 // SHA-1 compression follows RustCrypto sha1 0.10.7's rounds4/schedule sequence
 // (MIT OR Apache-2.0); integer pointers keep the UEFI soft-float ABI unchanged.
 const SHA1_REVERSE: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
@@ -1009,5 +1248,98 @@ mod tests {
             aes_inverse_keys as *const () as usize,
             [keys.as_mut_ptr() as usize, 9, 0, 0, 0, 0],
         );
+    }
+
+    #[test]
+    fn xts_kernels_preserve_xmm_and_mxcsr() {
+        if !aes_usable() {
+            return;
+        }
+        let keys = [0x37u8; 240];
+        let tweak = [0xe1u8; 16];
+        let mut data = [0xa5u8; 16 * 19];
+        for function in [
+            xts_encrypt as *const () as usize,
+            xts_decrypt as *const () as usize,
+        ] {
+            for blocks in [0, 1, 8, 19] {
+                preserved(
+                    function,
+                    [
+                        keys.as_ptr() as usize,
+                        tweak.as_ptr() as usize,
+                        data.as_mut_ptr() as usize,
+                        blocks,
+                        10,
+                        0,
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Call `function` with five arguments, then copy the 512 bytes under
+    /// the stack pointer, where its frame was, before anything reuses them.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn frame_left_by(
+        _: *const u8,
+        _: *const u8,
+        _: *mut u8,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: *mut u8,
+    ) {
+        naked_asm!(
+            "sub rsp, 8",
+            "call r9",
+            "mov rdi, [rsp + 16]",
+            "lea rsi, [rsp - 512]",
+            "mov ecx, 512",
+            "rep movsb",
+            "add rsp, 8",
+            "ret",
+        );
+    }
+
+    #[test]
+    fn xts_kernels_leave_no_tweak_on_the_stack() {
+        if !aes_usable() {
+            return;
+        }
+        let keys = [0x37u8; 240];
+        let first = 0x8421_7bde_1122_3344_c0ff_ee00_9876_5432u128;
+        for function in [
+            xts_encrypt as *const () as usize,
+            xts_decrypt as *const () as usize,
+        ] {
+            for blocks in [1usize, 8, 19] {
+                let mut data = [0xa5u8; 16 * 19];
+                let mut frame = [0u8; 512];
+                // SAFETY: AES is usable, every extent is complete and the
+                // probe reads only this thread's own stack.
+                unsafe {
+                    frame_left_by(
+                        keys.as_ptr(),
+                        first.to_le_bytes().as_ptr(),
+                        data.as_mut_ptr(),
+                        blocks,
+                        10,
+                        function,
+                        frame.as_mut_ptr(),
+                    );
+                }
+                let mut tweak = first;
+                for block in 0..=blocks {
+                    for half in tweak.to_le_bytes().chunks(8) {
+                        assert!(
+                            !frame.windows(8).any(|bytes| bytes == half),
+                            "blocks={blocks} tweak={block}"
+                        );
+                    }
+                    tweak = (tweak << 1) ^ ((tweak >> 127) * 0x87);
+                }
+            }
+        }
     }
 }

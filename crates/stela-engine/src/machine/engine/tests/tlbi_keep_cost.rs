@@ -321,3 +321,220 @@ fn fetch_path_cost() {
         ns as f64 / fetched.max(1) as f64,
     );
 }
+
+/// A monitor counting cycles and instructions at EL0 and in the kernel of
+/// the host and the guarded levels, and of the EL1&0 regime where `alike`.
+fn exit_monitor(alike: bool) -> crate::machine::pmu::Pmu {
+    use crate::machine::pmu::{self, Context, Filter, Pmu};
+    let at = Context {
+        el: 2,
+        filter: Filter::Host,
+        waiting: false,
+    };
+    let mut monitor = Pmu::new(36_000_000, 24_000_000);
+    monitor.write(pmu::PMCR1, 0x30300, 0, 0, at).unwrap();
+    if alike {
+        monitor.write(pmu::PMCR1_EL12, 0x30300, 0, 0, at).unwrap();
+    }
+    monitor.write(pmu::PMCR0, 0b11, 0, 0, at).unwrap();
+    monitor.set_guarded_filter(0x30300, 0, 0, at);
+    assert_eq!(monitor.alike(), alike);
+    monitor
+}
+
+/// A record of each kind that holds, leading to the PE's own state.
+fn record_transitions(machine: &mut M) {
+    let state = machine.mirror_state();
+    let table = &mut machine.mirrors.transitions;
+    for slot in 0..3 {
+        table.records[state][slot] = transition::Record {
+            generation: table.generation,
+            contexts_generation: table.contexts_generation,
+            to: state as u64,
+            ..transition::Record::default()
+        };
+    }
+}
+
+/// Host timing of an exit whose target's page the ITLB lacks, against one
+/// it holds, on the same PE shape: a RET that ends each run at the next
+/// page of an address space's working set, each run taking `EXIT_KIB` of
+/// other data through the caches as guest code does ([`Away`]), with a TLBI
+/// of everything before each address space's turn or none, and nothing
+/// walked ahead, so that every page's first fetch misses. The time is
+/// what `PES EXIT TIME` counts: from a run's return to the next entry.
+/// Manual: `cargo test -p stela-engine --release --lib missed_exit_cost --
+/// --ignored --nocapture` (`EXIT_ROUNDS`, default 400; `EXIT_MONITOR`, the
+/// performance monitor: 0, the default, none; 1 counting in every state;
+/// 2 not in the EL1&0 regime, which no record leads to, so that each entry
+/// asks which states the run reaches).
+#[test]
+#[ignore = "manual: opt-in"]
+fn missed_exit_cost() {
+    use stela_compiler::block::ExitKind;
+    let rounds = number("EXIT_ROUNDS", 400) as u64;
+    let monitor = number("EXIT_MONITOR", 0);
+    let busy = 27;
+    let per_ns = tsc_per_ns();
+    for kib in [0, 64, 256] {
+        for missed in [false, true] {
+            let bytes = (TABLES_AT + busy * TABLES_BYTES) as usize;
+            let mut machine = machine(&[]);
+            machine.host.ram.resize(bytes, 0);
+            for frame in 0..PRIVATE_FRAMES + SHARED_FRAMES {
+                let at = (FRAMES_AT + frame * 0x1000) as usize;
+                machine.host.ram[at..at + 4].copy_from_slice(&RET.to_le_bytes());
+            }
+            machine.host.real_counter = true;
+            machine.set_refill_limits(0, 0);
+            normal_memory(&mut machine, false);
+            for space in 0..busy {
+                build(&mut machine, space, BUSY_PAGES);
+            }
+            for space in 0..busy {
+                select(&mut machine, space);
+                for page in (0..BUSY_PAGES).chain(SHARED_PAGE..SHARED_PAGE + SHARED_PAGES) {
+                    run(&mut machine, page);
+                }
+            }
+            // A working set's pages in no order a prefetcher follows.
+            let pages: Vec<u64> = (0..BUSY_PAGES)
+                .chain(SHARED_PAGE..SHARED_PAGE + SHARED_PAGES)
+                .collect();
+            let count = pages.len() as u64;
+            let order: Vec<u64> = (0..count)
+                .map(|n| pages[(n * 101 % count) as usize])
+                .collect();
+            machine.host.cycle = (0..order.len())
+                .map(|n| NativeExit::Exit {
+                    next_pc: pc(order[(n + 1) % order.len()]),
+                    kind: ExitKind::Return as u64,
+                })
+                .collect();
+            machine.host.away = Some(Away::new(64 << 20, kib << 10));
+            // The fake host's code links nothing: each exit's dispatcher
+            // would be made again at every run.
+            for slot in 0.. {
+                match machine.code.blocks.get(slot) {
+                    Some(_) => machine.code.blocks.record(slot).close_dynamic(),
+                    None => break,
+                }
+            }
+            if monitor != 0 {
+                machine.cpu.pmu = Some(exit_monitor(monitor == 1));
+            }
+            let misses = machine.statistics.itlb[0];
+            for round in 0..rounds {
+                machine.host.away.as_mut().unwrap().pause();
+                select(&mut machine, round % busy);
+                if missed {
+                    all(&mut machine);
+                }
+                if monitor != 0 {
+                    record_transitions(&mut machine);
+                }
+                machine.cpu.pc = pc(order[0]);
+                let blocks = machine.statistics.blocks;
+                assert_eq!(machine.run(blocks + count), Stop::Budget);
+            }
+            let misses = machine.statistics.itlb[0] - misses;
+            let away = machine.host.away.as_ref().unwrap();
+            println!(
+                "bench exit monitor={monitor} kib={kib} missed={missed}: ns_per_exit={:.1} exits={} misses={misses}",
+                away.ticks as f64 / per_ns / away.exits as f64,
+                away.exits,
+            );
+        }
+    }
+}
+
+/// Host timing of a TLBI of everything and the fetches after it with
+/// `--refill-learn` off and on, where native code reaches the pages the
+/// ITLB holds without the engine, as in a boot: between two TLBIs an
+/// address space uses each page of its working set with a probability
+/// (`often`, percent; `mixed`, half the pages 95 and half 5), and only a
+/// page the ITLB lacks is fetched. Every use takes 64 KiB of other data
+/// through the caches ([`Away`]), outside the time. Prints, per TLBI, the
+/// time, the pages missed and those refilled. Manual: `cargo test -p
+/// stela-engine --release --lib refill_learn_cost -- --ignored
+/// --nocapture` (`LEARN_ROUNDS`, default 300).
+#[test]
+#[ignore = "manual: opt-in"]
+fn refill_learn_cost() {
+    let rounds = number("LEARN_ROUNDS", 300) as u64;
+    let warm = 60;
+    let per_ns = tsc_per_ns();
+    for (name, often) in [
+        ("5", [5, 5]),
+        ("20", [20, 20]),
+        ("35", [35, 35]),
+        ("50", [50, 50]),
+        ("80", [80, 80]),
+        ("95", [95, 95]),
+        ("mixed", [95, 5]),
+    ] {
+        for learn in [false, true] {
+            let mut machine = machine(&[]);
+            let bytes = (TABLES_AT + TABLES_BYTES) as usize;
+            machine.host.ram.resize(bytes, 0);
+            for frame in 0..PRIVATE_FRAMES + SHARED_FRAMES {
+                let at = (FRAMES_AT + frame * 0x1000) as usize;
+                machine.host.ram[at..at + 4].copy_from_slice(&RET.to_le_bytes());
+            }
+            machine.set_refill_learning(learn);
+            normal_memory(&mut machine, false);
+            build(&mut machine, 0, BUSY_PAGES);
+            select(&mut machine, 0);
+            for page in 0..BUSY_PAGES {
+                run(&mut machine, page);
+            }
+            let mut draws = 0x9e37_79b9_7f4a_7c15u64;
+            let mut draw = |below: u64| {
+                draws ^= draws << 13;
+                draws ^= draws >> 7;
+                draws ^= draws << 17;
+                draws % below
+            };
+            let mut away = Away::new(64 << 20, 64 << 10);
+            let counts = |machine: &M| {
+                let refilled = ItlbSource::Refilled as usize;
+                [
+                    machine.statistics.itlb[0],
+                    machine.statistics.itlb_sources[refilled],
+                ]
+            };
+            let mut before = counts(&machine);
+            for round in 0..warm + rounds {
+                if round == warm {
+                    before = counts(&machine);
+                    (away.ticks, away.exits) = (0, 0);
+                }
+                away.run();
+                all(&mut machine);
+                run(&mut machine, 0);
+                away.run();
+                away.pause();
+                for n in 1..BUSY_PAGES {
+                    let page = n * 101 % BUSY_PAGES;
+                    if draw(100) >= often[(page % 2) as usize]
+                        || machine.current_key(pc(page)).is_some()
+                    {
+                        continue;
+                    }
+                    away.run();
+                    run(&mut machine, page);
+                    away.run();
+                    away.pause();
+                }
+            }
+            let after = counts(&machine);
+            let each = |n: usize| (after[n] - before[n]) as f64 / rounds as f64;
+            println!(
+                "bench learn={learn} often={name}: us_per_tlbi={:.1} missed={:.1} refilled={:.1}",
+                away.ticks as f64 / per_ns / rounds as f64 / 1000.0,
+                each(0),
+                each(1),
+            );
+        }
+    }
+}

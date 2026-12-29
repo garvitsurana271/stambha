@@ -33,13 +33,13 @@ pub use translate::{Translated, Translator};
 use super::descriptor::{
     DEVICE_TO_HOST, Endpoint, GET_DESCRIPTOR, Interface, RECIPIENT_INTERFACE, TYPE_CLASS, setup,
 };
-use super::xhci::{Controller, Device, Plan, STALL, Shared, SlotId};
+use super::xhci::{Controller, Device, MAX_TD, Plan, STALL, Shared, SlotId};
 use crate::{
     block::BlockError,
     bus::dma::{DmaAllocator, DmaBuffer},
     input::Input,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use report::{Keys, Pointer, Reports};
 
 pub const CLASS: u8 = 3;
@@ -83,6 +83,16 @@ pub(super) const LED_USAGES: [u16; 11] = [
 /// include/linux/usb.h USB_CTRL_SET_TIMEOUT, the `usb_interrupt_msg` bound
 /// `usbhid_output_report` uses.
 const OUTPUT_TIMEOUT_US: u64 = 5_000_000;
+/// How many interrupt transfers an interface keeps queued. The endpoint
+/// takes one report each service interval only while a transfer waits.
+/// Linux queues its one URB again from the completion interrupt; here a poll
+/// queues it, milliseconds later, so one transfer gave one report a poll.
+/// Sixteen cover 16 ms of a 1 kHz mouse, more than a busy guest usually
+/// leaves between polls, and stay few on an event ring that every device of
+/// the controller shares.
+const QUEUED_REPORTS: usize = 16;
+/// The most reports one poll takes, as it runs under the host drivers' lock.
+const REPORTS_PER_POLL: usize = 16;
 const BOOT_PROTOCOL: u16 = 0;
 const REPORT_PROTOCOL: u16 = 1;
 /// The Keyboard/Keypad usages the native keyboard reports.
@@ -288,6 +298,36 @@ fn whole_packets(report: usize, max_packet: u16) -> usize {
     }
 }
 
+/// A buffer of report slots `length` bytes long, as its buffer, the bytes
+/// from one slot to the next and the slots' number: [`QUEUED_REPORTS`], fewer
+/// where they would not fit in 64 KiB, which no transfer may cross, or where
+/// DMA memory is short, down to one.
+fn report_slots(
+    dma: &mut dyn DmaAllocator,
+    length: usize,
+) -> Result<(DmaBuffer, usize, usize), BlockError> {
+    let stride = length.next_power_of_two();
+    let mut slots = QUEUED_REPORTS;
+    while slots > 1 {
+        let bytes = stride * slots;
+        if bytes <= MAX_TD {
+            match dma.allocate(bytes, bytes) {
+                Err(BlockError::NoDmaMemory) => {}
+                allocated => return Ok((allocated?, stride, slots)),
+            }
+        }
+        slots /= 2;
+    }
+    Ok((dma.allocate(length, stride)?, stride, 1))
+}
+
+/// A queued interrupt transfer and the report slot it fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Queued {
+    trb: u64,
+    slot: usize,
+}
+
 /// One HID interface the host polls.
 pub struct UsbInput {
     controller: Shared,
@@ -298,14 +338,24 @@ pub struct UsbInput {
     /// The original first transport failure, never replaced by a later error.
     error: Option<BlockError>,
     endpoint: Endpoint,
+    /// `slots` report slots, `stride` bytes apart ([`report_slots`]).
     buffer: DmaBuffer,
+    stride: usize,
+    slots: usize,
+    /// The slot the next transfer fills. Transfers complete in the order
+    /// they were queued, so the slots are used in turn.
+    next_slot: usize,
     /// Bytes one interrupt transfer asks for: the longest input report.
     length: usize,
     /// The interrupt OUT endpoint and a buffer for the longest output
     /// report, when the interface has both.
     output: Option<(Endpoint, DmaBuffer)>,
-    /// The queued TD, if one is out.
-    queued: Option<u64>,
+    /// The TDs that are out, in the order they were queued. The controller
+    /// owns their slots until each completes or their cancellation is
+    /// acknowledged, which ends all of them.
+    queued: VecDeque<Queued>,
+    /// Reports received so far, for diagnostics.
+    received: u64,
     /// Transfer errors being retried.
     retry: Option<Retry>,
     translator: Translator,
@@ -472,7 +522,7 @@ impl UsbInput {
         if length == 0 {
             return Err(BlockError::Unsupported("HID input report without data"));
         }
-        let buffer = dma.allocate(length, length.next_power_of_two())?;
+        let (buffer, stride, slots) = report_slots(dma, length)?;
         let longest = descriptor.as_ref().map_or(0, |descriptor| {
             descriptor
                 .reports
@@ -497,9 +547,13 @@ impl UsbInput {
             error: None,
             endpoint,
             buffer,
+            stride,
+            slots,
+            next_slot: 0,
             length,
             output,
-            queued: None,
+            queued: VecDeque::with_capacity(slots),
+            received: 0,
             retry: None,
             translator: Translator::new(descriptor, reports),
             pending: TouchPoll::default(),
@@ -523,7 +577,8 @@ impl UsbInput {
         self.poll_hid().inputs
     }
 
-    /// Service the owned interrupt-IN endpoint, bounded to 16 reports.
+    /// Service the owned interrupt-IN endpoint, bounded to
+    /// [`REPORTS_PER_POLL`] reports.
     pub fn poll_hid(&mut self) -> Poll {
         self.poll_touch_hid().hid
     }
@@ -551,122 +606,157 @@ impl UsbInput {
         if self.state != State::Running || self.retry.is_some_and(|retry| now < retry.at_us) {
             return self.drain_pending();
         }
-        for _ in 0..16 {
-            let length = self.length;
-            let trb = match self.queued {
-                Some(trb) => trb,
-                None => {
-                    let submitted =
-                        self.controller
-                            .borrow_mut()
-                            .device(self.id)
-                            .and_then(|mut device| {
-                                device.submit(self.endpoint.dci(), self.buffer.physical(), length)
-                            });
-                    match submitted {
-                        Ok(trb) => {
-                            self.queued = Some(trb);
-                            trb
-                        }
-                        Err(error) => {
-                            let cause = format!(
-                                "a transfer could not be queued: {}",
-                                super::xhci::explain(&error)
-                            );
-                            self.fault(error, cause);
-                            break;
-                        }
-                    }
-                }
-            };
-            let result = match self.controller.borrow_mut().device(self.id) {
-                Ok(mut device) => device.completed(self.endpoint.dci(), trb, length),
-                Err(error) => Some(Err(error)),
-            };
-            let Some(result) = result else {
+        let mut taken = 0;
+        while let Some(more) = self.take_reports(now, &mut taken) {
+            // Queued again only now: a refused transfer behind a failed one
+            // is no fault of its own, and the reports before it are taken.
+            let idle = self.queued.is_empty();
+            if !self.queue_reports() || taken >= REPORTS_PER_POLL || !(more || idle) {
                 break;
-            };
-            match result {
-                Ok(bytes) => {
-                    self.queued = None;
-                    self.retry = None;
-                    let bytes = self.buffer.bytes()[..bytes].to_vec();
-                    let events_at = self.pending.hid.events.len();
-                    let translated = self.translator.translate(
-                        &bytes,
-                        &mut self.pending.hid.events,
-                        &mut self.pending.hid.inputs,
-                    );
-                    match translated {
-                        Translated::Data(frame) => {
-                            if let Some(assembly) = &mut self.touch {
-                                for event in &self.pending.hid.events[events_at..] {
-                                    if let events::Event::Touch(packet) = event {
-                                        assembly.update(
-                                            &frame,
-                                            packet,
-                                            &mut self.pending.frames,
-                                            &mut self.pending.discarded,
-                                        );
-                                    }
-                                }
-                            }
-                            self.pending.hid.reports.push(ReceivedReport::Data(frame));
-                            self.receiver_observe(&bytes);
-                        }
-                        Translated::Rejected(error) => {
-                            self.pending
-                                .hid
-                                .reports
-                                .push(ReceivedReport::Rejected { bytes, error });
-                            self.invalidate_touch();
-                            self.invalidate_receiver(receiver::Error::RejectedReport);
-                        }
-                        Translated::Boot => {
-                            self.pending.hid.reports.push(ReceivedReport::Boot(bytes))
-                        }
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    self.error.get_or_insert_with(|| error.clone());
-                    self.invalidate_touch();
-                    self.invalidate_receiver(receiver::Error::Transport);
-                    let recovered =
-                        self.controller
-                            .borrow_mut()
-                            .device(self.id)
-                            .and_then(|mut device| {
-                                if error == (BlockError::Device { status: STALL }) {
-                                    device.clear(&self.endpoint)
-                                } else {
-                                    device.reset_endpoint(&self.endpoint)
-                                }
-                            });
-                    if recovered.is_ok() {
-                        self.queued = None;
-                    }
-                    self.retry = Some(match self.retry {
-                        None => Retry::first(now),
-                        Some(retry) => retry.next(now),
-                    });
-                    // Only an endpoint that cannot be made ready again
-                    // stops the interface: a transfer that keeps failing
-                    // is tried again for as long as the device stays.
-                    if let Err(recovery) = recovered {
-                        let cause = format!(
-                            "the endpoint could not be made ready again ({}) after {}",
-                            super::xhci::explain(&recovery),
-                            super::xhci::explain(&error)
-                        );
-                        self.fault(recovery, cause);
-                    }
-                    break;
-                }
             }
         }
         self.receiver_progress();
         self.drain_pending()
+    }
+
+    /// Take the reports that arrived, oldest first, until `taken` reaches
+    /// [`REPORTS_PER_POLL`]: whether there were any, or `None` once a
+    /// transfer failed, after the reports before it were taken.
+    fn take_reports(&mut self, now: u64, taken: &mut usize) -> Option<bool> {
+        let before = *taken;
+        while *taken < REPORTS_PER_POLL
+            && let Some(&Queued { trb, slot }) = self.queued.front()
+        {
+            let result = match self.controller.borrow_mut().device(self.id) {
+                Ok(mut device) => device.completed(self.endpoint.dci(), trb, self.length),
+                Err(error) => Some(Err(error)),
+            };
+            match result {
+                None => break,
+                Some(Ok(bytes)) => {
+                    self.queued.pop_front();
+                    self.retry = None;
+                    self.received += 1;
+                    *taken += 1;
+                    let at = slot * self.stride;
+                    let bytes = self.buffer.bytes()[at..at + bytes].to_vec();
+                    self.report(bytes);
+                }
+                Some(Err(error)) => {
+                    self.recover(error, now);
+                    return None;
+                }
+            }
+        }
+        Some(*taken != before)
+    }
+
+    /// Queue a transfer for every free report slot; whether the endpoint has
+    /// one queued. The controller refuses more once a queued transfer failed:
+    /// that one's completion then says why, so a refusal stops the interface
+    /// only when none is out.
+    fn queue_reports(&mut self) -> bool {
+        while self.queued.len() < self.slots {
+            let slot = self.next_slot;
+            let physical = self.buffer.physical() + (slot * self.stride) as u64;
+            let submitted = self
+                .controller
+                .borrow_mut()
+                .device(self.id)
+                .and_then(|mut device| device.submit(self.endpoint.dci(), physical, self.length));
+            match submitted {
+                Ok(trb) => {
+                    self.queued.push_back(Queued { trb, slot });
+                    self.next_slot = (slot + 1) % self.slots;
+                }
+                Err(_) if !self.queued.is_empty() => break,
+                Err(error) => {
+                    let cause = format!(
+                        "a transfer could not be queued: {}",
+                        super::xhci::explain(&error)
+                    );
+                    self.fault(error, cause);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Translate one received report into the pending output.
+    fn report(&mut self, bytes: Vec<u8>) {
+        let events_at = self.pending.hid.events.len();
+        let translated = self.translator.translate(
+            &bytes,
+            &mut self.pending.hid.events,
+            &mut self.pending.hid.inputs,
+        );
+        match translated {
+            Translated::Data(frame) => {
+                if let Some(assembly) = &mut self.touch {
+                    for event in &self.pending.hid.events[events_at..] {
+                        if let events::Event::Touch(packet) = event {
+                            assembly.update(
+                                &frame,
+                                packet,
+                                &mut self.pending.frames,
+                                &mut self.pending.discarded,
+                            );
+                        }
+                    }
+                }
+                self.pending.hid.reports.push(ReceivedReport::Data(frame));
+                self.receiver_observe(&bytes);
+            }
+            Translated::Rejected(error) => {
+                self.pending
+                    .hid
+                    .reports
+                    .push(ReceivedReport::Rejected { bytes, error });
+                self.invalidate_touch();
+                self.invalidate_receiver(receiver::Error::RejectedReport);
+            }
+            Translated::Boot => self.pending.hid.reports.push(ReceivedReport::Boot(bytes)),
+        }
+    }
+
+    /// Make the endpoint ready again after a transfer failed with `error`,
+    /// and wait before the next one. The acknowledged reset or clear ends
+    /// every queued transfer; without it the controller may still write
+    /// their slots, so they stay queued.
+    fn recover(&mut self, error: BlockError, now: u64) {
+        self.error.get_or_insert_with(|| error.clone());
+        self.invalidate_touch();
+        self.invalidate_receiver(receiver::Error::Transport);
+        let recovered = self
+            .controller
+            .borrow_mut()
+            .device(self.id)
+            .and_then(|mut device| {
+                if error == (BlockError::Device { status: STALL }) {
+                    device.clear(&self.endpoint)
+                } else {
+                    device.reset_endpoint(&self.endpoint)
+                }
+            });
+        if recovered.is_ok() {
+            self.queued.clear();
+        }
+        self.retry = Some(match self.retry {
+            None => Retry::first(now),
+            Some(retry) => retry.next(now),
+        });
+        // Only an endpoint that cannot be made ready again stops the
+        // interface: a transfer that keeps failing is tried again for as
+        // long as the device stays.
+        if let Err(recovery) = recovered {
+            let cause = format!(
+                "the endpoint could not be made ready again ({}) after {}",
+                super::xhci::explain(&recovery),
+                super::xhci::explain(&error)
+            );
+            self.fault(recovery, cause);
+        }
     }
 
     /// Take completed output without hardware access. After an interrupted
@@ -690,6 +780,11 @@ impl UsbInput {
     /// The last report received, as it arrived, for diagnostics.
     pub fn last_report(&self) -> &[u8] {
         self.translator.last_report()
+    }
+
+    /// Reports received since the interface started, for diagnostics.
+    pub fn received(&self) -> u64 {
+        self.received
     }
 
     /// Keyboard reports holding usages the native keyboard cannot report.

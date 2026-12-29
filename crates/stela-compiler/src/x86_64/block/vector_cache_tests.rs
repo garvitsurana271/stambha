@@ -47,7 +47,9 @@ fn word(random: &mut Random) -> u32 {
             | n << 5
             | d
     };
-    match random.below(138) {
+    // LD1 of one lane: Q:S:size of a byte's, whose top bits a wider one takes.
+    let lane = random.below(16);
+    match random.below(151) {
         0 => three(0x4ea0_8400),        // add vd.4s,vn.4s,vm.4s
         1 => three(0x6ea0_8400),        // sub vd.4s
         2 => three(0x0e20_8400),        // add vd.8b (D write)
@@ -192,6 +194,18 @@ fn word(random: &mut Random) -> u32 {
         134 => three(0x5e00_5000),       // sha256h2 qd,qn,vm.4s
         135 => 0x5e28_2800 | n << 5 | d, // sha256su0 vd.4s,vn.4s
         136 => three(0x5e00_6000),       // sha256su1 vd.4s,vn.4s,vm.4s
+        // Other writers of a lane or of a vector by halves.
+        137 => three(0x6e60_4400),       // ushl vd.8h
+        138 => three(0x4ee0_4400),       // sshl vd.2d
+        139 => three(0x7ee0_4400),       // ushl dd
+        140 => three(0x6e20_4c00),       // uqshl vd.16b
+        141 => three(0xce60_8000),       // sha512h qd,qn,vm.2d
+        142 => three(0xce60_8400),       // sha512h2 qd,qn,vm.2d
+        143 => 0x4e08_1c00 | 3 << 5 | d, // ins vd.d[0],x3
+        144 | 145 => 0x0d40_0020 | (lane & 7) << 10 | (lane & 8) << 27 | d, // ld1 {vd.b}[i],[x1]
+        146 | 147 => 0x0d40_4020 | (lane & 6) << 10 | (lane & 8) << 27 | d, // ld1 {vd.h}[i],[x1]
+        148 => 0x0d40_8020 | (lane & 4) << 10 | (lane & 8) << 27 | d, // ld1 {vd.s}[i],[x1]
+        149 => 0x0d40_8420 | (lane & 8) << 27 | d, // ld1 {vd.d}[i],[x1]
         _ => three(0x4e20_d400),         // fadd vd.4s (uncached)
     }
 }
@@ -450,6 +464,52 @@ fn kept_elements_and_lane_constants_run_as_the_frame_layout() {
             assert_eq!(exit, expected_exit, "{target:?} case {case}: {words:08x?}");
             assert_eq!(state, expected, "{target:?} case {case}: {words:08x?}");
         }
+    }
+}
+
+/// LD1 of one lane with a post-index, from X1 and from SP, between cached
+/// and uncached readers and writers of its vector, runs as the frame layout
+/// does.
+#[cfg(all(target_arch = "x86_64", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn a_lane_loaded_with_a_post_index_moves_the_base_and_keeps_the_other_lanes() {
+    let words = [
+        0x0ddf_9022_u32, // ld1 {v2.s}[1],[x1],#4
+        0x4ea2_8443,     // add v3.4s,v2.4s,v2.4s
+        0x4dc7_0422,     // ld1 {v2.b}[9],[x1],x7
+        0x4ddf_87e2,     // ld1 {v2.d}[1],[sp],#8
+        0x4e22_d444,     // fadd v4.4s,v2.4s,v2.4s (uncached)
+        0x0dc7_5822,     // ld1 {v2.h}[3],[x1],x7
+        0x4e22_d445,     // fadd v5.4s,v2.4s,v2.4s (uncached)
+    ];
+    let instructions = lift(&words);
+    let end = GuestAddress(0x1000 + 4 * words.len() as u64);
+    let frame = emit(&instructions, None, end);
+    let mut random = Random(0x1357_9bdf_0246_8ace);
+    for target in tiers() {
+        let (entered, _) = system(&instructions, end, target);
+        let mut memory = [0; WORDS];
+        let mut state = initial(&mut random, &mut memory);
+        state.fpsr = 0x10;
+        // Lanes that no FADD takes a slow path for.
+        for word in memory.iter_mut() {
+            *word = *word & 0x007f_ffff_007f_ffff | 0x3f80_0000_3f80_0000;
+        }
+        for vector in state.v.iter_mut().flatten() {
+            *vector = *vector & 0x007f_ffff_007f_ffff | 0x3f80_0000_3f80_0000;
+        }
+        let base = memory.as_ptr() as u64;
+        state.sp = base + 128;
+        state.x[7] = 24;
+        let mut expected = state.clone();
+        let expected_exit = native::run(&frame.x86_64_code, &mut expected);
+        let exit = native::run(&entered, &mut state);
+        assert_eq!(exit, expected_exit, "{target:?}");
+        assert_eq!(state, expected, "{target:?}");
+        assert_eq!([state.x[1], state.sp], [base + 4 + 48, base + 136]);
+        let bytes = |at: usize| memory[at / 8] >> (at % 8 * 8);
+        assert_eq!(state.v[2][0] >> 48, bytes(28) & 0xffff);
+        assert_eq!(state.v[2][1], memory[16]);
     }
 }
 
@@ -779,6 +839,7 @@ fn faults_at_every_access_recover_the_vectors_only_homes_hold() {
                                 crate::aarch64::simd::Operand::Memory { .. }
                                     | crate::aarch64::simd::Operand::MemoryPair { .. }
                                     | crate::aarch64::simd::Operand::MemoryRegisterOffset(_)
+                                    | crate::aarch64::simd::Operand::StructureMemory(_)
                             )
                     )
                 })

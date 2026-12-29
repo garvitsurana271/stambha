@@ -1322,7 +1322,9 @@ fn register_shift(
     // have been consumed, including d=n=m and scalar inactive-lane poisoning.
     let mut asm = code.asm();
     asm.alu(Alu::Xor, Size::Dword, R8, R8);
-    asm.alu(Alu::Xor, Size::Dword, R9, R9);
+    if operand.bytes == 16 {
+        asm.alu(Alu::Xor, Size::Dword, R9, R9);
+    }
     let bits = operand.lane_bytes * 8;
     for byte in (0..operand.bytes).step_by(usize::from(operand.lane_bytes)) {
         load_shift_lane(code, operand, byte, signed_source);
@@ -1358,14 +1360,15 @@ fn register_shift(
         }
         asm.alu(Alu::Or, Size::Qword, if byte < 8 { R8 } else { R9 }, Rax);
     }
-    // Commit both staged halves.
-    let mut asm = code.asm();
-    asm.mov_store(Size::Qword, guest(vector_offset(operand.destination)), R8);
-    asm.mov_store(
-        Size::Qword,
-        guest(vector_offset(operand.destination) + 8),
-        R9,
-    );
+    // Commit both staged halves in one store: a load of the whole vector
+    // takes its data from one store only, and would wait until two had
+    // reached the cache. MOVQ clears the high half of a shorter result.
+    code.asm().movq_to_xmm(0, R8);
+    if operand.bytes == 16 {
+        code.asm().movq_to_xmm(1, R9);
+        packed(code, Host::UnpackLowQword, 0, 1);
+    }
+    commit(code, operand.destination, 0);
 }
 
 #[cfg(test)]

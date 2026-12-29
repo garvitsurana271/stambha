@@ -5,6 +5,9 @@ use super::super::parallel::{Hub, Kick};
 use super::*;
 
 const RET: u32 = 0xd65f_03c0;
+/// The word of the smallest block that ends with a transfer, for tests of
+/// how many a window holds: a RET's block also looks at its call's frame.
+const BR_X0: u32 = 0xd61f_0000;
 const ADD: u32 = 0x9100_0400; // add x0, x0, #1
 /// A window of four parts of a page each: a few blocks fill a part.
 const WINDOW: usize = 4 * 4096;
@@ -99,6 +102,46 @@ fn the_serial_lane_installs_into_its_arena_and_retires_parts_in_turn() {
             .into_iter()
             .all(|(_, slot)| machine.code.blocks.record(slot).live())
     );
+}
+
+/// An exit out of its page links through a cell, and in an arena, whose one
+/// window holds every block, its tail jumps straight to the block the cell
+/// holds.
+#[test]
+fn a_cell_tail_in_the_arena_jumps_straight_to_the_block_its_cell_holds() {
+    let mut words = vec![0; 1025];
+    words[0] = 0x1400_0400; // b .+0x1000
+    words[1024] = RET;
+    let mut memory = vec![0u8; 64 * 4096];
+    let mut machine = arena_machine_of(&words, &mut memory);
+    let base = machine.cpu.pc;
+    let far = base + 0x1000;
+    let exit = |next_pc, kind: ExitKind| NativeExit::Exit {
+        next_pc,
+        kind: kind as u64,
+    };
+    machine.host.exits = vec![exit(far, ExitKind::Direct), exit(base, ExitKind::Return)];
+    machine.step().unwrap();
+    machine.step().unwrap();
+    let first = &machine.code.blocks[0];
+    let start = first.code.0 as u64;
+    let (site, held) = (0..4096)
+        .find_map(|at| {
+            let cache = machine.code.cache();
+            Some((start + at, cache.targets.site_cell(start + at)?))
+        })
+        .expect("a cell");
+    assert_eq!(held.pc, far);
+    // The site's jump leads to the tail, whose 39 bytes before the direct
+    // jump are the two MOVABS, the word, the call, the compare and the JNE.
+    let target = |at: u64| {
+        // SAFETY: a jump the engine wrote into `memory`, which lives.
+        let bytes = unsafe { *(at as *const [u8; 5]) };
+        assert_eq!(bytes[0], 0xe9);
+        let relative = i32::from_le_bytes(bytes[1..].try_into().unwrap());
+        (at + 5).wrapping_add_signed(relative.into())
+    };
+    assert_eq!(target(target(site) + 39), held.entry);
 }
 
 /// Two machines of one board: the second joins the first's code.
@@ -1664,7 +1707,8 @@ fn pes_of_every_shard_install_link_and_retire_at_once_and_the_index_stays_whole(
 #[test]
 fn the_board_counts_why_it_compiles_a_block_again() {
     let mut memory = vec![0u8; WINDOW];
-    let mut machine = arena_machine(&mut memory);
+    let words = vec![BR_X0; 4 * FETCH_PAGE as usize / 4];
+    let mut machine = arena_machine_of(&words, &mut memory);
     let base = machine.cpu.pc;
     let churn = |machine: &Machine<FakeHost, NoDevices>| machine.code.churn_counts();
     // A loop over more blocks than the ring holds: once round, each block
@@ -1746,7 +1790,7 @@ fn hot_blocks_survive_many_turns_of_cold_code_in_the_tenured_generation() {
     // Sixteen parts of a page: about 128 blocks each, and cold code that
     // comes back only after eight turns, past the age that promotes.
     let mut memory = vec![0u8; 16 * 4096];
-    let words = vec![RET; 16 * 1024];
+    let words = vec![BR_X0; 16 * 1024];
     let mut machine = arena_machine_over(&words, &mut memory);
     let base = machine.cpu.pc;
     const HOT: u64 = 64;

@@ -82,6 +82,7 @@ use stela_drivers::{
     platform::work::{
         WorkError,
         service::{Clock, Domain, Idle},
+        step_counts,
     },
     probe::{NativeServices, ServiceError},
 };
@@ -156,6 +157,9 @@ const MOVED_LOCK_WAIT_MICROS: u64 = 50;
 static TURN: Turn = Turn::new();
 /// One wake of a sleeping PE for each episode of held-back work.
 static WAKES: Wakes = Wakes::new();
+/// One wake for each episode of raised work that a pump could not take, as
+/// the host drivers' lock was taken ([`pump_as`]).
+static UNTAKEN_WAKES: Wakes = Wakes::new();
 
 /// The firmware's ACPI VFCT table, copied while the loader root mapped it:
 /// the video BIOS images firmware publishes for GPUs without an option ROM
@@ -537,6 +541,15 @@ fn call_idle_core() -> bool {
     // SAFETY: the save above, on this processor.
     unsafe { core::arch::asm!("push {}", "popfq", in(reg) flags) };
     called
+}
+
+/// Whether [`call_idle_core`] would find a PE to call: one other than the
+/// boot PE whose guest sleeps waiting for an interrupt. It calls none.
+#[cfg(feature = "nvk")]
+fn idle_core_sleeps() -> bool {
+    // SAFETY: a published hub is leaked, so it lives for the boot.
+    unsafe { HUB.load(Ordering::Acquire).as_ref() }
+        .is_some_and(|hub| hub.server_sleeps(BOOT_PE.load(Ordering::Relaxed)))
 }
 
 /// Calls a core for raised work: a PE whose guest waits for an interrupt
@@ -5360,10 +5373,10 @@ struct PumpCounts {
     delay: AtomicU64,
     delay_longest: AtomicU64,
     /// The longest single step, which no budget ends: one Linux task run
-    /// until it sleeps. With the host's mapping shootdowns during it and the
-    /// posted calls (request code plus one) workers were performing as it
-    /// began.
-    step_longest: AtomicU64,
+    /// until it sleeps. With what it ran, the host's mapping shootdowns
+    /// during it and the posted calls (request code plus one) workers were
+    /// performing as it began.
+    step_longest: step_counts::Longest,
     step_shootdowns: AtomicU64,
     step_serving: [AtomicU32; 4],
     /// Linux steps the pumps ran.
@@ -5442,7 +5455,7 @@ static PUMPS: PumpCounts = PumpCounts {
     longest: AtomicU64::new(0),
     delay: AtomicU64::new(0),
     delay_longest: AtomicU64::new(0),
-    step_longest: AtomicU64::new(0),
+    step_longest: step_counts::Longest::new(),
     step_shootdowns: AtomicU64::new(0),
     step_serving: [const { AtomicU32::new(0) }; 4],
     steps: AtomicU64::new(0),
@@ -5472,10 +5485,11 @@ fn shootdowns() -> u64 {
     0
 }
 
-/// Notes a step of `ticks` that began with `serving` and overlapped
-/// `shot` shootdowns, when it is the longest since the last report.
+/// Notes the step that just returned, of `ticks`, which began with
+/// `serving` and overlapped `shot` shootdowns, when it is the longest since
+/// the last report.
 fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
-    if PUMPS.step_longest.fetch_max(ticks, Ordering::Relaxed) < ticks {
+    if PUMPS.step_longest.note(ticks, step_counts::last_ran) {
         PUMPS.step_shootdowns.store(shot, Ordering::Relaxed);
         for (into, code) in PUMPS.step_serving.iter().zip(serving) {
             into.store(code, Ordering::Relaxed);
@@ -5483,16 +5497,21 @@ fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
     }
 }
 
-/// Since when the environment has had work ready, as a TSC value: events
-/// raised or its deadline passed.
-fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
-    let raised = gpu.events.pending.load(Ordering::Acquire).then(|| {
+/// Since when the environment has had events raised, as a TSC value.
+fn raised_since(gpu: &Installed, now: u64) -> Option<u64> {
+    gpu.events.pending.load(Ordering::Acquire).then(|| {
         // An event raised as a pump cleared its time ages from here.
         match PENDING_SINCE.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => now,
             Err(since) => since.min(now),
         }
-    });
+    })
+}
+
+/// Since when the environment has had work ready, as a TSC value: events
+/// raised or its deadline passed.
+fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
+    let raised = raised_since(gpu, now);
     let next = gpu.next.load(Ordering::Relaxed);
     let due = (now >= next).then_some(next);
     match (raised, due) {
@@ -5619,7 +5638,21 @@ pub(super) fn pump_waiting_pe(guest_work: &dyn Fn() -> bool) {
 /// Run what is ready from the host core (`--host-core on`, `host_core`), as
 /// a waiting PE does whose guest never has work: whether work was ready.
 pub(super) fn pump_host_core() -> bool {
-    pump_off_boot_cpu(&|| false)
+    if pump_off_boot_cpu(&|| false) {
+        return true;
+    }
+    #[cfg(feature = "nvk")]
+    if !on_boot_cpu()
+        && may_move()
+        && let Some(gpu) = installed()
+        && look_pending(host::rdtsc())
+    {
+        let started = host::rdtsc();
+        run_look(gpu);
+        PumpPart::Look.add(host::rdtsc().wrapping_sub(started));
+        return true;
+    }
+    false
 }
 
 /// [`pump_waiting_pe`]'s body: whether work was ready, and so pumped.
@@ -5744,14 +5777,7 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
                 break;
             }
         }
-        let next = match gpu.domain.next_deadline()? {
-            Some(next) => {
-                let left = next.saturating_sub(gpu.time.now_ns()?);
-                host::rdtsc().saturating_add(gpu.tsc_after(left))
-            }
-            None => u64::MAX,
-        };
-        gpu.next.store(next, Ordering::Relaxed);
+        update_next_deadline(gpu)?;
         Ok(())
     };
     // A waiting PE waits briefly for the lock: a poster running Linux for
@@ -5768,8 +5794,13 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
         }
         None => {
             // The host drivers' lock was taken: whoever holds it runs Linux
-            // or a driver, and the work stays pending for the next pump.
+            // or a driver, and the work stays pending for the next pump. An
+            // event raised while this processor held the turn called no core
+            // ([`call_for_work`]), so one is called now, once an episode.
             PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
+            if turn.release_untaken(&UNTAKEN_WAKES, || raised_since(gpu, host::rdtsc())) {
+                call_for_work();
+            }
             return;
         }
     }
@@ -5788,18 +5819,14 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
         call_for_work();
     }
+    // Keep guest APs out of `PumpPart::Look` (which runs `upkeep` /
+    // `vkFreeMemory` and cannot yield to `guest_work`) while the dedicated
+    // `host_core` serves: it polls `look_pending` itself (`pump_host_core`).
+    // Without one nothing else polls for the look, so whoever pumped looks.
     #[cfg(feature = "nvk")]
-    match look_due(gpu) {
-        Look::Device => {
-            gate::interrupted();
-            gate::watch_completions();
-        }
-        Look::Waiters => gate::watch_completions(),
-        Look::No => {}
+    if boot || super::host_core::here() || !super::host_core::takes_pump() {
+        run_look(gpu);
     }
-    // A lost GPU that did not reopen, with no other to serve macOS.
-    #[cfg(feature = "nvk")]
-    gate::watch_losses();
     lap(PumpPart::Look);
     // The pipelines the device added go to the store's file, queued a
     // piece at a time, from the boot CPU.
@@ -5810,6 +5837,21 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     let took = host::rdtsc().wrapping_sub(entered);
     PUMPS.ticks.fetch_add(took, Ordering::Relaxed);
     PUMPS.longest.fetch_max(took, Ordering::Relaxed);
+}
+
+/// Refresh Linux's next timer deadline on `gpu` before leaving a dispatch,
+/// under the host drivers' lock the dispatch holds: the run loop and
+/// [`ready_since`] know no other time a timer comes due.
+fn update_next_deadline(gpu: &Installed) -> Result<(), WorkError> {
+    let next = match gpu.domain.next_deadline()? {
+        Some(next) => {
+            let left = next.saturating_sub(gpu.time.now_ns()?);
+            host::rdtsc().saturating_add(gpu.tsc_after(left))
+        }
+        None => u64::MAX,
+    };
+    gpu.next.store(next, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Run Linux on this processor, not the boot CPU, for a call it posted and
@@ -5844,6 +5886,7 @@ fn serve_posted(gpu: &Installed, waiting: &dyn Fn() -> bool) -> Option<bool> {
                 break;
             }
         }
+        update_next_deadline(gpu)?;
         Ok(())
     })?;
     if let Err(error) = ran {
@@ -5925,7 +5968,8 @@ fn pump_waiting() {
 /// long ready work waited for the boot PE's pumps and the
 /// waiting PEs'. And `total_us=enter/children/steps/leave/look:…` the
 /// pumps' time by [`PumpPart`], then `part_longest_us=…` the longest each
-/// part took in one pump. Then `\nGPU LINUX timers=… works=… sleepers=… timeouts=…
+/// part took in one pump, then what the longest step ran ([`step_ran`]).
+/// Then `\nGPU LINUX timers=… works=… sleepers=… timeouts=…
 /// steps=…` ([`linux_report`]).
 pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
     let gpu = installed()?;
@@ -5952,6 +5996,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
     if serving.is_empty() {
         serving.push('-');
     }
+    let (step_longest, ran) = PUMPS.step_longest.take();
     let [device, pages, files, stacks] = UNMAPS.each_ref().map(take);
     let boot = take(&PUMPS.by_taker[Taker::Boot as usize]);
     let waiting = take(&PUMPS.by_taker[Taker::Waiting as usize]);
@@ -5979,7 +6024,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
         micros(delay.checked_div(runs).unwrap_or(0)),
         micros(take(&PUMPS.delay_longest)),
         next_timer(),
-        micros(take(&PUMPS.step_longest)),
+        micros(step_longest),
         take(&PUMPS.step_shootdowns),
         take(&PUMPS.by_taker[Taker::Poster as usize]),
         take(&PUMPS.woken),
@@ -6006,13 +6051,49 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
         .map(|part| format!("{}", micros(take(part))))
         .collect();
     let pumps = format!(
-        "{pumps} total_us={names}/{} part_longest_us={names}/{}",
+        "{pumps} total_us={names}/{} part_longest_us={names}/{} {}",
         parts.join("/"),
         longest.join("/"),
+        step_ran(ran, tsc_hz),
         names = PumpPart::NAMES.join("/"),
     );
     let linux = linux_report(take(&PUMPS.steps), tsc_hz);
     Some(pumps + &linux + &nvkm)
+}
+
+/// `step_task=ID/SEQUENCE step_works=N step_ran=work:+0x…/US step_timers=N
+/// step_timer=+0x…/US`: what the longest step ran, as [`step_counts::Ran`]
+/// kept it: its task and job, how many work items ran in it, the longest
+/// single stretch (`work` for an item, `task` for a thread's own code) with
+/// its function as an offset in this image (`-` for none, a worker between
+/// items or a hosted driver's thread) and microseconds, and the timer
+/// callbacks with the longest. `step_ran=-` alone when no step ran, or one
+/// was being noted meanwhile.
+fn step_ran(ran: Option<step_counts::StepRan>, tsc_hz: u64) -> String {
+    unsafe extern "C" {
+        static __ImageBase: u8;
+    }
+    let Some(ran) = ran else {
+        return "step_ran=-".into();
+    };
+    let base = &raw const __ImageBase as u64;
+    let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(tsc_hz.max(1));
+    let offset = |function: u64| match function {
+        0 => String::from("-"),
+        function => format!("+{:#x}", function.wrapping_sub(base)),
+    };
+    format!(
+        "step_task={}/{} step_works={} step_ran={}:{}/{} step_timers={} step_timer={}/{}",
+        ran.task,
+        ran.sequence,
+        ran.works,
+        if ran.work { "work" } else { "task" },
+        offset(ran.function),
+        micros(ran.ticks),
+        ran.timers,
+        offset(ran.timer_function),
+        micros(ran.timer_ticks),
+    )
 }
 
 /// `compat/stela/counts.h`: `struct stela_linux_count_kind`.
@@ -6030,29 +6111,118 @@ struct LinuxCounts {
     works: LinuxCountKind,
     sleepers: LinuxCountKind,
     timeouts: AtomicUsize,
+    /// `void (*)(unsigned long, unsigned int)`, null until [`profile_steps`].
+    step_ran: AtomicPtr<()>,
+    current_checks: LinuxCheck,
+    thread_info_checks: LinuxCheck,
+}
+
+/// `compat/stela/counts.h`: `struct stela_linux_check`.
+#[repr(C)]
+struct LinuxCheck {
+    calls: AtomicUsize,
+    samples: AtomicUsize,
+    ticks: AtomicUsize,
+    empty_ticks: AtomicUsize,
+}
+
+impl LinuxCheck {
+    /// `calls/mean_ticks` since `reported`, which moves up: the environment's
+    /// words only grow, as its plain stores could undo a clear.
+    fn line(&self, reported: &[AtomicUsize; 4]) -> String {
+        let words = [&self.calls, &self.samples, &self.ticks, &self.empty_ticks];
+        let [calls, samples, ticks, empty] = core::array::from_fn(|index| {
+            let now = words[index].load(Ordering::Relaxed);
+            now.wrapping_sub(reported[index].swap(now, Ordering::Relaxed))
+        });
+        let mean = ticks
+            .saturating_sub(empty)
+            .checked_div(samples)
+            .unwrap_or(0);
+        format!("{calls}/{mean}")
+    }
+}
+
+/// The environment's counters.
+fn linux_counts() -> &'static LinuxCounts {
+    unsafe extern "C" {
+        /// `compat/kernel/counts.c`, which updates it only atomically.
+        static stela_linux_counts: LinuxCounts;
+    }
+    // SAFETY: a static the environment and this image update only atomically.
+    unsafe { &stela_linux_counts }
+}
+
+/// `step_ran` of `compat/stela/counts.h`: a Linux task did `function` until
+/// now, or leaves its processor doing it.
+extern "C" fn linux_step_ran(function: usize, leaving: u32) {
+    let times = &stela_drivers::platform::work::step_times::STEP_TIMES;
+    if leaving == 0 {
+        times.charge(function as u64, host::rdtsc());
+    } else {
+        times.leave(function as u64);
+    }
+}
+
+/// `--profile`: the Linux steps' time is charged to the tasks and functions
+/// they ran and the checks of the current task are counted, for the report's
+/// `GPU STEPS`.
+pub(super) fn profile_steps() {
+    stela_drivers::platform::work::step_times::STEP_TIMES.turn_on();
+    let ran: extern "C" fn(usize, u32) = linux_step_ran;
+    linux_counts()
+        .step_ran
+        .store(ran as *mut (), Ordering::Relaxed);
+}
+
+/// `\nGPU STEPS tasks_us=… functions_us=… current_checks=N/T
+/// thread_info_checks=N/T`, with `--profile` only: whom `step_us`'s body on
+/// the `GPU LINUX` line went to since the last report
+/// (`step_times::Taken::line`), whose entries add up to it but for a step
+/// under way: work items and Linux's own threads by function, as an offset in
+/// this image, and every other task by what it is for. A worker's time is
+/// charged after each item, with what it took to find it; `worker_thread`
+/// has what follows the last. An interrupt is in the time of the step it
+/// came in. Then the calls of Linux's `current` and `current_thread_info()`
+/// on a task, and the mean time-stamp counter ticks of the checks each makes,
+/// from one call in 1,024. Counting them adds to every step's time.
+fn step_times_report(tsc_hz: u64) -> String {
+    unsafe extern "C" {
+        static __ImageBase: u8;
+    }
+    static REPORTED: [[AtomicUsize; 4]; 2] = [const { [const { AtomicUsize::new(0) }; 4] }; 2];
+    let Some(taken) = stela_drivers::platform::work::step_times::STEP_TIMES.take() else {
+        return String::new();
+    };
+    let counts = linux_counts();
+    format!(
+        "\nGPU STEPS {} current_checks={} thread_info_checks={}",
+        taken.line((&raw const __ImageBase).addr() as u64, tsc_hz),
+        counts.current_checks.line(&REPORTED[0]),
+        counts.thread_info_checks.line(&REPORTED[1]),
+    )
 }
 
 /// `\nGPU LINUX timers=+0x…:N,… works=… sleepers=… timeouts=N steps=N`:
 /// since the last report, the timer callbacks (timer-list and
-/// high-resolution) and work items that ran in the environment, most first,
-/// by function as an offset in this image (`other:N` for the rest), the tasks
-/// a timeout woke by the work item or thread function they ran (`-` for
-/// neither) and in all, and the Linux steps the pumps ran. Then
+/// high-resolution) that ran in the environment and its workers'
+/// `cond_resched` calls by work item (one after each item and any the item
+/// makes, so at least the items that ran), most first, by function as an
+/// offset in this image (`other:N` for the rest), the tasks a timeout woke by
+/// the work item or thread function they ran (`-` for neither) and in all,
+/// and the Linux steps the pumps ran. Then
 /// `step_us=select/body/after empty_us=N empties=N scans=N locks=N clocks=N`:
 /// the work dispatchers' time (all runtimes) in steps that ran a task (entry to the switch, the
 /// task's run, return to exit), its time and count of steps that found
 /// nothing, its job-slot scans for idle tasks, its queue locks, and the
-/// native clock's samples.
+/// native clock's samples. Then [`step_times_report`]'s line.
 fn linux_report(steps: u64, tsc_hz: u64) -> String {
     /// Functions listed per kind.
     const TOP: usize = 4;
     unsafe extern "C" {
-        /// `compat/kernel/counts.c`, which updates it only atomically.
-        static stela_linux_counts: LinuxCounts;
         static __ImageBase: u8;
     }
-    // SAFETY: counters the environment updates only atomically.
-    let counts = unsafe { &stela_linux_counts };
+    let counts = linux_counts();
     let base = &raw const __ImageBase as usize;
     let list = |kind: &LinuxCountKind| {
         let mut taken: Vec<(usize, usize)> = kind
@@ -6093,10 +6263,10 @@ fn linux_report(steps: u64, tsc_hz: u64) -> String {
         line
     };
     let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(tsc_hz.max(1));
-    let step = stela_drivers::platform::work::step_counts::take();
+    let step = step_counts::take();
     format!(
         "\nGPU LINUX timers={} works={} sleepers={} timeouts={} steps={steps} \
-         step_us={}/{}/{} empty_us={} empties={} scans={} locks={} clocks={}",
+         step_us={}/{}/{} empty_us={} empties={} scans={} locks={} clocks={}{}",
         list(&counts.timers),
         list(&counts.works),
         list(&counts.sleepers),
@@ -6109,6 +6279,7 @@ fn linux_report(steps: u64, tsc_hz: u64) -> String {
         step.scans,
         step.locks,
         crate::native_clock::SAMPLES.swap(0, Ordering::Relaxed),
+        step_times_report(tsc_hz),
     )
 }
 
@@ -6280,6 +6451,30 @@ fn look_due(gpu: &Installed) -> Look {
     } else {
         Look::Device
     }
+}
+
+#[cfg(feature = "nvk")]
+/// Whether a device/waiter look or loss check is pending without consuming its flags.
+fn look_pending(now: u64) -> bool {
+    LOOKED.load(Ordering::Relaxed) != FIRED.load(Ordering::Acquire)
+        || LOOK.load(Ordering::Acquire)
+        || gate::loss_due()
+        || now >= NEXT_LOOK.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "nvk")]
+/// Run the device completion/upkeep look and loss watch on `gpu`.
+fn run_look(gpu: &Installed) {
+    match look_due(gpu) {
+        Look::Device => {
+            gate::interrupted();
+            gate::watch_completions();
+        }
+        Look::Waiters => gate::watch_completions(),
+        Look::No => {}
+    }
+    // A lost GPU that did not reopen, with no other to serve macOS.
+    gate::watch_losses();
 }
 
 #[cfg(feature = "nvk")]

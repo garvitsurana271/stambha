@@ -683,6 +683,77 @@ pub fn translate_noting(
     )
 }
 
+/// A leaf a walk translated for a data access, and the table that holds it,
+/// from which its neighbours there translate ([`translate_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkLeaf {
+    point: stage1::Point,
+    /// The leaf's translation before CTRR limits it, which depends on the
+    /// output address.
+    translation: Translation,
+    requester: Requester,
+}
+
+/// [`translate_noting`] for a data access, and the leaf it translated where
+/// stage 1 alone made the translation from a descriptor.
+pub fn translate_leaf(
+    controls: &Controls,
+    address: u64,
+    access: Access,
+    requester: Requester,
+    memory: &mut dyn TableMemory,
+) -> (Outcome, Option<WalkTable>, Option<WalkLeaf>) {
+    let mut reached = None;
+    let outcome = full_from(
+        controls,
+        address,
+        access,
+        requester,
+        None,
+        memory,
+        None,
+        &mut reached,
+    );
+    let leaf = match (outcome, reached, second_stage(controls)) {
+        (Outcome::Mapped(translation), Some(point), Ok(None)) if access != Access::Execute => {
+            Some(WalkLeaf {
+                point,
+                translation,
+                requester,
+            })
+        }
+        _ => None,
+    };
+    (
+        limited(controls, access, requester, outcome),
+        reached.map(WalkTable),
+        leaf,
+    )
+}
+
+/// The translation of `address` by its own entry of the table that holds
+/// `leaf`, which a walk under the same `controls` translated
+/// ([`translate_leaf`]) for the same requester: [`translate_from`]'s mapped
+/// outcome, from one descriptor read. The leaves of a run a guest mapped at
+/// once differ in their output address alone, and only that is worked out
+/// again. `None` leaves the address to [`translate_from`]: an entry that
+/// differs otherwise, or whose access faults.
+pub fn translate_beside(
+    controls: &Controls,
+    leaf: &WalkLeaf,
+    address: u64,
+    access: Access,
+    memory: &mut (impl TableMemory + ?Sized),
+) -> Option<Translation> {
+    let translation = leaf
+        .point
+        .beside(&leaf.translation, address, access, memory)?;
+    match controls.ctrr.limit(translation, access, leaf.requester) {
+        Outcome::Mapped(translation) => Some(translation),
+        _ => None,
+    }
+}
+
 /// [`translate`] with stage 1 starting at `table`, which a walk under the
 /// same `controls` noted ([`translate_noting`]), when it holds `address`;
 /// from the translation table base otherwise. The outcome equals

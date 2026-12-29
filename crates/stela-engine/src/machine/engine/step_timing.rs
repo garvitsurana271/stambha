@@ -3,8 +3,10 @@
 //! The host supplies the clock ([`super::Host::profile_ticks`]); while off,
 //! each phase boundary costs one branch.
 
+mod hot_total;
 pub mod pc_samples;
 mod regions;
+pub use hot_total::{AsidTotal, HotTotal, TOTAL_BLOCKS, TotalCounts};
 pub use pc_samples::{BlockSample, NO_BLOCK, PcBlock, PcHit, PcSamples};
 pub use regions::{CodeRegion, block_regions, pointer_service_calls};
 
@@ -1555,6 +1557,10 @@ impl Level {
 /// chosen one of them: each transfer of native code is equally likely to be
 /// the sample, which ranks blocks by the native work in them rather than by
 /// where they exit. A sample is the entered block's guest PC and [`Level`].
+///
+/// It holds one beat's samples, which every PE adds under the hub's lock: a
+/// table of a fixed size, where a sample costs at most [`PROBES`] entries.
+/// [`HotTotal`] adds the beats up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HotBlocks {
     /// Open-addressed `(pc, level, count)` entries, [`HOT_BLOCKS`] of them
@@ -1579,16 +1585,24 @@ pub struct HotBlocks {
 /// for an ASID the host cannot map to a process name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AsidSamples {
-    /// Open-addressed address spaces, [`ASID_SLOTS`] once the first sample
-    /// is added; samples past them are in `other`.
-    pub spaces: alloc::vec::Vec<AsidSpace>,
+    pub spaces: AsidSpaces,
     /// Open-addressed EL0 blocks keyed by ASID and PC ([`AsidBlock`]),
-    /// [`ASID_BLOCKS`] of them; samples past them count only by space.
+    /// [`ASID_BLOCKS`] of them once the first EL0 sample is added.
     pub blocks: alloc::vec::Vec<AsidBlock>,
+    /// EL0 samples counted by space whose block found no room.
+    pub no_block: u64,
+}
+
+/// Samples by address space and [`Level`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsidSpaces {
+    /// Open-addressed, [`ASID_SLOTS`] once the first sample is added;
+    /// samples of spaces past them are in `other`.
+    slots: alloc::vec::Vec<AsidSpace>,
     pub other: u64,
 }
 
-/// One address space's samples ([`AsidSamples`]).
+/// One address space's samples ([`AsidSpaces`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AsidSpace {
     pub asid: u16,
@@ -1609,10 +1623,15 @@ pub struct AsidBlock {
     pub count: u64,
 }
 
-/// The address spaces [`AsidSamples`] holds apart.
+/// The address spaces [`AsidSpaces`] holds apart.
 pub const ASID_SLOTS: usize = 512;
-/// The EL0 blocks by address space [`AsidSamples`] holds apart.
-pub const ASID_BLOCKS: usize = 4096;
+/// The slots for EL0 blocks by address space in one beat's [`AsidSamples`].
+pub const ASID_BLOCKS: usize = 1 << 14;
+/// The entries a sample looks at in [`HotBlocks`]' and [`AsidSamples`]'
+/// tables of blocks before it counts as one without room. The tables are
+/// larger than a busy beat's blocks, so that few samples get that far; a
+/// table that filled up all the same costs each this much and no more.
+pub const PROBES: usize = 64;
 
 /// A slot of an open-addressed table of `slots` (a power of two) for `key`:
 /// where its probe starts.
@@ -1620,26 +1639,65 @@ fn probe_start(key: u64, slots: usize) -> usize {
     (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - slots.ilog2())) as usize
 }
 
+impl AsidSpaces {
+    /// Count `count` samples at `level` in address space `asid`; whether
+    /// the space had room.
+    fn add(&mut self, asid: u16, level: Level, count: u64) -> bool {
+        if self.slots.is_empty() {
+            self.slots = alloc::vec![AsidSpace::default(); ASID_SLOTS];
+        }
+        let start = probe_start(u64::from(asid), ASID_SLOTS);
+        let space = (0..ASID_SLOTS / 8)
+            .map(|probe| (start + probe) % ASID_SLOTS)
+            .find(|&slot| self.slots[slot].total() == 0 || self.slots[slot].asid == asid);
+        let Some(slot) = space else {
+            self.other += count;
+            return false;
+        };
+        self.slots[slot].asid = asid;
+        self.slots[slot].samples[level as usize] += count;
+        true
+    }
+
+    /// Add every sample `beat` holds.
+    fn merge(&mut self, beat: &Self) {
+        for space in beat.counted() {
+            for level in [Level::User, Level::Kernel, Level::Guarded] {
+                let count = space.samples[level as usize];
+                if count != 0 {
+                    self.add(space.asid, level, count);
+                }
+            }
+        }
+        self.other += beat.other;
+    }
+
+    /// The address spaces with samples.
+    pub fn counted(&self) -> impl Iterator<Item = &AsidSpace> {
+        self.slots.iter().filter(|space| space.total() != 0)
+    }
+
+    /// The `shown` address spaces with the most samples, most first.
+    pub fn top(&self, shown: usize) -> alloc::vec::Vec<AsidSpace> {
+        let mut spaces: alloc::vec::Vec<AsidSpace> = self.counted().copied().collect();
+        spaces.sort_unstable_by(|a, b| b.total().cmp(&a.total()).then(a.asid.cmp(&b.asid)));
+        spaces.truncate(shown);
+        spaces
+    }
+}
+
 impl AsidSamples {
     /// Count `count` samples at `level` in address space `asid`, and an EL0
     /// sample's block at `pc` apart.
     pub fn add(&mut self, asid: u16, pc: u64, level: Level, count: u64) {
-        self.allocate();
-        let start = probe_start(u64::from(asid), ASID_SLOTS);
-        let space = (0..ASID_SLOTS / 8)
-            .map(|probe| (start + probe) % ASID_SLOTS)
-            .find(|&slot| self.spaces[slot].total() == 0 || self.spaces[slot].asid == asid);
-        let Some(slot) = space else {
-            self.other += count;
-            return;
-        };
-        self.spaces[slot].asid = asid;
-        self.spaces[slot].samples[level as usize] += count;
-        if level != Level::User {
+        if !self.spaces.add(asid, level, count) || level != Level::User {
             return;
         }
+        if self.blocks.is_empty() {
+            self.blocks = alloc::vec![AsidBlock::default(); ASID_BLOCKS];
+        }
         let start = probe_start(pc ^ u64::from(asid) << 48, ASID_BLOCKS);
-        for probe in 0..ASID_BLOCKS / 8 {
+        for probe in 0..PROBES {
             let block = &mut self.blocks[(start + probe) % ASID_BLOCKS];
             if block.count == 0 {
                 *block = AsidBlock { asid, pc, count: 0 };
@@ -1649,82 +1707,30 @@ impl AsidSamples {
                 return;
             }
         }
+        self.no_block += count;
     }
 
-    /// Add every sample `other` holds.
-    pub fn merge(&mut self, other: &Self) {
-        // EL0 samples by block first, each address space's held ones
-        // counted, then the rest of every space's samples.
-        let mut held = alloc::collections::BTreeMap::<u16, u64>::new();
-        for block in other.blocks.iter().filter(|block| block.count != 0) {
-            self.add(block.asid, block.pc, Level::User, block.count);
-            *held.entry(block.asid).or_default() += block.count;
-        }
-        for space in other.spaces.iter().filter(|space| space.total() != 0) {
-            for level in [Level::Kernel, Level::Guarded] {
-                let count = space.samples[level as usize];
-                if count != 0 {
-                    self.add(space.asid, 0, level, count);
-                }
-            }
-            let user = space.samples[Level::User as usize];
-            let rest = user.saturating_sub(held.get(&space.asid).copied().unwrap_or(0));
-            if rest != 0 {
-                self.add_space_only(space.asid, rest);
-            }
-        }
-        self.other += other.other;
-    }
-
-    /// The tables, once the first sample comes.
-    fn allocate(&mut self) {
-        if self.spaces.is_empty() {
-            self.spaces = alloc::vec![AsidSpace::default(); ASID_SLOTS];
-            self.blocks = alloc::vec![AsidBlock::default(); ASID_BLOCKS];
-        }
-    }
-
-    /// EL0 samples of `asid` whose block no table held.
-    fn add_space_only(&mut self, asid: u16, count: u64) {
-        self.allocate();
-        let start = probe_start(u64::from(asid), ASID_SLOTS);
-        match (0..ASID_SLOTS / 8)
-            .map(|probe| (start + probe) % ASID_SLOTS)
-            .find(|&slot| self.spaces[slot].total() == 0 || self.spaces[slot].asid == asid)
-        {
-            Some(slot) => {
-                self.spaces[slot].asid = asid;
-                self.spaces[slot].samples[Level::User as usize] += count;
-            }
-            None => self.other += count,
-        }
-    }
-
-    /// The `shown` address spaces with the most samples, most first.
-    pub fn top(&self, shown: usize) -> alloc::vec::Vec<AsidSpace> {
-        let mut spaces: alloc::vec::Vec<AsidSpace> = self
-            .spaces
-            .iter()
-            .filter(|space| space.total() != 0)
-            .copied()
-            .collect();
-        spaces.sort_unstable_by(|a, b| b.total().cmp(&a.total()).then(a.asid.cmp(&b.asid)));
-        spaces.truncate(shown);
-        spaces
+    /// The EL0 blocks with samples.
+    pub fn counted(&self) -> impl Iterator<Item = &AsidBlock> {
+        self.blocks.iter().filter(|block| block.count != 0)
     }
 
     /// The `shown` EL0 blocks of `asid` with the most samples, most first.
     pub fn top_blocks(&self, asid: u16, shown: usize) -> alloc::vec::Vec<AsidBlock> {
-        let mut blocks: alloc::vec::Vec<AsidBlock> = self
-            .blocks
-            .iter()
-            .filter(|block| block.count != 0 && block.asid == asid)
-            .copied()
-            .collect();
-        blocks.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.pc.cmp(&b.pc)));
-        blocks.truncate(shown);
-        blocks
+        let blocks = self.counted().filter(|block| block.asid == asid);
+        most_sampled(blocks.copied().collect(), shown)
     }
+}
+
+/// The `shown` of one address space's `blocks` with the most samples, most
+/// first.
+fn most_sampled(
+    mut blocks: alloc::vec::Vec<AsidBlock>,
+    shown: usize,
+) -> alloc::vec::Vec<AsidBlock> {
+    blocks.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.pc.cmp(&b.pc)));
+    blocks.truncate(shown);
+    blocks
 }
 
 /// A sampled transfer of a block's RET, BLR or BR form ([`HotBlocks`]):
@@ -1843,8 +1849,8 @@ pub struct HotBlock {
     pub count: u64,
 }
 
-/// The blocks [`HotBlocks`] holds apart.
-pub const HOT_BLOCKS: usize = 8192;
+/// The slots for blocks in one beat's [`HotBlocks`].
+pub const HOT_BLOCKS: usize = 1 << 15;
 /// One run in this many is sampled.
 pub const HOT_SAMPLE_EVERY: u32 = 16;
 /// A sampled run's budget is at most this many transfers.
@@ -1858,9 +1864,8 @@ impl HotBlocks {
         }
         self.samples[level as usize] += count;
         let key = pc ^ (level as u64) << 62;
-        let start =
-            (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - HOT_BLOCKS.ilog2())) as usize;
-        for probe in 0..HOT_BLOCKS / 8 {
+        let start = probe_start(key, HOT_BLOCKS);
+        for probe in 0..PROBES {
             let entry = &mut self.entries[(start + probe) % HOT_BLOCKS];
             if entry.count == 0 {
                 *entry = HotBlock {
@@ -1875,28 +1880,6 @@ impl HotBlocks {
             }
         }
         self.other += count;
-    }
-
-    /// Add every sample `hot` holds.
-    pub fn merge(&mut self, hot: &Self) {
-        for entry in hot.counted() {
-            let level =
-                [Level::User, Level::Kernel, Level::Guarded][usize::from(entry.level).min(2)];
-            self.add(entry.pc, level, entry.count);
-        }
-        self.other += hot.other;
-        // `add` counted the table's samples by level; the others only here.
-        for (level, samples) in self.samples.iter_mut().enumerate() {
-            let counted: u64 = hot
-                .counted()
-                .filter(|e| usize::from(e.level) == level)
-                .map(|e| e.count)
-                .sum();
-            *samples += hot.samples[level] - counted;
-        }
-        self.add_dynamic(&hot.dynamic);
-        self.dynamic_other += hot.dynamic_other;
-        self.asids.merge(&hot.asids);
     }
 
     /// Keep `samples` of dynamic transfers, as many as fit.
@@ -1914,19 +1897,20 @@ impl HotBlocks {
 
     /// The `shown` blocks of `level` with the most samples, most first.
     pub fn top(&self, level: Level, shown: usize) -> alloc::vec::Vec<HotBlock> {
-        let mut blocks: alloc::vec::Vec<HotBlock> = self
-            .counted()
-            .filter(|e| e.level == level as u8)
-            .copied()
-            .collect();
-        blocks.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.pc.cmp(&b.pc)));
-        blocks.truncate(shown);
-        blocks
+        let blocks = self.counted().filter(|e| e.level == level as u8);
+        hottest(blocks.copied().collect(), shown)
     }
 
     pub fn is_empty(&self) -> bool {
         self.samples.iter().all(|&n| n == 0)
     }
+}
+
+/// The `shown` of one level's `blocks` with the most samples, most first.
+fn hottest(mut blocks: alloc::vec::Vec<HotBlock>, shown: usize) -> alloc::vec::Vec<HotBlock> {
+    blocks.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.pc.cmp(&b.pc)));
+    blocks.truncate(shown);
+    blocks
 }
 
 /// Where a PE's busy time goes in guest terms, under step timing: every
@@ -2192,8 +2176,10 @@ mod tests {
         );
         assert_eq!(hot.top(Level::User, 8)[0].count, 7);
         assert_eq!(hot.samples, [7, 8, 0]);
-        let mut merged = HotBlocks::default();
-        merged.add(0x2000, Level::Kernel, 1);
+        let mut first = HotBlocks::default();
+        first.add(0x2000, Level::Kernel, 1);
+        let mut merged = HotTotal::default();
+        merged.merge(&first);
         merged.merge(&hot);
         assert_eq!(
             merged.top(Level::Kernel, 1)[0],
@@ -2295,6 +2281,7 @@ mod tests {
         assert_eq!(pcs, [expected]);
         let spaces: alloc::vec::Vec<(u16, u64)> = hot
             .asids
+            .spaces
             .top(8)
             .iter()
             .map(|space| (space.asid, space.total()))
@@ -2357,8 +2344,8 @@ mod tests {
     }
 
     /// Sites sampled once are not judged; a site whose samples all named
-    /// one target is monomorphic; the forms are counted apart; a merge
-    /// keeps the samples of both, as many as fit.
+    /// one target is monomorphic; the forms are counted apart; a beat keeps
+    /// as many samples as fit.
     #[test]
     fn dynamic_sites_tell_one_target_sites_apart() {
         let sample = |form, site, target| DynamicSample { form, site, target };
@@ -2373,11 +2360,8 @@ mod tests {
             sample(DynamicForm::Blr, 0x100, 0x800),
             sample(DynamicForm::Blr, 0x100, 0x800),
         ]);
-        let mut merged = HotBlocks::default();
-        merged.merge(&hot);
-        assert_eq!(merged.dynamic, hot.dynamic);
         let mut sites = DynamicSites::default();
-        sites.add(&merged.dynamic);
+        sites.add(&hot.dynamic);
         let seen = |sites: &DynamicSites, form| {
             let seen = sites.seen(form);
             [
@@ -2412,7 +2396,7 @@ mod tests {
         asids.add(0, 0x20, Level::Kernel, 9);
         // The same PC in another address space is another block.
         asids.add(9, 0x1000, Level::User, 1);
-        let top = asids.top(8);
+        let top = asids.spaces.top(8);
         assert_eq!(
             top.iter()
                 .map(|s| (s.asid, s.samples))
@@ -2429,30 +2413,32 @@ mod tests {
         );
         // Kernel samples name no block.
         assert!(asids.top_blocks(0, 8).is_empty());
-        let mut merged = AsidSamples::default();
-        merged.add(7, 0x1000, Level::User, 1);
-        merged.merge(&asids);
-        assert_eq!(merged.top(1)[0].samples, [8, 4, 0]);
-        assert_eq!(merged.top_blocks(7, 1)[0].count, 6);
-        // HotBlocks carries them through its own merge.
-        let hot = HotBlocks {
-            asids: asids.clone(),
+        let mut first = HotBlocks::default();
+        first.asids.add(7, 0x1000, Level::User, 1);
+        let mut total = HotTotal::default();
+        total.merge(&first);
+        total.merge(&HotBlocks {
+            asids,
             ..HotBlocks::default()
-        };
-        let mut total = HotBlocks::default();
-        total.merge(&hot);
-        assert_eq!(total.asids.top(8), asids.top(8));
-        // EL0 samples whose blocks did not fit still count by space.
-        let mut full = AsidSamples::default();
+        });
+        assert_eq!(total.asids.spaces.top(1)[0].samples, [8, 4, 0]);
+        assert_eq!(total.asids.top_blocks(7, 1)[0].count, 6);
+        // EL0 samples whose blocks did not fit still count by space, and
+        // as samples without a block.
+        let mut full = HotBlocks::default();
         for pc in 0..(ASID_BLOCKS as u64 + 50) {
-            full.add(3, pc * 4, Level::User, 1);
+            full.asids.add(3, pc * 4, Level::User, 1);
         }
-        let mut again = AsidSamples::default();
+        let held: u64 = full.asids.counted().map(|block| block.count).sum();
+        assert!(full.asids.no_block >= 50);
+        assert_eq!(held + full.asids.no_block, ASID_BLOCKS as u64 + 50);
+        let mut again = HotTotal::default();
         again.merge(&full);
         assert_eq!(
-            again.top(1)[0].samples[Level::User as usize],
+            again.asids.spaces.top(1)[0].samples[Level::User as usize],
             ASID_BLOCKS as u64 + 50
         );
+        assert_eq!(again.asids.no_block, full.asids.no_block);
     }
 
     #[test]
@@ -2464,9 +2450,32 @@ mod tests {
         let held: u64 = hot.counted().map(|e| e.count).sum();
         assert_eq!(held + hot.other, HOT_BLOCKS as u64 + 100);
         assert_eq!(hot.samples[Level::Kernel as usize], HOT_BLOCKS as u64 + 100);
-        let mut merged = HotBlocks::default();
+        let mut merged = HotTotal::default();
         merged.merge(&hot);
         assert_eq!(merged.samples, hot.samples);
+        assert_eq!(merged.other, hot.other);
+    }
+
+    /// The probe limit is short, so the tables must be large enough for it:
+    /// more blocks than any beat of a boot of macOS held on a Ryzen 5 5600G
+    /// (at most 12,300) leave next to none without room.
+    #[test]
+    fn a_busy_beats_blocks_find_room_within_the_probe_limit() {
+        let mut hot = HotBlocks::default();
+        let mut x = 0x1234_5678_9abc_def1_u64;
+        for index in 0..14_000_u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Blocks lie close together in a few images' code.
+            let pc = 0x1_8000_0000 + ((index % 7) << 28) + (x % (1 << 20)) * 4;
+            hot.add(pc, Level::User, 1);
+            if index < 10_000 {
+                hot.asids.add((index % 5) as u16, pc, Level::User, 1);
+            }
+        }
+        assert!(hot.other < 14, "{} of 14000", hot.other);
+        assert!(hot.asids.no_block < 10, "{} of 10000", hot.asids.no_block);
     }
 
     #[test]

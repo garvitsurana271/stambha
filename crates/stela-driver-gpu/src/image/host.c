@@ -191,6 +191,12 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+/* And RADV, with DCC off. */
+int stela_libc_radv_dcc(void)
+{
+	return 0;
+}
+
 struct thread_start {
 	void (*body)(void *);
 	void *argument;

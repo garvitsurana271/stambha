@@ -45,7 +45,7 @@
 //! one, and later jobs see it gone.
 use super::{NativeBackend, failure, objects, raw};
 use crate::metal::{
-    compiler::{DEFERRED, PinnedNir, pin_nir},
+    compiler::{DEFERRED, PinnedNir, pin_nir, serialized_estimate},
     deferred::{
         Done, FAILED_IN_BACKGROUND, Job, JobLock, Made, Owner,
         kept::{Kept, Taken},
@@ -126,29 +126,59 @@ pub fn take_turn_work() -> [[u64; 3]; 5] {
     ]
 }
 
-/// The most NIR, in bytes as the compiler's cache counts it, a creation's
-/// stages hold for its lookup in the store's cache to run in the turn. The
-/// driver serializes and hashes each stage's NIR for the lookup: a shader
-/// that took 45-55 ms held megabytes, and the compositor's hold tens of
-/// kilobytes, which take a few hundred microseconds or less.
-pub(super) const IN_TURN_NIR_BYTES: usize = 256 << 10;
+/// The most NIR, in bytes serialized
+/// ([`crate::metal::compiler::serialized_estimate`]), a creation's stages
+/// hold for its lookup in the store's cache to run in the turn. The driver
+/// serializes and hashes each stage's NIR for the lookup: about 0.2 ms for
+/// this much (75 us for 19 KB, 255 us for 41 KB, on a Ryzen 5 5600G).
+pub(super) const IN_TURN_NIR_BYTES: usize = 32 << 10;
 
 /// The most NIR one call's lookups in its turn hash in all: a commit that
 /// meets many new pipelines looks up the first few and leaves jobs for the
 /// rest.
 pub(super) const IN_TURN_CALL_NIR_BYTES: usize = 4 * IN_TURN_NIR_BYTES;
 
+/// How long one call's lookups in its turn take before its other creations
+/// leave jobs, in microseconds: a pipeline found also uploads its shaders
+/// and takes the driver's locks, which its NIR's size does not tell (0.5 ms
+/// a store hit on average on a Ryzen 5 5600G, 2.5 ms in the worst 10 s).
+pub const IN_TURN_CALL_MICROS: u64 = 1000;
+
+/// [`IN_TURN_CALL_MICROS`] in the platform's ticks; without a clock the
+/// bytes alone bound a call's lookups.
+static IN_TURN_CALL_TICKS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Bounds the lookups one call makes in its turn to about `ticks` of the
+/// platform's clock: the lookup that passes it is the call's last.
+pub fn set_in_turn_budget(ticks: u64) {
+    IN_TURN_CALL_TICKS.store(ticks, Ordering::Relaxed);
+}
+
+/// What the lookups one call made in its turn cost so far.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Looked {
+    /// The NIR bytes they hashed.
+    bytes: usize,
+    /// The platform's ticks they took.
+    ticks: u64,
+}
+
 /// The cache a creation of `source`, whose stages hold `nir_bytes`, is
-/// looked up in during its turn, after lookups of `looked` bytes in the
-/// same call: an archive's own, or for a compiled one the `store`'s; none
-/// past [`IN_TURN_NIR_BYTES`] or [`IN_TURN_CALL_NIR_BYTES`].
+/// looked up in during its turn, after the lookups `looked` of the same
+/// call: an archive's own, or for a compiled one the `store`'s; none past
+/// [`IN_TURN_NIR_BYTES`], [`IN_TURN_CALL_NIR_BYTES`] or once they took
+/// `budget` ticks.
 pub(super) fn lookup_in_turn(
     source: PipelineSource,
     store: Option<PipelineCache>,
     nir_bytes: usize,
-    looked: usize,
+    looked: Looked,
+    budget: u64,
 ) -> Option<PipelineCache> {
-    if nir_bytes > IN_TURN_NIR_BYTES || looked + nir_bytes > IN_TURN_CALL_NIR_BYTES {
+    if nir_bytes > IN_TURN_NIR_BYTES
+        || looked.bytes + nir_bytes > IN_TURN_CALL_NIR_BYTES
+        || looked.ticks >= budget
+    {
         return None;
     }
     match source {
@@ -177,8 +207,8 @@ pub(super) struct Deferral {
     jobs: Option<JobLock>,
     /// The jobs the call served now left, at most [`LEFT_PER_CALL`].
     left: Vec<Job>,
-    /// The NIR bytes the call served now looked up in its turn.
-    looked: usize,
+    /// The lookups the call served now made in its turn.
+    looked: Looked,
     /// Set once the device is destroyed.
     gone: Arc<AtomicBool>,
     /// The cache jobs fill while the store's does not grow.
@@ -323,14 +353,16 @@ impl Wanted<'_> {
         }
     }
 
-    /// The bytes its stages' NIR holds ([`IN_TURN_NIR_BYTES`]).
+    /// About the bytes its stages' NIR serializes to
+    /// ([`IN_TURN_NIR_BYTES`]).
     fn nir_bytes(self) -> usize {
-        let bytes = |code: crate::metal::vulkan::object::ShaderCode| {
-            crate::metal::compiler::nir_bytes(code.0 as usize as *mut core::ffi::c_void)
-        };
         match self {
-            Self::Compute(info) => bytes(info.code),
-            Self::Graphics(info) => info.stages.iter().map(|&(_, code)| bytes(code)).sum(),
+            Self::Compute(info) => serialized_estimate(info.code),
+            Self::Graphics(info) => info
+                .stages
+                .iter()
+                .map(|&(_, code)| serialized_estimate(code))
+                .sum(),
         }
     }
 
@@ -353,7 +385,7 @@ impl Deferral {
         }
         self.deferring = deferring.cloned();
         self.left.clear();
-        self.looked = 0;
+        self.looked = Looked::default();
         self.background = false;
     }
 
@@ -489,14 +521,16 @@ impl NativeBackend {
         let source = wanted.source();
         let store = self.store.cache().map(|store| PipelineCache(raw(store)));
         let bytes = wanted.nir_bytes();
-        let looked = match lookup_in_turn(source, store, bytes, self.deferral.looked) {
+        let budget = IN_TURN_CALL_TICKS.load(Ordering::Relaxed);
+        let looked = match lookup_in_turn(source, store, bytes, self.deferral.looked, budget) {
             Some(cache) => {
-                self.deferral.looked += bytes;
                 let started = (self.ticks)();
                 let mut feedback = vk::PipelineCreationFeedback::default();
                 let archived = PipelineSource::Archived(cache);
                 let created = create(&self.device, self.layout, wanted, archived, &mut feedback);
                 let ticks = (self.ticks)().wrapping_sub(started);
+                self.deferral.looked.bytes += bytes;
+                self.deferral.looked.ticks += ticks;
                 let compiled = matches!(source, PipelineSource::Compiled);
                 match created {
                     Ok(pipeline) => {
@@ -802,7 +836,9 @@ fn create(
 
 #[cfg(test)]
 mod tests {
-    use super::{Counted, IN_TURN_CALL_NIR_BYTES, IN_TURN_NIR_BYTES, lookup_in_turn, still_held};
+    use super::{
+        Counted, IN_TURN_CALL_NIR_BYTES, IN_TURN_NIR_BYTES, Looked, lookup_in_turn, still_held,
+    };
     use crate::metal::vulkan::object::{PipelineCache, PipelineSource};
     use alloc::{sync::Arc, vec};
 
@@ -812,33 +848,58 @@ mod tests {
     #[test]
     fn a_small_creation_is_looked_up_in_its_turn() {
         let (store, archive) = (PipelineCache(3), PipelineCache(7));
-        let small = 40 << 10;
+        let small = 5 << 10;
         let large = IN_TURN_NIR_BYTES + 1;
         let compiled = PipelineSource::Compiled;
-        assert_eq!(lookup_in_turn(compiled, Some(store), small, 0), Some(store));
+        let look = |source, store, bytes, spent| {
+            let looked = Looked {
+                bytes: spent,
+                ticks: 0,
+            };
+            lookup_in_turn(source, store, bytes, looked, u64::MAX)
+        };
+        assert_eq!(look(compiled, Some(store), small, 0), Some(store));
         let bound = IN_TURN_NIR_BYTES;
-        assert_eq!(lookup_in_turn(compiled, Some(store), bound, 0), Some(store));
-        assert_eq!(lookup_in_turn(compiled, Some(store), large, 0), None);
-        assert_eq!(lookup_in_turn(compiled, None, small, 0), None);
+        assert_eq!(look(compiled, Some(store), bound, 0), Some(store));
+        assert_eq!(look(compiled, Some(store), large, 0), None);
+        assert_eq!(look(compiled, None, small, 0), None);
         for source in [
             PipelineSource::Archived(archive),
             PipelineSource::Cached(archive),
         ] {
-            assert_eq!(lookup_in_turn(source, Some(store), small, 0), Some(archive));
-            assert_eq!(lookup_in_turn(source, None, small, 0), Some(archive));
-            assert_eq!(lookup_in_turn(source, None, large, 0), None);
+            assert_eq!(look(source, Some(store), small, 0), Some(archive));
+            assert_eq!(look(source, None, small, 0), Some(archive));
+            assert_eq!(look(source, None, large, 0), None);
         }
         // A call's lookups stop at their bound, after which its creations
         // leave jobs.
         let spent = IN_TURN_CALL_NIR_BYTES - small;
-        assert_eq!(
-            lookup_in_turn(compiled, Some(store), small, spent),
-            Some(store)
-        );
-        assert_eq!(
-            lookup_in_turn(compiled, Some(store), small, spent + 1),
-            None
-        );
+        assert_eq!(look(compiled, Some(store), small, spent), Some(store));
+        assert_eq!(look(compiled, Some(store), small, spent + 1), None);
+    }
+
+    /// Sizes `stela_metal_serialized_estimate` gave of real NIR: a vertex
+    /// shader of 29 values with fragment shaders of 721 and 3786. Their
+    /// slabs hold 452 and 971 KB, which kept both out of the turn.
+    #[test]
+    fn a_small_vertex_and_fragment_pair_is_looked_up_in_its_turn() {
+        let store = Some(PipelineCache(3));
+        let look =
+            |bytes| lookup_in_turn(PipelineSource::Compiled, store, bytes, Looked::default(), 1);
+        assert_eq!(look(1_343 + 8_955), store);
+        assert_eq!(look(1_343 + 42_670), None);
+    }
+
+    /// A pipeline found may upload for longer than its NIR took to hash.
+    #[test]
+    fn a_call_whose_lookups_took_their_time_leaves_jobs_for_the_rest() {
+        let store = Some(PipelineCache(3));
+        let look = |ticks| {
+            let looked = Looked { bytes: 0, ticks };
+            lookup_in_turn(PipelineSource::Compiled, store, 1 << 10, looked, 1_000)
+        };
+        assert_eq!(look(999), store);
+        assert_eq!(look(1_000), None);
     }
 
     #[test]

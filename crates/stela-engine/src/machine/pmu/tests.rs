@@ -580,6 +580,90 @@ fn each_regime_and_the_guarded_level_count_by_their_own_pmcr1() {
     assert_eq!(pmu.read(PMC[1], 0, 80, KERNEL), Ok(40));
 }
 
+/// What the monitor keeps of its controls is what they say, after each
+/// write of one: every counter in every context, waiting or not, and
+/// whether contexts count alike.
+#[test]
+fn the_kept_counting_of_each_state_follows_every_control_write() {
+    let mut pmu = Pmu::for_chip(Chip::AppleM2, CLOCK, FREQUENCY).unwrap();
+    let running: Vec<Context> = [Filter::Host, Filter::Guest, Filter::Guarded]
+        .into_iter()
+        .flat_map(|filter| {
+            (0..=2).map(move |el| Context {
+                el,
+                filter,
+                waiting: false,
+            })
+        })
+        .collect();
+    let counts = |pmu: &Pmu, n: usize, context: Context| {
+        let (pmcr1, el) = match context.filter {
+            Filter::Host => (pmu.pmcr1, context.el),
+            Filter::Guest => (pmu.pmcr1_el12, context.el),
+            Filter::Guarded => (pmu.pmcr1_gl1, 1),
+        };
+        let (low, high) = if el == 0 { (8, 40) } else { (16, 48) };
+        pmu.pmcr0 & counter_bit(0, 32, n) != 0
+            && pmcr1 & counter_bit(low, high, n) != 0
+            && !(pmu.event(n) == Some(Event::Cycles) && context.waiting)
+    };
+    // Selectors 0: PMC2 to PMC9 may be enabled.
+    pmu.write(PMESR0, 0, 0, 0, KERNEL).unwrap();
+    pmu.write(PMESR1, 0, 0, 0, KERNEL).unwrap();
+    let mut draws = 0x9e37_79b9_7f4a_7c15u64;
+    let (mut alike, mut apart) = (0, 0);
+    for step in 0..4_000 {
+        draws ^= draws << 13;
+        draws ^= draws >> 7;
+        draws ^= draws << 17;
+        // Mostly every filter bit, so that some controls count alike.
+        let value = match draws >> 8 & 7 {
+            0 => PMCR1_KNOWN & !(1 << (draws >> 16 & 63)),
+            1 => 0x30300,
+            2 => draws.rotate_left(20) & PMCR1_KNOWN,
+            _ => PMCR1_KNOWN,
+        };
+        match draws & 3 {
+            0 => {
+                let enabled = [0, 0b11, 0b111, PMCR0_COUNT][(draws >> 24 & 3) as usize];
+                pmu.write(PMCR0, enabled, 0, 0, KERNEL).unwrap();
+            }
+            1 => pmu.write(PMCR1, value, 0, 0, KERNEL).unwrap(),
+            2 => pmu.write(PMCR1_EL12, value, 0, 0, KERNEL).unwrap(),
+            _ => pmu.set_guarded_filter(value, 0, 0, KERNEL),
+        }
+        for &context in &running {
+            for waiting in [false, true] {
+                let context = Context { waiting, ..context };
+                for n in 0..COUNTERS {
+                    assert_eq!(
+                        pmu.counts(n, context),
+                        counts(&pmu, n, context),
+                        "step {step} PMC{n} {context:?}"
+                    );
+                }
+            }
+        }
+        let same = |contexts: &[Context]| {
+            (0..COUNTERS).all(|n| {
+                contexts
+                    .iter()
+                    .all(|&context| counts(&pmu, n, context) == counts(&pmu, n, contexts[0]))
+            })
+        };
+        assert_eq!(pmu.alike(), same(&running), "step {step}");
+        assert_eq!(pmu.alike_in(&running[..3]), same(&running[..3]));
+        assert_eq!(pmu.alike_in(&running[2..7]), same(&running[2..7]));
+        assert!(pmu.alike_in(&running[..1]) && pmu.alike_in(&[]));
+        if pmu.alike() {
+            alike += 1;
+        } else {
+            apart += 1;
+        }
+    }
+    assert!(alike > 100 && apart > 100, "{alike} alike, {apart} apart");
+}
+
 /// The M5 kpc saves and restores S3_1_C15_C5_1 with the other raw
 /// configurations; the M6 leaves it unchecked, and no earlier chip
 /// has it.

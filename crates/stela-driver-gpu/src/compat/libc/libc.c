@@ -190,7 +190,9 @@ void stela_nvk_place_in_system_memory(void)
 /* RADV runs with color compression (DCC) off: under the unified image
  * layouts Stela's Metal device requires, an image a copy fills and a shader
  * then samples read back blank with DCC on (app icons and widgets drew
- * empty on an RX 6800 XT).
+ * empty on an RX 6800 XT). The boot may keep it on where every AMD GPU is
+ * GFX12, whose compression no image layout governs (stela_libc_radv_dcc,
+ * `--radv-dcc`).
  *
  * ANV's system heap is all the RAM i915 reports (ANV_SYS_MEM_LIMIT=100), not
  * the half it keeps of 4 GiB or less: that RAM is the integrated GPU's share,
@@ -209,7 +211,7 @@ void stela_nvk_place_in_system_memory(void)
 char *getenv(const char *name)
 {
 	if (name && !strcmp(name, "RADV_DEBUG"))
-		return (char *)"nodcc";
+		return stela_libc_radv_dcc() ? NULL : (char *)"nodcc";
 	if (name && !strcmp(name, "NVK_DEBUG") &&
 	    __atomic_load_n(&nvk_system_memory, __ATOMIC_ACQUIRE))
 		return (char *)"gart";

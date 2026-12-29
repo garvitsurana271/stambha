@@ -139,7 +139,7 @@ pub trait UnlockedDma {
 }
 
 /// Equal, consecutive native code ranges a host reclaims as whole parts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodePartitions {
     pub base: usize,
     pub bytes_per_part: usize,

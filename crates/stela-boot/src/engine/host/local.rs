@@ -78,6 +78,8 @@ pub(crate) struct Owner {
 /// Fixed root pages and the only RAM the shadow publisher may map.
 /// This immutable view pins the original physical owner; it does not move it.
 pub(crate) struct MmioRoots {
+    /// In ascending order, each once: `RootIdentity::check_irq_cpu` finds
+    /// the running root by binary search.
     roots: alloc::vec::Vec<u64>,
     ram: alloc::vec::Vec<stela_drivers::bus::mmio::owned::PhysicalSpan>,
     _lease: alloc::sync::Arc<()>,

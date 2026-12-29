@@ -263,12 +263,64 @@ pub struct Point {
     span_bits: u32,
     /// The walked address's bits from `span_bits` up.
     above: u64,
+    /// The descriptor the walk read there, 0 when it could not.
+    descriptor: u64,
+    /// The output address size the walk checked it against.
+    output_bits: u32,
 }
 
 impl Point {
     /// A walk of `address` reaches this point's table.
     pub fn holds(&self, address: u64) -> bool {
         address >> self.span_bits == self.above
+    }
+
+    #[cfg(test)]
+    pub fn span_bits(&self) -> u32 {
+        self.span_bits
+    }
+
+    /// Where the table holds the entry of `address`, whose entries each
+    /// translate `size` bytes.
+    pub fn slot(&self, address: u64, size: u64) -> u64 {
+        // The size is a power of two the compiler cannot see: shift by it.
+        self.table + ((address & ((1u64 << self.span_bits) - 1)) >> size.trailing_zeros()) * 8
+    }
+
+    /// The translation of `address` from its own entry of this table, when
+    /// that entry differs from the leaf the noting walk read in its output
+    /// address alone; `translation` is that leaf's, from a data access.
+    /// Everything else a walk makes of a leaf (its type, Access flag,
+    /// permissions, attributes, nG and size) comes from the other bits, the
+    /// limits of the tables above, the controls and the requester, which
+    /// the two share. `None` when only a walk can tell: another table's
+    /// address, an entry with other bits, or an output address or a data
+    /// access the walk may have to refuse.
+    pub fn beside(
+        &self,
+        translation: &Translation,
+        address: u64,
+        access: Access,
+        memory: &mut (impl TableMemory + ?Sized),
+    ) -> Option<Translation> {
+        let permitted = match access {
+            Access::Read => translation.readable,
+            Access::Write => translation.writable,
+            Access::Execute => false,
+        };
+        if !permitted || !self.holds(address) {
+            return None;
+        }
+        let descriptor = memory.read_descriptor(self.slot(address, translation.size))?;
+        let output = descriptor & OUTPUT_ADDRESS & !(translation.size - 1);
+        if (descriptor ^ self.descriptor) & !OUTPUT_ADDRESS != 0 || output >> self.output_bits != 0
+        {
+            return None;
+        }
+        Some(Translation {
+            physical: output | (address & (translation.size - 1)),
+            ..*translation
+        })
     }
 }
 
@@ -371,17 +423,20 @@ fn walk_enabled(
     };
     loop {
         let span_bits = geometry.shift(level) + geometry.index_bits(level);
-        *reached = Some(Point {
+        let point = reached.insert(Point {
             table,
             level,
             hierarchy,
             span_bits,
             above: address >> span_bits,
+            descriptor: 0,
+            output_bits: range.output_bits,
         });
         let descriptor_address = table + geometry.index(address, level) * 8;
         let Some(descriptor) = memory.read_descriptor(descriptor_address) else {
             return fault(FaultKind::ExternalOnWalk, level);
         };
+        point.descriptor = descriptor;
         if descriptor & DESCRIPTOR_VALID == 0 {
             return fault(FaultKind::Translation, level);
         }

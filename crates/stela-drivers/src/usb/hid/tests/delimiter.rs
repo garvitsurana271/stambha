@@ -287,12 +287,12 @@ fn get_descriptor_dma_poll_and_control_use_only_selected_aliases() {
             0
         ]));
     assert!(input.poll_hid().reports.is_empty());
-    let ticket = input.queued.unwrap();
+    let ticket = *input.queued.front().unwrap();
     input.buffer.bytes_mut().fill(0xa5);
     hardware.borrow_mut().push_event(vec![1, 7]);
     let first = input.poll_hid();
     assert_eq!(&input.buffer.bytes()[..2], &[1, 7]);
-    assert_ne!(input.queued, Some(ticket));
+    assert!(!input.queued.contains(&ticket));
     assert_eq!(
         first.inputs,
         [

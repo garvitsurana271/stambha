@@ -210,6 +210,10 @@ pub struct Places {
     /// `ChainControl::contexts` and `salts`.
     pub contexts: Place,
     pub salts: Place,
+    /// `ChainControl::moves`, which a switch advances as it writes
+    /// `contexts`, so that no return takes a paired frame pushed in the
+    /// address space it left.
+    pub moves: Place,
     /// The transition table's contexts generation.
     pub contexts_generation: Place,
     /// The `readable` words of cells the switch closes.
@@ -362,6 +366,8 @@ pub fn switch_thunk(
     asm.place(Rcx, places.salts);
     asm.mov_load(Dword, Rax, entry(offset_of!(Entry, salt)));
     asm.mov_store(Dword, Mem::base(Rcx, 0), Rax);
+    asm.place(Rcx, places.moves);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, 0), 1);
     for &close in &places.closes {
         asm.place(Rcx, close);
         asm.mov_rm_imm32(Qword, Mem::base(Rcx, 0), 0);

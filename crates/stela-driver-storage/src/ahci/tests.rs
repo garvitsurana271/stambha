@@ -384,6 +384,7 @@ impl Fixture {
             log_dma: false,
             no_dma_log: false,
             quirks: 0,
+            vendor: 0,
             devslp: false,
             slots: DmaResource::new(Vec::new(), minimum.clone(), retain.clone()),
             pool: DmaResource::new(Pool::default(), minimum.clone(), retain),

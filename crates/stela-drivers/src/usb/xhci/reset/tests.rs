@@ -61,6 +61,8 @@ pub(crate) struct Hardware {
     outputs: BTreeMap<u8, u64>,
     cursors: BTreeMap<(u8, u8, u16), Cursor>,
     pending: BTreeMap<(u8, u8, u16), Td>,
+    /// HID TDs queued behind the pending one, oldest first.
+    backlog: Vec<((u8, u8, u16), Td)>,
     deferred: Vec<(u64, u32, u32, u8, u8)>,
     enabled: Vec<bool>,
     pub enables: Vec<u8>,
@@ -288,6 +290,8 @@ impl Hardware {
                     let out = self.output(slot, dci);
                     put(out, read::<u32>(out) & !7 | ENDPOINT_STOPPED);
                     if kind == STOP_ENDPOINT {
+                        self.backlog
+                            .retain(|((s, e, _), _)| (*s, *e) != (slot, dci));
                         let keys: Vec<_> = self
                             .pending
                             .keys()
@@ -870,6 +874,7 @@ fn fixture_profile_peer(
         outputs: BTreeMap::new(),
         cursors: BTreeMap::new(),
         pending: BTreeMap::new(),
+        backlog: Vec::new(),
         deferred: Vec::new(),
         enabled: vec![false; max_slots + 1],
         enables: Vec::new(),
@@ -954,6 +959,7 @@ fn fixture_profile_peer(
         outstanding: None,
         finished: Vec::new(),
         location: "reset model".into(),
+        function: None,
     };
     let mut device = controller
         .identify(

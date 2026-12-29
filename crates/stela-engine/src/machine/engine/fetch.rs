@@ -224,6 +224,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.mirrors.transitions.contexts_moved();
         }
         self.statistics.itlb_sources[ItlbSource::Made as usize] += 1;
+        self.refill_learned.context_made(half, key, number);
         // The first context at EL0 after a TLBI of everything: the process
         // that runs next.
         if half == 0
@@ -256,6 +257,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.context_frames.clear();
             // Their keys name frames by number.
             self.pending_refills.clear();
+            self.refill_learned.forget_keys();
         }
         self.context_frames.push(frame);
         (self.context_frames.len() - 1) as u32

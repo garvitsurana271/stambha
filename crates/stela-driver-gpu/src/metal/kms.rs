@@ -474,6 +474,15 @@ pub struct Scaled {
     pub picture: (u32, u32),
 }
 
+/// The flips of frames asked of the output that paces
+/// ([`Display::take_flips`]): those the driver took, each of which shows at
+/// a blank, and those answered as busy, asked for again later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flips {
+    pub taken: u32,
+    pub busy: u32,
+}
+
 /// The outputs a [`Display`] runs.
 #[derive(Debug)]
 pub struct Display<D> {
@@ -497,6 +506,13 @@ pub struct Display<D> {
     stale: [Range<usize>; 3],
     /// The hidden buffer holds a frame whose flip is not requested yet.
     queued: bool,
+    /// The controller that was too busy for that frame's flip when it was
+    /// last requested, and is asked again only for that.
+    busy: Option<u32>,
+    /// How often a queued frame's flip was answered as busy.
+    busy_flips: u64,
+    /// What became of those requests since [`Self::take_flips`].
+    recent_flips: Flips,
     /// The row a producer fills before it is copied to video memory.
     row: Vec<u8>,
     /// The outputs showing the picture; the first paces the flips and
@@ -528,6 +544,10 @@ pub struct Display<D> {
     listings: Vec<Listing>,
     /// The connector [`Self::join`] or [`Self::restore`] last read.
     looked: Option<Listing>,
+    /// The flips the pacing output took ([`Self::flips`]).
+    flips: u64,
+    /// The mode sets the outputs took ([`Self::mode_sets`]).
+    mode_sets: u64,
 }
 
 /// Looks at which a shown output connected again is set once more, or a
@@ -1907,6 +1927,9 @@ impl<D: Drm> Display<D> {
             // Each buffer holds black, and the front the console's text.
             stale: [0..height as usize, 0..height as usize, 0..height as usize],
             queued: false,
+            busy: None,
+            busy_flips: 0,
+            recent_flips: Flips::default(),
             row: Vec::new(),
             heads,
             crtcs,
@@ -1919,6 +1942,8 @@ impl<D: Drm> Display<D> {
             retime: None,
             listings,
             looked: None,
+            flips: 0,
+            mode_sets: 0,
         };
         if let Err(error) = display.light(0) {
             release_all(&mut display.drm, &display.buffers);
@@ -1971,6 +1996,8 @@ impl<D: Drm> Display<D> {
     /// Run head `index`'s controller in its mode on its connector, showing
     /// the buffer on screen.
     fn set_mode(&mut self, index: usize) -> Result<(), Error> {
+        // A controller set again may take the flip it was busy for.
+        self.busy = None;
         let head = &self.heads[index];
         let mut connectors = head.connector;
         let mut set = Crtc {
@@ -1982,7 +2009,9 @@ impl<D: Drm> Display<D> {
             mode: head.mode,
             ..Crtc::default()
         };
-        call(&mut self.drm, SET_CRTC, &mut set)
+        call(&mut self.drm, SET_CRTC, &mut set)?;
+        self.mode_sets += 1;
+        Ok(())
     }
 
     /// Turn head `index`'s controller off.
@@ -2473,6 +2502,19 @@ impl<D: Drm> Display<D> {
             .filter(|&ns| ns != 0)
     }
 
+    /// How many flips the output that paces took so far: a new one has the
+    /// vblank interrupt on until its frame shows.
+    pub fn flips(&self) -> u64 {
+        self.flips
+    }
+
+    /// How many times an output was set in a mode so far. A new one may
+    /// start the vertical blanks at another time than
+    /// [`Self::last_vblank_ns`] told before.
+    pub fn mode_sets(&self) -> u64 {
+        self.mode_sets
+    }
+
     /// The monitor's image size in millimetres, when its EDID gave one.
     pub fn size_mm(&self) -> Option<(u32, u32)> {
         self.size_mm
@@ -2597,6 +2639,7 @@ impl<D: Drm> Display<D> {
     /// GPU draws the newer frame over it, the rows it showed included.
     pub fn draw_rows(&mut self, damage: Option<Range<usize>>) -> (u32, Range<usize>) {
         self.queued = false;
+        self.busy = None;
         let height = self.height as usize;
         let damage = damage.map_or(0..height, |rows| {
             rows.start.min(height)..rows.end.min(height)
@@ -2622,8 +2665,17 @@ impl<D: Drm> Display<D> {
     /// The GPU composed the rows [`Self::draw_rows`] named: queue the
     /// hidden buffer's flip for the next vertical blank.
     pub fn present_drawn(&mut self) -> Result<(), Error> {
+        self.queue_drawn();
+        self.flush()
+    }
+
+    /// As [`Self::present_drawn`], leaving the flip's request to a
+    /// [`Self::flush`] the caller makes next: a request the engine is too
+    /// busy for is then made once, not twice in a row.
+    pub fn queue_drawn(&mut self) {
         self.stale[2] = 0..0;
-        self.queue()
+        self.queued = true;
+        self.busy = None;
     }
 
     /// Whether a frame waits in the hidden buffer for its flip to be
@@ -2634,6 +2686,13 @@ impl<D: Drm> Display<D> {
             || self.power.is_some()
             || self.retime.is_some()
             || self.heads.iter().any(|head| head.behind)
+    }
+
+    /// Whether a frame waits in the hidden buffer for its flip to be taken,
+    /// not asked for yet or answered as busy: the next frame drawn replaces
+    /// it unseen. Unlike [`Self::queued`], other work is not counted.
+    pub fn frame_queued(&self) -> bool {
+        self.queued
     }
 
     /// The refresh rates in millihertz the display runs its size at, fastest
@@ -2687,6 +2746,42 @@ impl<D: Drm> Display<D> {
     /// pacing output the frame stays in the hidden buffer and shows with
     /// the next one; another output keeps its picture until the next frame.
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.flush_flips(false)
+    }
+
+    /// As [`Self::flush`], without asking again for a flip the engine
+    /// answered as busy: whether one was held back. Only that request is
+    /// left out. Power, a refresh rate and the outputs that follow the first
+    /// are served, and a frame not asked for yet, or whose controller may
+    /// answer otherwise since its power, its mode or the output that paces
+    /// changed, is asked for. Where a request must wait nothing is asked,
+    /// so nothing is held back.
+    pub fn flush_held(&mut self) -> Result<bool, Error> {
+        let pacer = self.heads.iter().find(|head| !head.off);
+        let held = self.queued
+            && !self.dark
+            && self.power.is_none()
+            && self.retime.is_none()
+            && self.busy.is_some()
+            && self.busy == pacer.map(|head| head.crtc)
+            && self.drm.immediate();
+        self.flush_flips(held).map(|()| held)
+    }
+
+    /// How often a queued frame's flip was answered as busy so far.
+    pub fn busy_flips(&self) -> u64 {
+        self.busy_flips
+    }
+
+    /// The flips of frames asked of the output that paces since the last
+    /// call.
+    pub fn take_flips(&mut self) -> Flips {
+        core::mem::take(&mut self.recent_flips)
+    }
+
+    /// [`Self::flush`], or [`Self::flush_held`] with the queued frame's flip
+    /// `held` back.
+    fn flush_flips(&mut self, held: bool) -> Result<(), Error> {
         if !self.queued() || !self.drm.immediate() {
             return Ok(());
         }
@@ -2705,17 +2800,24 @@ impl<D: Drm> Display<D> {
         // output that is on paces until a look sets the first again; with
         // none on the frame stays queued.
         let pacer = self.heads.iter().position(|head| !head.off);
-        if let (true, Some(pacer)) = (self.queued, pacer) {
+        if let (true, Some(pacer)) = (self.queued && !held, pacer) {
+            self.busy = None;
             match self.flip(pacer, self.buffers[2].framebuffer) {
                 0 => {
                     self.queued = false;
+                    self.flips += 1;
+                    self.recent_flips.taken = self.recent_flips.taken.saturating_add(1);
                     self.buffers.rotate_right(1);
                     self.stale.rotate_right(1);
                     for (index, head) in self.heads.iter_mut().enumerate() {
                         head.behind = index != pacer && !head.off;
                     }
                 }
-                BUSY => {}
+                BUSY => {
+                    self.busy = Some(self.heads[pacer].crtc);
+                    self.busy_flips = self.busy_flips.wrapping_add(1);
+                    self.recent_flips.busy = self.recent_flips.busy.saturating_add(1);
+                }
                 error => {
                     self.queued = false;
                     flushed = Err(Error::Request(error));

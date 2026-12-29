@@ -473,12 +473,24 @@ impl<D: Devices> Drop for Held<'_, D> {
         // waiting for this core's slice end. With none asleep, a PE outside
         // its run loop takes one bounded step of it here, once a signal.
         if !acted && hub.kick.signal_due() {
+            acted = true;
             if hub.hand_off_service(self.pe) {
                 self.board.signals[call].fetch_add(1, Ordering::Relaxed);
             } else if hub.serves_released(self.pe) {
                 self.step_here(call, || hub.kick.signal_step());
                 self.board.signal_steps[call].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        // The signal goes to one core, which can hold it pending for a whole
+        // slice while the completion lies in memory. So a release with no
+        // other host work looks there itself. Never from inside the run
+        // loop, where a maintenance broadcast would wait for the look.
+        if !acted
+            && hub.serves_released(self.pe)
+            && hub.kick.look_due()
+            && !hub.hand_off_service(self.pe)
+        {
+            self.step_here(call, || hub.kick.look_step());
         }
     }
 }

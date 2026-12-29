@@ -2,7 +2,9 @@
 /* The standalone C suites use the sanitized common archive with a bare owner.
  * They have no Rust task broker or timer delivery owner. Trap if a suite
  * reaches either boundary so it cannot pass on fabricated native state.
- * The Rust-hosted task suites link the real providers instead. */
+ * The Rust-hosted task suites link the real providers instead. What a step
+ * ran is only observed, so that alone is dropped here, not refused. */
+#include <stela/counts.h>
 #include <stela/managed.h>
 #include <stela/task_bootstrap.h>
 #include <stela/test.h>
@@ -87,4 +89,17 @@ int stela_linux_timer_delivery_check(const struct stela_linux_timer_delivery *de
     const struct stela_linux_owner *owner UNUSED)
 {
     REFUSE();
+}
+
+void stela_linux_step_ran(unsigned long item UNUSED, unsigned long function UNUSED)
+{
+}
+
+u64 stela_linux_step_timer_begin(void)
+{
+    return 0;
+}
+
+void stela_linux_step_timer_ran(unsigned long function UNUSED, u64 began UNUSED)
+{
 }

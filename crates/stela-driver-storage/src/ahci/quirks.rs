@@ -28,9 +28,11 @@ const NO_NCQ_TRIM: u32 = 1 << 18;
 const ZERO_AFTER_TRIM: u32 = 1 << 19;
 const NOTRIM: u32 = 1 << 20;
 const NO_FUA: u32 = 1 << 21;
-const NO_NCQ_ON_ATI: u32 = 1 << 22;
-/// Linux's since e6bae5034ef4 (7.3-rc5): `ATA_QUIRK_NO_LPM_ON_ATI` before,
-/// when an AMD host kept LPM on.
+/// `ATA_QUIRK_NO_NCQ_ON_ATI`: queued commands are broken behind ATI's
+/// controllers, though not behind AMD's.
+pub(super) const NO_NCQ_ON_ATI: u32 = 1 << 22;
+/// `ATA_QUIRK_NO_LPM_ON_ATI_AND_AMD`: link power management is broken behind
+/// ATI's and AMD's controllers.
 pub(super) const NO_LPM_ON_ATI_AND_AMD: u32 = 1 << 23;
 pub(super) const NO_LOG_DIR: u32 = 1 << 24;
 /// Set by the driver, as by libata, when the IDENTIFY DEVICE data log is

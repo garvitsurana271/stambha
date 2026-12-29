@@ -48,8 +48,11 @@ fn initial_constructor_waits_for_resume_before_setup_and_keeps_failed_port() {
         {
             let result = Disk::start(
                 port,
-                CAP_64BIT,
-                0,
+                Controller {
+                    vendor: 0,
+                    capabilities: CAP_64BIT,
+                    capabilities_2: 0,
+                },
                 Clock {
                     ticks_per_microsecond: 1,
                 },

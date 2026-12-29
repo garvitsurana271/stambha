@@ -110,11 +110,20 @@ pub struct Modern {
 /// 3.0 section 6.8.2.9): an event the device has while it is masked stays
 /// pending and goes once it is unmasked, to the new address.
 pub fn retarget_msix(entry: &Mmio, message: MsiMessage) {
-    entry.write32(12, 1);
-    entry.write32(0, message.address as u32);
-    entry.write32(4, (message.address >> 32) as u32);
-    entry.write32(8, message.data);
-    entry.write32(12, 0);
+    for (offset, value) in retarget_writes(message) {
+        entry.write32(offset, value);
+    }
+}
+
+/// [`retarget_msix`]'s writes as offsets and values, in their order.
+fn retarget_writes(message: MsiMessage) -> [(usize, u32); 5] {
+    [
+        (12, 1),
+        (0, message.address as u32),
+        (4, (message.address >> 32) as u32),
+        (8, message.data),
+        (12, 0),
+    ]
 }
 
 impl Modern {
@@ -395,6 +404,20 @@ mod tests {
             assert_eq!(transport.common.read16(CONFIG_VECTOR), vector);
             assert_eq!(transport.signals(), signals);
         }
+    }
+
+    /// The entry is masked before any part of its message changes and
+    /// unmasked only after the last, so no half-written message is sent.
+    #[test]
+    fn retargeting_masks_the_entry_before_its_message_and_unmasks_it_last() {
+        let message = MsiMessage {
+            address: 0x1_fee0_3000,
+            data: 0x63,
+        };
+        assert_eq!(
+            retarget_writes(message),
+            [(12, 1), (0, 0xfee0_3000), (4, 1), (8, 0x63), (12, 0)]
+        );
     }
 
     /// A retargeted MSI-X entry holds the new message and ends unmasked.

@@ -411,6 +411,7 @@ fn controller(
             outstanding: None,
             finished: Vec::new(),
             location: String::from("native iso model"),
+            function: None,
         },
         model,
     )

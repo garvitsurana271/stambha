@@ -583,7 +583,9 @@ fn system_mode_blocks_check_sctlr_a_and_the_ordered_granule_when_asked() {
 /// the end of its code, the conditional fallthrough before the target.
 #[test]
 fn system_mode_blocks_report_their_direct_successor_exits() {
-    use crate::x86_64::chain::{DIRECT_EXIT_BYTES, direct_exit_at};
+    use crate::x86_64::chain::{
+        DIRECT_EXIT_BYTES, DYNAMIC_EXIT_BYTES, PAIR_REFUSED_BYTES, direct_exit_at,
+    };
     const BASE: u64 = 0x4000;
     const ADD: u32 = 0x9100_0400; // add x0, x0, #1
     let fallthrough = (BASE + 8, ExitKind::Fallthrough);
@@ -602,7 +604,7 @@ fn system_mode_blocks_report_their_direct_successor_exits() {
             0x3700_0040,
             vec![fallthrough, (BASE + 12, ExitKind::Direct)],
         ), // tbnz w0, #0, +8
-        // A call's continuation exit follows its own (`paired_exit`).
+        // A call has its continuation's exit too (`paired_exit`).
         (0x9400_0002, vec![(BASE + 12, ExitKind::Call), fallthrough]), // bl +8
         (ADD, vec![fallthrough]),
         (0xd65f_03c0, vec![]),            // ret
@@ -635,8 +637,15 @@ fn system_mode_blocks_report_their_direct_successor_exits() {
             })
             .collect();
         assert_eq!(exits, expected, "{word:#x}");
-        if let Some(last) = compiled.direct_exits.last() {
-            assert_eq!(last.offset + DIRECT_EXIT_BYTES, code.len(), "{word:#x}");
+        if let Some(last) = compiled.direct_exits.iter().map(|exit| exit.offset).max() {
+            // A call's own exit ends its code, after its continuation's:
+            // BLR's is not a direct one, and the count of a refused frame
+            // lies before it.
+            let own = match word {
+                0xd63f_0000 => PAIR_REFUSED_BYTES + DYNAMIC_EXIT_BYTES,
+                _ => 0,
+            };
+            assert_eq!(last + DIRECT_EXIT_BYTES + own, code.len(), "{word:#x}");
         }
     }
 }

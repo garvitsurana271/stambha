@@ -484,6 +484,15 @@ pub enum Request {
         data: Vec<u8>,
         durable: bool,
     },
+    /// [`Request::Write`] of `pieces`, one after another from `lba`, each in
+    /// whole blocks. A caller that gathers its data in pieces of the
+    /// device's transfer limit has each become a command as it is, where
+    /// splitting one buffer copies every byte again.
+    WritePieces {
+        lba: u64,
+        pieces: Vec<Vec<u8>>,
+        durable: bool,
+    },
     /// Make every completed write durable.
     Flush,
     /// Let the device deallocate the blocks; what they then read is
@@ -681,7 +690,7 @@ struct Plan {
     block: usize,
     piece: usize,
     done: u64,
-    /// The discard extent `done` counts in.
+    /// The discard extent or the write's piece `done` counts in.
     extent: usize,
     written: bool,
     flushed: bool,
@@ -695,6 +704,12 @@ impl Plan {
             }
             Request::Write { lba, data, .. } => {
                 identity.check_write(*lba, data.len())?;
+            }
+            Request::WritePieces { lba, pieces, .. } => {
+                let mut at = *lba;
+                for piece in pieces {
+                    at += identity.check_write(at, piece.len())?;
+                }
             }
             Request::Discard { extents } => {
                 if identity.features.discard.is_none() {
@@ -769,6 +784,45 @@ impl Iterator for Plan {
                     self.written = true;
                     Command::Write {
                         lba: *lba + (offset / self.block) as u64,
+                        data: part,
+                        fua: *durable && self.features.write_cache && self.features.fua,
+                    }
+                } else if *durable
+                    && self.features.write_cache
+                    && !self.features.fua
+                    && !self.flushed
+                {
+                    self.flushed = true;
+                    Command::Flush
+                } else {
+                    return None;
+                }
+            }
+            Request::WritePieces {
+                lba,
+                pieces,
+                durable,
+            } => {
+                if let Some(data) = pieces.get_mut(self.extent) {
+                    let offset = self.done as usize;
+                    let end = offset + self.piece.min(data.len() - offset);
+                    let last = end == data.len();
+                    // A limit lowered since the caller gathered still holds.
+                    let part = if offset == 0 && last {
+                        core::mem::take(data)
+                    } else {
+                        data[offset..end].to_vec()
+                    };
+                    if last {
+                        self.done = 0;
+                        self.extent += 1;
+                    } else {
+                        self.done = end as u64;
+                    }
+                    let at = *lba;
+                    *lba += (part.len() / self.block) as u64;
+                    Command::Write {
+                        lba: at,
                         data: part,
                         fua: *durable && self.features.write_cache && self.features.fua,
                     }

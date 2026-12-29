@@ -331,10 +331,11 @@ fn main() -> Status {
     status::done("");
     status::begin("Reading Stambha's settings");
     let (mut volume, mut firmware_root) = firmware::volume().unwrap_or_else(|e| output::fatal(e));
-    let host_firmware =
-        host_firmware::read(&mut firmware_root).unwrap_or_else(|e| output::fatal(e));
-    drop(firmware_root);
     let options = firmware::options(&mut volume).unwrap_or_else(|e| output::fatal(e));
+    let skip_late_nvidia = stela_boot_core::options::skips_late_nvidia(&options);
+    let host_firmware = host_firmware::read(&mut firmware_root, skip_late_nvidia)
+        .unwrap_or_else(|e| output::fatal(e));
+    drop(firmware_root);
     // What this start changes on a PC disk is pending until Stela's own
     // drivers run: before the firmware exits, a PC disk is only read.
     let mut pending = stela_runtime::pc::disk_writes::Pending::default();

@@ -72,6 +72,8 @@ pub struct Extents {
     global: Leaves,
     /// A non-global translation was filled.
     private: bool,
+    /// The global leaves are not kept apart ([`Extents::without_global`]).
+    unlisted: bool,
 }
 
 /// Leaves recorded by their extents.
@@ -106,6 +108,12 @@ impl Leaves {
         let bytes = last - first + 1;
         if bytes <= small {
             self.small = self.small.max(bytes.trailing_zeros());
+            return;
+        }
+        // Past the overflow no leaf is listed and every visit gives up
+        // before it reads the list, until it is cleared: a search of the
+        // full list would change nothing, and each fill paid for one.
+        if self.overflow {
             return;
         }
         if let Err(at) = self.large.binary_search(&(first, last)) {
@@ -154,13 +162,28 @@ impl Extents {
             every: Leaves::new(),
             global: Leaves::new(),
             private: false,
+            unlisted: false,
         }
+    }
+
+    /// The leaves of a half no TLBI visits for its global leaves alone,
+    /// which are not kept apart: [`Self::visit_global_ranges`] visits every
+    /// leaf's ranges, as past [`LARGE_LEAVES`] global ones. The kernel's
+    /// half is one, all the sets sharing it, and nearly every leaf of it is
+    /// global: listing them inserted up to [`LARGE_LEAVES`] into a sorted
+    /// list after each time the half was emptied, for no reader.
+    pub const fn without_global() -> Self {
+        let mut extents = Self::new();
+        extents.global.overflow = true;
+        extents.unlisted = true;
+        extents
     }
 
     /// The half was emptied.
     pub fn clear(&mut self) {
         self.every.clear();
         self.global.clear();
+        self.global.overflow = self.unlisted;
         self.private = false;
     }
 
@@ -941,6 +964,142 @@ mod tests {
                 }
                 assert_eq!(around_fill.private(), !global);
             }
+        }
+    }
+
+    /// A half that does not keep its global leaves apart gives every TLBI by
+    /// address the ranges a half that does gives it, says the same of its
+    /// private leaves, and answers a visit of the global leaves alone with
+    /// every leaf's ranges, which hold them; also once emptied, past the
+    /// leaves a list holds, and with large leaves.
+    #[test]
+    fn a_half_without_its_global_leaves_apart_visits_the_same_ranges() {
+        let mut state = 0x5eed_1234_9876_u64;
+        let mut random = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut unlisted = Extents::without_global();
+        let mut listed = Extents::new();
+        let (mut overflowed, mut visited, mut whole) = (0, 0, 0);
+        for round in 0..60 {
+            for _ in 0..random(3000) {
+                let size = match random(100) {
+                    // Many distinct ones fill the list of every leaf in
+                    // some rounds.
+                    0..50 if round % 3 == 0 => 1 << 25,
+                    0..90 => 1 << 14,
+                    90..95 => 1 << 12,
+                    _ => 1 << 21,
+                };
+                let address = 0xffff_fe00_0000_0000 + random(1 << 36);
+                let global = random(200) != 0;
+                listed.record(address, size, global);
+                unlisted.record(address, size, global);
+            }
+            assert_eq!(listed.every, unlisted.every);
+            assert_eq!(listed.private(), unlisted.private());
+            assert!(unlisted.global.large.is_empty());
+            overflowed += usize::from(listed.global.overflow);
+            for _ in 0..50 {
+                let address = 0xffff_fe00_0000_0000 + random(1 << 36);
+                let reach = if random(4) == 0 {
+                    Reach::Overlapping {
+                        first: address,
+                        last: address + random(1 << 26),
+                    }
+                } else {
+                    Reach::Containing(address)
+                };
+                // The global leaves alone, on copies: inside every range.
+                let mut every = Vec::new();
+                let mut some = Vec::new();
+                let kept = unlisted
+                    .clone()
+                    .visit_global_ranges(reach, UPPER, |first, last| every.push((first, last)));
+                let apart = listed
+                    .clone()
+                    .visit_global_ranges(reach, UPPER, |first, last| some.push((first, last)));
+                assert!(apart || !kept);
+                if kept {
+                    assert!(some.iter().all(|&(first, last)| {
+                        every
+                            .iter()
+                            .any(|&(low, high)| low <= first && last <= high)
+                    }));
+                }
+                let ranges = listed.ranges(reach, UPPER);
+                assert_eq!(ranges, unlisted.ranges(reach, UPPER));
+                match ranges {
+                    Some(ranges) => visited += ranges.len(),
+                    None => whole += 1,
+                }
+            }
+            if random(3) != 0 {
+                listed.clear();
+                unlisted.clear();
+                assert_eq!(unlisted, Extents::without_global());
+            }
+        }
+        assert!(
+            overflowed > 20 && visited > 1000 && whole > 50,
+            "{overflowed} {visited} {whole}"
+        );
+    }
+
+    /// Nanoseconds a fill's leaves take to record in the kernel's half: the
+    /// leaf of each of `fills` faults and its three neighbours' between two
+    /// TLBIs of everything, as `SHADOW fills= maintained=` count them on a
+    /// desktop (about 680 fills each).
+    #[test]
+    #[ignore = "a timing, run alone"]
+    fn shadow_extents_cost() {
+        const FILLS: u64 = 680;
+        let mut stream = Vec::new();
+        let mut state = 0x1234_5678_9abc_u64;
+        for _ in 0..200 * FILLS {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            stream.push(0xffff_fe00_0000_0000 + (state % (1 << 34)) / PAGE * PAGE);
+        }
+        // Every leaf searched for in the list, full or not: how a half was
+        // recorded before the list ended a search it could not add to.
+        fn searched(extents: &mut Extents, address: u64, size: u64) {
+            let (first, last) = leaf(address, size);
+            extents.every.record(first, last, SMALL);
+            let leaves = &mut extents.global;
+            if let Err(at) = leaves.large.binary_search(&(first, last)) {
+                if leaves.large.len() == LARGE_LEAVES {
+                    leaves.overflow = true;
+                } else {
+                    leaves.large.insert(at, (first, last));
+                }
+            }
+        }
+        let recorded = |extents: &mut Extents, address, size| extents.record(address, size, true);
+        let run = |extents: &mut Extents, record: fn(&mut Extents, u64, u64)| {
+            let started = std::time::Instant::now();
+            for round in stream.chunks(FILLS as usize) {
+                for &fault in round {
+                    record(extents, fault, 1 << 14);
+                    for beside in around(fault, 1 << 14, 1 << 16) {
+                        record(extents, beside, 1 << 14);
+                    }
+                }
+                std::hint::black_box(&mut *extents).clear();
+            }
+            started.elapsed().as_nanos() as f64 / stream.len() as f64
+        };
+        for _ in 0..7 {
+            let searched = run(&mut Extents::new(), searched);
+            let listed = run(&mut Extents::new(), recorded);
+            let unlisted = run(&mut Extents::without_global(), recorded);
+            std::println!(
+                "ns_per_fill searched={searched:.1} listed={listed:.1} unlisted={unlisted:.1}"
+            );
         }
     }
 

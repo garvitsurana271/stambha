@@ -202,7 +202,8 @@ fn ring_code(ring: Ring, base: u64, table: &mut LookupTable, key: u64) -> Option
                 let current = table.find(table.slot(pc(next), key), pc(next), key);
                 let cell = table.link_cell(tail, pc(next), Some(current));
                 let probe = base + (DISPATCHER + chain::CELL_PROBE_ENTRY) as u64;
-                chain::cell_tail(tail, cell, pc(next), word, 1, probe)?.to_vec()
+                let linked = Some(block_at(next));
+                chain::cell_tail(tail, cell, pc(next), word, 1, probe, linked)?.to_vec()
             }
             Ring::Table => {
                 let probe = base + (DISPATCHER + chain::PROBE_ENTRY) as u64;

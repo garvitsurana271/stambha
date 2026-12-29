@@ -2,6 +2,7 @@
 //! exceptions.
 
 use super::*;
+use stela_boot_core::fault_around::{self, Around, Walked};
 use stela_compiler::x86_64::flag_word;
 
 // Native code owns the FP registers: the host is soft-float, translated code
@@ -169,21 +170,18 @@ pub(super) fn resolve(
     write: bool,
     unprivileged: bool,
 ) -> Result<(mmu::Translation, u64), FaultCause> {
-    resolve_recording(state, address, write, unprivileged, true, &mut None)
+    resolve_noting(state, address, write, unprivileged, &mut Walked::default())
 }
 
-/// [`resolve`], caching a device translation in the helper's software TLB
-/// only with `record_device`: a fault-around walk ([`map_around`]) leaves
-/// the TLB as no access touched it. A walk starts at `table` when it holds
-/// one ([`mmu::translate_from`]), else it notes there the table it read
-/// its last descriptor from, for the walks of the same fault after it.
-fn resolve_recording(
+/// [`resolve`], noting in `walked` the table the walk read its last
+/// descriptor from and the leaf it translated, for the leaves the same
+/// fault maps around it ([`stela_boot_core::fault_around`]).
+fn resolve_noting(
     state: &mut State,
     address: u64,
     write: bool,
     unprivileged: bool,
-    record_device: bool,
-    table: &mut Option<mmu::WalkTable>,
+    walked: &mut Walked,
 ) -> Result<(mmu::Translation, u64), FaultCause> {
     let regime = state.regime.as_ref().ok_or(FaultCause::NonCanonical)?;
     let access = if write { Access::Write } else { Access::Read };
@@ -201,27 +199,14 @@ fn resolve_recording(
             FaultCause::Device { physical }
         });
     }
-    let outcome = match *table {
-        Some(start) => mmu::translate_from(
-            &regime.controls,
-            &start,
-            address,
-            access,
-            requester,
-            &mut GuestTables::new(state),
-        ),
-        None => {
-            let (outcome, noted) = mmu::translate_noting(
-                &regime.controls,
-                address,
-                access,
-                requester,
-                &mut GuestTables::new(state),
-            );
-            *table = noted;
-            outcome
-        }
-    };
+    let (outcome, table, leaf) = mmu::translate_leaf(
+        &regime.controls,
+        address,
+        access,
+        requester,
+        &mut GuestTables::new(&state.ram, state.registered_ram.as_deref()),
+    );
+    *walked = Walked { table, leaf };
     let translation = match outcome {
         Outcome::Mapped(translation) => translation,
         Outcome::Fault(fault) => return Err(FaultCause::Guest(fault)),
@@ -236,9 +221,7 @@ fn resolve_recording(
     let page = translation.physical & !(PAGE - 1);
     let Some(host) = state.host_physical(page) else {
         // This walker makes no AF or dirty descriptor updates.
-        if record_device {
-            state.tlb.record_device(address, requester, translation);
-        }
+        state.tlb.record_device(address, requester, translation);
         return Err(FaultCause::Device {
             physical: translation.physical,
         });
@@ -365,18 +348,18 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     if !state.placement.native(address) {
         return Filled::End(FaultCause::NonCanonical);
     }
-    // The fault's own walk notes its leaf table; fault-around's walks of
-    // the same window start there.
-    let mut walk_table = None;
-    let (translation, host) =
-        match resolve_recording(state, address, write, false, true, &mut walk_table) {
-            Ok(resolved) => resolved,
-            Err(cause) => return Filled::End(cause),
-        };
+    // The fault's own walk notes its leaf and the leaf's table, from which
+    // fault-around translates the others of the same window.
+    let mut around = Walked::default();
+    let (translation, host) = match resolve_noting(state, address, write, false, &mut around) {
+        Ok(resolved) => resolved,
+        Err(cause) => return Filled::End(cause),
+    };
     let walked = rdtsc();
     state.walks += 1;
     let rights = shadow_rights(state, &translation);
-    let root = state.roots[state.root_of(state.current)];
+    let view = state.root_of(state.current);
+    let root = state.roots[view];
     let virtual_page = address & !(PAGE - 1);
     let half = if address >> 63 == 0 { LOWER } else { UPPER };
     if half == LOWER
@@ -394,6 +377,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     // The root's entry, which an upper half's fill that makes it gives
     // every set of the same rights.
     let root_entry = tables::index(virtual_page, layout::top_level());
+    state.record_root(half, view, root_entry);
     let entry_at = State::root_entry(root, root_entry);
     // SAFETY: an entry of the current set's permanent root.
     let mut before = unsafe { entry_at.read() };
@@ -414,19 +398,15 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         Ok(slot) => slot,
         Err(_) => {
             // The half's frames are exhausted: start it over and map again.
-            // The mapping may have made the root's entry before it ran out,
-            // which a reset clears only once it is recorded: left there, it
-            // would name a table whose frame the reset gives out again.
             state.exhausted += 1;
             if half == LOWER {
-                state.record_lower(root_entry);
                 state.reset_lower();
             } else {
-                state.record_upper(root_entry);
                 state.reset_shadow(Cause::Exhausted);
             }
             state.pool.half = half;
             state.legacy_translations_dirty = true;
+            state.record_root(half, view, root_entry);
             before = 0;
             match tables::map_page_slot(&mut state.pool, root, virtual_page, host, rights) {
                 Ok(slot) => slot,
@@ -440,13 +420,11 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     if error & 1 != 0 {
         invlpg(virtual_page);
     }
-    if half == LOWER {
-        state.record_lower(root_entry);
-    } else if before == 0 {
+    if half == UPPER && before == 0 {
         // SAFETY: as above.
         let after = unsafe { entry_at.read() };
         if after != 0 {
-            state.share_upper(state.root_of(state.current), root_entry, after);
+            state.share_upper(view, root_entry, after);
         }
     }
     state.extents[half].record(address, translation.size, translation.global);
@@ -457,7 +435,6 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         }
         _ => 0,
     };
-    let view = state.root_of(state.current);
     let filled = state
         .history
         .fill(half, space, virtual_page, view, error & 1 != 0);
@@ -471,8 +448,7 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         state.fill_ticks += rdtsc().wrapping_sub(entered);
         return Filled::Done;
     }
-    const { assert!(FILL_WINDOW.is_power_of_two() && FILL_WINDOW <= tables::LARGE) };
-    let (first, last) = shadow::window(address, translation.size, FILL_WINDOW);
+    let (first, last) = shadow::window(address, translation.size, state.fill_window);
     if last - first >= PAGE {
         let physical = translation
             .physical
@@ -516,10 +492,8 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
     // fill already mapped.
     let mapped_at = rdtsc();
     if error & 1 == 0 {
-        let table = slot.wrapping_sub(tables::index(virtual_page, 0));
-        for beside in shadow::around(address, translation.size, FILL_WINDOW) {
-            state.around += map_around(state, table, half, beside, &mut walk_table).unwrap_or(0);
-        }
+        let besides = shadow::around(address, translation.size, state.fill_window);
+        state.around += map_around(state, slot, half, around, besides);
         // The first fill of a region since its half was lost maps again
         // the granules of it the lost incarnation's faults filled, from walks
         // made now, as fault-around maps its window: one fault, rather than
@@ -528,13 +502,13 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         // loss names it only if a fault takes it again: the list follows
         // what the guest touches rather than growing with each restore.
         let mut restore = filled.restore;
-        while restore != 0 {
-            let bit = restore.trailing_zeros();
-            restore &= restore - 1;
-            let granule = shadow_fills::granule(virtual_page, bit);
-            if let Some(pages) = map_around(state, table, half, granule, &mut walk_table) {
-                state.restored += pages;
-            }
+        if restore != 0 {
+            let granules = core::iter::from_fn(|| {
+                let bit = (restore != 0).then(|| restore.trailing_zeros())?;
+                restore &= restore - 1;
+                Some(shadow_fills::granule(virtual_page, bit))
+            });
+            state.restored += map_around(state, slot, half, around, granules);
         }
     }
     // A non-global upper leaf ties the upper half to the ASID.
@@ -549,16 +523,17 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
 }
 
 /// The shadow entry bits for `translation` in the current view. EL1 and
-/// PAN share a root. SMAP guards a leaf if a read with PAN set would be
-/// denied by either stage, or by stage 1's PAN rules. Accessed is set, and
-/// Dirty on a writable leaf, so the processor makes no locked update of a
-/// fresh entry at its first access or write: nothing reads them back
-/// ([`stela_boot_core::shadow_leaf`]).
+/// PAN share a root, whose leaves SMAP guards ([`fault_around::rights`]).
+/// Accessed is set, and Dirty on a writable leaf, so the processor makes no
+/// locked update of a fresh entry at its first access or write: nothing
+/// reads them back ([`stela_boot_core::shadow_leaf`]).
 fn shadow_rights(state: &State, translation: &mmu::Translation) -> u64 {
-    let guarded = state.contexts.pan_flag
-        && state.current % VIEWS == EL1_VIEW
-        && (!translation.readable || translation.pan_sensitive);
-    stela_boot_core::shadow_leaf::rights(translation.writable, guarded)
+    fault_around::rights(translation, guards_user(state))
+}
+
+/// Whether the current view's root is one whose leaves SMAP may guard.
+fn guards_user(state: &State) -> bool {
+    state.contexts.pan_flag && state.current % VIEWS == EL1_VIEW
 }
 
 // The leaf's bits are the page tables' own.
@@ -568,86 +543,45 @@ const _: () = {
     assert!(leaf::USER == tables::USER);
 };
 
-/// Fault-around: map the leaf at `address` in the window of a fault just
-/// filled through `table` (the live leaf table that holds the whole
-/// window) exactly as a read fault at `address` would fill it, from its own
-/// walk in the current regime and view. The walk starts at the guest table
-/// the fault's walk read its leaf from (`walk_table`, [`mmu::translate_from`]),
-/// which holds the window's other leaves when they share it, as a walk
-/// cache's entry would. Arm lets a TLB walk and cache any valid
-/// translation before an access needs it, and a fault-around entry
-/// is recorded in the half's extents like a demand fill's, so the same
-/// TLBIs, context switches and resets remove it. Every walk outcome a read
-/// fill would not map is left to the leaf's own fault: translation, Access
-/// flag (no hardware AF update) and permission faults, watchpoints, Tag
-/// Checks, Tagged leaves under checks and devices, whose translation is not
-/// cached either. Lower-half global leaves are left to their fault too (the
-/// shared span widens there), and pages already present are kept, so every
-/// entry written was absent and needs no flush.
-///
-/// Returns the pages it mapped, or `None` when it maps nothing of the leaf
-/// whether present or not.
+/// Fault-around ([`fault_around::Around::map`]): map the leaves at
+/// `addresses`, all in the 2 MiB around a fault just filled at the shadow
+/// entry `slot`, in the current regime and view, from what the fault's walk
+/// noted (`walked`). Returns the pages mapped.
 fn map_around(
     state: &mut State,
-    table: *mut u64,
+    slot: *mut u64,
     half: usize,
-    address: u64,
-    walk_table: &mut Option<mmu::WalkTable>,
-) -> Option<u64> {
-    if !state.placement.native(address) {
-        return None;
-    }
-    state.walks += 1;
-    state.table_walks += u64::from(walk_table.is_some_and(|table| table.holds(address)));
-    let (translation, _) =
-        resolve_recording(state, address, false, false, false, walk_table).ok()?;
-    let tag_checks = state
-        .regime
-        .as_ref()
-        .is_some_and(|regime| regime.tag_checks[half]);
-    if (half == LOWER && translation.global)
-        || (tag_checks && translation.attributes == mmu::attributes::TAGGED)
-    {
-        return None;
-    }
-    let rights = shadow_rights(state, &translation);
-    let (first, last) = shadow::window(address, translation.size, FILL_WINDOW);
-    // `table` maps the 2 MiB around `address` alone.
-    if (first ^ address) >> 21 != 0 || (last ^ address) >> 21 != 0 {
-        return None;
-    }
-    let physical = translation
-        .physical
-        .wrapping_sub(address)
-        .wrapping_add(first);
-    let watch = &state.regime.as_ref().expect("a fault was filled").watch;
-    let mut page = first;
-    let mut mapped = 0;
-    loop {
-        // SAFETY: the window lies in the 2 MiB around the fault just
-        // filled (the caller's addresses and the check above), which the
-        // one leaf table `table` names maps: the live table that fault's
-        // slot belongs to, which only this host manages.
-        let entry = unsafe { table.add(tables::index(page, 0)) };
-        // SAFETY: as above.
-        let absent = unsafe { entry.read_volatile() } & PRESENT == 0;
-        if absent
-            && !watch.blocks(page)
-            && let Some(host) = state.host_physical(physical.wrapping_add(page - first))
-        {
-            // SAFETY: as above.
-            unsafe { entry.write_volatile((host & tables::ADDRESS) | rights) };
-            mapped += 1;
+    walked: Walked,
+    addresses: impl Iterator<Item = u64>,
+) -> u64 {
+    let guarded = guards_user(state);
+    let around = Around {
+        regime: state.regime.as_ref().expect("a fault was filled"),
+        ram: &state.ram,
+        devices: &state.tlb,
+        guarded,
+        lower: half == LOWER,
+        window: state.fill_window,
+        walked,
+    };
+    let mut memory = GuestTables::new(&state.ram, state.registered_ram.as_deref());
+    // The first entry of the page the slot lies in.
+    let entries = slot.map_addr(|slot| slot & !(PAGE as usize - 1));
+    let (mut walks, mut from_table, mut pages) = (0, 0, 0);
+    for address in addresses {
+        if !state.placement.native(address) {
+            continue;
         }
-        if page >= last & !(PAGE - 1) {
-            break;
-        }
-        page += PAGE;
+        walks += 1;
+        from_table += u64::from(around.from_table(address));
+        // SAFETY: the just-mapped slot belongs to a live leaf table that
+        // only this host manages, which maps the 2 MiB of the addresses.
+        let mapped = unsafe { around.map(&mut memory, entries, &mut state.extents[half], address) };
+        pages += mapped.unwrap_or(0);
     }
-    if mapped != 0 {
-        state.extents[half].record(address, translation.size, translation.global);
-    }
-    Some(mapped)
+    state.walks += walks;
+    state.table_walks += from_table;
+    pages
 }
 
 /// #SS, #GP or #UD inside native code ends the block; elsewhere it is

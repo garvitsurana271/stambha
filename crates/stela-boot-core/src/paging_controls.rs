@@ -26,6 +26,12 @@ pub const ROOT_CONTEXT: u64 = 0xfff;
 /// controls none of `roots` carries, and any of them set refuses. CR3 never
 /// reads back the no-flush bit 63 of a write, and its bits 52 to 62 are
 /// reserved, so a value with any of them set refuses too.
+///
+/// `roots` is in ascending order. The host's clock, work-queue and timer
+/// checks ask this of its 322 roots many times per Linux call, and inside
+/// the host drivers the loader's root is none of them, so a scan would read
+/// the whole list each time. A list out of order could only refuse one of
+/// its roots, never admit another: the search compares the root it finds.
 pub fn registered_root(cr3: u64, tagged: bool, contexts: u64, roots: &[u64]) -> bool {
     let context = cr3 & ROOT_CONTEXT;
     let admitted = if tagged {
@@ -33,7 +39,9 @@ pub fn registered_root(cr3: u64, tagged: bool, contexts: u64, roots: &[u64]) -> 
     } else {
         context == 0
     };
-    admitted && cr3 & !(ROOT_ADDRESS | ROOT_CONTEXT) == 0 && roots.contains(&(cr3 & ROOT_ADDRESS))
+    admitted
+        && cr3 & !(ROOT_ADDRESS | ROOT_CONTEXT) == 0
+        && roots.binary_search(&(cr3 & ROOT_ADDRESS)).is_ok()
 }
 
 #[cfg(test)]
@@ -64,6 +72,50 @@ mod tests {
             assert!(!registered_root(root | 0xfff, true, 18, &ROOTS));
         }
         assert!(!registered_root(0x2000 | 3, true, 18, &ROOTS));
+    }
+
+    #[test]
+    fn the_search_admits_exactly_the_roots_a_scan_of_the_list_admits() {
+        const PAGE: u64 = 0x1000;
+        // The host's list: its own root, then the views' in one run after
+        // it, with the window's root apart from them on either side.
+        let run = (0..321).map(|index| 0x7_6543_2000 + index * PAGE);
+        let below: Vec<u64> = core::iter::once(PAGE).chain(run.clone()).collect();
+        let above: Vec<u64> = run.chain([ROOT_ADDRESS]).collect();
+        // Uneven gaps, and every short length, down to no root at all.
+        let gaps: Vec<u64> = (1..400).map(|index| index * index * PAGE).collect();
+        let short = (0..10).map(|count| &gaps[..count]);
+        for roots in [&below[..], &above[..], &gaps[..]].into_iter().chain(short) {
+            assert!(roots.is_sorted());
+            let near = roots.iter().flat_map(|&root| {
+                [
+                    root - PAGE,
+                    root,
+                    root + PAGE,
+                    root ^ (1 << 40),
+                    root ^ (1 << 52),
+                ]
+            });
+            for base in near.chain([0, PAGE, ROOT_ADDRESS, 1 << 63, !ROOT_CONTEXT]) {
+                for low in [0, 1, 0x8, 0x10, 17, 18, 0xfff] {
+                    for tagged in [false, true] {
+                        let cr3 = base | low;
+                        let scan = (if tagged { low < 18 } else { low == 0 })
+                            && cr3 & !(ROOT_ADDRESS | ROOT_CONTEXT) == 0
+                            && roots.contains(&(cr3 & ROOT_ADDRESS));
+                        assert_eq!(registered_root(cr3, tagged, 18, roots), scan, "{cr3:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_out_of_order_never_admits_a_root_it_does_not_hold() {
+        let roots = [0x5000, 0x1000, 0x9000, 0x3000, 0x7000];
+        for base in (0..0x1_0000).step_by(0x1000) {
+            assert!(!registered_root(base, false, 0, &roots) || roots.contains(&base));
+        }
     }
 
     #[test]

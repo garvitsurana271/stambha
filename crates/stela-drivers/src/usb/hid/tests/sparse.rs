@@ -206,7 +206,7 @@ fn mixed_page_report_binding_and_dma_poll_parity_keep_canonical_decoder() {
             ]));
     }
     assert!(rich.poll_hid().reports.is_empty());
-    let ticket = rich.queued.unwrap();
+    let ticket = *rich.queued.front().unwrap();
     let sequence = [
         (vec![1, 1, 0], vec![key(4, true)]),
         (vec![2, 1], vec![key(5, true)]),
@@ -238,7 +238,7 @@ fn mixed_page_report_binding_and_dma_poll_parity_keep_canonical_decoder() {
             assert_eq!(&frame.bytes, raw);
         }
         if index == 0 {
-            assert_ne!(rich.queued, Some(ticket));
+            assert!(!rich.queued.contains(&ticket));
             assert_eq!(&rich.buffer.bytes()[..raw.len()], raw);
         }
     }

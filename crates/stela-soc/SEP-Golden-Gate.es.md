@@ -869,6 +869,145 @@ registro de estado `+0`. La prueba carecía de un disco auxiliar BDIF.
 El kernel entró en pánico antes de llegar al App Store. No hay un resultado
 de ADI para esta configuración.
 
+### BDIF auxiliar en 26B131
+
+Con la VM apagada, `python crates/stela-soc/vma2_aux.py system.raw prueba.qcow2 --img qemu-img`
+crea una capa nueva sobre el disco Stambha de una partición. Añade 65536
+sectores de 512 bytes en el espacio ampliado. Pasar la opción
+`--vma2-aux STELAANS:<GUID>` impresa por el programa a stela.cfg y usar la
+capa como disco de QEMU. El firmware sin esa opción conserva el mapa previo.
+El disco principal sigue en VirtIO. BDIF solo atiende AUX en 0x30010000.
+
+La capa conserva las escrituras mientras la base no cambie. Antes de
+volver a usar el disco original por separado, exportar AUX con la VM
+apagada. Usar el primer sector impreso multiplicado por 512 como OFFSET.
+
+```
+qemu-img convert --image-opts -O raw "driver=raw,offset=OFFSET,size=33554432,file.driver=qcow2,file.file.driver=file,file.file.filename=prueba.qcow2" bdif.raw
+```
+
+Para otra prueba sobre la base actualizada, crear una capa nueva con
+`--aux bdif.raw` y actualizar el GUID en stela.cfg. No reutilizar capas
+antiguas con una base modificada. La copia inicial está vacía y no
+contiene un sistema de archivos ni material de aprovisionamiento.
+
+La v33 confirmó el bloqueo CTRR, una consulta de registros BDIF y cero
+transferencias BDIF. AppleCredentialManager comunicó AVP=YES y USESEP=NO.
+AppleVirtualPlatform provocó una excepción en 0xfffffe0008ab58a8 al
+escribir en 0x4ffff8, fuera de la ventana AUX. No se llegó a ADI.
+La persistencia se comprobó aparte mediante escritura, cierre y reapertura
+de un archivo desde el controlador y mediante importación y exportación
+de 32 MiB sintéticos en una capa qcow2 desechable.
+
+### Configuración DMA de AppleVirtualPlatform en 26B131
+
+En la colección local, la escritura en `0x4ffff8` corresponde a
+`AppleVirtualPlatformDma::performDmaNoAlloc`. La llamada desde
+`AppleVirtualPlatformARMPE::readDMAConfigRegister` entrega por MMIO
+una dirección física de 64 bits. El modelo experimental lee un descriptor
+de 24 bytes en orden little-endian. Los campos son versión (u16), dirección
+de transferencia (u8), finalización (u8), selector (u32), dirección del
+búfer (u64) y capacidad (u64). Al responder, sustituye los dos últimos
+campos por estado y longitud y escribe la finalización en último lugar.
+Las escrituras pasan por la misma protección CTRR que BDIF y VirtIO.
+
+La v34 registró una lectura de versión 1, selector 1, con 4096 bytes de
+capacidad. El constructor de la placa puede aportar el dato mediante
+`set_vma2_config_one`. Se desconoce el contenido que espera el invitado.
+Sin dato configurado, la respuesta experimental fue ENOENT (2), con cero
+fallos de descriptor. XNU continuó hasta una lectura en `0x4006cc`.
+
+La v35 expone allí 32 bytes de solo lectura para
+`AppleVirtualPlatformHostInfo::hostHardwarePlatform`. Con el mismo EFI
+y una parada de diagnóstico en `0xfffffe0008ab832c` (v36), el contador
+de lecturas fue 8 y el búfer invitado contenía `Stambha-x86_64`.
+Sin esa parada, la v35 terminó en AppleS8000AES al leer `0x30230000`
+desde `0xfffffe00086ff3fc`. El controlador anunció dos regiones de
+0x4000 bytes en `0x30220000` y `0x30230000`. No hubo prueba de ADI.
+
+### AppleS8000AES en VMA2, 26B131
+
+La v37 reutiliza el motor AES existente con dos regiones de 16 KiB en
+`0x30220000` y `0x30230000`. El árbol de Golden Gate contiene
+`aes,s8000`, versión 3, y la pareja de interrupción (50, 1) del GIC.
+El modelo usa 36 bits para las direcciones. El DMA físico pasa por la
+protección CTRR y el GIC recibe el nivel de la línea 50 incluso al
+reconocer una interrupción sin añadir comandos a la cola. Las claves
+de hardware permanecen deshabilitadas. La prueba
+`vma2_aes_software_key_dma_ctrr_and_gic` verifica un bloque AES-128
+con clave de software, la interrupción de fin de comando, su retirada
+y el rechazo de una escritura en la zona del kernel.
+
+En tres arranques con el mismo EFI, AppleS8000AES anunció ambas regiones,
+versión 3 y ancho 36. No se repitió el fallo en `0x30230000`. La v37
+se detuvo en AppleParavirtIOSurface al leer `0x30211028`. Dos arranques
+con un punto de parada en el retorno de AppleS8000AESAccelerator::start
+(`0xfffffe00086fcbb8`, medio v38) fallaron antes de alcanzarlo, uno al
+escribir en `0x20050010` (PL031) y otro al leer `0x30240018` (avp-rtc).
+El orden de inicio varía. No quedaron confirmados el retorno del
+controlador, una transferencia AES iniciada por macOS ni el resultado de ADI.
+
+### VMA2, relojes e inicio de IOSurface (26B131, v39 y v40)
+
+PL031 y AVP RTC usan el mismo instante UTC del firmware y el contador de
+24 MHz. La carga de PL031 afecta solo a ese reloj. Se modelan su alarma
+y la línea 34 del GIC. AVP entrega microsegundos y conserva el control y
+la máscara. No genera eventos de suspensión ni de ajuste del anfitrión.
+Sigue apareciendo `Failed to read AvpRtc NVRAM variable` en algunos arranques.
+
+El mapper de IOSurface en `0x30210000` anuncia el formato básico y acepta
+la configuración inicial de la tabla y la cola. Aún falta el servicio
+gráfico que conecta las superficies con el anfitrión. Las solicitudes
+de trabajo se rechazan sin avanzar el índice de finalización.
+
+En tres arranques v39, el primer acceso sin dispositivo fue la escritura
+de 0x40 en `0x2006040c`. La v40 incorpora PL061 con botones en reposo.
+Sobre la misma capa temporal con 8 GiB de RAM invitada se observó lo siguiente.
+
+| Arranque v40 | PL031 | AVP RTC | IOSurface | Primera parada |
+|---|---:|---:|---:|---|
+| 1 | 0 | 0 | 6 | AppleParavirtGPUIOGPUFamily lee `0x30201018` en `0xfffffe00086b1750` |
+| 2 | 3 | 5 | 0 | AppleVirtualPlatformPCIEMSIController.cpp, línea 64 |
+| 3 | 3 | 0 | 0 | Misma aserción MSI en `0xfffffe0008ab8738` |
+
+Las cifras cuentan accesos MMIO. El orden de inicio varía y no se
+confirmó la inicialización de los tres en una misma ejecución. Revisar
+el registro de tipo del marco MSI (`type & kTypeRegisterValidMask`) y
+el dispositivo APV_GFX. Ningún arranque llegó a ADIProvisioningEnd.
+La comparación de AUX con la copia previa dio contenido idéntico.
+
+### VMA2, MSI, detección gráfica y disco raíz (26B131, v41 a v45)
+
+El marco MSI publica el bit válido, SPI inicial 96 y 32 vectores. La prueba
+local comprueba ambos extremos, reconocimiento y fin de interrupción.
+APV_GFX permite el sondeo de 32 bits y la desactivación del controlador.
+La versión cero indica que no hay procesador de comandos PVG disponible.
+Faltan renderizado, mapeo de superficies en el anfitrión e interrupciones
+gráficas. El transporte VirtIO del disco sigue usando INTx.
+
+La v41 llegó a esperar un medio Apple_HFS. Para reproducir la v42 se
+añadió `rd=uuid boot-uuid=<grupo del volumen instalado>` a los argumentos
+de la copia temporal. Desde la v43 también se rellenó en la copia la
+propiedad vacía `/chosen/apfs-preboot-uuid` con el mismo UUID y un NUL
+(37 bytes). El EFI no contiene identificadores específicos de la VM.
+En v42 hubo un rechazo DMA. Con v43 y v44 el disco completó nueve
+lecturas, sin que se publicara el volumen raíz.
+
+La v45 anuncia VIRTIO_BLK_F_BLK_SIZE y verifica las cabeceras GPT de
+4 KiB dentro de la partición de 512 bytes. La capacidad termina en la
+cabecera secundaria y las solicitudes siguen contando sectores de 512.
+En dos arranques independientes con la misma capa temporal se registraron
+745 servicios y 745 finalizaciones, una lectura del tipo MSI, cero mensajes
+MSI y la secuencia de GPU de dos lecturas, propuesta y consulta de versión.
+AppleFileSystemDriver publicó Macintosh HD como disk3s1 en ambos.
+
+APFS no encontró el hash raíz y el manifiesto reenviados por el cargador
+ni `root-snapshot-name`. Ambos arranques terminaron en
+`apfs_vfsops.c:2921` al seleccionar la instantánea, antes de ADI.
+Revisar la entrega de los metadatos auténticos de Preboot por la ruta
+VMA2 en comparación con `stela-loader/src/boot_bundle.rs`. El fallo no
+demuestra que el volumen original tenga el sello dañado.
+
 ## Comprobaciones pendientes
 
 1. Probar la desencapsulación y el ciclo de vida de un elemento temporal del llavero desde macOS.

@@ -2,6 +2,13 @@
 use super::*;
 
 pub(super) fn system(options: &System) -> Result<(), Error> {
+    if let Some(aux) = &options.vma2_aux
+        && (options.bundle || options.nor.is_some() || options.restore_source.is_some()
+            || aux.partition.is_zero()
+            || options.storage.as_ref().is_none_or(|root| root.partition == aux.partition))
+    {
+        return Err(Error::Vma2Aux);
+    }
     restore(options)?;
     wifi(options)?;
     ipv4(options)?;

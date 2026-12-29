@@ -21,6 +21,7 @@ struct Pe {
     asleep: bool,
 }
 pub struct Gic {
+    pub(crate) msi_stats: [u64; 2],
     ctl: u32,
     shared: [Bank; 4],
     pe: Vec<Pe>,
@@ -44,6 +45,7 @@ impl Gic {
     }
     fn new(count: usize) -> Self {
         Self {
+            msi_stats: [0; 2],
             ctl: 0,
             shared: Default::default(),
             pe: vec![Pe::default(); count],
@@ -175,9 +177,15 @@ impl Gic {
     fn access(&mut self, addr: u64, width: Width, w: Option<u64>) -> u64 {
         let v = w.unwrap_or(0);
         if addr >= 0x800000 {
-            return match addr - 0x800000 {
-                8 => (96 << 16) | 32,
-                0x40 if w.is_some() && (96..128).contains(&v) => {
+            return match (addr - 0x800000, width, w) {
+                // AppleVirtualPlatformPCIEMSIController checks bit 31
+                // before extracting the 13-bit SPI base and vector count.
+                (8, Width::Word, None) => {
+                    self.msi_stats[0] += 1;
+                    (1 << 31) | (96 << 16) | 32
+                }
+                (0x40, Width::Word, Some(96..=127)) => {
+                    self.msi_stats[1] += 1;
                     self.shared[3].pending |= 1 << (v - 96);
                     0
                 }

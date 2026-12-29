@@ -465,6 +465,12 @@ impl Aes {
         }
     }
 
+    /// Direct interrupt output for boards without an AIC.
+    #[cfg(feature = "vma2-pcie")]
+    pub(crate) fn irq_level(&self) -> bool {
+        self.irq_level
+    }
+
     /// Whether commands wait for [`Self::run`].
     pub fn pending(&self) -> bool {
         self.dma_failure.is_none() && self.executing() && self.started && !self.fifo.is_empty()

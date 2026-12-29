@@ -771,6 +771,8 @@ pub struct System {
     pub recovery: Option<recovery::Kind>,
     /// One host partition backing all ANS namespaces.
     pub storage: Option<Target>,
+    /// Dedicated VMApple auxiliary partition, separate from the root disk.
+    pub vma2_aux: Option<Target>,
     /// Instead, this many bytes of engine memory back them, and nothing
     /// persists (`--storage-ram`).
     pub storage_ram: Option<u64>,
@@ -1045,6 +1047,7 @@ impl Default for System {
             storage: None,
             storage_ram: None,
             nor: None,
+            vma2_aux: None,
             restore: false,
             restore_source: None,
             restore_manifest: false,
@@ -1627,6 +1630,7 @@ impl fmt::Display for System {
         line.value("--storage", written(&self.storage))?;
         line.value("--storage-ram", self.storage_ram.map(Hex))?;
         line.value("--nor", written(&self.nor))?;
+        line.value("--vma2-aux", written(&self.vma2_aux))?;
         if self.preboot.is_some() {
             line.value("--preboot", written(&self.preboot))?;
         }

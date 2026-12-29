@@ -5,6 +5,7 @@ use core::fmt;
 /// The partition argument whose producer rejected its syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetArgument {
+    Vma2Aux,
     Storage,
     Nor,
     Preboot,
@@ -23,6 +24,7 @@ pub enum GuidArgument {
 /// their owning modules expose typed errors; owned grammar errors are variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    Vma2Aux,
     AudioMode,
     DumpRegister,
     Number,
@@ -300,6 +302,7 @@ impl Error {
             Self::MissingRamStorage => "missing RAM storage size",
             Self::MissingNor => "missing NOR partition",
             Self::DuplicateNor => "duplicate NOR partition",
+            Self::Vma2Aux => "--vma2-aux requires a distinct SERIAL:GUID and a raw VMA2 storage target",
             Self::MissingPreboot => "missing Preboot disk",
             Self::MissingWatchRange => "missing watch range",
             Self::WatchRange => "a watch is BASE,BYTES",

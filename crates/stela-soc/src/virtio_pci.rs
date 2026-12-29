@@ -1,5 +1,5 @@
 //! Device side of a modern PCI function (OASIS Virtio 1.2 §§2, 3, 4.1).
-//! One split queue, no optional features, level INTx. The caller owns the
+//! One split queue, optional block size for storage, level INTx. The caller owns the
 //! PCI root, interrupt routing and a pre-translated exclusive DMA aperture.
 //! No function is installed by default. No Apple protocol is assumed.
 
@@ -249,13 +249,22 @@ impl Function {
         (offset % width == 0 && offset.checked_add(width)? <= BAR_SIZE as usize).then_some(offset)
     }
 
+    fn optional_features(&self) -> u32 {
+        // VIRTIO_BLK_F_BLK_SIZE only for the VMApple storage function.
+        if self.config[..4] == 0x1a00106bu32.to_le_bytes() { 1 << 6 } else { 0 }
+    }
+
     /// BAR-relative accesses after address decoding by the parent bus.
     pub fn bar_read(&mut self, offset: usize, width: usize) -> Result<u32> {
         if self.config[4] & 2 == 0 {
             return Err(Error::State);
         }
         match (offset, width) {
-            (4, 4) => Ok(u32::from(dword(&self.common, 0) == 1)), // VERSION_1
+            (4, 4) => Ok(match dword(&self.common, 0) {
+                0 => self.optional_features(),
+                1 => 1, // VERSION_1
+                _ => 0,
+            }),
             (12, 4) => Ok(self
                 .features
                 .get(dword(&self.common, 8) as usize)
@@ -284,7 +293,7 @@ impl Function {
             (20, 1) => match (status, value) {
                 (_, 0) => self.reset(),
                 (0, 1) | (1, 3) => self.common[20] = value as u8,
-                (3, 11) if self.features == [0, 1] => self.common[20] = 11,
+                (3, 11) if self.features[1] == 1 && self.features[0] & !self.optional_features() == 0 => self.common[20] = 11,
                 (3, 11) => (), // reject unsupported bits by clearing FEATURES_OK
                 (11, 15) if word(&self.common, 28) == 1 => self.common[20] = READY,
                 (_, v) if v <= 255 && v & 128 != 0 => self.common[20] = status | 128,

@@ -29,6 +29,10 @@ pub struct Platform {
 }
 
 impl Platform {
+    pub const AES_REGS: u64 = 0x3022_0000;
+    pub const AES_DISABLE: u64 = 0x3023_0000;
+    pub const AES_IRQ: u32 = 50;
+
     // Match the complete known layout. Never take a device-supplied address
     // and install it on another board, even for an otherwise valid tree.
     pub fn parse(tree: &[u8]) -> Option<Self> {
@@ -36,6 +40,18 @@ impl Platform {
         let io = root.child("arm-io")?;
         let p = io.child("pcie")?;
         let g = io.child("gic")?;
+        let aes = io.child("aes")?;
+        if !aes.compatible("aes,s8000")
+            || aes.cells32("aes-version")? != [3]
+            || aes.cells32("interrupts")? != [Self::AES_IRQ, 1]
+            || aes.first_u32("interrupt-parent")? != g.first_u32("AAPL,phandle")?
+            || aes.property("reg")?.len() != 32
+            || ["address-width", "sioaesdisable-offset", "sioaesdisableuid1-offset",
+                "sioaesdisablegid0-offset", "sioaesdisablegid1-offset"]
+                .iter().any(|key| aes.property(key).is_some())
+        {
+            return None;
+        }
         if !root.compatible("VMA2MACOSAP")
             || !root.compatible("AppleVirtualPlatformARM")
             || root.property("model")? != b"VirtualMac2,1\0"
@@ -61,6 +77,12 @@ impl Platform {
                 None
             }
         };
+        let windows = aes.pairs("reg")?;
+        if translate(windows[0], crate::aes::BLOCK_BYTES)? != Self::AES_REGS
+            || translate(windows[1], 0x4000)? != Self::AES_DISABLE
+        {
+            return None;
+        }
         let r = p.cells32("ranges")?;
         if r[0] != 0x02000000 || r[2] != 0 || r[4] != 0 || r[6] != 0 {
             return None;
@@ -134,6 +156,10 @@ impl Host {
 
     pub fn disk_irq(&self) -> bool {
         self.disk.as_ref().is_some_and(|d| d.function.interrupt())
+    }
+
+    pub(crate) fn disk_io(&self) -> Option<[u64; 2]> {
+        Some(self.disk.as_ref()?.io)
     }
     /// Level of slot zero INTA, in GIC INTID space (not AIC numbering).
     pub fn intx(&self) -> (u32, bool) {
@@ -306,13 +332,24 @@ mod tests {
             ],
             &[],
         );
+        let aes = encode(
+            &[
+                ("name", b"aes\0"),
+                ("compatible", b"aes,s8000\0"),
+                ("aes-version", &cells(&[3])),
+                ("interrupt-parent", &cells(&[57])),
+                ("interrupts", &cells(&[50, 1])),
+                ("reg", &cells(&[0x20220000, 0, 0x4000, 0, 0x20230000, 0, 0x4000, 0])),
+            ],
+            &[],
+        );
         let io = encode(
             &[
                 ("name", b"arm-io\0"),
                 ("compatible", b"arm-io,vmapple1\0"),
                 ("ranges", &cells(&[0, 0, 0x10000000, 0, 0x70000000, 0])),
             ],
-            &[g, p],
+            &[g, p, aes],
         );
         let pm = encode(&[("name", b"pmgr\0"), ("compatible", b"ARM,psci\0")], &[]);
         encode(

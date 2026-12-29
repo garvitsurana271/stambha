@@ -981,6 +981,10 @@ impl AppleDevices {
         let deferred = self.ipi.as_mut().and_then(|ipi| ipi.advance(now));
         let mut access = Access::new(cpu, now, &mut self.latch);
         let advanced = self.bus.advance(&mut access);
+        #[cfg(feature = "vma2-pcie")]
+        if let Some(board) = &self.vma2 {
+            board.clock_irq(&mut self.bus, now);
+        }
         let reset = reset_reason(&access);
         let device = advanced.as_ref().ok().copied().flatten();
         let settled = self.settle(cpu, now, reset);

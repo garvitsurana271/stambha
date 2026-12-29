@@ -239,6 +239,8 @@ fn vma2_disk_queue() {
         (c + 4, Half, 6),
         (bar + 20, Byte, 1),
         (bar + 20, Byte, 3),
+        (bar + 8, Word, 0),
+        (bar + 12, Word, 64),
         (bar + 8, Word, 1),
         (bar + 12, Word, 1),
         (bar + 20, Byte, 11),
@@ -252,6 +254,12 @@ fn vma2_disk_queue() {
         bus.write(addr, w, v, a).unwrap();
     }
     assert_eq!(bus.read(bar + 0x300, Double, a), Ok(32));
+    assert_eq!(bus.read(bar + 4, Word, a), Ok(64));
+    for (i, byte) in 4096u32.to_le_bytes().iter().enumerate() {
+        bus.write(bar + 0x314 + i as u64, Byte, u64::from(*byte), a).unwrap();
+    }
+    assert!(bus.write(bar + 0x315, Byte, 2, a).is_err());
+    assert_eq!(bus.read(bar + 0x314, Word, a), Ok(4096));
     assert_eq!(bus.read(bar + 0x33c, Word, a), Ok(1));
     for (n, (op, sector, expected)) in [
         (0u32, 8u64, 0),

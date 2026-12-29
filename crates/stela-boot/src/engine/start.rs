@@ -506,12 +506,21 @@ fn open_host(
     // `--nor` naming the `--storage` partition keeps the machine state in
     // that partition's tail (`pc::machine_state`): one device, split below.
     let state_in_storage = options.nor.is_some() && options.nor == options.storage;
+    if options.vma2_aux.is_some() {
+        #[cfg(not(feature = "vma2-boot"))]
+        output::fatal("BDIF needs vma2-boot");
+        #[cfg(feature = "vma2-boot")]
+        if !options.virtual_mac() {
+            output::fatal("BDIF needs VMA2");
+        }
+    }
     // Owned: the devices' start sets the laptop features in `options`.
     let owned_targets: Vec<Target> = options
         .storage
         .iter()
         .chain(options.restore_source.iter())
         .chain(options.nor.iter().filter(|_| !state_in_storage))
+        .chain(options.vma2_aux.iter())
         .cloned()
         .collect();
     let targets: Vec<&Target> = owned_targets.iter().collect();
@@ -715,6 +724,7 @@ fn open_host(
 
 /// The guest's storage, its restore source and its machine state.
 struct Storage {
+    aux: Option<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
     /// What backs the guest's ANS namespaces.
     backing: Option<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
     /// The restore host's IPSW.
@@ -867,6 +877,7 @@ fn open_storage(handoff: &'static Handoff, options: &Options, host: &mut OpenedH
         None => (None, None, None, None, None),
     };
     Storage {
+        aux: options.vma2_aux.as_ref().map(|_| services.next().expect("opened BDIF partition")),
         backing,
         source,
         host_nor,
@@ -1131,6 +1142,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         ..
     } = host;
     let Storage {
+        aux,
         backing,
         source,
         host_nor,
@@ -1393,6 +1405,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     } = place_devices(
         boot,
         Placement {
+            aux,
             built: built.as_deref(),
             entry,
             now,
@@ -2085,6 +2098,7 @@ fn show_gpu_step(lines: Vec<(stela_boot_core::gpu_step::Mark, String)>) {
 
 /// What the board's devices are placed from besides the board itself.
 struct Placement<'a> {
+    aux: Option<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
     built: Option<&'a [(alloc::string::String, Vec<u8>)]>,
     entry: u64,
     now: u64,
@@ -2139,9 +2153,18 @@ fn place_devices(
                    u64::from_le_bytes(selectors[8..].try_into().unwrap())];
         let (base, bytes) = placement.read_only_region.unwrap_or_else(|| output::fatal("missing VMA2 CTRR"));
         let limit = base.checked_add(bytes).unwrap_or_else(|| output::fatal("VMA2 CTRR overflow"));
-        devices.install_vma2(1, options.dram_base..options.dram_base + (8 << 30), disk, GuestConsole::default(), keys, ids, base..limit)
+        let wall = handoff.wall.map(|wall| WallClock {
+            unix_seconds: wall.unix_seconds_at(host::rdtsc(), handoff.tsc_hz),
+            counter: placement.now,
+        });
+        output::arguments(format_args!("VMA2 RTC unix={:?}\n", wall.as_ref().map(|w| w.unix_seconds)));
+        devices.install_vma2(1, options.dram_base..options.dram_base + (8 << 30), disk, GuestConsole::default(), keys, ids, base..limit, wall)
             .unwrap_or_else(|e| output::fatal(format_args!("VMA2 device placement {e:?}")));
         output::arguments(format_args!("VMA2 avp-ctrr prepared [{base:#x},{limit:#x})\n"));
+        if let Some(aux) = placement.aux {
+            let blocks = devices.install_bdif(aux).unwrap_or_else(|e| output::fatal(format_args!("BDIF {e:?}")));
+            output::arguments(format_args!("VMA2 BDIF AUX sectors={blocks} block=512\n"));
+        }
         output::arguments(format_args!("VMA2 GICv3 PSCI PL011 VirtIO root blocks={blocks} block={size}\n"));
         return Placed { devices, restore_usb: None, cacheless_memory: false };
     }

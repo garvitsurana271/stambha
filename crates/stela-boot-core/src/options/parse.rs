@@ -469,6 +469,12 @@ impl ParseState<'_> {
                     return Err(Error::AnsBacking);
                 }
             }
+            "--vma2-aux" => {
+                let target = partition(value().ok_or(Error::Vma2Aux)?, TargetArgument::Vma2Aux)?;
+                if options.vma2_aux.replace(target).is_some() {
+                    return Err(Error::Vma2Aux);
+                }
+            }
             "--nor" => {
                 let target = partition(value().ok_or(Error::MissingNor)?, TargetArgument::Nor)?;
                 if options.nor.replace(target).is_some() {

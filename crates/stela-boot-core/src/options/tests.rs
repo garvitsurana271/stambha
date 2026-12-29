@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn vma2_aux_requires_a_separate_partition() {
+    let aux = "STELAANS:77777777-1111-2222-3333-444444444444";
+    let line = format!("--system --storage {DISK} --vma2-aux {aux}");
+    assert_eq!(round_trip(&line).to_string(), line);
+    for bad in [format!("--system --vma2-aux {aux}"),
+                format!("--system --storage {DISK} --vma2-aux {DISK}"),
+                format!("{line} --vma2-aux {aux}"), format!("{line} --nor {DISK}")] {
+        assert!(System::parse(&bad).is_err());
+    }
+}
+
+#[test]
 fn the_lid_is_ignored_unless_asked_and_its_sleep_needs_the_method() {
     // The default does nothing with the lid, and writes nothing.
     let plain = System::parse("--system").unwrap();

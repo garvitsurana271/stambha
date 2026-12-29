@@ -818,7 +818,10 @@ unit_significand(nir_builder *b, nir_def *x, nir_def **e)
 /* rest less a whole multiple q of w = |y| * 2^k, k leaving q under 2^20.
  * q's estimate is never below the true quotient and less than one above,
  * so the remainder lies within (-w, w), on w's grid, and FMA forms it
- * exactly; one w more makes it nonnegative. */
+ * exactly; one w fewer in q makes it nonnegative. The sign bit tells a
+ * negative remainder: under denorms_disable one under 2^-126 flushes to -0,
+ * which `< 0` misses and to which adding w would lose the flushed part, so
+ * q less one forms the corrected remainder afresh, exactly. */
 static nir_def *
 remainder_step(nir_builder *b, nir_def *rest, nir_def *divisor, nir_def *md, nir_def *inverse,
                nir_def *ed)
@@ -836,7 +839,8 @@ remainder_step(nir_builder *b, nir_def *rest, nir_def *divisor, nir_def *md, nir
    nir_def *w = nir_bcsel(b, nir_ige_imm(b, we, -126), nir_fmul(b, md, power(b, nir_imax(b, we, nir_imm_int(b, -126)))),
                           nir_fmul(b, divisor, power(b, nir_imin(b, k, nir_imm_int(b, 23)))));
    nir_def *less = nir_ffma(b, nir_fneg(b, q), w, rest);
-   less = nir_bcsel(b, nir_flt_imm(b, less, 0.0f), nir_fadd(b, less, w), less);
+   q = nir_bcsel(b, sign_bit(b, less), nir_fadd_imm(b, q, -1.0f), q);
+   less = nir_ffma(b, nir_fneg(b, q), w, rest);
    return nir_bcsel(b, nir_fge(b, rest, divisor), less, rest);
 }
 

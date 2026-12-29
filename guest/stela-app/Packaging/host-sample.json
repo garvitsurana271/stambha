@@ -19,5 +19,6 @@
   "GPU0PCIID": "10de:2206",
   "GPU0VRAMBytes": 10737418240,
   "BoardModel": "Z790 Sample Board",
+  "UpdateOptions": "--production-board --guest-eapfs --guest-reduced-security --guest-hide-fdr-failure --guest-local-policy-trust",
   "FirmwareVersion": "1.20"
 }

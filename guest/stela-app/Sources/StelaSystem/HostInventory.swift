@@ -34,6 +34,11 @@ public struct HostInventory: Codable, Equatable, Sendable {
   public var systemModel: String?
   public var boardVendor: String?
   public var boardModel: String?
+  /// The options a macOS update needs that this start has (`UpdateOptions`).
+  public var updateOptions: String?
+  /// Whether this is the first start of a macOS that Stambha's own update
+  /// installed, which its undo journal still can take back.
+  public var isUpdateTrial = false
   public var gpus: [HostGPU] = []
 
   /// Reads the registry dictionary, whose values are strings and numbers.
@@ -64,6 +69,9 @@ public struct HostInventory: Codable, Equatable, Sendable {
     systemModel = text("SystemModel")
     boardVendor = text("BoardVendor")
     boardModel = text("BoardModel")
+    // `none` is an answer here, and no placeholder.
+    updateOptions = properties["UpdateOptions"] as? String
+    isUpdateTrial = text("UpdateTrial") != nil
     var index = 0
     while text("GPU\(index)Chip") != nil || text("GPU\(index)PCIID") != nil {
       gpus.append(

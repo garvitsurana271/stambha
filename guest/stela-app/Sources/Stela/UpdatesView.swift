@@ -1,4 +1,5 @@
-// Versions, and a read-only look at a Stela setup record.
+// Versions, the steps of a macOS update, and a read-only look at a Stela setup
+// record.
 #if os(macOS)
   import SwiftUI
 
@@ -20,6 +21,7 @@
           Button("Inspect Setup…", action: model.inspectSetup)
           Button("Software Update…") { model.openSystemApp("System Settings") }
         }
+        UpdateSteps(model: model).padding(.top, 8)
 
         if let setup = model.setup {
           VStack(alignment: .leading, spacing: 6) {

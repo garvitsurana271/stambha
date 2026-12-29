@@ -140,4 +140,46 @@
         .accessibilityLabel(support.label)
     }
   }
+
+  /// Checks one under the other, each with how it went.
+  struct CheckRows: View {
+    let checks: [PreflightCheck]
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach(Array(checks.enumerated()), id: \.offset) { _, check in
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: check.status.symbol).foregroundStyle(check.status.color)
+              .accessibilityLabel(check.status.rawValue)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(check.title).font(Style.value)
+              Text(check.detail).font(Style.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  extension PreflightStatus {
+    var symbol: String {
+      switch self {
+      case .pass: return "checkmark.circle.fill"
+      case .info: return "info.circle"
+      case .warning: return "exclamationmark.triangle.fill"
+      case .failure: return "xmark.octagon.fill"
+      }
+    }
+
+    var color: Color {
+      switch self {
+      case .pass: return .green
+      case .info: return .secondary
+      case .warning: return .orange
+      case .failure: return .red
+      }
+    }
+  }
+
 #endif

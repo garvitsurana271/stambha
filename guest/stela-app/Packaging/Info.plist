@@ -15,6 +15,7 @@
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key><string>Stambha asks macOS to log you out, so that an update is downloaded while nobody is logged in.</string>
     <key>StelaSourceRevision</key><string>development</string>
 </dict>
 </plist>

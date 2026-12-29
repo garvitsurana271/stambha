@@ -1,4 +1,5 @@
-// The app's read-only system inspection and user-requested report operations.
+// The app's system inspection, user-requested reports, and the steps of a macOS
+// update (`AppModel+Update.swift`).
 #if os(macOS)
   import AppKit
   import Foundation
@@ -24,6 +25,10 @@
     @Published private(set) var refreshing = false
     @Published var error: String?
     @Published var notice: String?
+    /// What the steps of a macOS update rest on, as last looked at.
+    @Published var updateFacts = UpdateFacts()
+    /// Whether an administrator's script runs, or macOS is asked for its updates.
+    @Published var updateBusy = false
 
     var appVersion: String {
       Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -54,6 +59,7 @@
       notice = nil
       defer { refreshing = false }
       host = Self.readHost()
+      lookAtUpdate()
       snapshot = await Task.detached(priority: .userInitiated) {
         var system = SystemSnapshot.collect(using: DarwinSystemControl())
         system.graphics = MTLCopyAllDevices().map {
@@ -73,8 +79,11 @@
     }
 
     /// `STELA_HOST_SAMPLE` names a JSON file of registry values for layout checks.
+    /// What it says of this start is not so, and no update may rest on it.
+    static let sample = ProcessInfo.processInfo.environment["STELA_HOST_SAMPLE"]
+
     private static func readHost() -> HostInventory? {
-      if let path = ProcessInfo.processInfo.environment["STELA_HOST_SAMPLE"] {
+      if let path = sample {
         return (try? Data(contentsOf: URL(fileURLWithPath: path)))
           .flatMap { try? HostInventory.decode(json: $0) }
       }

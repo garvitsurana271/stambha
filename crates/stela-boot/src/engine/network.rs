@@ -2397,9 +2397,8 @@ impl GuestNetwork {
     pub fn report(&mut self) {
         // Once a minute, when they changed: whether the guest's lookups of
         // Apple's services were answered, its HTTPS connections to them
-        // accepted or reset, TLS stopped with an alert, and its clock
-        // against a time server's. Counts and codes only, no name or
-        // address.
+        // accepted or reset, TLS stopped with an alert, and whether a
+        // time server replied. No name or address.
         if self.facts_reports.is_multiple_of(SILENT_REPORTS) {
             if let Some(line) = self.facts.line() {
                 output::arguments(format_args!("GUEST NETWORK facts {line}\n"));

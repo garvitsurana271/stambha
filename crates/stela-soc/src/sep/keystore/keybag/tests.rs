@@ -670,6 +670,145 @@ const LOCKED_WITH_PASSCODE: u32 = 1;
 const UNLOCKED_SINCE_LOAD: u32 = BEEN_UNLOCKED;
 
 #[test]
+fn user_references_follow_the_bound_bag_and_first_unlock() {
+    use super::super::user_reference::Kind;
+    for kind in [Kind::Kyber1024, Kind::Symmetric, Kind::P256, Kind::P384] {
+        let mut sep = Sep::new(ROOT);
+        let handle = sep.create(2, SECRET);
+        let saved = sep.save(2, handle);
+        assert!(sep.bags().user_reference_root(handle, kind).is_err());
+        sep.bind(handle).unwrap();
+        assert!(sep.bags().user_reference_root(SESSION_BAG, kind).is_err());
+        sep.lock_state(UNLOCK, SECRET).unwrap();
+        let root = sep.bags().user_reference_root(SESSION_BAG, kind).unwrap();
+        sep.lock_state(LOCK, &[]).unwrap();
+        assert!(root == sep.bags().user_reference_root(SESSION_BAG, kind).unwrap());
+        assert!(
+            sep.bags()
+                .user_reference_root(SESSION_BAG - 1, kind)
+                .is_err()
+        );
+        let mut next = Sep::new(ROOT);
+        let loaded = next.load(&saved).unwrap();
+        next.bind(loaded).unwrap();
+        assert!(next.bags().user_reference_root(SESSION_BAG, kind).is_err());
+        next.lock_state(UNLOCK, SECRET).unwrap();
+        assert!(root == next.bags().user_reference_root(SESSION_BAG, kind).unwrap());
+        (next.entropy)(&mut [0; 7]).unwrap();
+        let replacement = next.create(2, SECRET);
+        next.bind(replacement).unwrap();
+        next.lock_state(UNLOCK, SECRET).unwrap();
+        assert!(root != next.bags().user_reference_root(SESSION_BAG, kind).unwrap());
+    }
+}
+
+fn perform_reference(sep: &mut Sep, version: u32, params: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let mut body = handle_body(SESSION_BAG);
+    body.extend_from_slice(&0u32.to_le_bytes());
+    blob(&mut body, params);
+    let fields = sep.ask(version, 0x22, 0, &body)?;
+    let len = u32::from_le_bytes(fields[..4].try_into().unwrap()) as usize;
+    Ok(fields[4..4 + len].to_vec())
+}
+
+#[test]
+fn symmetric_reference_round_trip_through_sks_after_reload() {
+    use stela_formats::der::encode;
+    fn request(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (name, value) in fields {
+            let mut pair = encode(12, name.as_bytes());
+            pair.extend(value);
+            bytes.extend(encode(0x30, &pair));
+        }
+        encode(0x31, &bytes)
+    }
+    let ctx = || encode(4, &[1; 16]);
+    let policy = request(&[("acl", request(&[("dacl", encode(1, &[1]))]))]);
+    let create = request(&[
+        ("acmh", ctx()),
+        ("bc", encode(2, &[10])),
+        ("ed", policy.clone()),
+        ("kt", encode(2, &[0])),
+        ("o", encode(12, b"oc")),
+    ]);
+    let mut sep = Sep::new(ROOT);
+    let handle = sep.create(2, SECRET);
+    let saved = sep.save(2, handle);
+    sep.bind(handle).unwrap();
+    assert!(perform_reference(&mut sep, 2, &create).is_err());
+    sep.lock_state(UNLOCK, SECRET).unwrap();
+    let rk = perform_reference(&mut sep, 2, &create).unwrap();
+    let key = encode(4, &[19; 32]);
+    let encrypt = request(&[
+        ("acmh", ctx()),
+        ("d", key.clone()),
+        ("ed", policy),
+        ("o", encode(12, b"oe")),
+        ("rk", rk.clone()),
+    ]);
+    let ciphertext = perform_reference(&mut sep, 2, &encrypt).unwrap();
+    let decrypt = request(&[
+        ("acmh", ctx()),
+        ("d", encode(4, &ciphertext)),
+        ("o", encode(12, b"od")),
+        ("rk", rk),
+    ]);
+    let mut next = Sep::new(ROOT);
+    let loaded = next.load(&saved).unwrap();
+    next.bind(loaded).unwrap();
+    assert!(perform_reference(&mut next, 2, &decrypt).is_err());
+    next.lock_state(UNLOCK, SECRET).unwrap();
+    assert_eq!(perform_reference(&mut next, 2, &decrypt).unwrap(), key);
+}
+
+#[test]
+fn p256_user_signing_checks_the_bag_on_each_ipc_call() {
+    use super::super::user_reference::tests::request as constructor;
+    use stela_formats::der::{Cursor, encode};
+
+    let mut sep = Sep::new(ROOT);
+    let handle = sep.create(2, SECRET);
+    let saved = sep.save(2, handle);
+    sep.bind(handle).unwrap();
+    let create = constructor(10, 4, 1);
+    assert!(perform_reference(&mut sep, 2, &create).is_err());
+    sep.lock_state(UNLOCK, SECRET).unwrap();
+    let reference = perform_reference(&mut sep, 2, &create).unwrap();
+    // AP requests can exceed the SEP's short response encoder's 255 bytes.
+    let mut params = Vec::new();
+    for (name, value) in [
+        ("acmh", encode(4, &[0; 16])),
+        ("ag", encode(0x30, &[])),
+        ("d", encode(4, &[7; 32])),
+        ("o", encode(12, b"osgn")),
+        ("rk", reference),
+    ] {
+        let mut pair = encode(12, name.as_bytes());
+        pair.extend(value);
+        params.extend(encode(0x30, &pair));
+    }
+    let sign = encode(0x31, &params);
+    let result = perform_reference(&mut sep, 1, &sign).unwrap();
+    let mut outer = Cursor(&result);
+    p256::ecdsa::Signature::from_der(outer.take(4).unwrap().value).unwrap();
+    outer.end().unwrap();
+    sep.lock_state(LOCK, &[]).unwrap();
+    assert_eq!(perform_reference(&mut sep, 2, &sign).unwrap(), result);
+    let mut next = Sep::new(ROOT);
+    let loaded = next.load(&saved).unwrap();
+    next.bind(loaded).unwrap();
+    assert!(perform_reference(&mut next, 2, &sign).is_err());
+    next.lock_state(UNLOCK, SECRET).unwrap();
+    assert_eq!(perform_reference(&mut next, 2, &sign).unwrap(), result);
+    (next.entropy)(&mut [0; 7]).unwrap();
+    let replacement = next.create(2, SECRET);
+    next.bind(replacement).unwrap();
+    next.lock_state(UNLOCK, SECRET).unwrap();
+    assert!(perform_reference(&mut next, 2, &sign).is_err());
+}
+
+#[test]
 fn a_first_login_creates_saves_binds_and_unlocks_and_the_next_boot_loads_and_unlocks() {
     let mut sep = Sep::new(ROOT);
     // Before the login, the session handle has no bag: today's answer.

@@ -56,6 +56,7 @@ pub use platform::cpu::system::{NativeCpuError, NativeCpuLease, NativeCpuOwner};
 pub mod scalable;
 pub mod system;
 pub mod translations;
+mod usb_audio_limit;
 #[cfg(feature = "std")]
 pub use json::{read_json, write_json};
 use serde::Serialize;

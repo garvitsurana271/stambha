@@ -353,6 +353,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if !self.host.read_ram(physical, source) {
             return Promotion::Refused;
         }
+        let host = &mut self.host;
+        crate::usb_audio_limit::fix_at(source, physical, &mut |at, buffer| {
+            host.read_ram(at, buffer)
+        });
         // Nor does one run into an HLE function's entry, where its
         // composite is (or will be) installed: a branch of it landing there
         // would run the original's words in place of the composite.

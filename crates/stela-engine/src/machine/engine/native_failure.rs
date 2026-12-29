@@ -143,6 +143,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// The `bytes` of guest memory at `physical` as a compile takes them,
+    /// before it admits them; empty when they are not RAM.
+    pub(super) fn stored_input(&mut self, physical: u64, bytes: usize) -> alloc::vec::Vec<u8> {
+        let mut memory = alloc::vec![0; bytes];
+        if !self.host.read_ram(physical, &mut memory) {
+            memory.clear();
+        }
+        let host = &mut self.host;
+        crate::usb_audio_limit::fix_at(&mut memory, physical, &mut |at, buffer| {
+            host.read_ram(at, buffer)
+        });
+        memory
+    }
+
     pub(super) fn native_fault(
         &mut self,
         index: usize,
@@ -192,10 +206,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         });
         let mut memory = alloc::vec::Vec::new();
         if !held && let Some(bytes) = input_bytes {
-            memory.resize(bytes, 0);
-            if !self.host.read_ram(physical, &mut memory) {
-                memory.clear();
-            }
+            memory = self.stored_input(physical, bytes);
         }
         let qualified = {
             let recovery = self.code.blocks.recovery();

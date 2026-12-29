@@ -297,6 +297,17 @@ pub fn prepare(job: &Job, key: Digest, page: &[u8; PAGE_BYTES]) -> Result<Offer,
     let mut staging = [0u8; MAX_BLOCK_BYTES as usize];
     let source = &mut staging[..length];
     source.copy_from_slice(&page[offset..offset + length]);
+    // As the fetch does: a limit is raised by its page's words alone.
+    let frame = job.frame();
+    crate::usb_audio_limit::fix_at(source, frame + offset as u64, &mut |at, buffer| {
+        let bytes = at
+            .checked_sub(frame)
+            .and_then(|at| page.get(at as usize..at as usize + buffer.len()));
+        bytes.is_some_and(|bytes| {
+            buffer.copy_from_slice(bytes);
+            true
+        })
+    });
     job.preparation.admit(source);
     match job.preparation.prepare(source, job.pc, length) {
         Ok(Prepared::Block {

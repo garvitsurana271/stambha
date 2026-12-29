@@ -1107,6 +1107,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
             false => self.stored_page(pc, physical, source),
         };
         self.statistics.page_ticks += self.host.counter().wrapping_sub(reading);
+        // After the stored page is validated against the guest's own bytes.
+        let host = &mut self.host;
+        crate::usb_audio_limit::fix_at(source, physical, &mut |at, buffer| {
+            host.read_ram(at, buffer)
+        });
         let preparation = self.preparation(variant);
         preparation.admit(source);
         if sited && self.device_site(physical) {
@@ -2649,7 +2654,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if !self.host.read_ram(physical, &mut bytes) {
             return Err(self.unsupported(RequirementKind::Fetch { physical }));
         }
-        Ok(self.admit(u32::from_le_bytes(bytes)))
+        let host = &mut self.host;
+        let word = crate::usb_audio_limit::fix_word(
+            u32::from_le_bytes(bytes),
+            physical,
+            &mut |at, buffer| host.read_ram(at, buffer),
+        );
+        Ok(self.admit(word))
     }
 
     /// The word the profile's chip executes for `word` (`Chip::admit`).

@@ -320,3 +320,37 @@ fn jobs_in_other_pages_wait_behind_those_in_their_naming_blocks_page() {
     assert_eq!(queue.counts().dropped, 2);
     assert_eq!(queue.pop().map(|job| job.pc()), Some(BASE + 8));
 }
+
+/// `cbz x0, +4`, then usbaudiod's limit (`usb_audio_limit`) and `svc #0`.
+const LIMIT: [u32; 6] = [
+    0xb400_0020,
+    0x5287_1008,
+    0x72a0_0028,
+    0x2940_2ac9,
+    0x6b0a_013f,
+    0xd400_0001,
+];
+
+#[test]
+fn a_block_with_the_usb_audio_limit_has_one_input_fetched_prepared_or_read_again() {
+    let offer = offers(&LIMIT, &[BASE + 4]).pop().unwrap();
+    let raw: Vec<u8> = LIMIT[1..]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    assert_ne!(offer.input(), &raw[..offer.input().len()], "limit raised");
+    // Its rows recompiled at a fault, its stored record gone.
+    let mut machine = machine(&LIMIT);
+    let mut again = machine.stored_input(BASE + 4, offer.input().len());
+    offer.preparation().admit(&mut again);
+    assert_eq!(again, offer.input());
+    // Prepared ahead by a waiting PE.
+    let first = offers(&LIMIT, &[BASE]).pop().unwrap();
+    let page = page_of(&LIMIT, BASE & !(FETCH_PAGE - 1));
+    let job = first
+        .ahead_jobs()
+        .find(|job| job.pc() == BASE + 4)
+        .expect("the CBZ's successor");
+    let prepared = prepare(&job, first.key(), &page).expect("a block");
+    assert_eq!(prepared.input(), offer.input());
+}

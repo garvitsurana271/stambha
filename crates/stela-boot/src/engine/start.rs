@@ -35,7 +35,8 @@ fn from_disk(
     partition: alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>,
     options: &mut Options,
     adopt_ecid: bool,
-    bluetooth: bool,
+    bluetooth: Option<stela_soc::machine::UsbBluetooth>,
+    ethernet: Option<[u8; 6]>,
     tsc_hz: u64,
 ) -> Vec<(String, Vec<u8>)> {
     crate::status::begin("Reading macOS's boot files from its disk");
@@ -73,7 +74,7 @@ fn from_disk(
         ),
         ..boot_bundle::Options::default()
     };
-    if bluetooth {
+    if bluetooth.is_some() {
         defaults
             .overlay
             .push(stela_formats::boot_bundle::schema::OverlayProperty {
@@ -122,11 +123,21 @@ fn from_disk(
     } else if let Some(kind) = options.recovery {
         bundle::recovery_from_disk(partition, kind, options.boot_volume, &defaults)
     } else {
-        let kexts = gpu::kexts();
+        let kexts = gpu::kexts(options.hosted_reims_irq.is_some());
         let request = installed::Request {
             volume: options.boot_volume,
             kexts: &kexts,
             adopt_ecid,
+            j473: installed::J473Devices {
+                virtual_serials: true,
+                ethernet,
+                modeled_bt_hci: match bluetooth {
+                    Some(stela_soc::machine::UsbBluetooth::Model(_)) => {
+                        Some(stela_soc::usb::hci::model::address)
+                    }
+                    _ => None,
+                },
+            },
             ..installed::Request::default()
         };
         let mut defaults = defaults;
@@ -170,6 +181,7 @@ pub extern "sysv64" fn entry(handoff: u64) -> ! {
     if options.boots_macos()
         && !options.single_user
         && !options.bundle_repair
+        && host.devices.hosted_reims.is_none()
         && let Some(reason) = gpu::no_metal_device()
     {
         // An Intel GPU whose GuC failed starts without it next time.
@@ -505,6 +517,37 @@ fn open_host(
     // read from its disk by the host drivers, which run after the host is
     // installed; the placements then move there (`HostOwner::place_ram`).
     let mut ram = guest_ram(handoff, options).unwrap_or_else(|error| output::fatal(error));
+    let fixed_reims_host = if let Some(base) = options.hosted_reims_base
+        && handoff.hosted_reims_region.bytes == stela_contracts::reims_hosted::REGION_BYTES
+    {
+        let apertures = stela_contracts::reims_hosted::Apertures::at(base)
+            .unwrap_or_else(|| output::fatal("invalid hosted Reims guest address"));
+        if ram.iter().any(|range| apertures.overlaps(range.guest, range.bytes)) {
+            output::fatal("hosted Reims apertures overlap guest RAM");
+        }
+        // SAFETY: BSP at CPL0 with IF=0 and APs parked, before root_identity
+        // capture and AP startup so every core adopts the WB MTRR.
+        unsafe {
+            crate::native_memory::ensure_writeback_mtrr(
+                handoff.hosted_reims_region.physical,
+                handoff.hosted_reims_region.bytes,
+            )
+        }
+        .unwrap_or_else(|error| {
+            output::fatal(format_args!(
+                "hosted Reims BAR2 write-back MTRR refused: {error:?}"
+            ))
+        });
+        ram.push(RamRange {
+            guest: apertures.region,
+            host: handoff.hosted_reims_region.physical,
+            bytes: handoff.hosted_reims_region.bytes,
+        });
+        ram.sort_by_key(|range| range.guest);
+        Some(handoff.hosted_reims_region.physical)
+    } else {
+        None
+    };
     // The translation store the loader read, and its partition when the
     // pack can be rewritten.
     let translation_store = handoff.files[..handoff.file_count]
@@ -664,7 +707,16 @@ fn open_host(
             partition,
             options,
             adopt_ecid,
-            devices.host_bluetooth.is_some(),
+            devices
+                .host_bluetooth
+                .as_ref()
+                // Only classify the controller for the device tree. The NOR
+                // address is available later, when the USB device is placed.
+                .map(|bluetooth| bluetooth.kind(None)),
+            devices
+                .guest_network
+                .as_ref()
+                .map(|network| network.mac().0),
             handoff.tsc_hz,
         )
     });
@@ -689,15 +741,22 @@ fn open_host(
             options.dram_base = base;
         }
     }
-    ram::place(&mut ram, options.dram_base);
+    ram::place_except_host(&mut ram, options.dram_base, fixed_reims_host);
     host_owner
-        .place_ram(options.dram_base)
+        .place_ram_except_host(options.dram_base, fixed_reims_host)
         .unwrap_or_else(|error| output::fatal(error));
     for range in &ram {
-        output::arguments(format_args!(
-            "GUEST DRAM pa={:#x} bytes={:#x} host={:#x}\n",
-            range.guest, range.bytes, range.host
-        ));
+        if Some(range.host) == fixed_reims_host {
+            output::arguments(format_args!(
+                "GUEST Reims RAM pa={:#x} bytes={:#x} host={:#x}\n",
+                range.guest, range.bytes, range.host
+            ));
+        } else {
+            output::arguments(format_args!(
+                "GUEST DRAM pa={:#x} bytes={:#x} host={:#x}\n",
+                range.guest, range.bytes, range.host
+            ));
+        }
     }
     #[cfg(feature = "diagnostics")]
     if let Some(url) = &options.network_check {
@@ -1202,6 +1261,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 guest_network,
                 host_disks,
                 fdr: mut fdr_device,
+                hosted_reims,
                 ..
             },
         ram: worker_ram,
@@ -1228,9 +1288,9 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         .map(|assigned| gpu::gate::place(&mut assigned.tree))
         .unwrap_or_default();
     #[cfg(feature = "nvk")]
-    let metal_device = !gpu_gates.is_empty();
+    let metal_device = !gpu_gates.is_empty() || hosted_reims.is_some();
     #[cfg(not(feature = "nvk"))]
-    let metal_device = false;
+    let metal_device = hosted_reims.is_some();
     if let Some(assigned) = &mut assigned
         && options.hides_agx(metal_device)
     {
@@ -1319,6 +1379,19 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             ))
         ));
     }
+    #[cfg(feature = "hosted-reims-graphics")]
+    if let Some(assigned) = &mut assigned
+        && hosted_reims.is_some()
+    {
+        let retired = stela_loader::devices::hide_external_outputs(&mut assigned.tree);
+        if !retired.is_empty() {
+            output::arguments(format_args!(
+                "GUEST Reims hides DCP external outputs ({} nodes) so ReimsGraphics is the sole display\n",
+                retired.len()
+            ));
+            hidden_devices.extend(retired);
+        }
+    }
     hardware_step("canonical-ram");
     // SAFETY: all raw guest input copies have ended, AP executors are waiting
     // for their guest contexts, and no guest/device DMA producer has entered.
@@ -1349,6 +1422,35 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             boot_processor,
         ));
     }
+    let direct_reims_region =
+        handoff.hosted_reims_region.bytes == stela_contracts::reims_hosted::REGION_BYTES;
+    let reims = hosted_reims.as_ref().map(|_| {
+        let (apertures, vector) = hosted_reims_placement(
+            options,
+            &worker_ram,
+            direct_reims_region.then_some(handoff.hosted_reims_region.physical),
+            board.as_ref(),
+            assigned.as_ref().map(|assigned| &assigned.tree),
+        );
+        if let (Some(assigned), Some(vector)) = (&mut assigned, vector) {
+            stela_loader::stela_gpu::place_hosted_reims(&mut assigned.tree, apertures, vector)
+                .unwrap_or_else(|error| output::fatal(error));
+            output::arguments(format_args!(
+                "GUEST Reims DeviceTree /arm-io/reims-graphics irq={vector}\n"
+            ));
+        }
+        (apertures, vector)
+    });
+    let projected_bytes = assigned.as_ref().map(|assigned| assigned.tree.serialize());
+    if reims.is_some_and(|(_, vector)| vector.is_some())
+        && let (Some(previous), Some(bytes)) = (&board, &projected_bytes)
+    {
+        let described = board::board(bytes).unwrap_or_else(|error| output::fatal(error));
+        if described.aic != previous.aic {
+            output::fatal("Reims DeviceTree changed the board's AIC capacity");
+        }
+        board = Some(described);
+    }
     // The verified image is placed and its provenance is owned. The
     // remaining device and flash consumers read board firmware by name.
     if let Some(files) = &mut built {
@@ -1358,7 +1460,6 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
             .unwrap_or_default();
         files.retain(|(name, _)| firmware.contains(name));
     }
-    let projected_bytes = assigned.as_ref().map(|assigned| assigned.tree.serialize());
     let tree = projected_bytes
         .as_deref()
         .or_else(|| loaded_tree.as_ref().map(|tree| tree.bytes()));
@@ -1430,6 +1531,51 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         loaded_source.as_ref(),
         tree,
     );
+    if let Some((mut transport, (apertures, vector))) = hosted_reims.zip(reims) {
+        let fixed_reims_host = direct_reims_region.then_some(handoff.hosted_reims_region.physical);
+        let dram_ranges: alloc::vec::Vec<(u64, u64, u64)> = worker_ram
+            .iter()
+            .filter(|range| Some(range.host) != fixed_reims_host)
+            .map(|range| (range.guest, range.host, range.bytes))
+            .collect();
+        match transport.publish_guest_ram(&dram_ranges) {
+            Ok(Some(committed)) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map ranges={committed} (staged={})\n",
+                dram_ranges.len()
+            )),
+            Ok(None) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map unsupported by host QEMU (copy-only mode)\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "GUEST Reims zero-copy RAM map warning: {error}\n"
+            )),
+        }
+        let installed = match (direct_reims_region, vector) {
+            (true, Some(vector)) => {
+                devices.add_hosted_reims_direct_region_with_interrupt(apertures, transport, vector)
+            }
+            (true, None) => devices.add_hosted_reims_direct_region(apertures, transport),
+            (false, Some(vector)) => {
+                devices.add_hosted_reims_with_interrupt(apertures, transport, vector)
+            }
+            (false, None) => devices.add_hosted_reims(apertures, transport),
+        };
+        installed
+            .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims guest bus: {error:?}")));
+        output::arguments(format_args!(
+            "GUEST Reims MMIO registers={:#x} region={:#x} doorbells={:#x}\n",
+            apertures.registers, apertures.region, apertures.doorbells
+        ));
+        if direct_reims_region {
+            output::arguments(format_args!(
+                "GUEST Reims region direct-mapped RAM pa={:#x} host={:#x}\n",
+                apertures.region, handoff.hosted_reims_region.physical
+            ));
+        }
+        if let Some(vector) = vector {
+            output::arguments(format_args!("GUEST Reims AIC vector={vector}\n"));
+        }
+    }
     #[cfg(feature = "nvk")]
     hardware_step("add-gpu-gates");
     #[cfg(feature = "nvk")]
@@ -3665,6 +3811,7 @@ struct HostDevices {
     guest_network: Option<network::GuestNetwork>,
     host_disks: storage::HostDisks,
     fdr: Option<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
+    hosted_reims: Option<stela_drivers::probe::reims_hosted::PciTransport>,
 }
 
 /// Probe the host's devices once, with the native services when the
@@ -3743,6 +3890,7 @@ fn start_devices(
     } = wanted;
     let mut fdr_device = None;
     let mut host_usb = None;
+    let mut hosted_reims = None;
     let mut host_bluetooth: Option<bluetooth::HostBluetooth> = None;
     let (services, medium, preboot, host_input, host_network, usb_disks, guest_network, host_disks) =
         if targets.is_empty()
@@ -3753,6 +3901,8 @@ fn start_devices(
             && options.usb_storage.is_empty()
             && !options.external_disks
             && !options.guest_network
+            && !options.probe_hosted_reims
+            && options.hosted_reims_base.is_none()
             && translation_store.is_none()
             && fdr_partition.is_none()
             && options.undo_journal.is_none()
@@ -4061,6 +4211,19 @@ fn start_devices(
                     stela_boot_core::options::intel_ccs_line(options.intel_ccs)
                 ));
             }
+            if options.probe_hosted_reims || options.hosted_reims_base.is_some() {
+                let work = work.unwrap_or_else(|error| output::fatal(error));
+                hosted_reims = prepare_hosted_reims(
+                    handoff,
+                    options,
+                    &gpus,
+                    work,
+                    mmio,
+                    remappers,
+                    host_acpi,
+                    bsp_apic,
+                );
+            }
             if options.boots_macos()
                 && let Ok(work) = work
                 && let Some(mut fallback) = open_gpus(
@@ -4264,6 +4427,7 @@ fn start_devices(
         guest_network,
         host_disks,
         fdr: fdr_device,
+        hosted_reims,
     }
 }
 
@@ -4320,4 +4484,130 @@ fn scan_only_wifi(
     Some(stela_drivers::net::wifi::network::Network::scan_only(
         country,
     ))
+}
+
+fn hosted_reims_placement(
+    options: &Options,
+    ram: &[RamRange],
+    fixed_reims_host: Option<u64>,
+    board: Option<&board::Board>,
+    tree: Option<&DeviceTree>,
+) -> (stela_contracts::reims_hosted::Apertures, Option<u32>) {
+    use stela_boot_core::options::HostedReimsIrq;
+    use stela_contracts::reims_hosted::Apertures;
+    let apertures = options
+        .hosted_reims_base
+        .and_then(Apertures::at)
+        .unwrap_or_else(|| output::fatal("invalid hosted Reims guest address"));
+    if ram
+        .iter()
+        .filter(|ram| Some(ram.host) != fixed_reims_host)
+        .any(|ram| apertures.overlaps(ram.guest, ram.bytes))
+    {
+        output::fatal("hosted Reims apertures overlap guest RAM");
+    }
+    let vector = options.hosted_reims_irq.map(|requested| {
+        let (layout, inputs) = board.map_or_else(
+            || (AicLayout::aic2(J473_AIC_EVENT, J473_AIC_TIMESTAMPS), J473_AIC.1),
+            |board| (board.aic.layout, board.aic.inputs),
+        );
+        let occupied = tree.map_or_else(
+            || alloc::vec![J473_UART.2, J473_WDT.2],
+            |tree| stela_loader::stela_gpu::aic_vectors_in_use(tree)
+                .unwrap_or_else(|error| output::fatal(error)),
+        );
+        let vector = match requested {
+            HostedReimsIrq::Auto => layout
+                .free_vector(inputs, &occupied)
+                .unwrap_or_else(|| output::fatal("hosted Reims has no free AIC vector")),
+            HostedReimsIrq::Vector(vector) => vector,
+        };
+        if occupied.contains(&vector) {
+            output::fatal("hosted Reims AIC vector is already assigned");
+        }
+        vector
+    });
+    (apertures, vector)
+}
+
+fn prepare_hosted_reims(
+    handoff: &Handoff,
+    options: &Options,
+    gpus: &[stela_drivers::gpu::Adapter],
+    work: &kernel_work::KernelWork,
+    mmio: Option<&'static crate::native_mmio::Source>,
+    remappers: &'static remapping::Remappers,
+    acpi: Option<&'static aml::HostAcpi>,
+    bsp_apic: u64,
+) -> Option<stela_drivers::probe::reims_hosted::PciTransport> {
+    use stela_drivers::{gpu::Vendor, probe::reims_hosted};
+    let mut matches = gpus.iter().filter(|adapter| {
+        adapter.vendor == Vendor::Other(reims_hosted::VENDOR)
+            && adapter.device == reims_hosted::DEVICE
+    });
+    let Some(adapter) = matches.next().filter(|_| matches.next().is_none()) else {
+        output::fatal("expected one hosted Reims PCI device");
+    };
+    let mmio = mmio.unwrap_or_else(|| output::fatal("hosted Reims needs native MMIO"));
+    let address = adapter.address;
+    let heap = handoff.heap.physical..handoff.heap.physical + handoff.heap.bytes;
+    let clock = handoff.tsc_hz;
+    let usb4_approved = options.usb4_approved.clone();
+    let retain = options.hosted_reims_base.is_some();
+    let direct_region = (retain
+        && handoff.hosted_reims_region.bytes == stela_contracts::reims_hosted::REGION_BYTES)
+        .then_some(handoff.hosted_reims_region.physical);
+    let event_signal = (retain
+        && options.hosted_reims_irq.is_some()
+        && options.hosted_reims_irq_mode
+            == Some(stela_boot_core::options::HostedReimsIrqMode::Event))
+    .then(|| {
+        let message = host::gpu_signal(bsp_apic)
+            .unwrap_or_else(|| output::fatal("hosted Reims MSI-X: BSP APIC ID unsupported"));
+        reims_hosted::GpuSignal {
+            message,
+            counter: host::gpu_signals,
+        }
+    });
+    // The outer device's wire version, and the apertures, through whichever way it was opened.
+    let (transport, [registers, region, doorbells], outer_version) = work
+        .call_owned(DEVICES_START_US, move || {
+            let native = services::Services::new(mmio, remappers, acpi, heap, clock, usb4_approved);
+            if let Some(expected_region) = direct_region {
+                let transport = reims_hosted::PciTransport::open_direct_region_with_signal(
+                    &native,
+                    address,
+                    expected_region,
+                    event_signal,
+                )?;
+                let bases = transport.bases()?;
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
+            } else if retain {
+                let transport =
+                    reims_hosted::PciTransport::open_with_signal(&native, address, event_signal)?;
+                let bases = transport.bases()?;
+                let version = transport.wire_version();
+                Ok((Some(transport), bases, version))
+            } else {
+                reims_hosted::PciTransport::probe_wire(&native, address)
+                    .map(|(version, bases)| (None, bases, version))
+            }
+        })
+        .unwrap_or_else(|error| output::fatal(format_args!("hosted Reims probe work: {error}")))
+        .unwrap_or_else(|error| output::fatal(error));
+    if let Some(signal) = event_signal {
+        output::arguments(format_args!(
+            "HOST Reims MSI-X enabled vector={:#x} apic={bsp_apic} addr={:#x} data={:#x}
+",
+            interrupts::GPU_VECTOR,
+            signal.message.address,
+            signal.message.data,
+        ));
+    }
+    output::arguments(format_args!(
+        "HOST Reims PCI {address}: wire v{outer_version} (guest told v{}) via BAR0={registers:#x} BAR2={region:#x} BAR4={doorbells:#x}\n",
+        stela_contracts::reims_hosted::INNER_VERSION
+    ));
+    transport
 }

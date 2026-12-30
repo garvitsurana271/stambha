@@ -6,7 +6,7 @@ use stela_contracts::refuse;
 pub fn ensure_supported() -> Result<()> {
     #[cfg(feature = "std")]
     return Err(refuse!(
-        "native leaf execution requires x86-64 macOS or Linux with the System V ABI"
+        "native leaf execution requires x86-64 Windows, macOS or Linux"
     )
     .into());
     #[cfg(not(feature = "std"))]

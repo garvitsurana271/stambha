@@ -19,6 +19,17 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.counted_lines().0
     }
 
+    /// Advance devices right after a host event interrupt wakes the loop so
+    /// newly raised guest lines notify target PEs without waiting for a poll
+    /// deadline.
+    pub fn poll_hosted_devices(&mut self) {
+        let now = self.now();
+        let generation = self.devices.generation();
+        let (lines, until) = self.devices.lines_and_deadline(self.current, now);
+        self.device_generation = generation.map(|generation| generation.wrapping_add(1));
+        self.device_lines = Some((lines, until.unwrap_or(u64::MAX), self.current));
+    }
+
     /// [`Self::lines`] and the count they were read at, 0 where no answer
     /// could change with the count.
     fn counted_lines(&mut self) -> (Lines, u64) {

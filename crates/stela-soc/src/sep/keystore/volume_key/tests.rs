@@ -193,6 +193,61 @@ fn new_kek(keys: &mut VolumeKeys, secret: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn changing_a_password_preserves_the_volume_key_across_reboots() {
+    assert!(recognizes(REWRAP_KEK));
+    let (mut original, engine) = keys(1);
+    let request = Request::new()
+        .word(VERIFIER_TYPE)
+        .blob(b"before")
+        .blob(&USER);
+    let verifier = send(&mut original, NEW_KEK, 0, request, &mut Vec::new()).unwrap();
+    let kek = reply_fields(&verifier).blob().unwrap();
+    let (vek, area) = new_vek(&mut original, b"before", kek);
+    let request = Request::new()
+        .blob(b"before")
+        .blob(kek)
+        .blob(&USER)
+        .blob(b"after");
+    let reply = send(&mut original, REWRAP_KEK, 0, request, &mut Vec::new()).unwrap();
+    let mut fields = reply_fields(&reply);
+    let updated = fields.blob().unwrap();
+    fields.end().unwrap();
+    assert_eq!(updated.len(), KEK_BYTES);
+    let (mut rebooted, next_engine) = keys(1);
+    assert!(unwrap(&mut rebooted, 0, b"before", updated, &vek).is_err());
+    let reopened = unwrap(&mut rebooted, 0, b"after", updated, &vek).unwrap();
+    assert_eq!(cipher(&next_engine, &reopened), cipher(&engine, &area));
+}
+
+#[test]
+fn a_rewrap_requires_the_current_secret_and_matching_kek() {
+    let (mut keys, _) = keys(1);
+    let kek = new_kek(&mut keys, b"current");
+    let request = |old: &[u8], wrapped: &[u8], uuid: &[u8]| {
+        Request::new()
+            .blob(old)
+            .blob(wrapped)
+            .blob(uuid)
+            .blob(b"next")
+    };
+    let mut damaged = kek.clone();
+    damaged[KEK_BYTES - 1] ^= 1;
+    for bad in [
+        request(b"wrong", &kek, &USER),
+        request(b"current", &damaged, &USER),
+        request(b"current", &kek, &VOLUME),
+        request(b"current", &kek, &USER[..15]),
+        request(b"current", &kek, &USER).blob(&[]),
+        Request::new().blob(b"current").blob(&kek).blob(&USER),
+    ] {
+        assert!(send(&mut keys, REWRAP_KEK, 0, bad, &mut Vec::new()).is_err());
+    }
+    let variant = request(b"current", &kek, &USER);
+    assert!(send(&mut keys, REWRAP_KEK, 1, variant, &mut Vec::new()).is_err());
+    assert!(keys.open_kek(&kek, b"current").is_ok());
+}
+
+#[test]
 fn a_kek_bound_vek_unlocks_only_with_its_secret() {
     let (mut keys, engine) = keys(1);
     let kek = new_kek(&mut keys, b"secret");

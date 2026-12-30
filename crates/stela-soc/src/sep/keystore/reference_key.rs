@@ -8,11 +8,9 @@
 //! Thus the exported reference contains no private scalar, survives reopen,
 //! and cannot authorize a key belonging to another machine or policy.
 //!
-//! Only the standalone class 13 profile with options 1 (libFDR's `rko: 1`) or
-//! none (a request without `rko`, as a caller sends it after sign-in) and
-//! P-256 types 4/5 are admitted. The options value is bound
-//! into the scalar and descriptor; its sepOS effect is not interpreted. Credential bags, deletion/revocation, attestation,
-//! private export and unsupported key classes remain separate operations.
+//! Class 13 uses standalone types 4/5 and options 0 or 1. Class 10 uses
+//! type 4 with the policy validated in `user_reference` and a bag-specific
+//! root. Each caller chooses the scope before inspecting the reference.
 use super::super::Entropy;
 use super::dictionary::{dictionary, number, tagged};
 use crate::Result;
@@ -47,6 +45,30 @@ pub(super) struct ReferenceKey {
     secret: SecretKey,
 }
 
+/// Keep the original class 13 encoding stable. Class 10 authenticates its
+/// access policy in place of the standalone reference options.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Standalone,
+    User,
+}
+
+impl Scope {
+    fn class(self) -> u32 {
+        match self {
+            Self::Standalone => CLASS,
+            Self::User => 10,
+        }
+    }
+
+    fn parameter(self) -> &'static [u8] {
+        match self {
+            Self::Standalone => b"rko",
+            Self::User => b"rule",
+        }
+    }
+}
+
 impl ReferenceKey {
     pub(super) fn create(
         root: &[u8; 32],
@@ -60,20 +82,38 @@ impl ReferenceKey {
         if !OPTIONS.contains(&options) {
             return Err(refuse!("SEP reference-key options are not implemented"));
         }
+        Self::generate(Scope::Standalone, root, kind, options, entropy)
+    }
+
+    pub(super) fn create_user(
+        root: &[u8; 32],
+        policy: super::user_reference::Policy,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Vec<u8>> {
+        Self::generate(Scope::User, root, 4, policy as u32, entropy)
+    }
+
+    fn generate(
+        scope: Scope,
+        root: &[u8; 32],
+        kind: u32,
+        options: u32,
+        entropy: &mut dyn Entropy,
+    ) -> Result<Vec<u8>> {
         let mut seed = [0; SEED_BYTES];
         entropy.fill(&mut seed)?;
         let key = Self {
-            secret: derive(root, kind, options, &seed)?,
+            secret: derive(root, scope, kind, options, &seed)?,
         };
         let public = key.compact_public();
-        let metadata = metadata(kind, options, &seed, &public);
+        let metadata = metadata(scope, kind, options, &seed, &public);
         let mac = authenticator(root, &metadata).finalize().into_bytes();
         let descriptor = dictionary(&[
-            (b"bc", number(CLASS as u8)),
+            (b"bc", number(scope.class() as u8)),
             (b"kt", number(kind as u8)),
             (b"mac", tagged(4, &mac)),
             (b"pub", tagged(4, &public)),
-            (b"rko", number(options as u8)),
+            (scope.parameter(), number(options as u8)),
             (b"salt", tagged(4, &seed)),
             (b"v", number(VERSION)),
         ]);
@@ -83,23 +123,33 @@ impl ReferenceKey {
     /// Open the complete constructor reply, as `aks_sik_attest` submits it.
     /// Validate its MAC before deriving any private scalar or permitting use.
     pub(super) fn open(root: &[u8; 32], bytes: &[u8]) -> Result<Self> {
+        Self::authenticate(Scope::Standalone, root, bytes)
+    }
+
+    /// Only the two supported policies grant signing after first unlock.
+    /// Never expose a user key to the standalone system-key dispatcher.
+    pub(super) fn sign_user(root: &[u8; 32], bytes: &[u8], digest: &[u8; 32]) -> Result<Vec<u8>> {
+        Self::authenticate(Scope::User, root, bytes)?.sign_digest(digest)
+    }
+
+    fn authenticate(scope: Scope, root: &[u8; 32], bytes: &[u8]) -> Result<Self> {
         let mut outer = Cursor(bytes);
         let mut fields = Cursor(outer.take(17)?.value);
         outer.end()?;
         let descriptor = field(&mut fields, b"rk", 17)?;
         fields.end()?;
         let mut fields = Cursor(descriptor);
-        if der::unsigned(field(&mut fields, b"bc", 2)?)? != [CLASS as u8] {
+        if der::unsigned(field(&mut fields, b"bc", 2)?)? != [scope.class() as u8] {
             return Err(refuse!("SEP reference-key class is not implemented"));
         }
         let kind = match der::unsigned(field(&mut fields, b"kt", 2)?)? {
             [4] => 4,
-            [5] => 5,
+            [5] if scope == Scope::Standalone => 5,
             _ => return Err(refuse!("SEP reference-key type is not implemented")),
         };
         let mac = field(&mut fields, b"mac", 4)?;
         let public = field(&mut fields, b"pub", 4)?;
-        let options = match der::unsigned(field(&mut fields, b"rko", 2)?)? {
+        let options = match der::unsigned(field(&mut fields, scope.parameter(), 2)?)? {
             [0] => 0,
             [1] => 1,
             _ => return Err(refuse!("SEP reference-key options are not implemented")),
@@ -116,11 +166,11 @@ impl ReferenceKey {
                 "SEP reference-key point or MAC has the wrong length"
             ));
         }
-        authenticator(root, &metadata(kind, options, &seed, public))
+        authenticator(root, &metadata(scope, kind, options, &seed, public))
             .verify_slice(mac)
             .map_err(|_| refuse!("SEP reference-key authentication failed"))?;
         let key = Self {
-            secret: derive(root, kind, options, &seed)?,
+            secret: derive(root, scope, kind, options, &seed)?,
         };
         if key.compact_public() != public {
             return Err(refuse!(
@@ -157,11 +207,17 @@ impl ReferenceKey {
     }
 }
 
-fn derive(root: &[u8; 32], kind: u32, options: u32, seed: &[u8; SEED_BYTES]) -> Result<SecretKey> {
+fn derive(
+    root: &[u8; 32],
+    scope: Scope,
+    kind: u32,
+    options: u32,
+    seed: &[u8; SEED_BYTES],
+) -> Result<SecretKey> {
     for counter in 0..MAX_ATTEMPTS {
         let mut mac = Hmac::<Sha256>::new_from_slice(root).expect("HMAC accepts 256-bit roots");
         mac.update(SCALAR_DOMAIN);
-        mac.update(&CLASS.to_be_bytes());
+        mac.update(&scope.class().to_be_bytes());
         mac.update(&kind.to_be_bytes());
         mac.update(&options.to_be_bytes());
         mac.update(seed);
@@ -194,12 +250,18 @@ fn authenticator(root: &[u8; 32], metadata: &[u8]) -> Hmac<Sha256> {
     mac
 }
 
-fn metadata(kind: u32, options: u32, seed: &[u8; SEED_BYTES], public: &[u8]) -> Vec<u8> {
+fn metadata(
+    scope: Scope,
+    kind: u32,
+    options: u32,
+    seed: &[u8; SEED_BYTES],
+    public: &[u8],
+) -> Vec<u8> {
     dictionary(&[
-        (b"bc", number(CLASS as u8)),
+        (b"bc", number(scope.class() as u8)),
         (b"kt", number(kind as u8)),
         (b"pub", tagged(4, public)),
-        (b"rko", number(options as u8)),
+        (scope.parameter(), number(options as u8)),
         (b"salt", tagged(4, seed)),
         (b"v", number(VERSION)),
     ])
@@ -369,6 +431,38 @@ pub(super) mod tests {
                 .unwrap()
                 .compact_public()
         );
+    }
+
+    #[test]
+    fn both_user_policies_bind_the_point_and_signature_to_the_bag_and_scope() {
+        use super::super::user_reference::Policy;
+        use p256::ecdsa::signature::hazmat::PrehashVerifier;
+        let root = [7; 32];
+        let digest = [8; 32];
+        let mut previous = None;
+        for policy in [Policy::Default, Policy::PrivateKeyUsage] {
+            let blob = ReferenceKey::create_user(&root, policy, &mut |bytes: &mut [u8]| {
+                bytes.fill(9);
+                Ok(())
+            })
+            .unwrap();
+            let key = ReferenceKey::authenticate(Scope::User, &root, &blob).unwrap();
+            assert_ne!(previous, Some(key.public()));
+            previous = Some(key.public());
+            let verifier = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key.public()).unwrap();
+            let output = ReferenceKey::sign_user(&root, &blob, &digest).unwrap();
+            let signature =
+                p256::ecdsa::Signature::from_der(Cursor(&output).take(4).unwrap().value).unwrap();
+            verifier.verify_prehash(&digest, &signature).unwrap();
+            assert!(verifier.verify_prehash(&[0; 32], &signature).is_err());
+            assert!(ReferenceKey::open(&root, &blob).is_err());
+            assert!(ReferenceKey::sign_user(&[6; 32], &blob, &digest).is_err());
+            for i in 0..blob.len() {
+                let mut changed = blob.clone();
+                changed[i] ^= 1;
+                assert!(ReferenceKey::sign_user(&root, &changed, &digest).is_err());
+            }
+        }
     }
 
     #[test]

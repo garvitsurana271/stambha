@@ -311,6 +311,24 @@ fn group_symbol(module: &str) -> String {
     format!("stela_linux_group__{DOMAIN}__{}", token(module))
 }
 
+fn compiler_source(path: &Path) -> &Path {
+    // Windows Clang opens a verbatim DOS source path but cannot find its
+    // sibling quoted includes. Keep the canonical path for the input owner
+    // and use the equivalent short DOS path for Clang.
+    #[cfg(windows)]
+    if let Some(dos) = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\"))
+        .filter(|path| {
+            path.as_bytes().get(1..3) == Some(b":\\") && path.encode_utf16().count() < 260
+        })
+        && fs::canonicalize(dos).is_ok_and(|normalized| normalized == path)
+    {
+        return Path::new(dos);
+    }
+    path
+}
+
 /// The compiler on `PATH`, as the registry records what built each object.
 fn resolved(program: &Path) -> PathBuf {
     let found = env::var_os("PATH")
@@ -430,13 +448,14 @@ pub fn compile(
         .collect();
     // System-header diagnostics are normally suppressed. Keep the original
     // function prototypes checked before producing an object for any class.
-    crate::linux_build::check_declarations(&build, std::slice::from_ref(&placement.source));
+    let compiler_source = compiler_source(&placement.source).to_path_buf();
+    crate::linux_build::check_declarations(&build, std::slice::from_ref(&compiler_source));
     let object = placement.output.join(format!("captured-{token}.o"));
     let depfile = object.with_extension("d");
     run(compiler
         .to_command()
         .arg("-c")
-        .arg(&placement.source)
+        .arg(&compiler_source)
         .arg("-o")
         .arg(&object)
         .arg("-MD")

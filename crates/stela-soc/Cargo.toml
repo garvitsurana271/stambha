@@ -24,6 +24,8 @@ native-profile = ["stela-contracts/native-profile", "stela-engine/native-profile
 std = ["stela-soc-data/std", "stela-engine/std", "stela-contracts/std", "stela-formats/std", "stela-compiler/std"]
 
 [dependencies]
+# Legacy Kyber-1024, AKS type 10. Standard ML-KEM-1024 is a different type.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["kyber", "mlkem1024"] }
 stela-soc-data = { path = "../stela-soc-data", default-features = false }
 stela-engine = { path = "../stela-engine", default-features = false }
 stela-contracts = { path = "../stela-contracts", default-features = false }

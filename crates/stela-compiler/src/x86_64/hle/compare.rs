@@ -91,9 +91,10 @@ pub(super) fn memcmp(code: &mut Code, request: Request, bails: &mut Bails) -> Ve
         let mut asm = code.asm();
         asm.movzx(Size::Dword, Gpr::Rax, Size::Byte, at(a, Some(Gpr::Rdx), 0));
         asm.movzx(Size::Dword, Gpr::R10, Size::Byte, at(b, Some(Gpr::Rdx), 0));
-        asm.alu(Alu::Sub, Size::Dword, Gpr::Rax, Gpr::R10);
-        // The commit: X0, zero-extended from its low word.
-        asm.mov(Size::Dword, Gpr::R15, Gpr::Rax);
+        asm.alu(Alu::Sub, Size::Qword, Gpr::Rax, Gpr::R10);
+        // The commit: X0, 64-bit signed difference `i64(a[i]) - i64(b[i])`
+        // matching Apple's `__platform_memcmp` (`sub x0, ...`).
+        asm.mov(Size::Qword, Gpr::R15, Gpr::Rax);
     }
     let mut done = Label::default();
     done.jump(code);

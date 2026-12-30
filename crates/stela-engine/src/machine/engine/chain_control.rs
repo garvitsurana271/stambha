@@ -369,6 +369,8 @@ impl Owner {
             // SAFETY: as for `table`.
             retire_epoch: unsafe { core::ptr::addr_of!((*control).retire_epoch).read() },
             pairs: self.pairs(),
+            // SAFETY: as for `heat`.
+            moves: unsafe { core::ptr::addr_of!((*control).moves).read() },
         }
     }
 

@@ -146,6 +146,17 @@ impl Layouts {
         [0, 1 << 55].map(|pointer| self.get(domain, pointer, false).extension_mask())
     }
 
+    /// Whether `domain` signing selects TnSZ by bit 63 rather than bit 55
+    /// (neither range ignores the top byte).
+    pub(crate) fn native_signing_select_bit63(&self, data: bool) -> bool {
+        let domain = if data {
+            policy::Domain::Data
+        } else {
+            policy::Domain::Instruction
+        };
+        self.get(domain, 0, true).select_shift == 63
+    }
+
     fn get(&self, domain: policy::Domain, pointer: u64, signing: bool) -> policy::Layout {
         let index = usize::from(domain == policy::Domain::Data) << 3
             | usize::from(signing) << 2
@@ -303,6 +314,14 @@ impl Context {
     }
     pub fn has_key(&self, key: Key) -> bool {
         self.keys.words[key.index()].is_some()
+    }
+
+    pub(crate) fn set_key_words(&mut self, index: usize, words: Option<[u64; 2]>) {
+        if index < 4 {
+            self.keys.words[index] = words;
+        } else if index == 4 {
+            self.keys.generic = words;
+        }
     }
 
     /// InsertPAC with the process's VA47 controls (`PROCESS_TCR`): instruction

@@ -402,6 +402,12 @@ impl Aic2 {
             }
         }
     }
+
+    pub(crate) fn input_for_vector(&self, vector: u32) -> Option<AicInput> {
+        AicInput::from_vector(vector, self.config.max_irq).filter(|input| {
+            usize::from(input.die) < self.layout.dies.len() && input.irq < self.config.nr_irq
+        })
+    }
     /// Sets the level of one hardware input, as wired by the engine from the
     /// device models' `Wire::Aic` outputs.
     pub fn set_input(

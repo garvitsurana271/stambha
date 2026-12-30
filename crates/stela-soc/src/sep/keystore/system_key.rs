@@ -445,6 +445,15 @@ impl ParameterDiagnostic {
                 b"rko" => result.keys.push_str("rko"),
                 b"rk" => result.keys.push_str("rk"),
                 b"d" => result.keys.push('d'),
+                b"ed" => {
+                    let value = Cursor(entry.0).next_element()?;
+                    result
+                        .keys
+                        .push_str(&format!("ed:{}/{}", value.tag, value.value.len()));
+                    if let Ok(shape) = acl_shape(value.value) {
+                        result.keys.push_str(&shape);
+                    }
+                }
                 // A name from the AP library's own parameter table, with
                 // its value's DER tag and length; any other name by its
                 // shape only: its length and the value's tag and length.
@@ -472,6 +481,16 @@ impl ParameterDiagnostic {
                         b"oskgp" => "oskgp",
                         b"oc" => "oc",
                         b"osgn" => "osgn",
+                        b"oe" => "oe",
+                        b"od" => "od",
+                        b"ow" => "ow",
+                        b"ouw" => "ouw",
+                        b"odel" => "odel",
+                        b"okd" => "okd",
+                        b"oke" => "oke",
+                        b"oect" => "oect",
+                        b"oecd" => "oecd",
+                        b"oece" => "oece",
                         b"osa" => "osa",
                         b"oskc" => "oskc",
                         b"oska" => "oska",
@@ -509,6 +528,38 @@ impl ParameterDiagnostic {
     }
 }
 
+/// Describe only known ACL operation names and DER types. Never log the
+/// credential, constraint payload or any unrecognized identifier.
+fn acl_shape(bytes: &[u8]) -> Result<String> {
+    let mut external = Cursor(bytes);
+    let mut entry = Cursor(external.take(16)?.value);
+    if entry.take(12)?.value != b"acl" {
+        return Err(refuse!("SEP missing user ACL"));
+    }
+    let mut acl = Cursor(entry.take(17)?.value);
+    let mut shape = String::from("[");
+    for _ in 0..8 {
+        if acl.0.is_empty() {
+            break;
+        }
+        let mut pair = Cursor(acl.take(16)?.value);
+        let name = pair.take(12)?.value;
+        let label = if name == b"dacl" {
+            "dacl"
+        } else {
+            LIBRARY_NAMES
+                .iter()
+                .copied()
+                .find(|s| s.as_bytes() == name)
+                .unwrap_or("?")
+        };
+        let value = pair.next_element()?;
+        shape.push_str(&format!("{label}:{} ", value.tag));
+    }
+    shape.push(']');
+    Ok(shape)
+}
+
 fn parameter_number(entry: &mut Cursor<'_>) -> Result<u32> {
     let bytes = der::unsigned(entry.take(2)?.value)?;
     if bytes.len() > 4 {
@@ -520,6 +571,18 @@ fn parameter_number(entry: &mut Cursor<'_>) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_acl_only_reports_known_names_and_types() {
+        use super::super::dictionary::{dictionary, tagged};
+        let acl = dictionary(&[
+            (b"osgn", tagged(4, b"secret constraint")),
+            (b"private name", tagged(1, &[1])),
+        ]);
+        let data = dictionary(&[(b"acl", acl)]);
+        let external = Cursor(&data).take(17).unwrap();
+        assert_eq!(acl_shape(external.value).unwrap(), "[osgn:4 ?:1 ]");
+    }
 
     #[test]
     fn identity_is_a_real_curve_key_and_reopens_without_new_entropy() {

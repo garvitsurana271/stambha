@@ -1,3 +1,9 @@
+# libcrux build scripts enable AVX2 on x86_64 even with default features
+# disabled. UEFI uses soft-float and cannot run that backend. Exercise the
+# same portable Kyber implementation in Windows tests and firmware.
+[env]
+LIBCRUX_DISABLE_SIMD256 = "1"
+
 [alias]
 xtask = "run --quiet --locked --package xtask --"
 

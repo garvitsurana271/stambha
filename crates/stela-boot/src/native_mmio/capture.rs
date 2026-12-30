@@ -23,6 +23,8 @@ const MAX_MEMORY: usize = firmware_map::INVENTORY_ENTRIES;
 const TABLE_BYTES: usize = 65536;
 /// Leaf tables in the aperture: 4 KiB mappings for 32 MiB.
 pub(super) const LEAVES: usize = 16;
+/// Two directories let a full 1 GiB BAR coexist with the 4 KiB window.
+pub(super) const DIRECTORIES: usize = 2;
 
 pub(super) type Memory = firmware_map::Entry;
 /// All fields are initialized by the loader. Kept in reserved
@@ -33,9 +35,9 @@ pub(crate) struct Wire {
     pub(super) root: u64,
     /// The aperture's first leaf table, which the scoped diagnostics use.
     pub(super) leaf: u64,
-    /// The aperture's page directory: its first `LEAVES` entries hold the
-    /// leaf tables, the rest map 2 MiB pages.
-    pub(super) directory: u64,
+    /// The aperture's consecutive page directories. The first LEAVES entries
+    /// hold the leaf tables. The other entries map 2 MiB pages.
+    pub(super) directories: [u64; DIRECTORIES],
     pub(super) leaves: [u64; LEAVES],
     pub(super) virtual_base: u64,
     pub(super) cores: u32,
@@ -361,19 +363,26 @@ impl Prepared {
             }
             *slot = leaf as u64;
         }
-        let first = crate::tables::entry(frames, root, base, 1, false)?
-            .ok_or(refuse!("MMIO aperture directory missing"))?;
-        let directory = first as u64 & ADDRESS;
-        if first as u64 != directory {
-            return Err(refuse!("MMIO aperture is not directory aligned"));
+        for (index, slot) in wire.directories.iter_mut().enumerate() {
+            let address = base + index as u64 * DIRECTORY_BYTES;
+            let first = crate::tables::entry(frames, root, address, 1, true)?
+                .ok_or(refuse!("MMIO aperture directory missing"))?;
+            let directory = first as u64 & ADDRESS;
+            if first as u64 != directory {
+                return Err(refuse!("MMIO aperture is not directory aligned"));
+            }
+            let used = if index == 0 { LEAVES } else { 0 };
+            // SAFETY: this directory belongs to the loader's page-table builder.
+            if (used..ENTRIES).any(|i| unsafe { first.add(i).read_volatile() } != 0) {
+                return Err(refuse!("MMIO aperture overlaps an existing mapping"));
+            }
+            *slot = directory;
         }
-        // SAFETY: the directory the builder walked for `base`.
-        if (LEAVES..ENTRIES).any(|i| unsafe { first.add(i).read_volatile() } != 0) {
-            return Err(refuse!("MMIO aperture overlaps an existing mapping"));
+        if wire.directories[0] == wire.directories[1] {
+            return Err(refuse!("MMIO aperture directories alias each other"));
         }
         wire.root = root;
         wire.leaf = wire.leaves[0];
-        wire.directory = directory;
         wire.virtual_base = base;
         wire.cores = u32::try_from(cores).map_err(|_| refuse!("MMIO core count overflow"))?;
         wire.levels = crate::layout::top_level() + 1;

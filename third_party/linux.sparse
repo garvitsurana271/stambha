@@ -79,10 +79,7 @@
 /COPYING
 /README
 /Makefile
-/kernel/locking/mutex.c
-/kernel/locking/percpu-rwsem.c
-/kernel/locking/mutex.h
-/kernel/locking/ww_mutex.h
+/kernel/locking/
 /kernel/sched/core.c
 /kernel/sched/sched.h
 /kernel/sched/sched_class_bounds.c

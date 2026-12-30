@@ -9,6 +9,7 @@ publish = false
 description = "Firmware-independent logic of stela.efi: stela.cfg options, ACPI, topology, paging and console decoders"
 
 [features]
+hosted-reims-graphics = []
 # `_CRS` interrupt routes, decoded by the drivers' ACPI resource types.
 native-acpi = ["stela-drivers/native-acpi"]
 

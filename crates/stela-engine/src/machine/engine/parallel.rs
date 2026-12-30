@@ -2998,6 +2998,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// which may wait on it: an event, maintenance, and a start, which is
     /// posted again for the PE's next mail read.
     fn wait_for_others(&mut self, hub: &Arc<Hub>) -> Step {
+        // Load before swapping so an empty spin neither writes `pending` nor
+        // moves `mail_spare`. Mail posted after this load is taken on the
+        // next turn of the wait, or stops `Hub::enter_active` (and is drained
+        // by `read_mail`) before another block runs.
+        if !hub.pending(self.current) {
+            return Ok(());
+        }
         let mut spare = core::mem::take(&mut self.mail_spare);
         let Some(mail) = hub.take_into(self.current, &mut spare) else {
             self.mail_spare = spare;

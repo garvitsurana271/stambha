@@ -9,6 +9,7 @@ use crate::Result;
 use crate::apple_device_tree::{DeviceTree, Node};
 use alloc::{format, string::String, vec::Vec};
 use stela_contracts::{refuse, require};
+use stela_contracts::reims_hosted::{Apertures, DOORBELL_BYTES, REGION_BYTES, REGISTER_BYTES};
 
 const ARM_IO: &str = "/arm-io";
 const COMPATIBLE: &[u8] = b"gpu,stela\0";
@@ -16,6 +17,9 @@ const COMPATIBLE: &[u8] = b"gpu,stela\0";
 const AIC: &str = "/arm-io/aic";
 const PHANDLE: &str = "AAPL,phandle";
 const INTERRUPT_PARENT: &str = "interrupt-parent";
+const REIMS_NODE: &str = "reims-graphics";
+const REIMS_DISPLAY_NODE: &str = "reims-display0";
+const ARM_PAGE: u64 = 16 << 10;
 
 /// Where the gate's node places it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +63,7 @@ pub fn place_gpu_gate(tree: &mut DeviceTree, index: usize, bytes: u64) -> Result
                 .map(|offset| (offset, range[1] + (offset - range[0])))
         })
         .ok_or(refuse!("/arm-io has no gap for the StelaGPU gate"))?;
-    let aic = tree
-        .property(AIC, PHANDLE)
-        .and_then(|phandle| phandle.as_u32())
-        .ok_or(refuse!("/arm-io/aic has no phandle"))?;
-    let mut used = Vec::new();
-    interrupts_of(&tree.root, aic, &mut used);
+    let (aic, used) = aic_inputs(tree)?;
     let irq = used
         .into_iter()
         .max()
@@ -81,6 +80,113 @@ pub fn place_gpu_gate(tree: &mut DeviceTree, index: usize, bytes: u64) -> Result
         .children
         .push(node);
     Ok(Placement { physical, irq })
+}
+
+/// The board's device vectors attached to its primary AIC.
+pub fn aic_vectors_in_use(tree: &DeviceTree) -> Result<Vec<u32>> {
+    aic_inputs(tree).map(|(_, used)| used)
+}
+
+/// Describe the same apertures the engine will install on the guest bus.
+/// Reg order is registers, command region, doorbells.
+pub fn place_hosted_reims(tree: &mut DeviceTree, apertures: Apertures, irq: u32) -> Result<()> {
+    let (aic, vectors) = aic_inputs(tree)?;
+    require!(!vectors.contains(&irq), "AIC vector {irq} is already assigned", irq);
+    let arm_io = tree.node(ARM_IO).ok_or(refuse!("DeviceTree has no /arm-io"))?;
+    require!(arm_io.child(REIMS_NODE).is_none(), "/arm-io already has a Reims device");
+    require!(
+        arm_io.child(REIMS_DISPLAY_NODE).is_none(),
+        "/arm-io already has a Reims display node"
+    );
+    for cells in ["#address-cells", "#size-cells"] {
+        require!(word(arm_io, cells) == Some(2), "/arm-io {cells} is not 2", cells);
+    }
+    let mut ranges = quads(arm_io, "ranges", 3).ok_or(refuse!("/arm-io has no ranges"))?;
+    let mut used: Vec<_> = arm_io
+        .children
+        .iter()
+        .filter_map(|child| quads(child, "reg", 2))
+        .flatten()
+        .map(|reg| (reg[0], reg[0].saturating_add(reg[1])))
+        .collect();
+    let mut regs = Vec::new();
+    for (physical, bytes) in [
+        (apertures.registers, REGISTER_BYTES),
+        (apertures.region, REGION_BYTES),
+        (apertures.doorbells, DOORBELL_BYTES),
+    ] {
+        let offset = describe_io_range(&mut ranges, &used, physical, bytes)?;
+        regs.extend_from_slice(&offset.to_le_bytes());
+        regs.extend_from_slice(&bytes.to_le_bytes());
+        used.push((offset, offset + bytes));
+    }
+
+    let mut node = Node::named(REIMS_NODE)?;
+    node.set_property("compatible", b"reims,hosted-graphics\0".to_vec())?;
+    node.set_property("device_type", b"reims-graphics\0".to_vec())?;
+    node.set_property("reg", regs)?;
+    node.set_property("reg-names", b"registers\0region\0doorbells\0".to_vec())?;
+    node.set_property(INTERRUPT_PARENT, aic.to_le_bytes().to_vec())?;
+    node.set_property("interrupts", irq.to_le_bytes().to_vec())?;
+
+    let mut display_node = Node::named(REIMS_DISPLAY_NODE)?;
+    display_node.set_property("device_type", b"display-subsystem\0".to_vec())?;
+
+    let ranges = ranges.into_iter().flatten().flat_map(u64::to_le_bytes).collect();
+    let arm_io = tree.node_mut(ARM_IO).ok_or(refuse!("DeviceTree has no /arm-io"))?;
+    arm_io.set_property("ranges", ranges)?;
+    arm_io.children.push(node);
+    arm_io.children.push(display_node);
+    Ok(())
+}
+
+fn describe_io_range(
+    ranges: &mut Vec<Vec<u64>>,
+    used: &[(u64, u64)],
+    physical: u64,
+    bytes: u64,
+) -> Result<u64> {
+    let end = physical.checked_add(bytes).ok_or(refuse!("Reims physical range overflow"))?;
+    let mut offset = None;
+    let mut local_end = used.iter().map(|&(_, end)| end).max().unwrap_or_default();
+    for range in ranges.iter() {
+        let [local, start, length] = [range[0], range[1], range[2]];
+        let physical_end = start.checked_add(length).ok_or(refuse!("arm-io physical range overflow"))?;
+        local_end = local_end.max(
+            local.checked_add(length).ok_or(refuse!("arm-io child range overflow"))?,
+        );
+        if physical < physical_end && start < end {
+            require!(
+                offset.is_none() && start <= physical && end <= physical_end,
+                "Reims aperture crosses an existing arm-io range"
+            );
+            offset = local.checked_add(physical - start);
+        }
+    }
+    if let Some(offset) = offset {
+        let end = offset.checked_add(bytes).ok_or(refuse!("Reims child range overflow"))?;
+        require!(
+            used.iter().all(|&(first, past)| past <= offset || end <= first),
+            "Reims aperture overlaps an arm-io device"
+        );
+        return Ok(offset);
+    }
+    let offset = local_end
+        .checked_next_multiple_of(ARM_PAGE)
+        .and_then(|offset| offset.checked_add(bytes).map(|_| offset))
+        .ok_or(refuse!("Reims child range overflow"))?;
+    ranges.push(alloc::vec![offset, physical, bytes]);
+    Ok(offset)
+}
+
+fn aic_inputs(tree: &DeviceTree) -> Result<(u32, Vec<u32>)> {
+    let aic = tree
+        .property(AIC, PHANDLE)
+        .and_then(|phandle| phandle.as_u32())
+        .ok_or(refuse!("/arm-io/aic has no phandle"))?;
+    let mut used = Vec::new();
+    interrupts_of(&tree.root, aic, &mut used);
+    Ok((aic, used))
 }
 
 /// Collects the AIC inputs of `node` and its descendants whose interrupt
@@ -286,6 +392,35 @@ mod tests {
         let mut root = Node::named("device-tree").unwrap();
         root.children.push(arm_io);
         DeviceTree { root }
+    }
+
+    #[test]
+    fn hosted_reims_node_translates_each_mmio_register_and_declares_its_interrupt() {
+        let mut tree = tree(Vec::new());
+        let apertures = Apertures::at(0x3_0000_0000).unwrap();
+        place_hosted_reims(&mut tree, apertures, 740).unwrap();
+        let arm_io = tree.node(ARM_IO).unwrap();
+        let ranges = quads(arm_io, "ranges", 3).unwrap();
+        let node = arm_io.child(REIMS_NODE).unwrap();
+        assert_eq!(word(node, INTERRUPT_PARENT), Some(AIC_PHANDLE));
+        assert_eq!(word(node, "interrupts"), Some(740));
+        let regs = quads(node, "reg", 2).unwrap();
+        let physical: Vec<_> = regs
+            .iter()
+            .map(|reg| {
+                let range = ranges
+                    .iter()
+                    .find(|range| range[0] <= reg[0] && reg[0] + reg[1] <= range[0] + range[2])
+                    .unwrap();
+                (range[1] + reg[0] - range[0], reg[1])
+            })
+            .collect();
+        assert_eq!(physical, [
+            (apertures.registers, REGISTER_BYTES),
+            (apertures.region, REGION_BYTES),
+            (apertures.doorbells, DOORBELL_BYTES),
+        ]);
+        assert!(place_hosted_reims(&mut tree, apertures, 740).is_err());
     }
 
     #[test]

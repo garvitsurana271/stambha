@@ -5,7 +5,7 @@ pub use completion::HeldRamService;
 
 use super::super::publication;
 use super::*;
-use crate::machine::engine::{GlobalSpan, HostClock, NativeView, OUTSIDE_KINDS};
+use crate::machine::engine::{CodePartitions, GlobalSpan, HostClock, NativeView, OUTSIDE_KINDS};
 use crate::machine::{InstallError, NativeCode, NativeExit, Regime, mmu};
 use publication::{
     HostEffect, HostEffectCommand, HostEffectReceipt, WithPayload, WorkerId, WorkerServices,
@@ -317,6 +317,9 @@ impl<H: Host, T: ServiceTransport> Host for ServiceHost<H, T> {
     }
     fn code_window(&self) -> Option<super::super::CodeWindow> {
         self.local.code_window()
+    }
+    fn code_partitions(&self) -> Option<CodePartitions> {
+        self.local.code_partitions()
     }
     fn serialize_code(&mut self) {
         // Every install or patch in the board's window ends here.

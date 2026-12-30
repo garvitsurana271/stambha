@@ -409,11 +409,41 @@ impl<H: Host, D: Devices> Machine<H, D> {
         Some(Ok(()))
     }
 
+    /// Live host addresses `[lo, hi]` of the five PAC key pairs in the
+    /// current bank (EL2/host bank vs EL1 architectural registers).
+    pub(super) fn pointer_key_storage(&self) -> [[u64; 2]; x86_64_pointer::TAG_WORDS] {
+        use SystemRegister as R;
+        let el2 = self.cpu.pstate.el == 2 || self.cpu.pstate.el == 0 && self.cpu.in_host();
+        let pair = |lo, hi| {
+            if el2 {
+                let bank = &self.cpu.apple.pointer_keys;
+                let addr = |reg| {
+                    crate::machine::pointer_keys::Register::architectural(reg)
+                        .and_then(|key| bank.storage(key))
+                        .unwrap_or(0)
+                };
+                [addr(lo), addr(hi)]
+            } else {
+                [
+                    self.cpu.registers.address(lo, 0).unwrap_or(0),
+                    self.cpu.registers.address(hi, 0).unwrap_or(0),
+                ]
+            }
+        };
+        [
+            pair(R::APIAKeyLo_EL1, R::APIAKeyHi_EL1),
+            pair(R::APIBKeyLo_EL1, R::APIBKeyHi_EL1),
+            pair(R::APDAKeyLo_EL1, R::APDAKeyHi_EL1),
+            pair(R::APDBKeyLo_EL1, R::APDBKeyHi_EL1),
+            pair(R::APGAKeyLo_EL1, R::APGAKeyHi_EL1),
+        ]
+    }
+
     /// Open the service with the current keys, version and layout. A
-    /// context without an open tag word may predate keys native code wrote
-    /// (`register_read::key_write_thunk`).
+    /// context without an open tag word or with dirty keys may predate keys
+    /// native code wrote (`register_read::key_write_thunk`).
     fn open_pointers(&mut self) -> Result<(), Stop> {
-        if self.pointer.is_open() && self.pointer.tags_closed() {
+        if self.pointer.is_open() && (self.pointer.tags_closed() || self.pointer.dirty_keys != 0) {
             if self.cpu.pstate.pacm {
                 self.pointer.close();
             } else {
@@ -426,6 +456,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 version: self.pointer_version()?,
                 tcr: self.cpu.regime_tcr(),
             };
+            self.pointer.set_key_storage(self.pointer_key_storage());
             self.pointer.open(inputs);
         }
         Ok(())

@@ -4236,6 +4236,8 @@ fn engine_waits_open_native_event_spins_only_where_other_pes_run() {
         start: 7,
         turns: 9,
         streamed: 4,
+        held_streak: 0,
+        held_completed: 0,
     };
     machine.take_event_spins();
     let levels = machine.step_timing().unwrap().levels;
@@ -4986,4 +4988,67 @@ fn every_board_hold_hands_on_queued_line_changes_first() {
     );
     // Nothing waits now: a hold hands on nothing.
     assert_eq!(home.with(|devices| devices.deliveries), 1);
+}
+
+/// Empty turns of a wait in the engine leave `pending` and `mail_spare`
+/// untouched; mail that arrives during the wait still signals events,
+/// applies or defers maintenance, acknowledges its serial, swaps the spare
+/// buffer into the inbox, and reposts a start for `read_mail`.
+#[test]
+fn wait_for_others_skips_empty_inboxes_and_drains_posted_mail() {
+    let (hub, _) = hub(2);
+    let mut machine = first_of_two(&[0xd503_201f], &hub);
+    machine.cpu.event = false;
+    machine.mail_spare = Vec::with_capacity(16);
+    let spare_ptr = machine.mail_spare.as_ptr();
+    let spare_cap = machine.mail_spare.capacity();
+
+    machine.wait_for_others(&hub).unwrap();
+    assert_eq!(machine.mail_spare.as_ptr(), spare_ptr);
+    assert_eq!(machine.mail_spare.capacity(), spare_cap);
+    assert_eq!(hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(), 0);
+    assert!(!machine.cpu.event);
+    assert!(machine.deferred_code.is_empty());
+
+    assert!(hub.enter_active(0));
+    machine.post(Maintenance::Code(Some(0x4000)));
+    machine.send_outgoing();
+    let other = Arc::clone(&hub);
+    machine.host.on_relax = Some(Box::new(move |turns| match turns {
+        2 => {
+            assert_eq!(
+                other.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
+                0
+            );
+            other.event(1);
+            assert_eq!(
+                other.broadcast(1, &[Maintenance::TlbAll, Maintenance::Code(Some(0x8000))]),
+                [(0, 1)]
+            );
+            other.start(0, 0x9000);
+        }
+        3 => {
+            let mail = other.take(1).expect("posted mail");
+            other.acknowledge(1, mail.serial);
+        }
+        _ => {}
+    }));
+    machine.complete_maintenance().unwrap();
+    hub.leave_active(0);
+
+    assert_eq!(machine.host.relaxes, 3);
+    assert!(machine.cpu.event);
+    assert_eq!(machine.statistics.itlb_drops[4], 1);
+    assert_eq!(machine.deferred_code, [Some(0x8000)]);
+    assert_eq!(hub.inboxes[0].applied.load(Ordering::Acquire), 1);
+    assert_eq!(
+        hub.inboxes[0].mail.lock().unwrap().maintenance.as_ptr(),
+        spare_ptr
+    );
+    assert_eq!(
+        hub.inboxes[0].mail.lock().unwrap().maintenance.capacity(),
+        spare_cap
+    );
+    assert!(hub.pending(0));
+    assert_eq!(hub.take(0).and_then(|mail| mail.start), Some(0x9000));
 }

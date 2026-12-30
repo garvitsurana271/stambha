@@ -460,9 +460,46 @@ fn the_keystore_startup_is_answered_through_its_ool_buffers() {
 
 #[test]
 fn system_identity_uses_the_machine_store_and_registered_dma_buffers() {
-    let mut os = SepOs::new(None)
-        .with_services(store(), false, None)
-        .unwrap();
+    system_identity_over_dma(store());
+}
+
+#[test]
+fn the_public_identity_survives_reboot_and_is_distinct_on_an_independent_disk() {
+    use crate::sep::state::{Location, open};
+    use stela_drivers::block::{RamDisk, Shared};
+
+    // Keep even the test ECID identical. Independent provisioning, not a
+    // change in public hardware metadata, must separate the two machines.
+    let partition = || Location::Partition {
+        disk: Shared::new(Box::new(RamDisk::new("nor", 2048 + 128, 512))),
+        first: 2048,
+    };
+    let mut rng = stela_crypto::random::Generator::from_seed([42; 32]);
+    let mut entropy = |bytes: &mut [u8]| {
+        rng.fill(bytes);
+        Ok(())
+    };
+    let ecid = 0xa5a5_0002;
+    let disk = partition();
+    let (first, fresh) = open(disk.clone(), ecid, &mut entropy).unwrap();
+    assert!(fresh);
+    let public = system_identity_over_dma(first);
+
+    let (reopened, fresh) = open(disk, ecid, &mut |_: &mut [u8]| {
+        panic!("reopen must not provision new roots")
+    })
+    .unwrap();
+    assert!(!fresh);
+    assert_eq!(public, system_identity_over_dma(reopened));
+
+    let (other, fresh) = open(partition(), ecid, &mut entropy).unwrap();
+    assert!(fresh);
+    assert_ne!(public, system_identity_over_dma(other));
+}
+
+/// Read what the AP sees after a fresh sepOS instance publishes its services.
+fn system_identity_over_dma(store: Nonces<Box<dyn Backend>>) -> p256::PublicKey {
+    let mut os = SepOs::new(None).with_services(store, false, None).unwrap();
     map_shared(&mut os, shm(0x1234_4000, 0x20)).unwrap();
     register(&mut os, keystore::ID, 0x8000, 0x8000);
     let request = keystore::tests::system_request(2, keystore::tests::SIK_QUERY);
@@ -486,8 +523,8 @@ fn system_identity_uses_the_machine_store_and_registered_dma_buffers() {
     );
     // v2 header + variant, then blob length, SEC1 point and pad4.
     assert_eq!(ram.bytes[0x8000 + 88..0x8000 + 92], 65u32.to_le_bytes());
-    p256::PublicKey::from_sec1_bytes(&ram.bytes[0x8000 + 92..0x8000 + 157]).unwrap();
     assert_eq!(&ram.bytes[0x8000 + 157..0x8000 + 160], &[0; 3]);
+    p256::PublicKey::from_sec1_bytes(&ram.bytes[0x8000 + 92..0x8000 + 157]).unwrap()
 }
 
 #[test]

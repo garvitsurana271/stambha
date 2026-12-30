@@ -336,6 +336,8 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         || system.network_check.is_some()
         || system.audio_check.is_some()
         || !system.usb_storage.is_empty()
+        || system.probe_hosted_reims
+        || system.hosted_reims_base.is_some()
         || system.input
         || system.install.is_some()
         || system.guest_network
@@ -916,7 +918,19 @@ fn load(
         )
     };
     crate::status::begin("Setting up Stambha's memory");
-    let mut image = memory::prepare_image(&snapshot)?;
+    let hosted_reims_region = if system.hosted_reims_base.is_some() {
+        let region = crate::pci_io::hosted_reims_region().unwrap_or_default();
+        if region.bytes != 0 {
+            output::arguments(format_args!(
+                "HOST Reims BAR2 direct physmap={:#x} bytes={:#x}\n",
+                region.physical, region.bytes
+            ));
+        }
+        region
+    } else {
+        Region::default()
+    };
+    let mut image = memory::prepare_image(&snapshot, hosted_reims_region)?;
     let mut memory = memory::reserve(cores, &image.ram, system.code_window)?;
     if let stela_boot_core::host_core::Plan::Reserve { executors } = host_core {
         let reserved = memory.native_resources.cores as usize;
@@ -1344,6 +1358,7 @@ fn load(
             intel_guc_earlier: crate::log_file::earlier_guc(),
             wifi_native_earlier: crate::log_file::earlier_wifi_native(),
             pm_timer_port: crate::firmware::pm_timer_port().unwrap_or(0),
+            hosted_reims_region,
         });
     }
     // SAFETY: boot services ended; the completed root maps this code and

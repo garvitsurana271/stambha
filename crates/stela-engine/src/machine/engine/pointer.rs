@@ -149,6 +149,12 @@ pub(super) struct PointerService {
     /// enable or trap: native transitions switch the tag words between
     /// levels of one generation without the service.
     pub(super) cipher: pointer::cipher::Cipher,
+    /// Bitmask of keys (`1 << index`) dirtied natively by `key_write_thunk`.
+    pub(super) dirty_keys: u64,
+    /// Bitmask of keys opened with non-DISABLED tags and valid storage addresses.
+    reopenable_mask: u64,
+    /// Live host addresses `[lo, hi]` of each key's storage words.
+    key_storage: [[u64; 2]; pointer::TAG_WORDS],
 }
 
 /// The routine a thunk calls on a memo miss.
@@ -164,6 +170,10 @@ pub(super) const CELLS: pointer::inline::Cells = pointer::inline::Cells {
 
 /// Where native code finds the service's tag words.
 pub(super) const TAGS: Place = Place::new(Anchor::Pointer, offset_of!(PointerService, tags));
+
+/// Where native key-write thunks mark keys whose storage they updated.
+pub(super) const DIRTY_KEYS: Place =
+    Place::new(Anchor::Pointer, offset_of!(PointerService, dirty_keys));
 
 /// Where native code finds the service's cipher.
 const CIPHER: Place = Place::new(Anchor::Pointer, offset_of!(PointerService, cipher));
@@ -211,6 +221,9 @@ impl PointerService {
             fills: 0,
             census: None,
             cipher: pointer::cipher::Cipher::default(),
+            dirty_keys: 0,
+            reopenable_mask: 0,
+            key_storage: [[0; 2]; pointer::TAG_WORDS],
         }
     }
 
@@ -222,9 +235,22 @@ impl PointerService {
 
     fn close_native(&mut self) -> [bool; 2] {
         self.tags = [0; pointer::TAG_WORDS];
+        self.dirty_keys = 0;
+        self.reopenable_mask = 0;
         self.strips
             .each_mut()
             .map(|cell| core::mem::take(&mut cell.enabled) != 0)
+    }
+
+    pub(super) fn set_key_storage(&mut self, storage: [[u64; 2]; pointer::TAG_WORDS]) {
+        self.key_storage = storage;
+    }
+
+    fn mark_reopenable(&mut self, index: u8) {
+        let [lo, hi] = self.key_storage[usize::from(index)];
+        if lo != 0 && hi != 0 {
+            self.reopenable_mask |= 1 << index;
+        }
     }
 
     /// Derived state changed, now with `inputs`: every tag word and
@@ -268,6 +294,7 @@ impl PointerService {
                 .as_ref()
                 .is_some_and(|context| context.has_key(key))
         {
+            self.mark_reopenable(index);
             self.native_tag(index)
         } else {
             0
@@ -285,6 +312,7 @@ impl PointerService {
                 .as_ref()
                 .is_some_and(pauth::Context::has_generic_key);
         self.tags[usize::from(pointer::GENERIC_KEY)] = if usable {
+            self.mark_reopenable(pointer::GENERIC_KEY);
             self.native_tag(pointer::GENERIC_KEY)
         } else {
             0
@@ -319,8 +347,73 @@ impl PointerService {
         self.context.is_some()
     }
 
+    fn record_inputs(&mut self, inputs: PointerInputs) {
+        let keys = self.key_generations;
+        self.generation = match self
+            .seen_inputs
+            .iter()
+            .position(|&(known, generations, _)| known == inputs && generations == keys)
+        {
+            Some(index) => self.seen_inputs.remove(index).2,
+            None => {
+                self.generations += 1;
+                self.generations
+            }
+        };
+        self.seen_inputs.insert(0, (inputs, keys, self.generation));
+        self.seen_inputs.truncate(POINTER_INPUTS_SEEN);
+        self.inputs = Some(inputs);
+    }
+
+    /// Reopen a single key dirtied by native `key_write_thunk` in place,
+    /// reading live `[lo, hi]` from `key_storage[index]` and recomputing only
+    /// that key's schedule, generation, and tag word.
+    pub(super) fn refresh_dirty_key(&mut self, index: u8) -> bool {
+        let bit = 1u64 << index;
+        if self.dirty_keys & bit == 0 || self.reopenable_mask & bit == 0 {
+            return false;
+        }
+        let idx = usize::from(index);
+        let [lo_addr, hi_addr] = self.key_storage[idx];
+        if lo_addr == 0 || hi_addr == 0 {
+            return false;
+        }
+        let Some(mut updated_inputs) = self.inputs else {
+            return false;
+        };
+        if self.context.is_none() {
+            return false;
+        }
+        // SAFETY: `key_storage[index]` holds the PE's live key word addresses
+        // installed via `set_key_storage`, and only this PE runs on `self`.
+        let words = unsafe {
+            [
+                (lo_addr as *const u64).read(),
+                (hi_addr as *const u64).read(),
+            ]
+        };
+        updated_inputs.keys[idx] = Some(words);
+        self.key_generations[idx] = self.generation_of(KeyInputs {
+            index,
+            key: Some(words),
+            version: updated_inputs.version,
+            tcr: updated_inputs.tcr,
+        });
+        self.record_inputs(updated_inputs);
+        let schedule = {
+            let context = self.context.as_mut().expect("checked above");
+            context.set_key_words(idx, Some(words));
+            context.native_schedule(idx).unwrap_or_default()
+        };
+        self.cipher.schedules[idx] = schedule;
+        self.dirty_keys &= !bit;
+        self.tags[idx] = self.native_tag(index);
+        true
+    }
+
     /// Open the service with the current `inputs`.
     pub(super) fn open(&mut self, inputs: PointerInputs) {
+        self.dirty_keys = 0;
         if self.inputs != Some(inputs) {
             for (index, key) in inputs.keys.into_iter().enumerate() {
                 self.key_generations[index] = self.generation_of(KeyInputs {
@@ -330,21 +423,7 @@ impl PointerService {
                     tcr: inputs.tcr,
                 });
             }
-            let keys = self.key_generations;
-            self.generation = match self
-                .seen_inputs
-                .iter()
-                .position(|&(known, generations, _)| known == inputs && generations == keys)
-            {
-                Some(index) => self.seen_inputs.remove(index).2,
-                None => {
-                    self.generations += 1;
-                    self.generations
-                }
-            };
-            self.seen_inputs.insert(0, (inputs, keys, self.generation));
-            self.seen_inputs.truncate(POINTER_INPUTS_SEEN);
-            self.inputs = Some(inputs);
+            self.record_inputs(inputs);
         }
         let [ia, ib, da, db, generic] = inputs.keys;
         let mut keys = pauth::Keys::from_optional_words([ia, ib, da, db]);
@@ -365,8 +444,14 @@ impl PointerService {
         // Instructions, then data, each by bit 55.
         self.cipher.ranges = [false, true].map(|data| {
             let extension = layouts.native(data);
+            let select_bit63 = layouts.native_signing_select_bit63(data);
             [false, true].map(|upper| {
-                pointer::cipher::Range::new(extension[usize::from(upper)], upper, classic)
+                pointer::cipher::Range::new(
+                    extension[usize::from(upper)],
+                    upper,
+                    classic,
+                    select_bit63,
+                )
             })
         });
         self.context = Some(context);
@@ -444,6 +529,7 @@ impl PointerService {
             return None;
         }
         let index = memo_key(key);
+        self.mark_reopenable(index);
         self.tags[usize::from(index)] = self.native_tag(index);
         if let Some(result) = self.remembered(operation, key, pointer, modifier) {
             return Some(result);
@@ -555,6 +641,7 @@ impl PointerService {
                 value: code,
             },
         );
+        self.mark_reopenable(key);
         self.tags[usize::from(key)] = tag;
         Some(code)
     }
@@ -644,7 +731,9 @@ fn complete_with(
     modifier: u64,
 ) -> pointer::Completion {
     if pointer::requests_generic_code(request) {
-        if service.tags[usize::from(pointer::GENERIC_KEY)] == 0 {
+        if service.tags[usize::from(pointer::GENERIC_KEY)] == 0
+            && !service.refresh_dirty_key(pointer::GENERIC_KEY)
+        {
             return pointer::Completion::default();
         }
         return service.generic_code(pointer, modifier).map_or_else(
@@ -657,8 +746,13 @@ fn complete_with(
     }
     let (key, authenticate, combined) = pointer::requested(request);
     let key = key_of(key);
-    match service.tags[usize::from(memo_key(key))] {
-        0 => return pointer::Completion::default(),
+    let index = memo_key(key);
+    match service.tags[usize::from(index)] {
+        0 => {
+            if !service.refresh_dirty_key(index) {
+                return pointer::Completion::default();
+            }
+        }
         pointer::DISABLED => {
             return pointer::Completion {
                 completed: 1,
@@ -1362,5 +1456,89 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Opt 3: when native `key_write_thunk` zeroes a single key's tag and marks
+    /// its bit in `dirty_keys`, `complete_with` refreshes ONLY that key in place
+    /// from its live storage while preserving all other keys' tags and schedules.
+    #[test]
+    fn refresh_dirty_key_reopens_only_dirtied_key_in_place() {
+        use stela_contracts::pauth::Key;
+
+        let tcr = 25 | 25 << 16 | 1 << 37;
+        let mut storage = [
+            [0x1111_2222_3333_4444_u64, 0x5555_6666_7777_8888_u64],
+            [0x2222_3333_4444_5555_u64, 0x6666_7777_8888_9999_u64],
+            [0x3333_4444_5555_6666_u64, 0x7777_8888_9999_aaaa_u64],
+            [0x4444_5555_6666_7777_u64, 0x8888_9999_aaaa_bbbb_u64],
+            [0x5555_6666_7777_8888_u64, 0x9999_aaaa_bbbb_cccc_u64],
+        ];
+        let mut service = Box::new(PointerService::new());
+        let ptrs: [[u64; 2]; 5] = core::array::from_fn(|i| [
+            &storage[i][0] as *const u64 as u64,
+            &storage[i][1] as *const u64 as u64,
+        ]);
+        service.set_key_storage(ptrs);
+        let init = PointerInputs {
+            keys: storage.map(Some),
+            version: pauth::Version::Enhanced,
+            tcr,
+        };
+        service.open(init);
+        for key in [Key::Ia, Key::Ib, Key::Da, Key::Db] {
+            service.reopen(key, true, false);
+        }
+        service.reopen_generic(false);
+        let orig_tags = service.tags;
+        let orig_schedules = service.cipher.schedules;
+        assert!(orig_tags.iter().all(|&t| t != 0 && t != pointer::DISABLED));
+
+        // Simulate native `key_write_thunk` changing IB (index 1).
+        let new_ib = [0xaaaa_bbbb_cccc_dddd_u64, 0xeeee_ffff_0000_1111_u64];
+        storage[1] = new_ib;
+        service.tags[1] = 0;
+        service.dirty_keys |= 1 << 1;
+
+        // Other keys remain valid and untouched.
+        assert_eq!(service.tags[0], orig_tags[0]);
+        assert_eq!(service.tags[2], orig_tags[2]);
+        assert_eq!(service.tags[3], orig_tags[3]);
+        assert_eq!(service.tags[4], orig_tags[4]);
+
+        let state = service.anchors().0;
+        let ptr = 0x0000_0001_2345_6780_u64;
+        let modifier = 0x0000_0002_3456_7890_u64;
+        let ib_sign = u32::from(memo_key(Key::Ib));
+        let completion = complete(state, ib_sign, ptr, modifier);
+
+        let expected = pauth::Context::new_with_version(
+            0,
+            pauth::Keys::from_words(storage[0], new_ib, storage[2], storage[3]),
+            pauth::Version::Enhanced,
+        )
+        .with_translation_regime(tcr)
+        .with_implementation_defined_cipher()
+        .sign(Key::Ib, ptr, modifier)
+        .unwrap();
+
+        assert_eq!(
+            completion,
+            pointer::Completion {
+                completed: 1,
+                value: expected,
+            }
+        );
+        assert_eq!(service.dirty_keys, 0);
+        assert_ne!(service.tags[1], 0);
+        assert_ne!(service.tags[1], orig_tags[1]);
+        assert_eq!(service.tags[0], orig_tags[0]);
+        assert_eq!(service.tags[2], orig_tags[2]);
+        assert_eq!(service.tags[3], orig_tags[3]);
+        assert_eq!(service.tags[4], orig_tags[4]);
+        assert_ne!(service.cipher.schedules[1], orig_schedules[1]);
+        assert_eq!(service.cipher.schedules[0], orig_schedules[0]);
+        assert_eq!(service.cipher.schedules[2], orig_schedules[2]);
+        assert_eq!(service.cipher.schedules[3], orig_schedules[3]);
+        assert_eq!(service.cipher.schedules[4], orig_schedules[4]);
     }
 }

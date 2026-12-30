@@ -13,6 +13,10 @@
 //!   wrapped KEK. APFS sends type 2. `aks_fv_new_verifier`, with which
 //!   opendirectoryd records a user's password, is the same call with type 0
 //!   and the user's UUID; its result is a KEK sized like any other.
+//! - REWRAP_KEK 0x43 (26B131 mac14j, `_code_ipc_fv_rewrap_kek` 0x2d2a120,
+//!   `AppleKeyStore::fv_rewrap_kek` 0x2d37cdc): handle, parameters, old
+//!   secret, wrapped KEK, KEK UUID, new secret -> updated wrapped KEK.
+//!   Changing the account password must preserve the key protecting the VEK.
 //! - NEW_VEK 0x40 (0x2d46044): handle, parameters, secret, wrapped KEK,
 //!   volume UUID -> wrapped VEK, inline key. Without a KEK and secret the
 //!   VEK is "system-enabled", bound to the device alone.
@@ -103,6 +107,7 @@ use zeroize::Zeroizing;
 pub(super) const NEW_VEK: u8 = 0x40;
 pub(super) const UNWRAP_VEK: u8 = 0x41;
 pub(super) const NEW_KEK: u8 = 0x42;
+pub(super) const REWRAP_KEK: u8 = 0x43;
 pub(super) const GET_SIZE: u8 = 0x44;
 pub(super) const SET_PROTECTION: u8 = 0x47;
 pub(super) const GET_BLOB_STATE: u8 = 0x48;
@@ -171,7 +176,7 @@ mod media;
 pub(super) fn recognizes(command: u8) -> bool {
     matches!(
         command,
-        NEW_VEK | UNWRAP_VEK | NEW_KEK | GET_SIZE | SET_PROTECTION | GET_BLOB_STATE
+        NEW_VEK | UNWRAP_VEK | NEW_KEK | REWRAP_KEK | GET_SIZE | SET_PROTECTION | GET_BLOB_STATE
     ) || media::recognizes(command)
         || command == file_key::REWRAP
         || file_key::recognizes(command)
@@ -260,6 +265,18 @@ impl VolumeKeys {
                 fields.end()?;
                 let kek = random(entropy)?;
                 reply.blob(&self.seal_kek(uuid, secret, &kek));
+            }
+            REWRAP_KEK => {
+                let old_secret = fields.blob()?;
+                let wrapped_kek = fields.blob()?;
+                let uuid = uuid(fields.blob()?)?;
+                let new_secret = fields.blob()?;
+                fields.end()?;
+                let kek = self.open_kek(wrapped_kek, old_secret)?;
+                if kek.uuid != uuid {
+                    return Err(refuse!("SEP volume-key rewrap does not name this KEK"));
+                }
+                reply.blob(&self.seal_kek(uuid, new_secret, &kek.key));
             }
             NEW_VEK => {
                 let secret = fields.blob()?;

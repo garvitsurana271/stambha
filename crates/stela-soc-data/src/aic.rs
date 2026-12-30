@@ -116,6 +116,19 @@ impl AicLayout {
             Self::V2 { dies, .. } => dies,
         }
     }
+
+    /// Pick an unassigned input inside the controller's implemented banks.
+    pub fn free_vector(self, inputs: u16, occupied: &[u32]) -> Option<u32> {
+        let Self::V2 { max_irq, dies, .. } = self else {
+            return None;
+        };
+        let per_die = u32::from(max_irq);
+        let count = u32::from(inputs.min(max_irq));
+        (0..u32::from(dies))
+            .rev()
+            .flat_map(|die| (die * per_die..die * per_die + count).rev())
+            .find(|vector| !occupied.contains(vector))
+    }
 }
 
 /// Hardware facts of one AICv2 instance. NR_IRQ and MAX_IRQ come from the

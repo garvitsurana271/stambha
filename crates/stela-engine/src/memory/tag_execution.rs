@@ -144,9 +144,15 @@ fn write(registers: &mut GuestState, register: Register, value: u64) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn host_entropy(bytes: &mut [u8]) -> Result<(), TagGenerationError> {
+    #[cfg(not(target_env = "musl"))]
+    use libc::getentropy;
+    #[cfg(target_env = "musl")]
+    unsafe extern "C" {
+        fn getentropy(buffer: *mut libc::c_void, length: libc::size_t) -> libc::c_int;
+    }
     // SAFETY: a private bounded buffer, disjoint from guest RAM and
     // architectural state.
-    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } == 0 {
+    if unsafe { getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } == 0 {
         Ok(())
     } else {
         Err(TagGenerationError::EntropyUnavailable)

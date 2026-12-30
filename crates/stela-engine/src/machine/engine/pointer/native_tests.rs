@@ -770,8 +770,8 @@ fn schedules_follow_the_keys_words() {
     assert_eq!(
         data,
         [
-            pointer::cipher::Range::new(0x00ff_ff80_0000_0000, false, false),
-            pointer::cipher::Range::new(0xffff_ff80_0000_0000, true, false),
+            pointer::cipher::Range::new(0x00ff_ff80_0000_0000, false, false, false),
+            pointer::cipher::Range::new(0xffff_ff80_0000_0000, true, false, false),
         ]
     );
     assert_eq!(data[1].authenticated, 0xff7f_ff80_0000_0000);
@@ -898,6 +898,94 @@ fn native_cipher_timing() {
         let hit_authentication = count(&memo_auth, &mut state, pairs[4095]) - base;
         std::println!(
             "NATIVE instructions_past_entry computed_sign={computed} memo_hit_sign={hit} memo_miss_sign={missed} computed_auth={computed_authentication} memo_hit_auth={hit_authentication} (an ADD block's run: {base})"
+        );
+    }
+}
+
+/// Opt 4: differential test of 10,000 random canonical and non-canonical
+/// pointers across all 4 PAC versions and multiple TCR TBI/TBID configs
+/// against `pauth::Context::sign`.
+#[test]
+fn non_canonical_signing_differential_matches_pauth_context() {
+    let Some(cipher) = cipher() else { return };
+    let keys = [
+        PointerAuthenticationKey::Ia,
+        PointerAuthenticationKey::Ib,
+        PointerAuthenticationKey::Da,
+        PointerAuthenticationKey::Db,
+    ];
+    let thunks: alloc::vec::Vec<_> = keys
+        .iter()
+        .map(|&key| {
+            let form = pointer::Form::of(operation(Kind::Sign, key)).unwrap();
+            Mapped::new(
+                &pointer::thunk(
+                    form,
+                    GuestAddress(PC),
+                    TAGS,
+                    SERVICE as usize as u64,
+                    Some(cipher),
+                )
+                .code,
+            )
+        })
+        .collect();
+
+    let mut services = alloc::vec::Vec::new();
+    for &version in &VERSIONS {
+        for &tcr in &TCRS {
+            let mut service = Box::new(PointerService::new());
+            service.open(super::tests::inputs(version, tcr));
+            for &key in &keys {
+                service.reopen(key_of(key), true, false);
+            }
+            services.push((version, tcr, service));
+        }
+    }
+
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    const SAMPLES: usize = 10_000;
+    for sample in 0..SAMPLES {
+        let svc_idx = sample % services.len();
+        let key_idx = (sample / services.len()) % keys.len();
+        let (version, tcr, ref mut service) = services[svc_idx];
+        let key = keys[key_idx];
+        let pauth_key = key_of(key);
+        let (anchor, memo) = service.anchors();
+
+        let raw = next_u64();
+        let pointer = match sample % 4 {
+            0 => raw & 0x0000_7fff_ffff_ffff,
+            1 => raw | 0xffff_ff80_0000_0000,
+            2 => (raw & !(1u64 << 55)) | ((sample as u64 & 4) << 53),
+            _ => raw,
+        };
+        let modifier = next_u64();
+
+        let mut state = GuestState::default();
+        state.anchors[Anchor::Pointer] = anchor;
+        state.anchors[Anchor::Memo] = memo;
+        state.x[3] = pointer;
+        state.x[5] = modifier;
+        let exit = thunks[key_idx].run(&mut state);
+        assert_eq!(exit, (PC + 4, ExitKind::Fallthrough as u64));
+
+        let expected = service
+            .context
+            .as_ref()
+            .unwrap()
+            .sign(pauth_key, pointer, modifier)
+            .unwrap();
+        assert_eq!(
+            state.x[3], expected,
+            "sample={sample} version={version:?} tcr={tcr:#x} key={key:?} ptr={pointer:#x}"
         );
     }
 }

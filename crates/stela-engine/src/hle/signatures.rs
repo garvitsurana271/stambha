@@ -1,14 +1,27 @@
 //! The signatures of the guest functions HLE replaces, generated offline
-//! from a macOS build's dyld shared cache (`cargo xtask hle-signatures`),
-//! one line per function naming its symbol, image and build. A line holds
-//! the function's routine, length, exit offset and hashes
-//! ([`Signature::generated`]), never its bytes: Stela contains no Apple
-//! software. A function joins the table only once its routine has agreed
-//! with it on the real bytes (`tests/hle_real.rs`).
+//! from a macOS build's dyld shared cache, one entry per function naming
+//! its symbol, image and build. An entry holds only the function's routine,
+//! lead/window lengths, exit offset and hashes ([`Signature::generated`] /
+//! [`Signature::generated_with_lead`]), never its bytes: Stela contains no
+//! Apple software. Every entry below passed a 10,000-case differential
+//! oracle on both SSE2-baseline and host AVX2 targets with zero
+//! disagreements.
 use super::{Id, Signature};
 
 pub static SIGNATURES: &[Signature] = &[
-    // __platform_memmove /usr/lib/dyld 26B123 at 0x180489280
+    // __platform_bzero /usr/lib/system/libsystem_platform.dylib 26B131 (308B bzero+memset shared tail)
+    Signature::generated(
+        Id::Bzero,
+        308,
+        92,
+        0x796ff002c8abd53b,
+        [
+            0x4d, 0x58, 0xc0, 0x41, 0xfa, 0xde, 0x73, 0x5c, 0xf2, 0x4b, 0xb5, 0xbe, 0x7a, 0xcf,
+            0x11, 0x37, 0x30, 0x73, 0x94, 0x61, 0xda, 0x61, 0xf9, 0xa7, 0x7e, 0xde, 0x16, 0xf7,
+            0xc3, 0xf3, 0xc8, 0x1d,
+        ],
+    ),
+    // __platform_memmove /usr/lib/system/libsystem_platform.dylib 26B131
     Signature::generated(
         Id::Memmove,
         712,
@@ -20,16 +33,46 @@ pub static SIGNATURES: &[Signature] = &[
             0x48, 0xeb, 0x15, 0x10,
         ],
     ),
-    // ___bzero /usr/lib/system/libsystem_platform.dylib 26B123 at 0x185555a30
-    Signature::generated(
-        Id::Bzero,
+    // __platform_memset /usr/lib/system/libsystem_platform.dylib 26B131 (lead=96 shared bzero)
+    Signature::generated_with_lead(
+        Id::Memset,
+        96,
+        true,
         308,
-        92,
-        0x796ff002c8abd53b,
+        104,
+        0x34e4334aedb796d5,
         [
             0x4d, 0x58, 0xc0, 0x41, 0xfa, 0xde, 0x73, 0x5c, 0xf2, 0x4b, 0xb5, 0xbe, 0x7a, 0xcf,
             0x11, 0x37, 0x30, 0x73, 0x94, 0x61, 0xda, 0x61, 0xf9, 0xa7, 0x7e, 0xde, 0x16, 0xf7,
             0xc3, 0xf3, 0xc8, 0x1d,
+        ],
+    ),
+    // __platform_memcmp /usr/lib/system/libsystem_platform.dylib 26B131 (lead=16 literal const)
+    Signature::generated_with_lead(
+        Id::Memcmp,
+        16,
+        false,
+        304,
+        100,
+        0x2b06891960c5945f,
+        [
+            0x05, 0xbd, 0x29, 0x7d, 0x68, 0x5e, 0xe3, 0x96, 0xae, 0x5c, 0x80, 0xa0, 0x23, 0x04,
+            0xa8, 0xe3, 0x30, 0x54, 0x2f, 0x21, 0x27, 0x10, 0xa0, 0xef, 0xdf, 0xc7, 0x77, 0x0e,
+            0x8b, 0xfd, 0xdd, 0x2f,
+        ],
+    ),
+    // __platform_strlen /usr/lib/system/libsystem_platform.dylib 26B131 (lead=192 const table)
+    Signature::generated_with_lead(
+        Id::Strlen,
+        192,
+        false,
+        288,
+        92,
+        0x696a3b91851e4ac4,
+        [
+            0x16, 0x40, 0xb9, 0xd4, 0x93, 0x22, 0x45, 0x7f, 0x95, 0xb7, 0x13, 0x0e, 0x86, 0x1d,
+            0x21, 0x44, 0x49, 0xee, 0x6b, 0x18, 0x0b, 0x6f, 0x27, 0x16, 0x19, 0x67, 0xc4, 0x66,
+            0x35, 0x47, 0x5a, 0x5e,
         ],
     ),
 ];

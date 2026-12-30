@@ -180,6 +180,7 @@ impl Processor {
         &self,
         owner: WorkerOwner,
         ram: alloc::sync::Arc<stela_engine::memory::RegisteredSystemRam>,
+        bar2: crate::handoff::Region,
         sender: &Apic,
         tsc_hz: u64,
     ) -> Result<publication::InitialPublication> {
@@ -187,6 +188,7 @@ impl Processor {
             owner,
             apic: self.apic_id() as u32,
             ram,
+            bar2,
         };
         self.send(command, sender, tsc_hz)
             .map_err(|_| refuse!("native initialization transport busy"))?
@@ -426,6 +428,7 @@ impl<T: NativeFrame> NativePending<T> {
 struct Initial {
     owner: WorkerOwner,
     apic: u32,
+    bar2: crate::handoff::Region,
     ram: alloc::sync::Arc<stela_engine::memory::RegisteredSystemRam>,
 }
 impl Command for Initial {
@@ -444,7 +447,7 @@ impl Command for Initial {
             let cpu = crate::layout::physical(physical);
             // SAFETY: fixed pristine AP owner; the caller keeps the canonical
             // reservation and its complete closed all-writer contract.
-            unsafe { crate::native_memory::qualify_reserved_writeback(cpu, physical, bytes) }
+            unsafe { crate::native_memory::qualify_guest_mapping(cpu, physical, bytes, self.bar2) }
                 .map_err(|_| refuse!("AP canonical RAM effective cache type refused"))?;
         }
         // SAFETY: same canonical owner, no raw guest dispatch/DMA;

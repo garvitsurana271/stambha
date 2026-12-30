@@ -7,9 +7,15 @@ pub mod checked_memory;
 pub(crate) mod context;
 #[cfg(feature = "std")]
 pub(crate) mod floating_environment;
-#[cfg(all(host_memory, target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(host_memory, all(windows, feature = "std"))
+))]
 mod native_image;
-#[cfg(all(host_memory, target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(host_memory, all(windows, feature = "std"))
+))]
 pub(crate) use native_image::ReachedCall as ObservedNativeCall;
 
 #[cfg(feature = "std")]

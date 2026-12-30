@@ -39,6 +39,26 @@ const STAR: u32 = 0xffefd0;
 /// Page units the header takes at the top.
 pub const HEADER: usize = 88;
 const LOGO: usize = 32;
+#[cfg(feature = "hosted-reims-graphics")]
+fn reims_logo(x: u32, y: u32, side: u32) -> Option<u32> {
+    const ICON_SIDE: usize = 64;
+    const ICON: &[u8; ICON_SIDE * ICON_SIDE * 4] = include_bytes!("../../stela-boot/src/reims-logo-64.rgba");
+
+    let sx = x as usize * ICON_SIDE / side as usize;
+    let sy = y as usize * ICON_SIDE / side as usize;
+    let offset = (sy * ICON_SIDE + sx) * 4;
+    let alpha = u32::from(ICON[offset + 3]);
+    Some((0..3).fold(0, |pixel, channel| {
+        let foreground = u32::from(ICON[offset + channel]);
+        let background = (BACKGROUND >> (16 - 8 * channel)) & 0xff;
+        let blended = (foreground * alpha + background * (255 - alpha) + 127) / 255;
+        (pixel << 8) | blended
+    }))
+}
+
+#[cfg(feature = "hosted-reims-graphics")]
+const NAME: &str = "Reims";
+#[cfg(not(feature = "hosted-reims-graphics"))]
 const NAME: &str = "Stambha";
 
 /// Full coverage of a screen pixel.
@@ -493,6 +513,9 @@ impl Paint {
     pub fn logo(&mut self, x: usize, y: usize, size: usize) {
         match self.festive {
             true => self.sampled(x, y, size, crate::screen::festive_logo_pixel),
+            #[cfg(feature = "hosted-reims-graphics")]
+            false => self.sampled(x, y, size, reims_logo),
+            #[cfg(not(feature = "hosted-reims-graphics"))]
             false => self.sampled(x, y, size, crate::screen::logo_pixel),
         }
     }

@@ -15,6 +15,7 @@ struct World {
     register: u64,
     table: Table,
     contexts: [u64; 2],
+    moves: u64,
     salts: [u32; 2],
     contexts_generation: u64,
     closes: [u64; 2],
@@ -48,6 +49,7 @@ fn places(sets: bool, world: &World) -> Places {
     Places {
         table: at(offset_of!(World, table)),
         contexts: at(offset_of!(World, contexts)),
+        moves: at(offset_of!(World, moves)),
         salts: at(offset_of!(World, salts)),
         contexts_generation: at(offset_of!(World, contexts_generation)),
         closes: alloc::vec![
@@ -71,6 +73,7 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
         register: OLD,
         table: Table::default(),
         contexts: [0x11, UPPER],
+        moves: 0,
         salts: [0x21, 0x22],
         contexts_generation: 9,
         closes: [1, 1],
@@ -110,30 +113,45 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
 
 fn run(thunk: &Thunk, world: &mut World, x: u64) -> Exit {
     use core::ffi::c_void;
-    unsafe extern "C" {
-        fn mmap(a: *mut c_void, b: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut c_void;
-        fn mprotect(a: *mut c_void, b: usize, p: i32) -> i32;
-        fn munmap(a: *mut c_void, b: usize) -> i32;
-    }
-    #[cfg(target_os = "macos")]
-    const MAP_ANONYMOUS: i32 = 0x1000;
-    #[cfg(target_os = "linux")]
-    const MAP_ANONYMOUS: i32 = 0x20;
     const BYTES: usize = 8192;
     let mut state = GuestState::default();
     state.x[RT as usize] = x;
     state.anchors[Anchor::Mirrors] = world as *mut World as u64;
     let code = crate::x86_64::pinned::entered(&thunk.code);
     assert!(code.len() <= BYTES);
-    // SAFETY: private anonymous memory, RX after the copy, unmapped after
-    // the call; the thunk touches only `state` and `world`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     unsafe {
+        unsafe extern "C" {
+            fn mmap(a: *mut c_void, b: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut c_void;
+            fn mprotect(a: *mut c_void, b: usize, p: i32) -> i32;
+            fn munmap(a: *mut c_void, b: usize) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const MAP_ANONYMOUS: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANONYMOUS: i32 = 0x20;
         let page = mmap(core::ptr::null_mut(), BYTES, 3, 2 | MAP_ANONYMOUS, -1, 0);
         assert_ne!(page as usize, usize::MAX);
         core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
         assert_eq!(mprotect(page, BYTES, 5), 0);
         let exit = crate::x86_64::native::call::<Exit>(page as *const u8, &mut state, 0, 0);
         assert_eq!(munmap(page, BYTES), 0);
+        exit
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        unsafe extern "system" {
+            fn VirtualAlloc(a: *const c_void, b: usize, t: u32, p: u32) -> *mut c_void;
+            fn VirtualProtect(a: *const c_void, b: usize, p: u32, o: *mut u32) -> i32;
+            fn VirtualFree(a: *mut c_void, b: usize, t: u32) -> i32;
+        }
+        let page = VirtualAlloc(core::ptr::null(), BYTES, 0x1000 | 0x2000, 0x04);
+        assert!(!page.is_null());
+        core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+        let mut old = 0u32;
+        assert_ne!(VirtualProtect(page, BYTES, 0x20, &mut old), 0);
+        let exit = crate::x86_64::native::call::<Exit>(page as *const u8, &mut state, 0, 0);
+        assert_ne!(VirtualFree(page, 0, 0x8000), 0);
         exit
     }
 }

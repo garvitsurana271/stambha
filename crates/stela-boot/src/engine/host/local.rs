@@ -120,7 +120,14 @@ impl Owner {
     /// backing, before a guest regime, frame or registered RAM exists: the
     /// host drivers that read a bundle's DRAM base run after `install`.
     /// Root contexts and MMIO views see only the host spans, which stay.
+    #[allow(dead_code)]
     pub(crate) fn place_ram(&mut self, base: u64) -> Result<()> {
+        self.place_ram_except_host(base, None)
+    }
+
+    /// [`Self::place_ram`], keeping any range backed by `fixed_host` at its
+    /// fixed guest physical address and maintaining guest-address order.
+    pub(crate) fn place_ram_except_host(&mut self, base: u64, fixed_host: Option<u64>) -> Result<()> {
         if current() != self.local.as_ptr() {
             return Err(refuse!("native Host owner migrated"));
         }
@@ -130,7 +137,7 @@ impl Owner {
                 "guest RAM is placed before the guest's memory is registered"
             ));
         }
-        super::ram::place(&mut state.ram, base);
+        super::ram::place_except_host(&mut state.ram, base, fixed_host);
         Ok(())
     }
 

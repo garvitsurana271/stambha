@@ -25,6 +25,8 @@ use super::{
     relocatable::{self, Definition, Kind, Object, Target},
 };
 
+mod vtable;
+
 /// A kext's segments, in the order its Mach-O header lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Region {
@@ -111,6 +113,13 @@ struct Vtable {
     end: u64,
 }
 
+#[derive(Clone, Copy)]
+struct VtableBinding {
+    value: Value,
+    /// None keeps the object's discriminator for ordinary inheritance.
+    signature: Option<Signature>,
+}
+
 /// What a pointer-sized slot holds.
 enum Slot {
     Fixup(Pointer),
@@ -151,7 +160,7 @@ pub struct Unit<'a> {
     stub_sections: Option<(usize, usize)>,
     /// Vtable slots bound to the superclass's entry rather than the symbol
     /// the object names, by (object, section, relocation offset).
-    inherited: BTreeMap<(usize, usize, u64), Value>,
+    inherited: BTreeMap<(usize, usize, u64), VtableBinding>,
     /// Each region's addresses, assigned by the collection's layout; the
     /// `__TEXT` region starts with the kext's Mach-O header.
     pub ranges: [Range<u64>; 4],
@@ -609,18 +618,20 @@ impl<'a> Unit<'a> {
                     }),
                     _ => None,
                 };
-                let (value, addend) = match relocation.target {
+                let (value, addend, signature) = match relocation.target {
                     // The bytes in place hold the target's object address.
                     Target::Section(target) => {
-                        (self.locate(object, target, relocation.addend as u64)?, 0)
+                        (self.locate(object, target, relocation.addend as u64)?, 0, signature)
                     }
                     Target::Symbol(_) => {
-                        let inherited = self.inherited.get(&(object, input, relocation.offset));
-                        let value = match inherited {
-                            Some(&value) => value,
-                            None => self.resolve(object, relocation.target)?,
-                        };
-                        (value, relocation.addend)
+                        match self.inherited.get(&(object, input, relocation.offset)) {
+                            Some(binding) => (
+                                binding.value,
+                                relocation.addend,
+                                binding.signature.or(signature),
+                            ),
+                            None => (self.resolve(object, relocation.target)?, relocation.addend, signature),
+                        }
                     }
                 };
                 let slot = self.slot(value, addend, boot, signature)?;
@@ -694,6 +705,9 @@ impl<'a> Unit<'a> {
     fn inherit(&mut self, boot: &BootCollection<'_>) -> Result<()> {
         let vtables = self.vtables();
         let mut done = BTreeSet::new();
+        if let Some(binding) = self.info.remove(vtable::INFO_KEY) {
+            done.insert(self.bind_vtable(binding, &vtables, boot)?);
+        }
         let mut names: Vec<&String> = vtables.keys().collect();
         names.sort();
         for name in names {
@@ -830,7 +844,10 @@ impl<'a> Unit<'a> {
             }
             self.inherited.insert(
                 (vtable.object, vtable.section, relocation.offset),
-                inherited,
+                VtableBinding {
+                    value: inherited,
+                    signature: None,
+                },
             );
         }
         Ok(())
@@ -891,7 +908,7 @@ impl<'a> Unit<'a> {
         };
         let key = (vtable.object, vtable.section, relocation.offset);
         match self.inherited.get(&key) {
-            Some(&value) => Ok(Some(value)),
+            Some(binding) => Ok(Some(binding.value)),
             None => self.resolve(vtable.object, relocation.target).map(Some),
         }
     }

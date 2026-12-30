@@ -166,8 +166,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         let table = self.hle.config.table.clone();
         for (index, signature) in crate::hle::find(&table, self.hle.config.enabled, &head) {
+            let lead = signature.lead() as u64;
             let length = signature.length() as u64;
-            if offset + length > span {
+            if offset < lead || (offset - lead) + length > span {
                 self.hle.statistics.refuse(Refusal::CrossesPage);
                 continue;
             }
@@ -176,16 +177,17 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
             self.hle.statistics.matched += 1;
             self.hle.statistics.matched_signatures |= 1 << index;
+            let window_start = pc - lead;
             let refusal = if self.device_site(physical) {
                 Some(Refusal::DeviceSite)
             } else if self
                 .breakpoints
                 .iter()
                 .chain(&self.traces)
-                .any(|stop| (pc..pc + length).contains(stop))
+                .any(|stop| (window_start..window_start + length).contains(stop))
             {
                 Some(Refusal::Breakpoint)
-            } else if !self.hle_admitted() {
+            } else if !self.hle_admitted_from(signature.code_start()) {
                 Some(Refusal::Admitted)
             } else {
                 None
@@ -227,7 +229,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 let span = self.hle_span(at);
                 // A prefix past its mapped leaf span is a function that crosses
                 // it, which no compile replaces.
-                if (at & (span - 1)) + PREFIX_BYTES as u64 > span {
+                let hle_page = span;
+                let page_off = at & (hle_page - 1);
+                if page_off + PREFIX_BYTES as u64 > hle_page {
                     return false;
                 }
                 let mut head = [0; PREFIX_BYTES];
@@ -237,7 +241,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     None => return false,
                 }
                 crate::hle::find(&table, enabled, &head).any(|(_, signature)| {
-                    self.hle_matches(physical + offset as u64, &source[offset..], signature)
+                    let lead = signature.lead() as u64;
+                    let length = signature.length() as u64;
+                    page_off >= lead
+                        && (page_off - lead) + length <= hle_page
+                        && self.hle_matches(physical + offset as u64, &source[offset..], signature)
                 })
             })
     }
@@ -246,29 +254,29 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// when it holds the whole function, else from RAM. The function's
     /// bytes are left in the scratch buffer either way.
     fn hle_matches(&mut self, physical: u64, source: &[u8], signature: &Signature) -> bool {
+        let lead = signature.lead() as u64;
+        let Some(start) = physical.checked_sub(lead) else { return false; };
         let mut function = core::mem::take(&mut self.hle.scratch);
         function.clear();
-        let read = match source.get(..signature.length()) {
-            Some(bytes) => {
-                function.extend_from_slice(bytes);
-                true
+        let read = if lead == 0 {
+            match source.get(..signature.length()) {
+                Some(bytes) => { function.extend_from_slice(bytes); true }
+                None => {
+                    function.resize(signature.length(), 0);
+                    self.host.read_ram(physical, &mut function)
+                }
             }
-            None => {
-                function.resize(signature.length(), 0);
-                self.host.read_ram(physical, &mut function)
-            }
+        } else {
+            function.resize(signature.length(), 0);
+            self.host.read_ram(start, &mut function)
         };
         let matches = read && signature.matches(&function);
         self.hle.scratch = function;
         matches
     }
 
-    /// Whether the chip runs every word of the function in the scratch
-    /// buffer as itself: one it lacks is UDF or a NOP there
-    /// (`Chip::admit`), where the bytes the signature checked would trap or
-    /// run.
-    fn hle_admitted(&self) -> bool {
-        let (words, _) = self.hle.scratch.as_chunks::<4>();
+    fn hle_admitted_from(&self, code_start: usize) -> bool {
+        let (words, _) = self.hle.scratch[code_start..].as_chunks::<4>();
         words.iter().all(|word| {
             let word = u32::from_le_bytes(*word);
             self.admit(word) == word

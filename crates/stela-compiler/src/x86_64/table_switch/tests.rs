@@ -108,7 +108,7 @@ fn world(sets: bool) -> alloc::boxed::Box<World> {
     world
 }
 
-fn run(thunk: &Thunk, world: &mut World, x: u64) -> Exit {
+fn with_thunk<T>(thunk: &Thunk, use_code: impl FnOnce(*const u8) -> T) -> T {
     use core::ffi::c_void;
     unsafe extern "C" {
         fn mmap(a: *mut c_void, b: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut c_void;
@@ -120,22 +120,29 @@ fn run(thunk: &Thunk, world: &mut World, x: u64) -> Exit {
     #[cfg(target_os = "linux")]
     const MAP_ANONYMOUS: i32 = 0x20;
     const BYTES: usize = 8192;
-    let mut state = GuestState::default();
-    state.x[RT as usize] = x;
-    state.anchors[Anchor::Mirrors] = world as *mut World as u64;
     let code = crate::x86_64::pinned::entered(&thunk.code);
     assert!(code.len() <= BYTES);
     // SAFETY: private anonymous memory, RX after the copy, unmapped after
-    // the call; the thunk touches only `state` and `world`.
+    // the callback returns.
     unsafe {
         let page = mmap(core::ptr::null_mut(), BYTES, 3, 2 | MAP_ANONYMOUS, -1, 0);
         assert_ne!(page as usize, usize::MAX);
         core::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
         assert_eq!(mprotect(page, BYTES, 5), 0);
-        let exit = crate::x86_64::native::call::<Exit>(page as *const u8, &mut state, 0, 0);
+        let result = use_code(page.cast());
         assert_eq!(munmap(page, BYTES), 0);
-        exit
+        result
     }
+}
+
+fn run(thunk: &Thunk, world: &mut World, x: u64) -> Exit {
+    let mut state = GuestState::default();
+    state.x[RT as usize] = x;
+    state.anchors[Anchor::Mirrors] = world as *mut World as u64;
+    // SAFETY: the generated code runs with a live state and World.
+    with_thunk(thunk, |code| unsafe {
+        crate::x86_64::native::call(code, &mut state, 0, 0)
+    })
 }
 
 fn thunk(sets: bool, world: &World) -> Thunk {
@@ -313,6 +320,7 @@ fn sets_of_another_class_generation_or_closed_exit() {
 fn every_entry_slot_is_found() {
     for index in 0..ENTRIES as u64 {
         let mut world = world(false);
+        world.table = Table::default();
         for other in 0..index {
             world.table.keep(Entry {
                 value: 0x9000 + other,
@@ -332,5 +340,67 @@ fn every_entry_slot_is_found() {
             "slot {index}"
         );
         assert_eq!(world.contexts[0], 0x99);
+    }
+}
+
+#[test]
+fn a_stale_duplicate_does_not_hide_the_last_slot() {
+    let mut world = world(true);
+    let mut current = world.table.entries[0];
+    world.table.forget();
+    current.generation = world.table.generation;
+    current.set = (SETS - 1) as u64;
+    world.sets.generations[SETS - 1] = current.set_generation;
+    world.sets.classes[SETS - 1] = world.sets.classes[2];
+    world.table.entries[ENTRIES - 1] = current;
+    assert_eq!(run(&thunk(true, &world), &mut world, NEW), NEXT);
+    assert_eq!(world.sets.switched, SETS as u64);
+    assert_eq!(world.contexts[0], current.lower);
+}
+
+#[test]
+#[ignore = "manual: opt-in"]
+fn switch_lookup_cost() {
+    const ROUNDS: usize = 200_000;
+    for (name, value, expected) in [
+        ("unchanged", OLD, NEXT),
+        ("first hit", NEW, NEXT),
+        ("slot 7 hit", 0x9007, NEXT),
+        ("last hit", 0x9000 + ENTRIES as u64 - 1, NEXT),
+        ("miss", 0xa000, MISS),
+    ] {
+        let mut world = world(true);
+        let template = world.table.entries[0];
+        for index in 1..ENTRIES {
+            world.table.keep(Entry {
+                value: 0x9000 + index as u64,
+                ..template
+            });
+        }
+        let thunk = thunk(true, &world);
+        let mut state = GuestState::default();
+        state.x[RT as usize] = value;
+        state.anchors[Anchor::Mirrors] = &mut *world as *mut World as u64;
+        let mut timings = with_thunk(&thunk, |code| {
+            let mut measure = |rounds| {
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    core::hint::black_box(&mut *world).register = OLD;
+                    // SAFETY: the generated code runs with a live state and World.
+                    let exit =
+                        unsafe { crate::x86_64::native::call::<Exit>(code, &mut state, 0, 0) };
+                    assert_eq!(exit, expected);
+                }
+                start.elapsed().as_nanos() as f64 / rounds as f64
+            };
+            measure(ROUNDS / 10);
+            core::array::from_fn::<_, 9, _>(|_| measure(ROUNDS))
+        });
+        timings.sort_by(f64::total_cmp);
+        std::println!(
+            "{ENTRIES} entries, {} bytes, {name}: {:.2} ns",
+            thunk.code.len(),
+            timings[4]
+        );
     }
 }

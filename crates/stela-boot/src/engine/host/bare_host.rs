@@ -692,8 +692,14 @@ impl Host for BareHost<'_> {
             let base = first & !(PAGE - 1);
             let bit = |address: u64| if precise { (address - base) / PAGE } else { 0 };
             let mut range_removed = 0u16;
-            state.unmap_walks += ROOTS as u64;
-            for (view, root) in state.roots.into_iter().enumerate() {
+            let views = if half == LOWER {
+                state.lower_views
+            } else {
+                state.upper_views
+            };
+            state.unmap_walks += u64::from(views.count_ones());
+            for view in views_in(views) {
+                let root = state.roots[view];
                 let mut removed = 0u16;
                 tables::unmap(&state.pool, root, first, last, |address| {
                     removed |= 1 << bit(address);
@@ -720,8 +726,8 @@ impl Host for BareHost<'_> {
             }
             if half == UPPER {
                 for &set in &others {
-                    state.unmap_walks += ROOTS as u64;
-                    for view in 0..ROOTS {
+                    state.unmap_walks += u64::from(views.count_ones());
+                    for view in views_in(views) {
                         let root = state.root(set, view);
                         tables::unmap(&state.pool, root, first, last, |address| {
                             range_removed |= 1 << bit(address);

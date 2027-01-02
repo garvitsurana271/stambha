@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 13:00:00 +0900
+Subject: [PATCH] fix(i915): write Gen7's context workarounds as masked registers
+
+CACHE_MODE_1, CACHE_MODE_0_GEN7 and INSTPM are masked registers: a write's
+upper 16 bits enable its lower ones, which gen7_ctx_workarounds_init()'s
+wa_masked_en() and wa_masked_dis() set. The Stela path that skips
+intel_engine_emit_ctx_wa() wrote the value alone, which sets no bit, and
+it left INSTPM's force ordering and CACHE_MODE_0's flush disable out.
+Write all three as the workaround list would, and include the header
+INSTPM is defined in.
+
+---
+ drivers/gpu/drm/i915/gt/intel_gt.c | 27 ++++++++++++++++++--------
+ 1 file changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
+index 85beb555aef5b2ee6a8128a867a036654f16e5e0..80fd586fcc4b4e67b9fc8277b29f798704cba519 100644
+--- a/drivers/gpu/drm/i915/gt/intel_gt.c
++++ b/drivers/gpu/drm/i915/gt/intel_gt.c
+@@ -6,6 +6,7 @@
+ #include <drm/drm_managed.h>
+ #include <drm/intel/intel-gtt.h>
+ #include <drm/intel/intel_gmd_interrupt_regs.h>
++#include <drm/intel/intel_gmd_misc_regs.h>
+ #include <drm/intel/pci_config.h>
+ 
+ #include "gem/i915_gem_internal.h"
+@@ -542,10 +543,23 @@ static int __engines_record_defaults(struct intel_gt *gt)
+ 	 * before the first render. The remaining context workarounds keep
+ 	 * their priming-only loss.
+ 	 */
+-	if (GRAPHICS_VER(gt->i915) == 7)
+-		intel_uncore_rmw(gt->uncore, CACHE_MODE_1,
+-				 PIXEL_SUBSPAN_COLLECT_OPT_DISABLE,
+-				 PIXEL_SUBSPAN_COLLECT_OPT_DISABLE);
++	if (GRAPHICS_VER(gt->i915) == 7) {
++		/*
++		 * These are masked registers: a write's upper 16 bits enable
++		 * its lower ones, as wa_masked_en() and wa_masked_dis() write
++		 * them. This is what gen7_ctx_workarounds_init() registers and
++		 * intel_engine_emit_ctx_wa() would write: INSTPM_FORCE_ORDERING
++		 * and PIXEL_SUBSPAN_COLLECT_OPT_DISABLE set, and
++		 * RC_OP_FLUSH_ENABLE cleared.
++		 */
++		u32 instpm = INSTPM_FORCE_ORDERING;
++		u32 cache0 = RC_OP_FLUSH_ENABLE;
++		u32 cache1 = PIXEL_SUBSPAN_COLLECT_OPT_DISABLE;
++
++		intel_uncore_rmw(gt->uncore, INSTPM, 0, instpm | instpm << 16);
++		intel_uncore_rmw(gt->uncore, CACHE_MODE_0_GEN7, cache0, cache0 << 16);
++		intel_uncore_rmw(gt->uncore, CACHE_MODE_1, 0, cache1 | cache1 << 16);
++	}
+ 	return 0;
+ #endif
+ 

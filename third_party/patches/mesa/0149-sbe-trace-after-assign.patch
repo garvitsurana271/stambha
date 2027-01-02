@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 15:00:00 +0900
+Subject: [PATCH] hasvk/stela: log the SBE fields after assigning them
+
+The SBE trace printed VertexURBEntryReadOffset and ReadLength before the
+code below assigned them, so it always reported zero (CodeRabbit's minor
+finding on PR 2). Move it after the assignments.
+
+---
+ src/intel/vulkan_hasvk/genX_pipeline.c | 26 +++++++++++++-------------
+ 1 file changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index 75df60a4af414ae20bd08d3c118193e233da29b3..69d5c4ad195d3d2e74356953803329206d32b7a0 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -446,6 +446,13 @@ emit_3dstate_sbe(struct anv_graphics_pipeline *pipeline)
+          assert(source_attr == input_index);
+    }
+ 
++   sbe.VertexURBEntryReadOffset = urb_entry_read_offset;
++   sbe.VertexURBEntryReadLength = DIV_ROUND_UP(max_source_attr + 1, 2);
++#if GFX_VER >= 8
++   sbe.ForceVertexURBEntryReadOffset = true;
++   sbe.ForceVertexURBEntryReadLength = true;
++#endif
++
+    if (debug_get_bool_option("STELA_TRACE", false)) {
+       static int sbe_traced;
+       if (sbe_traced++ < 16) {
+@@ -481,13 +488,6 @@ emit_3dstate_sbe(struct anv_graphics_pipeline *pipeline)
+       }
+    }
+ 
+-   sbe.VertexURBEntryReadOffset = urb_entry_read_offset;
+-   sbe.VertexURBEntryReadLength = DIV_ROUND_UP(max_source_attr + 1, 2);
+-#if GFX_VER >= 8
+-   sbe.ForceVertexURBEntryReadOffset = true;
+-   sbe.ForceVertexURBEntryReadLength = true;
+-#endif
+-
+    uint32_t *dw = anv_batch_emit_dwords(&pipeline->base.batch,
+                                         GENX(3DSTATE_SBE_length));
+    if (!dw)

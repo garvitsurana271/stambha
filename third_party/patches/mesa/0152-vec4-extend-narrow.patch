@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0900
+Subject: [PATCH] elk/vec4: extend a narrow source in i2i32 and u2u32
+
+A 16-bit integer lives in the low half of its 32-bit slot, so a plain
+MOV to the 32-bit destination kept the packed upper bits (i2i16(-1)
+then i2i32 answered 65535, not -1). Sign- or zero-extend it.
+
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 544b2f9f..455ce46b 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1120,8 +1120,19 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+    case nir_op_i2i32:
+    case nir_op_u2u32:
+       /* A 32-bit integer cast keeps the same 32-bit value, as the FS
+-       * backend handles it (elk_fs_nir.cpp): the move is the cast. */
++       * backend handles it (elk_fs_nir.cpp): the move is the cast. A
++       * narrower source sits in the low half of its 32-bit slot (0061), so
++       * the upper bits of the destination are its sign or zero extension,
++       * not whatever the packed word held. */
+       inst = emit(MOV(dst, op[0]));
++      if (nir_src_bit_size(instr->src[0].src) == 16) {
++         if (instr->op == nir_op_i2i32) {
++            inst = emit(SHL(dst, src_reg(dst), elk_imm_ud(16u)));
++            inst = emit(ASR(dst, src_reg(dst), elk_imm_ud(16u)));
++         } else {
++            inst = emit(AND(dst, src_reg(dst), elk_imm_ud(0xffffu)));
++         }
++      }
+       break;
+ 
+    case nir_op_f2f16:

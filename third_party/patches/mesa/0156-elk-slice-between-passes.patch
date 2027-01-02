@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 24 Dec 2026 09:40:00 +0900
+Subject: [PATCH] elk/stela: end a slice between NIR passes of a huge shader
+
+A deferred job gives its processor back only at an allocation, a C-library
+wait or an unfinished host call, and NIR's instruction macros. A huge
+shader's optimization passes run for seconds without any of them, so a
+slice ran far past its bound: the job looked stalled to every other PE
+(GPU JOB STALLED with ran=0) and their maintenance broadcasts reported an
+overrun. The pass boundaries that 0155 times now call the slice point on
+either side, so the job yields between passes.
+
+---
+ src/intel/compiler/elk/elk_nir.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -700,13 +700,18 @@
+ })
+ 
+ /* As OPT, and adds the pass's time to the caller's table. Only
+- * elk_nir_optimize times its passes: it is where a huge shader spends seconds. */
++ * elk_nir_optimize times its passes: it is where a huge shader spends seconds.
++ * The slice point on either side lets a deferred job give its processor back
++ * between passes, as a huge shader's passes run for seconds with no
++ * instruction walk of NIR's macros to end a slice in. */
+ #define TIMED_OPT(pass, ...) ({                             \
++   stela_slice_point();                                    \
+    const int64_t pass_started = os_time_get_nano();        \
+    bool this_progress = false;                             \
+    NIR_PASS(this_progress, nir, pass, ##__VA_ARGS__);      \
+    elk_nir_time_pass(pass_times, &pass_time_count, #pass,  \
+                      os_time_get_nano() - pass_started);   \
++   stela_slice_point();                                    \
+    if (this_progress)                                      \
+       progress = true;                                     \
+    this_progress;                                          \
+
+-- 
+2.51.0

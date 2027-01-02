@@ -1,0 +1,542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 23 Dec 2026 12:00:00 +0900
+Subject: [PATCH] hasvk/elk/stela: lower far uniform branches and trace draws
+
+Gen7's IF/ELSE/ENDIF take a signed 16-bit offset in 16-byte
+instructions, which the huge fixed-fragment shader exceeds: a uniform
+IF/ELSE/ENDIF whose bodies are far lowers to JMPI with an explicit
+offset, and a shader holding one skips instruction compaction. The NIR
+optimization loop runs two iterations past 4096 instructions, where a
+small shader runs eight, and STELA_TRACE logs each draw's shader
+variants, push-constant tables and first color target, with each hasvk
+shader binary's offsets. The emit-batch trace's format string gains the
+argument it was missing.
+
+---
+ src/intel/compiler/elk/elk_fs.h             |   5 +
+ src/intel/compiler/elk/elk_fs_generator.cpp |  85 +++++++++++++---
+ src/intel/compiler/elk/elk_fs_nir.cpp       | 153 +++++++++++++++++++++++++++-
+ src/intel/compiler/elk/elk_ir.h             |   1 +
+ src/intel/compiler/elk/elk_nir.c            |  15 ++-
+ src/intel/vulkan_hasvk/anv_batch_chain.c    |   2 +-
+ src/intel/vulkan_hasvk/anv_pipeline.c       |  10 ++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 ++++++++++++++++
+ 8 files changed, 337 insertions(+), 19 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
+index 3f6675ac..204a6923 100644
+--- a/src/intel/compiler/elk/elk_fs.h
++++ b/src/intel/compiler/elk/elk_fs.h
+@@ -437,6 +437,11 @@ public:
+    const unsigned *get_assembly();
+ 
+ private:
++   int stela_long_if[32];
++   int stela_long_else[32];
++   unsigned stela_long_depth;
++   bool stela_has_long;
++
+    void fire_fb_write(elk_fs_inst *inst,
+                       struct elk_reg payload,
+                       struct elk_reg implied_header,
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index 289ac70a..16ae7dd0 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -182,6 +182,8 @@ elk_fs_generator::elk_fs_generator(const struct elk_compiler *compiler,
+ {
+    p = rzalloc(mem_ctx, struct elk_codegen);
+    elk_init_codegen(&compiler->isa, p, mem_ctx);
++   stela_long_depth = 0;
++   stela_has_long = false;
+ 
+    /* In the FS code generator, we are very careful to ensure that we always
+     * set the right execution size so we don't need the EU code to "help" us
+@@ -1506,6 +1508,9 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+ 
+    this->dispatch_width = dispatch_width;
+ 
++   stela_long_depth = 0;
++   stela_has_long = false;
++
+    int start_offset = p->next_insn_offset;
+ 
+    int loop_count = 0, send_count = 0, nop_count = 0;
+@@ -1796,21 +1801,72 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+          break;
+ 
+       case ELK_OPCODE_IF:
+-	 if (inst->src[0].file != BAD_FILE) {
+-	    /* The instruction has an embedded compare (only allowed on gfx6) */
+-	    assert(devinfo->ver == 6);
+-	    elk_gfx6_IF(p, inst->conditional_mod, src[0], src[1]);
+-	 } else {
+-	    elk_IF(p, elk_get_default_exec_size(p));
+-	 }
+-	 break;
+-
++         if (inst->stela_long_branch) {
++            assert(devinfo->ver == 7);
++            assert(stela_long_depth < ARRAY_SIZE(stela_long_if));
++            elk_set_default_predicate_inverse(p, !inst->predicate_inverse);
++            elk_JMPI(p, elk_imm_d(0), ELK_PREDICATE_NORMAL);
++            int idx = p->nr_insn - 1;
++            stela_long_if[stela_long_depth] = idx;
++            stela_long_else[stela_long_depth] = -1;
++            stela_long_depth++;
++            fprintf(stderr, "STELA LONG IF idx=%d inv=%d depth=%u\n",
++                    idx, inst->predicate_inverse ? 1 : 0,
++                    stela_long_depth);
++            stela_has_long = true;
++            multiple_instructions_emitted = true;
++            break;
++         }
++         if (inst->src[0].file != BAD_FILE) {
++            /* The instruction has an embedded compare (only allowed on gfx6) */
++            assert(devinfo->ver == 6);
++            elk_gfx6_IF(p, inst->conditional_mod, src[0], src[1]);
++         } else {
++            elk_IF(p, elk_get_default_exec_size(p));
++         }
++         break;
+       case ELK_OPCODE_ELSE:
+-	 elk_ELSE(p);
+-	 break;
++         if (inst->stela_long_branch) {
++            assert(devinfo->ver == 7);
++            assert(stela_long_depth > 0);
++            unsigned top = stela_long_depth - 1;
++            assert(stela_long_else[top] < 0);
++            elk_push_insn_state(p);
++            elk_set_default_access_mode(p, ELK_ALIGN_1);
++            elk_set_default_predicate_control(p, ELK_PREDICATE_NONE);
++            elk_set_default_predicate_inverse(p, false);
++            elk_JMPI(p, elk_imm_d(0), ELK_PREDICATE_NONE);
++            elk_pop_insn_state(p);
++            int else_idx = p->nr_insn - 1;
++            int if_idx = stela_long_if[top];
++            int if_off = 16 * (p->nr_insn - (if_idx + 1));
++            elk_inst_set_imm_d(devinfo, &p->store[if_idx], if_off);
++            stela_long_else[top] = else_idx;
++            fprintf(stderr, "STELA LONG ELSE idx=%d if_idx=%d if_off=%d depth=%u\n",
++                    else_idx, if_idx, if_off, stela_long_depth);
++            multiple_instructions_emitted = true;
++            break;
++         }
++         elk_ELSE(p);
++         break;
+       case ELK_OPCODE_ENDIF:
+-	 elk_ENDIF(p);
+-	 break;
++         if (inst->stela_long_branch) {
++            assert(stela_long_depth > 0);
++            stela_long_depth--;
++            int jmpi_idx = stela_long_if[stela_long_depth];
++            if (stela_long_else[stela_long_depth] >= 0) {
++               jmpi_idx = stela_long_else[stela_long_depth];
++            }
++            int body_instrs = p->nr_insn - (jmpi_idx + 1);
++            int offset_bytes = 16 * body_instrs;
++            elk_inst_set_imm_d(devinfo, &p->store[jmpi_idx], offset_bytes);
++            fprintf(stderr, "STELA LONG ENDIF idx=%d body=%d off=%d depth=%u\n",
++                    jmpi_idx, body_instrs, offset_bytes, stela_long_depth);
++            multiple_instructions_emitted = true;
++            break;
++         }
++         elk_ENDIF(p);
++         break;
+ 
+       case ELK_OPCODE_DO:
+ 	 elk_DO(p, elk_get_default_exec_size(p));
+@@ -2185,7 +2241,8 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+                                 elk_disasm_info);
+ 
+    int before_size = p->next_insn_offset - start_offset;
+-   elk_compact_instructions(p, start_offset, elk_disasm_info);
++   if (!stela_has_long)
++      elk_compact_instructions(p, start_offset, elk_disasm_info);
+    int after_size = p->next_insn_offset - start_offset;
+ 
+    bool dump_shader_bin = elk_should_dump_shader_bin();
+diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
+index 989f7763..cc7e178a 100644
+--- a/src/intel/compiler/elk/elk_fs_nir.cpp
++++ b/src/intel/compiler/elk/elk_fs_nir.cpp
+@@ -13,6 +13,7 @@
+ #include "nir_search_helpers.h"
+ #include "util/u_math.h"
+ #include "util/bitscan.h"
++#include "util/log.h"
+ 
+ #include <vector>
+ 
+@@ -365,6 +366,144 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
+    }
+ }
+ 
++/* Steps the uniformity walk may take before it answers false: a shared SSA
++ * definition reached on many paths would otherwise be visited exponentially
++ * often. Exhaustion errs toward "not uniform", which keeps the structured
++ * branch. */
++struct stela_uniform_walk {
++   unsigned budget;
++};
++
++static bool
++stela_nir_def_uniform(nir_def *def, unsigned depth, struct stela_uniform_walk *walk)
++{
++   if (!def)
++      return true;
++   if (depth > 32 || walk->budget == 0)
++      return false;
++   walk->budget--;
++   nir_instr *instr = nir_def_instr(def);
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++   case nir_instr_type_alu: {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      unsigned n = nir_op_infos[alu->op].num_inputs;
++      for (unsigned i = 0; i < n; i++)
++         if (!stela_nir_def_uniform(alu->src[i].src.ssa, depth + 1, walk))
++            return false;
++      return true;
++   }
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++      if (in->intrinsic == nir_intrinsic_load_uniform)
++         return stela_nir_def_uniform(in->src[0].ssa, depth + 1, walk);
++      if (in->intrinsic == nir_intrinsic_load_ssbo ||
++          in->intrinsic == nir_intrinsic_load_ubo ||
++          in->intrinsic == nir_intrinsic_load_global ||
++          in->intrinsic == nir_intrinsic_load_global_constant) {
++         unsigned n = nir_intrinsic_infos[in->intrinsic].num_srcs;
++         for (unsigned i = 0; i < n; i++)
++            if (!stela_nir_def_uniform(in->src[i].ssa, depth + 1, walk))
++               return false;
++         return true;
++      }
++      return false;
++   }
++   default:
++      return false;
++   }
++}
++
++static unsigned
++stela_nir_cf_list_size(exec_list *list)
++{
++   unsigned total = 0;
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *b = nir_cf_node_as_block(node);
++         nir_foreach_instr(_, b)
++            total++;
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         total += stela_nir_cf_list_size(&nif->then_list);
++         total += stela_nir_cf_list_size(&nif->else_list);
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         total += stela_nir_cf_list_size(&loop->body);
++         total += stela_nir_cf_list_size(&loop->continue_list);
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return total;
++}
++
++/* Whether the control flow around `node` decides for every lane alike: a
++ * non-uniform IF, or any LOOP, can leave channel 0 disabled, and a masked
++ * compare does not write its flag bit. */
++static bool
++stela_nir_cf_uniform(nir_cf_node *node)
++{
++   for (nir_cf_node *parent = node->parent; parent; parent = parent->parent) {
++      switch (parent->type) {
++      case nir_cf_node_if: {
++         struct stela_uniform_walk walk = { .budget = 1u << 14 };
++         if (!stela_nir_def_uniform(nir_cf_node_as_if(parent)->condition.ssa, 0,
++                                    &walk))
++            return false;
++         break;
++      }
++      case nir_cf_node_loop:
++         return false;
++      default:
++         break;
++      }
++   }
++   return true;
++}
++
++static bool
++stela_use_long_if(nir_to_elk_state &ntb, nir_if *if_stmt, bool *invert_out)
++{
++   const char *name = ntb.s.nir->info.name;
++   const bool fixed = name && strstr(name, "fixed_frag_lph_cpf") != NULL;
++   if (!fixed || ntb.devinfo->ver != 7)
++      return false;
++   unsigned size = stela_nir_cf_list_size(&if_stmt->then_list);
++   unsigned esize = stela_nir_cf_list_size(&if_stmt->else_list);
++   struct stela_uniform_walk walk = { .budget = 1u << 14 };
++   bool uniform = stela_nir_def_uniform(if_stmt->condition.ssa, 0, &walk);
++   if (size > 4096)
++      fprintf(stderr, "STELA fsif size=%u esize=%u uniform=%d ver=%d\n",
++              size, esize, uniform ? 1 : 0, ntb.devinfo->ver);
++   /* The IF spans both bodies: a large else overflows like a large then.
++    * Compared without an overflow: size + esize > 8192. */
++   if (size <= 8192 && esize <= 8192 - size)
++      return false;
++   /* The JMPI lowering is a uniform branch: a condition varying per lane
++    * keeps the structured IF/ELSE/ENDIF, which runs each lane's own. */
++   if (!uniform)
++      return false;
++   /* Nor does it run under divergent control flow: the JMPI reads channel
++    * 0's flag bit, which a compare skips when that channel is disabled. */
++   if (!stela_nir_cf_uniform(&if_stmt->cf_node))
++      return false;
++   if (debug_get_bool_option("STELA_TRACE", false))
++      mesa_logw("STELA long if: size=%u esize=%u uniform=%d",
++                size, esize, uniform ? 1 : 0);
++   (void)invert_out;
++   return true;
++}
++
+ static void
+ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
+ {
+@@ -403,16 +542,24 @@ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
+                            retype(cond_reg, ELK_REGISTER_TYPE_D));
+    inst->conditional_mod = ELK_CONDITIONAL_NZ;
+ 
+-   bld.IF(ELK_PREDICATE_NORMAL)->predicate_inverse = invert;
++   const bool long_if = stela_use_long_if(ntb, if_stmt, &invert);
++   elk_fs_inst *if_inst = bld.IF(ELK_PREDICATE_NORMAL);
++   if_inst->predicate_inverse = invert;
++   if (long_if)
++      if_inst->stela_long_branch = true;
+ 
+    fs_nir_emit_cf_list(ntb, &if_stmt->then_list);
+ 
+    if (!nir_cf_list_is_empty_block(&if_stmt->else_list)) {
+-      bld.emit(ELK_OPCODE_ELSE);
++      elk_fs_inst *else_inst = bld.emit(ELK_OPCODE_ELSE);
++      if (long_if)
++         else_inst->stela_long_branch = true;
+       fs_nir_emit_cf_list(ntb, &if_stmt->else_list);
+    }
+ 
+-   bld.emit(ELK_OPCODE_ENDIF);
++   elk_fs_inst *endif_inst = bld.emit(ELK_OPCODE_ENDIF);
++   if (long_if)
++      endif_inst->stela_long_branch = true;
+ 
+    if (devinfo->ver < 7)
+       ntb.s.limit_dispatch_width(16, "Non-uniform control flow unsupported "
+diff --git a/src/intel/compiler/elk/elk_ir.h b/src/intel/compiler/elk/elk_ir.h
+index b28da847..fbdb9b4b 100644
+--- a/src/intel/compiler/elk/elk_ir.h
++++ b/src/intel/compiler/elk/elk_ir.h
+@@ -165,6 +165,7 @@ struct elk_backend_instruction {
+                               *   will be disabled by the predicate.
+                               */
+    bool eot:1;
++   bool stela_long_branch:1; /**< Stela: uniform far IF/ENDIF lowered to JMPI reg */
+ 
+    /* Chooses which flag subregister (f0.0 to f3.1) is used for conditional
+     * mod and predication.
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index a9c5f945..5cc67d71 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -659,6 +659,19 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+    unsigned iterations = 0;
+    const int64_t started = os_time_get_nano();
+ 
++   /* Stela: a huge shader pays each iteration in seconds, and the later
++    * ones rewrite little of it: two iterations, where a small one runs to
++    * eight.
++    */
++   unsigned instructions = 0;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block)
++            instructions++;
++      }
++   }
++   const unsigned max_iterations = instructions > 4096 ? 2 : 8;
++
+    OPT(nir_opt_uub, &(nir_opt_uub_options){});
+ 
+    do {
+@@ -770,7 +783,7 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+       /* Every completed pass counts, including a first pass that made no
+        * progress (the loop's short-circuit skipped the increment before). */
+       iterations++;
+-   } while (progress && iterations < 8);
++   } while (progress && iterations < max_iterations);
+ 
+    const int64_t elapsed = os_time_get_nano() - started;
+    if (elapsed > 2000000000LL) {
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 1acec437..9240f207 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -344,7 +344,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+              ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
+             if (p_atomic_fetch_add(&emitbatch_logged, 1) < 3) {
+                STELA_TRACE_LOG("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
+-                         "%08x %08x %08x | dst: %08x %08x %08x %08x "
++                         "%08x %08x %08x %08x | dst: %08x %08x %08x %08x "
+                          "%08x %08x %08x", i * 4,
+                          src[i], src[i+1], src[i+2], src[i+3], src[i+4],
+                          src[i+5], src[i+6],
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index df445e5a..8cfcd1ce 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -1382,6 +1382,16 @@ anv_graphics_pipeline_compile(struct anv_graphics_pipeline *pipeline,
+          goto fail;
+       }
+ 
++      if (debug_get_bool_option("STELA_TRACE", false)) {
++         const char *name = stages[s].nir && stages[s].nir->info.name ?
++            stages[s].nir->info.name : "(unnamed)";
++         STELA_TRACE_LOG("STELA SHADERBIN (v1): stage=%u name=%s off=%u "
++                         "size=%u bt=%u samp=%u",
++                         (unsigned)s, name, bin->kernel.offset,
++                         bin->kernel_size, bin->bind_map.surface_count,
++                         bin->bind_map.sampler_count);
++      }
++
+       anv_pipeline_add_executables(&pipeline->base, &stages[s], bin);
+ 
+       pipeline->shaders[s] = bin;
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 4a087b25..3d172a04 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -3651,6 +3651,72 @@ cmd_buffer_emit_vertex_constants_and_flush(struct anv_cmd_buffer *cmd_buffer,
+       genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ }
+ 
++/* Stela diagnostic (v1): name the shader variants and push-constant tables
++ * of each draw so the boot log can tie pixels to pipelines. */
++static void
++stela_trace_draw(struct anv_cmd_buffer *cmd_buffer, char kind,
++                 uint32_t count, uint32_t instances, uint32_t first)
++{
++   if (!debug_get_bool_option("STELA_TRACE", false))
++      return;
++
++   struct anv_graphics_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   const struct anv_shader_bin *vs_bin = pipeline->shaders[MESA_SHADER_VERTEX];
++   const struct anv_shader_bin *fs_bin = pipeline->shaders[MESA_SHADER_FRAGMENT];
++   const struct elk_fs_prog_data *fs = get_fs_prog_data(pipeline);
++   static unsigned draw_count;
++   static unsigned last_vs = ~0u, last_fs = ~0u;
++   const unsigned n = p_atomic_fetch_add(&draw_count, 1) + 1;
++   const unsigned vs_off = vs_bin ? vs_bin->kernel.offset : 0;
++   const unsigned fs_off = fs_bin ? fs_bin->kernel.offset : 0;
++   if (n > 200 && n % 250 != 0 && vs_off == last_vs && fs_off == last_fs)
++      return;
++   last_vs = vs_off;
++   last_fs = fs_off;
++
++   uint64_t tables[3] = { 0, 0, 0 };
++   const uint8_t *client = cmd_buffer->state.gfx.base.push_constants.client_data;
++   memcpy(tables, client, sizeof(tables));
++   const struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
++   /* The color attachment's own memory, to tell a draw that writes the
++    * display's image from one that writes another. */
++   const struct anv_image_view *att_view =
++      gfx->color_att_count ? gfx->color_att[0].iview : NULL;
++   const struct anv_address att_address = att_view ?
++      att_view->image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address
++      : ANV_NULL_ADDRESS;
++   const unsigned long long att = (unsigned long long)att_address.offset;
++   /* The BO too: two images may both start at offset 0 of their own. */
++   const unsigned att_bo = att_address.bo ?
++      anv_bo_unwrap(att_address.bo)->gem_handle : 0;
++   /* How the first color target combines a draw's output: an opaque fill
++    * and a blended layer differ here, whatever the shader wrote. */
++   const struct vk_color_blend_attachment_state *blend =
++      gfx->color_att_count ?
++      &pipeline->dynamic_state.cb.attachments[0] : NULL;
++   STELA_TRACE_LOG("STELA DRAW (v1): n=%u kind=%c count=%u inst=%u first=%u "
++                   "vsOff=%u fsOff=%u bt=%u samp=%u var=%u grf=%u srcD=%u srcW=%u "
++                   "area=%ux%u fmt=%d att=%llx/%x blend=%d/%d/%d mask=%x "
++                   "tables=%llx/%llx/%llx",
++                   n, kind, count, instances, first, vs_off, fs_off,
++                   fs_bin ? fs_bin->bind_map.surface_count : 0,
++                   fs_bin ? fs_bin->bind_map.sampler_count : 0,
++                   fs ? fs->num_varying_inputs : 0,
++                   fs ? fs->base.dispatch_grf_start_reg : 0,
++                   fs ? fs->uses_src_depth : 0, fs ? fs->uses_src_w : 0,
++                   gfx->render_area.extent.width, gfx->render_area.extent.height,
++                   gfx->color_att_count ? (int)gfx->color_att[0].vk_format : -1,
++                   att, att_bo,
++                   blend ? (int)blend->blend_enable : -1,
++                   blend ? (int)blend->src_color_blend_factor : -1,
++                   blend ? (int)blend->dst_color_blend_factor : -1,
++                   blend ? blend->write_mask : 0,
++                   (unsigned long long)tables[0],
++                   (unsigned long long)tables[1],
++                   (unsigned long long)tables[2]);
++
++}
++
+ void genX(CmdDraw)(
+     VkCommandBuffer                             commandBuffer,
+     uint32_t                                    vertexCount,
+@@ -3686,6 +3752,7 @@ void genX(CmdDraw)(
+                                               false /* force_flush */);
+ 
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
++   stela_trace_draw(cmd_buffer, 'd', vertexCount, instanceCount, firstVertex);
+ 
+    anv_batch_emit(&cmd_buffer->batch, GENX(3DPRIMITIVE), prim) {
+       prim.PredicateEnable          = cmd_buffer->state.conditional_render_enabled;
+@@ -3792,6 +3859,7 @@ void genX(CmdDrawIndexed)(
+                                               0, false /* force_flush */);
+ 
+    genX(cmd_buffer_flush_gfx_state)(cmd_buffer);
++   stela_trace_draw(cmd_buffer, 'i', indexCount, instanceCount, firstIndex);
+ 
+    anv_batch_emit(&cmd_buffer->batch, GENX(3DPRIMITIVE), prim) {
+       prim.PredicateEnable          = cmd_buffer->state.conditional_render_enabled;
+@@ -5195,6 +5263,23 @@ void genX(CmdBeginRendering)(
+       ANV_FROM_HANDLE(anv_image_view, iview, att->imageView);
+       const VkImageLayout initial_layout = attachment_initial_layout(att);
+ 
++      /* Stela diagnostic: each pass's target and what it does with it, so
++       * a read-back that lost a draw's pixels can be tied to the pass that
++       * overwrote them. */
++      if (debug_get_bool_option("STELA_TRACE", false)) {
++         const unsigned long long base =
++            (unsigned long long)
++            iview->image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].address.offset;
++         const VkClearColorValue clear = att->clearValue.color;
++         STELA_TRACE_LOG("STELA PASS (v1): area=%ux%u+%u+%u att%u=%llx "
++                         "load=%d store=%d clear=%g/%g/%g/%g",
++                         render_area.extent.width, render_area.extent.height,
++                         render_area.offset.x, render_area.offset.y,
++                         i, base, (int)att->loadOp, (int)att->storeOp,
++                         clear.float32[0], clear.float32[1],
++                         clear.float32[2], clear.float32[3]);
++      }
++
+       assert(render_area.offset.x + render_area.extent.width <=
+              iview->vk.extent.width);
+       assert(render_area.offset.y + render_area.extent.height <=

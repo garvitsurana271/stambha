@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 24 Dec 2026 12:00:00 +0900
+Subject: [PATCH] elk/stela: log each NIR pass's time for a huge shader
+
+A shader whose optimization runs past two seconds says which of its
+passes pays that, by name and milliseconds, so the next trim is chosen
+from the real shader rather than a guess. The times are summed per pass
+over the call's iterations.
+
+---
+ src/intel/compiler/elk/elk_nir.c | 142 ++++++++++++++++++++++++-------
+ 1 file changed, 103 insertions(+), 39 deletions(-)
+
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -14,6 +14,8 @@
+ #include "util/os_time.h"
+ #include "util/u_math.h"
+ 
++#include <string.h>
++
+ static bool
+ remap_tess_levels(nir_builder *b, nir_intrinsic_instr *intr,
+                   enum tess_primitive_mode _primitive_mode)
+@@ -643,6 +645,52 @@
+    nir->info.disable_output_offset_src_constant_folding = true;
+ }
+ 
++#define ELK_NIR_TIMED_PASSES 32
++#define ELK_NIR_LOGGED_PASSES 8
++
++/* Stela: a huge shader's optimization runs for seconds, and knowing which
++ * of its passes pay that tells what can be trimmed next. The times are
++ * summed per pass name over this call's iterations. */
++struct elk_nir_pass_time {
++   const char *name;
++   int64_t nanoseconds;
++};
++
++static void
++elk_nir_time_pass(struct elk_nir_pass_time *times, unsigned *count,
++                  const char *name, int64_t nanoseconds)
++{
++   for (unsigned i = 0; i < *count; i++) {
++      if (strcmp(times[i].name, name) == 0) {
++         times[i].nanoseconds += nanoseconds;
++         return;
++      }
++   }
++   if (*count < ELK_NIR_TIMED_PASSES)
++      times[(*count)++] = (struct elk_nir_pass_time){ name, nanoseconds };
++}
++
++/* Logs the slowest passes first, down to ELK_NIR_LOGGED_PASSES entries. */
++static void
++elk_nir_log_pass_times(const nir_shader *nir,
++                       struct elk_nir_pass_time *times, unsigned count)
++{
++   for (unsigned i = 0; i < count; i++) {
++      for (unsigned j = i + 1; j < count; j++) {
++         if (times[j].nanoseconds > times[i].nanoseconds) {
++            const struct elk_nir_pass_time held = times[i];
++            times[i] = times[j];
++            times[j] = held;
++         }
++      }
++   }
++   for (unsigned i = 0; i < count && i < ELK_NIR_LOGGED_PASSES; i++) {
++      mesa_logw("ELK NIR %s pass %s %lld ms",
++                nir->info.name ? nir->info.name : "(unnamed)",
++                times[i].name, (long long)(times[i].nanoseconds / 1000000));
++   }
++}
++
+ #define OPT(pass, ...) ({                                  \
+    bool this_progress = false;                             \
+    NIR_PASS(this_progress, nir, pass, ##__VA_ARGS__);      \
+@@ -651,6 +699,19 @@
+    this_progress;                                          \
+ })
+ 
++/* As OPT, and adds the pass's time to the caller's table. Only
++ * elk_nir_optimize times its passes: it is where a huge shader spends seconds. */
++#define TIMED_OPT(pass, ...) ({                             \
++   const int64_t pass_started = os_time_get_nano();        \
++   bool this_progress = false;                             \
++   NIR_PASS(this_progress, nir, pass, ##__VA_ARGS__);      \
++   elk_nir_time_pass(pass_times, &pass_time_count, #pass,  \
++                     os_time_get_nano() - pass_started);   \
++   if (this_progress)                                      \
++      progress = true;                                     \
++   this_progress;                                          \
++})
++
+ void
+ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+                  const struct intel_device_info *devinfo)
+@@ -658,6 +719,8 @@
+    bool progress;
+    unsigned iterations = 0;
+    const int64_t started = os_time_get_nano();
++   struct elk_nir_pass_time pass_times[ELK_NIR_TIMED_PASSES];
++   unsigned pass_time_count = 0;
+ 
+    /* Stela: a huge shader pays each iteration in seconds, and the later
+     * ones rewrite little of it: two iterations to 32k instructions, one
+@@ -673,43 +736,43 @@
+    }
+    const unsigned max_iterations = instructions > 32768 ? 1 : instructions > 4096 ? 2 : 8;
+ 
+-   OPT(nir_opt_uub, &(nir_opt_uub_options){});
++   TIMED_OPT(nir_opt_uub, &(nir_opt_uub_options){});
+ 
+    do {
+       progress = false;
+-      OPT(nir_shrink_vec_array_vars, nir_var_function_temp);
+-      OPT(nir_opt_deref);
+-      if (OPT(nir_opt_memcpy))
+-         OPT(nir_split_var_copies);
+-      OPT(nir_lower_vars_to_ssa);
++      TIMED_OPT(nir_shrink_vec_array_vars, nir_var_function_temp);
++      TIMED_OPT(nir_opt_deref);
++      if (TIMED_OPT(nir_opt_memcpy))
++         TIMED_OPT(nir_split_var_copies);
++      TIMED_OPT(nir_lower_vars_to_ssa);
+       if (!nir->info.var_copies_lowered) {
+          /* Only run this pass if nir_lower_var_copies was not called
+           * yet. That would lower away any copy_deref instructions and we
+           * don't want to introduce any more.
+           */
+-         OPT(nir_opt_find_array_copies);
++         TIMED_OPT(nir_opt_find_array_copies);
+       }
+-      OPT(nir_opt_copy_prop_vars);
+-      OPT(nir_opt_dead_write_vars);
+-      OPT(nir_opt_combine_stores, nir_var_all);
++      TIMED_OPT(nir_opt_copy_prop_vars);
++      TIMED_OPT(nir_opt_dead_write_vars);
++      TIMED_OPT(nir_opt_combine_stores, nir_var_all);
+ 
+       if (is_scalar) {
+-         OPT(nir_lower_alu_to_scalar, NULL, NULL);
++         TIMED_OPT(nir_lower_alu_to_scalar, NULL, NULL);
+       } else {
+-         OPT(nir_opt_shrink_stores, true);
+-         OPT(nir_opt_shrink_vectors, false);
++         TIMED_OPT(nir_opt_shrink_stores, true);
++         TIMED_OPT(nir_opt_shrink_vectors, false);
+       }
+ 
+-      OPT(nir_opt_copy_prop);
++      TIMED_OPT(nir_opt_copy_prop);
+ 
+       if (is_scalar) {
+-         OPT(nir_lower_phis_to_scalar, NULL, NULL);
++         TIMED_OPT(nir_lower_phis_to_scalar, NULL, NULL);
+       }
+ 
+-      OPT(nir_opt_copy_prop);
+-      OPT(nir_opt_dce);
+-      OPT(nir_opt_cse);
+-      OPT(nir_opt_combine_stores, nir_var_all);
++      TIMED_OPT(nir_opt_copy_prop);
++      TIMED_OPT(nir_opt_dce);
++      TIMED_OPT(nir_opt_cse);
++      TIMED_OPT(nir_opt_combine_stores, nir_var_all);
+ 
+       /* Passing 0 to the peephole select pass causes it to convert
+        * if-statements that contain only move instructions in the branches
+@@ -736,51 +799,51 @@
+          .limit = 0,
+          .indirect_load_ok = !is_vec4_tessellation,
+       };
+-      OPT(nir_opt_peephole_select, &peephole_select_options);
++      TIMED_OPT(nir_opt_peephole_select, &peephole_select_options);
+ 
+       peephole_select_options.limit = 8;
+       peephole_select_options.expensive_alu_ok = devinfo->ver >= 6;
+-      OPT(nir_opt_peephole_select, &peephole_select_options);
++      TIMED_OPT(nir_opt_peephole_select, &peephole_select_options);
+ 
+-      OPT(nir_opt_intrinsics);
+-      OPT(nir_opt_fp_math_ctrl);
+-      OPT(nir_opt_idiv_const, 32);
+-      OPT(nir_opt_algebraic);
++      TIMED_OPT(nir_opt_intrinsics);
++      TIMED_OPT(nir_opt_fp_math_ctrl);
++      TIMED_OPT(nir_opt_idiv_const, 32);
++      TIMED_OPT(nir_opt_algebraic);
+ 
+       /* BFI2 did not exist until Gfx7, so there's no point in trying to
+        * optimize an instruction that should not get generated.
+        */
+       if (devinfo->ver >= 7)
+-         OPT(nir_opt_reassociate_bfi);
++         TIMED_OPT(nir_opt_reassociate_bfi);
+ 
+-      OPT(nir_lower_constant_convert_alu_types);
+-      OPT(nir_opt_constant_folding);
++      TIMED_OPT(nir_lower_constant_convert_alu_types);
++      TIMED_OPT(nir_opt_constant_folding);
+ 
+-      OPT(nir_opt_dead_cf);
+-      if (OPT(nir_opt_loop)) {
++      TIMED_OPT(nir_opt_dead_cf);
++      if (TIMED_OPT(nir_opt_loop)) {
+          /* If nir_opt_loop makes progress, then we need to clean
+           * things up if we want any hope of nir_opt_if or nir_opt_loop_unroll
+           * to make progress.
+           */
+-         OPT(nir_opt_copy_prop);
+-         OPT(nir_opt_dce);
++         TIMED_OPT(nir_opt_copy_prop);
++         TIMED_OPT(nir_opt_dce);
+       }
+-      OPT(nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      TIMED_OPT(nir_opt_if, nir_opt_if_optimize_phi_true_false);
+ 
+       nir_opt_peephole_select_options peephole_discard_options = {
+          .limit = 0,
+          .discard_ok = true,
+       };
+-      OPT(nir_opt_peephole_select, &peephole_discard_options);
++      TIMED_OPT(nir_opt_peephole_select, &peephole_discard_options);
+       /* Stela: WindowServer's shaders take tens of seconds to compile on
+        * Haswell with loop unrolling; an unrolled loop is only an
+        * optimization, and the role of this port is bring-up. */
+       /* if (nir->options->max_unroll_iterations != 0)
+-         OPT(nir_opt_loop_unroll); */
+-      OPT(nir_opt_remove_phis);
+-      OPT(nir_opt_gcm, false, true);
+-      OPT(nir_opt_undef);
+-      OPT(nir_lower_pack);
++         TIMED_OPT(nir_opt_loop_unroll); */
++      TIMED_OPT(nir_opt_remove_phis);
++      TIMED_OPT(nir_opt_gcm, false, true);
++      TIMED_OPT(nir_opt_undef);
++      TIMED_OPT(nir_lower_pack);
+       /* Every completed pass counts, including a first pass that made no
+        * progress (the loop's short-circuit skipped the increment before). */
+       iterations++;
+@@ -792,6 +855,7 @@
+                 nir->info.name ? nir->info.name : "(unnamed)",
+                 (unsigned)nir->info.stage,
+                 (long long)(elapsed / 1000000), iterations);
++      elk_nir_log_pass_times(nir, pass_times, pass_time_count);
+    }
+ 
+    /* Workaround Gfxbench unused local sampler variable which will trigger an
+
+-- 
+2.51.0
+

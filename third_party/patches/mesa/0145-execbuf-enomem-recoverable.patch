@@ -1,16 +1,19 @@
-From 2c24cae28bf00c6775618ea8afa163c5c0e218a8 Mon Sep 17 00:00:00 2001
-From: Android Artisan <romartisan2025@gmail.com>
-Date: Thu, 26 Nov 2026 09:13:30 +0100
-Subject: [PATCH] fix(i915): keep execbuf ENOMEM recoverable and retry the
- frame
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 12:00:00 +0900
+Subject: [PATCH] i915: keep execbuf ENOMEM recoverable and retry the frame
+
+An execbuf that fails with ENOMEM changed nothing, so it is answered as
+not taken and the submission runs again, rather than losing the device.
+The batch dump's source group also prints all seven dwords it passes.
 
 ---
- src/intel/common/intel_gem.h            | 10 ++++++----
- src/intel/vulkan/i915/anv_batch_chain.c | 26 +++++++++++++++++++++----
- 2 files changed, 28 insertions(+), 8 deletions(-)
+ src/intel/common/intel_gem.h            | 10 ++++----
+ src/intel/vulkan/i915/anv_batch_chain.c | 52 +++++++++++++++++++++++++------
+ 2 files changed, 55 insertions(+), 10 deletions(-)
 
 diff --git a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
-index 51ec8f0d4..c99191855 100644
+index 51ec8f0d42ebbf44dda16955b663e3e22650af56..c99191855a86bed8dea05b1e53224fc903c01c09 100644
 --- a/src/intel/common/intel_gem.h
 +++ b/src/intel/common/intel_gem.h
 @@ -141,11 +141,13 @@ bool intel_gem_supports_protected_context(int fd,
@@ -32,7 +35,7 @@ index 51ec8f0d4..c99191855 100644
  intel_exec_ioctl_sleep_us(int retries)
  {
 diff --git a/src/intel/vulkan/i915/anv_batch_chain.c b/src/intel/vulkan/i915/anv_batch_chain.c
-index 532ea1275..599e23a1a 100644
+index 532ea12759e82af136a9ffde9819bd176865fb95..599e23a1a6b34d47fd8398a1b12bae10b79abd3a 100644
 --- a/src/intel/vulkan/i915/anv_batch_chain.c
 +++ b/src/intel/vulkan/i915/anv_batch_chain.c
 @@ -700,12 +700,30 @@ anv_gem_execbuffer_impl(struct anv_queue *queue,
@@ -70,6 +73,3 @@ index 532ea1275..599e23a1a 100644
  }
  
  static void
--- 
-2.53.0
-

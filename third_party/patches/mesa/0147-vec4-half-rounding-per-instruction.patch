@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 22 Dec 2026 14:00:00 +0900
+Subject: [PATCH] elk/stela: round a vec4 half conversion by its own mode
+
+F32TO16 rounds by CR0's mode, one for the program, but NIR asks for a
+mode per instruction (f2f16_rtne beside f2f16_rtz). On Gfx7.5 the vec4
+backend emitted F32TO16 for both: set CR0's rounding mode before the
+conversion and restore the program's after, as the scalar FS backend
+already does.
+
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index b5ea1718686a791db0dcf4ba7cee02b696cb42c8..544b2f9f4c5f0ee3be58c79bdb4bfecdd950763c 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -25,7 +25,9 @@ vec4_visitor::emit_nir_code()
+ {
+    /* Globally set the rounding mode based on the float controls.  gen7 doesn't
+     * support 16-bit floats, and gen8 switches to scalar VS.  So we don't need
+-    * to do any per-instruction mode switching the way the scalar FS handles.
++    * to do any per-instruction mode switching the way the scalar FS handles,
++    * but Gfx7.5's F32TO16 does exist, so an instruction naming its own rounding
++    * mode switches around itself (see the f2f16 case).
+     */
+    emit_shader_float_controls_execution_mode();
+    if (nir->num_uniforms > 0)
+@@ -1127,7 +1129,23 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+    case nir_op_f2f16_rtz:
+       /* Gen7's vec4 backend keeps a half in the low 16 bits of a 32-bit
+        * register, as the FS backend does. emit_nir_code() set the shader's
+-       * rounding mode for the whole program. */
++       * rounding mode for the whole program, but F32TO16 rounds by it, and
++       * an instruction may ask for another (f2f16_rtz beside f2f16_rtne):
++       * set it before the conversion and put the program's back after, as
++       * the scalar FS backend does. */
++      if (instr->op != nir_op_f2f16) {
++         const unsigned mode = nir->info.float_controls_execution_mode;
++         const elk_rnd_mode base =
++            nir_has_any_rounding_mode_rtz(mode) ? ELK_RND_MODE_RTZ :
++            ELK_RND_MODE_RTNE;
++         const elk_rnd_mode rnd = instr->op == nir_op_f2f16_rtz ?
++            ELK_RND_MODE_RTZ : ELK_RND_MODE_RTNE;
++
++         emit(ELK_SHADER_OPCODE_RND_MODE, dst_null_ud(), elk_imm_d(rnd));
++         inst = emit(F32TO16(retype(dst, ELK_REGISTER_TYPE_UD), op[0]));
++         emit(ELK_SHADER_OPCODE_RND_MODE, dst_null_ud(), elk_imm_d(base));
++         break;
++      }
+       inst = emit(F32TO16(retype(dst, ELK_REGISTER_TYPE_UD), op[0]));
+       break;
+ 

@@ -1,0 +1,669 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stela Build <build@stela.invalid>
+Date: Tue, 10 Nov 2026 14:49:38 +0000
+Subject: [PATCH] intel/elk: Don't emit jumps that do not fit in 16 bits
+
+Before Gfx8, JIP, UIP and the jump counts are 16-bit fields, and nothing
+checked that a jump fits. Release builds truncated the jumps of large
+shaders, and elk_set_uip_jip() and the compaction code then read past
+the end of the instruction store (elk_find_loop_end) or of the
+compacted_counts array (compacted_between). On Gfx7 this can happen in
+SIMD32 alone, since SIMD32 is split into SIMD16 halves.
+
+Stop emitting a program once a jump might not fit. A fragment shader
+program that is too large is dropped together with the wider ones, like
+a failed SIMD16 or SIMD32 compile, and compilation fails only if no
+program is left. Before Iron Lake, where only one program is kept, the
+dropped SIMD8 program is emitted after all if the wider one does not
+fit. A compute shader with a fixed workgroup size falls back to the next
+narrower width that compiled, unless the width is required. Scalar
+vertex, geometry, tessellation control and tessellation evaluation
+shaders fail to compile. Bounding the program size rather than each jump
+keeps the check in one place, at the cost of also rejecting programs of
+more than 16k instructions without control flow.
+
+Add tests that generate loops of 16000 and 17000 instructions on Gfx7,
+and one that checks a dropped program leaves an earlier program in the
+same generator intact.
+
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/issues/16626
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/issues/16644
+Cc: mesa-stable
+Generated-by: LLM
+Reviewed-by: Matt Turner <mattst88@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46150>
+---
+ src/intel/compiler/elk/elk_eu.h               |  18 +++
+ src/intel/compiler/elk/elk_fs.cpp             | 129 ++++++++++++++---
+ src/intel/compiler/elk/elk_fs.h               |   1 +
+ src/intel/compiler/elk/elk_fs_generator.cpp   |  38 +++++
+ src/intel/compiler/elk/elk_shader.cpp         |  10 +-
+ .../compiler/elk/elk_test_jump_range.cpp      | 136 ++++++++++++++++++
+ src/intel/compiler/elk/elk_vec4.cpp           |  11 +-
+ src/intel/compiler/elk/elk_vec4.h             |   2 +-
+ src/intel/compiler/elk/elk_vec4_generator.cpp |  27 +++-
+ .../compiler/elk/elk_vec4_gs_visitor.cpp      |  10 +-
+ src/intel/compiler/elk/elk_vec4_tcs.cpp       |  10 +-
+ src/intel/compiler/elk/meson.build            |   1 +
+ 12 files changed, 356 insertions(+), 37 deletions(-)
+ create mode 100644 src/intel/compiler/elk/elk_test_jump_range.cpp
+
+diff --git a/src/intel/compiler/elk/elk_eu.h b/src/intel/compiler/elk/elk_eu.h
+index aabfe1d2..1d56ed40 100644
+--- a/src/intel/compiler/elk/elk_eu.h
++++ b/src/intel/compiler/elk/elk_eu.h
+@@ -1702,6 +1702,24 @@ elk_jump_scale(const struct intel_device_info *devinfo)
+    return 1;
+ }
+ 
++/**
++ * Return whether every jump in the program starting at start_offset can be
++ * encoded.
++ *
++ * Before Broadwell, jump distances are stored in 16-bit fields.  No jump
++ * spans more than the program it belongs to, so this holds as long as the
++ * program is shorter than the longest encodable jump.
++ */
++static inline bool
++elk_program_jumps_fit(const struct elk_codegen *p, unsigned start_offset)
++{
++   if (p->devinfo->ver >= 8)
++      return true;
++
++   const unsigned max_insn = INT16_MAX / elk_jump_scale(p->devinfo);
++   return (p->next_insn_offset - start_offset) / sizeof(elk_inst) < max_insn;
++}
++
+ void elk_barrier(struct elk_codegen *p, struct elk_reg src);
+ 
+ /* If/else/endif.  Works by manipulating the execution flags on each
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 96e4d206..51a32806 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -7638,9 +7638,12 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * Instead, we just give them exactly one shader and we pick the widest one
+     * available.
+     */
++   elk_cfg_t *dropped_simd8_cfg = NULL;
+    if (compiler->devinfo->ver < 5) {
+-      if (simd32_cfg || simd16_cfg)
++      if (simd32_cfg || simd16_cfg) {
++         dropped_simd8_cfg = simd8_cfg;
+          simd8_cfg = NULL;
++      }
+       if (simd32_cfg)
+          simd16_cfg = NULL;
+    }
+@@ -7678,30 +7681,67 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    struct elk_compile_stats *stats = params->base.stats;
+    uint32_t max_dispatch_width = 0;
+ 
++   /* A program too large to encode its jumps is dropped.  Wider programs
++    * are generally larger, so they are skipped as well.
++    */
+    if (simd8_cfg) {
+-      prog_data->dispatch_8 = true;
+-      g.generate_code(simd8_cfg, 8, v8->shader_stats,
+-                      v8->performance_analysis.require(), stats);
+-      stats = stats ? stats + 1 : NULL;
+-      max_dispatch_width = 8;
++      if (g.generate_code(simd8_cfg, 8, v8->shader_stats,
++                          v8->performance_analysis.require(), stats) < 0) {
++         simd16_cfg = NULL;
++         simd32_cfg = NULL;
++      } else {
++         prog_data->dispatch_8 = true;
++         stats = stats ? stats + 1 : NULL;
++         max_dispatch_width = 8;
++      }
+    }
+ 
+    if (simd16_cfg) {
+-      prog_data->dispatch_16 = true;
+-      prog_data->prog_offset_16 = g.generate_code(
++      const int offset = g.generate_code(
+          simd16_cfg, 16, v16->shader_stats,
+          v16->performance_analysis.require(), stats);
+-      stats = stats ? stats + 1 : NULL;
+-      max_dispatch_width = 16;
++      if (offset < 0) {
++         simd32_cfg = NULL;
++      } else {
++         prog_data->dispatch_16 = true;
++         prog_data->prog_offset_16 = offset;
++         stats = stats ? stats + 1 : NULL;
++         max_dispatch_width = 16;
++      }
+    }
+ 
+    if (simd32_cfg) {
+-      prog_data->dispatch_32 = true;
+-      prog_data->prog_offset_32 = g.generate_code(
++      const int offset = g.generate_code(
+          simd32_cfg, 32, v32->shader_stats,
+          v32->performance_analysis.require(), stats);
+-      stats = stats ? stats + 1 : NULL;
+-      max_dispatch_width = 32;
++      if (offset >= 0) {
++         prog_data->dispatch_32 = true;
++         prog_data->prog_offset_32 = offset;
++         stats = stats ? stats + 1 : NULL;
++         max_dispatch_width = 32;
++      }
++   }
++
++   /* Prior to Iron Lake only one program is kept, so the SIMD8 one was
++    * dropped above in favor of a wider one.  Use it after all if the wider
++    * program did not fit.
++    */
++   if (max_dispatch_width == 0 && dropped_simd8_cfg) {
++      if (g.generate_code(dropped_simd8_cfg, 8, v8->shader_stats,
++                          v8->performance_analysis.require(), stats) >= 0) {
++         prog_data->dispatch_8 = true;
++         prog_data->base.dispatch_grf_start_reg =
++            v8->payload().num_regs / reg_unit(devinfo);
++         stats = stats ? stats + 1 : NULL;
++         max_dispatch_width = 8;
++      }
++   }
++
++   if (max_dispatch_width == 0) {
++      params->base.error_str = ralloc_strdup(params->base.mem_ctx,
++                                             "Shader too large to encode "
++                                             "its jumps");
++      return NULL;
+    }
+ 
+    for (struct elk_compile_stats *s = params->base.stats; s != NULL && s != stats; s++)
+@@ -7968,9 +8008,6 @@ elk_compile_cs(const struct elk_compiler *compiler,
+    assert(selected_simd < 3);
+    elk_fs_visitor *selected = v[selected_simd].get();
+ 
+-   if (!nir->info.workgroup_size_variable)
+-      prog_data->prog_mask = 1 << selected_simd;
+-
+    elk_fs_generator g(compiler, &params->base, &prog_data->base,
+                   selected->runtime_check_aads_emit, MESA_SHADER_COMPUTE);
+    if (unlikely(debug_enabled)) {
+@@ -7982,20 +8019,68 @@ elk_compile_cs(const struct elk_compiler *compiler,
+       g.enable_debug(name);
+    }
+ 
+-   uint32_t max_dispatch_width = 8u << (util_last_bit(prog_data->prog_mask) - 1);
+-
+    struct elk_compile_stats *stats = params->base.stats;
+-   for (unsigned simd = 0; simd < 3; simd++) {
+-      if (prog_data->prog_mask & (1u << simd)) {
++   uint32_t max_dispatch_width = 0;
++
++   if (nir->info.workgroup_size_variable) {
++      /* The dispatch width is picked from the workgroup size at dispatch
++       * time, so every program that compiled has to be emitted.  Dropping one
++       * would leave the workgroup sizes that need it without a program.
++       */
++      max_dispatch_width = 8u << (util_last_bit(prog_data->prog_mask) - 1);
++
++      for (unsigned simd = 0; simd < 3; simd++) {
++         if (!(prog_data->prog_mask & (1u << simd)))
++            continue;
++
+          assert(v[simd]);
+-         prog_data->prog_offset[simd] =
++         const int offset =
+             g.generate_code(v[simd]->cfg, 8u << simd, v[simd]->shader_stats,
+                             v[simd]->performance_analysis.require(), stats);
++         if (offset < 0) {
++            params->base.error_str =
++               ralloc_strdup(params->base.mem_ctx,
++                             "Shader too large to encode its jumps");
++            return NULL;
++         }
++
++         prog_data->prog_offset[simd] = offset;
+          if (stats)
+             stats->max_dispatch_width = max_dispatch_width;
+          stats = stats ? stats + 1 : NULL;
+          max_dispatch_width = 8u << simd;
+       }
++   } else {
++      /* Only the selected program is emitted.  If it is too large to encode
++       * its jumps, emit the next narrower program that compiled instead.
++       * elk_simd_should_compile() compiles no width other than a required
++       * one, so a shader that requires a width has nothing to fall back to.
++       */
++      for (int simd = selected_simd; simd >= 0; simd--) {
++         if (!simd_state.compiled[simd])
++            continue;
++
++         const int offset =
++            g.generate_code(v[simd]->cfg, 8u << simd, v[simd]->shader_stats,
++                            v[simd]->performance_analysis.require(), stats);
++         if (offset < 0)
++            continue;
++
++         prog_data->prog_mask = 1u << simd;
++         prog_data->prog_offset[simd] = offset;
++         if (stats)
++            stats->max_dispatch_width = 8u << simd;
++         stats = stats ? stats + 1 : NULL;
++         max_dispatch_width = 8u << simd;
++         break;
++      }
++   }
++
++   if (max_dispatch_width == 0) {
++      params->base.error_str = ralloc_strdup(params->base.mem_ctx,
++                                             "Shader too large to encode "
++                                             "its jumps");
++      return NULL;
+    }
+ 
+    g.add_const_data(nir->constant_data, nir->constant_data_size);
+diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
+index 204a6923..00c4109e 100644
+--- a/src/intel/compiler/elk/elk_fs.h
++++ b/src/intel/compiler/elk/elk_fs.h
+@@ -429,6 +429,7 @@ public:
+ 
+    void enable_debug(const char *shader_name);
+    void set_sends_only(bool v) { sends_only = v; }
++   /** Returns the program offset, or -1 if its jumps cannot be encoded. */
+    int generate_code(const elk_cfg_t *cfg, int dispatch_width,
+                      struct elk_shader_stats shader_stats,
+                      const elk::performance &perf,
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index 46bac6a1..bf945a88 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -1506,6 +1506,9 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+                             const elk::performance &perf,
+                             struct elk_compile_stats *stats)
+ {
++   /* A program emits its control flow in balanced pairs. */
++   assert(p->if_stack_depth == 0 && p->loop_stack_depth == 0);
++
+    /* align to 64 byte boundary. */
+    elk_realign(p, 64);
+ 
+@@ -1515,6 +1518,7 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+    stela_has_long = false;
+ 
+    int start_offset = p->next_insn_offset;
++   const int start_num_relocs = p->num_relocs;
+ 
+    int loop_count = 0, send_count = 0, nop_count = 0;
+    bool is_accum_used = false;
+@@ -1526,6 +1530,10 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       if (inst->opcode == ELK_SHADER_OPCODE_UNDEF)
+          continue;
+ 
++      /* Emit nothing more once a jump might not fit. */
++      if (!elk_program_jumps_fit(p, start_offset))
++         continue;
++
+       struct elk_reg src[4], dst;
+       unsigned int last_insn_offset = p->next_insn_offset;
+       bool multiple_instructions_emitted = false;
+@@ -2219,6 +2227,36 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       }
+    }
+ 
++   if (!elk_program_jumps_fit(p, start_offset)) {
++      elk_shader_perf_log(compiler, params->log_data,
++                          "SIMD%d shader too large to encode its jumps\n",
++                          dispatch_width);
++      ralloc_free(elk_disasm_info);
++
++      /* Drop the partial program, the caller may still use narrower ones. */
++      this->discard_halt_patches.make_empty();
++
++      /* Emission stopped before the ENDIF and WHILE instructions that pop the
++       * control flow stacks, so they are left raised.  Both stacks are LIFO and
++       * a following program pops only what it pushed, so it still resolves its
++       * own jumps, but the stale entries grow the stacks without bound and trip
++       * the assert at the top of this function.  Of if_depth_in_loop only the
++       * outermost entry can be stale, every loop resets its own entry.
++       */
++      p->if_stack_depth = 0;
++      p->loop_stack_depth = 0;
++      p->if_depth_in_loop[0] = 0;
++
++      /* elk_write_shader_relocs() patches every offset it is given, so the
++       * relocations of the dropped instructions have to go as well.
++       */
++      p->num_relocs = start_num_relocs;
++
++      p->next_insn_offset = start_offset;
++      p->nr_insn = start_offset / sizeof(elk_inst);
++      return -1;
++   }
++
+    elk_set_uip_jip(p, start_offset);
+ 
+    /* end of program sentinel */
+diff --git a/src/intel/compiler/elk/elk_shader.cpp b/src/intel/compiler/elk/elk_shader.cpp
+index 63b03563..438d2d3e 100644
+--- a/src/intel/compiler/elk/elk_shader.cpp
++++ b/src/intel/compiler/elk/elk_shader.cpp
+@@ -1357,8 +1357,14 @@ elk_compile_tes(const struct elk_compiler *compiler,
+                                         nir->info.name));
+       }
+ 
+-      g.generate_code(v.cfg, dispatch_width, v.shader_stats,
+-                      v.performance_analysis.require(), params->base.stats);
++      if (g.generate_code(v.cfg, dispatch_width, v.shader_stats,
++                          v.performance_analysis.require(),
++                          params->base.stats) < 0) {
++         params->base.error_str =
++            ralloc_strdup(params->base.mem_ctx,
++                          "Shader too large to encode its jumps");
++         return NULL;
++      }
+ 
+       g.add_const_data(nir->constant_data, nir->constant_data_size);
+ 
+diff --git a/src/intel/compiler/elk/elk_test_jump_range.cpp b/src/intel/compiler/elk/elk_test_jump_range.cpp
+new file mode 100644
+index 00000000..40ac7f60
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_test_jump_range.cpp
+@@ -0,0 +1,136 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <gtest/gtest.h>
++#include "elk_fs.h"
++#include "elk_fs_builder.h"
++#include "elk_cfg.h"
++
++using namespace elk;
++
++static void
++log_nothing(void *, unsigned *, const char *, ...)
++{
++}
++
++class JumpRangeTest : public ::testing::Test {
++   virtual void SetUp();
++   virtual void TearDown();
++
++public:
++   void *mem_ctx;
++   elk_compiler compiler;
++   elk_compile_params params;
++   intel_device_info devinfo;
++   struct elk_fs_prog_data prog_data;
++   nir_shader *nir;
++
++   int generate_loop(elk_fs_generator &g, unsigned body_size);
++};
++
++void
++JumpRangeTest::SetUp()
++{
++   mem_ctx = ralloc_context(NULL);
++
++   devinfo = {};
++   devinfo.ver = 7;
++   devinfo.verx10 = 75;
++
++   compiler = {};
++   compiler.devinfo = &devinfo;
++   compiler.shader_debug_log = log_nothing;
++   compiler.shader_perf_log = log_nothing;
++   elk_init_isa_info(&compiler.isa, &devinfo);
++
++   params = {};
++   params.mem_ctx = mem_ctx;
++
++   prog_data = {};
++   nir = nir_shader_create(mem_ctx, MESA_SHADER_FRAGMENT, NULL);
++}
++
++void
++JumpRangeTest::TearDown()
++{
++   ralloc_free(mem_ctx);
++   mem_ctx = NULL;
++}
++
++/* Generates a loop around body_size MOVs with g and returns the result of
++ * elk_fs_generator::generate_code().  Each program needs its own visitor,
++ * since a visitor keeps the cfg it calculated.
++ */
++int
++JumpRangeTest::generate_loop(elk_fs_generator &g, unsigned body_size)
++{
++   elk_fs_visitor v(&compiler, &params, NULL, &prog_data.base, nir, 8,
++                    false, false);
++   const fs_builder bld = fs_builder(&v, v.dispatch_width).at_end();
++   const elk_fs_reg dst = elk_vec8_grf(2, 0);
++   const elk_fs_reg src = elk_vec8_grf(4, 0);
++
++   bld.emit(ELK_OPCODE_DO);
++   for (unsigned i = 0; i < body_size; i++)
++      bld.MOV(dst, src);
++   bld.emit(ELK_OPCODE_WHILE);
++
++   v.calculate_cfg();
++
++   return g.generate_code(v.cfg, 8, v.shader_stats,
++                          v.performance_analysis.require(), NULL);
++}
++
++TEST_F(JumpRangeTest, LoopThatFits)
++{
++   elk_fs_generator g(&compiler, &params, &prog_data.base, false,
++                      MESA_SHADER_FRAGMENT);
++
++   EXPECT_GE(generate_loop(g, 16000), 0);
++}
++
++TEST_F(JumpRangeTest, LoopTooLargeForJumps)
++{
++   elk_fs_generator g(&compiler, &params, &prog_data.base, false,
++                      MESA_SHADER_FRAGMENT);
++
++   /* Gfx7 stores jumps in 16 bits, in units of half an instruction, so the
++    * WHILE cannot jump back over more than 16383 instructions.
++    */
++   EXPECT_EQ(generate_loop(g, 17000), -1);
++}
++
++TEST_F(JumpRangeTest, RollbackKeepsTheFirstProgram)
++{
++   elk_fs_generator g(&compiler, &params, &prog_data.base, false,
++                      MESA_SHADER_FRAGMENT);
++
++   ASSERT_GE(generate_loop(g, 16), 0);
++
++   /* get_assembly() hands out the instruction store itself, and generating
++    * another program may move it, so keep a copy of the first program.
++    */
++   const unsigned *assembly = g.get_assembly();
++   const unsigned size = prog_data.base.program_size;
++   const void *first = ralloc_memdup(mem_ctx, assembly, size);
++
++   EXPECT_EQ(generate_loop(g, 17000), -1);
++
++   /* program_size is p->next_insn_offset, see elk_get_program(), so this is
++    * the rolled back offset.  generate_code() aligns to 64 bytes before it
++    * takes the offset it rolls back to, so the padding of the second program
++    * stays and the offset is the end of the first program rounded up.
++    */
++   assembly = g.get_assembly();
++   EXPECT_EQ(prog_data.base.program_size, align(size, 64));
++   EXPECT_EQ(memcmp(assembly, first, size), 0);
++
++   /* The callers generate a narrower program after a failure, so emit once more
++    * with the same generator.  This is the path the rollback has to leave the
++    * generator fit for.
++    */
++   ASSERT_GE(generate_loop(g, 16), 0);
++   assembly = g.get_assembly();
++   EXPECT_EQ(memcmp(assembly, first, size), 0);
++}
+diff --git a/src/intel/compiler/elk/elk_vec4.cpp b/src/intel/compiler/elk/elk_vec4.cpp
+index 067240dd..53a04ef9 100644
+--- a/src/intel/compiler/elk/elk_vec4.cpp
++++ b/src/intel/compiler/elk/elk_vec4.cpp
+@@ -2821,8 +2821,15 @@ elk_compile_vs(const struct elk_compiler *compiler,
+ 
+          g.enable_debug(debug_name);
+       }
+-      g.generate_code(v.cfg, dispatch_width, v.shader_stats,
+-                      v.performance_analysis.require(), params->base.stats);
++      if (g.generate_code(v.cfg, dispatch_width, v.shader_stats,
++                          v.performance_analysis.require(),
++                          params->base.stats) < 0) {
++         params->base.error_str =
++            ralloc_strdup(params->base.mem_ctx,
++                          "Shader too large to encode its jumps");
++         return NULL;
++      }
++
+       g.add_const_data(nir->constant_data, nir->constant_data_size);
+       assembly = g.get_assembly();
+    }
+diff --git a/src/intel/compiler/elk/elk_vec4.h b/src/intel/compiler/elk/elk_vec4.h
+index 592b02bd..3b7aadec 100644
+--- a/src/intel/compiler/elk/elk_vec4.h
++++ b/src/intel/compiler/elk/elk_vec4.h
+@@ -24,7 +24,7 @@ extern "C" {
+ 
+ const unsigned *
+ elk_vec4_generate_assembly(const struct elk_compiler *compiler,
+-                           const struct elk_compile_params *params,
++                           struct elk_compile_params *params,
+                            const nir_shader *nir,
+                            struct elk_vue_prog_data *prog_data,
+                            const struct elk_cfg_t *cfg,
+diff --git a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+index 9b63b7ad..9b5af9c9 100644
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp
+@@ -1499,10 +1499,10 @@ generate_zero_oob_push_regs(struct elk_codegen *p,
+    elk_pop_insn_state(p);
+ }
+ 
+-static void
++static bool
+ generate_code(struct elk_codegen *p,
+               const struct elk_compiler *compiler,
+-              const struct elk_compile_params *params,
++              struct elk_compile_params *params,
+               const nir_shader *nir,
+               struct elk_vue_prog_data *prog_data,
+               const struct elk_cfg_t *cfg,
+@@ -1526,6 +1526,10 @@ generate_code(struct elk_codegen *p,
+    foreach_block_and_inst (block, vec4_instruction, inst, cfg) {
+       struct elk_reg src[3], dst;
+ 
++      /* Emit nothing more once a jump might not fit. */
++      if (!elk_program_jumps_fit(p, 0))
++         continue;
++
+       if (unlikely(debug_enabled))
+          elk_disasm_annotate(elk_disasm_info, inst, p->next_insn_offset);
+ 
+@@ -2202,6 +2206,14 @@ generate_code(struct elk_codegen *p,
+       }
+    }
+ 
++   if (!elk_program_jumps_fit(p, 0)) {
++      ralloc_free(elk_disasm_info);
++      params->error_str = ralloc_strdup(params->mem_ctx,
++                                        "Shader too large to encode its "
++                                        "jumps");
++      return false;
++   }
++
+    elk_set_uip_jip(p, 0);
+ 
+    /* end of program sentinel */
+@@ -2272,11 +2284,13 @@ generate_code(struct elk_codegen *p,
+       stats->spills = spill_count;
+       stats->fills = fill_count;
+    }
++
++   return true;
+ }
+ 
+ extern "C" const unsigned *
+ elk_vec4_generate_assembly(const struct elk_compiler *compiler,
+-                           const struct elk_compile_params *params,
++                           struct elk_compile_params *params,
+                            const nir_shader *nir,
+                            struct elk_vue_prog_data *prog_data,
+                            const struct elk_cfg_t *cfg,
+@@ -2287,9 +2301,10 @@ elk_vec4_generate_assembly(const struct elk_compiler *compiler,
+    elk_init_codegen(&compiler->isa, p, params->mem_ctx);
+    elk_set_default_access_mode(p, ELK_ALIGN_16);
+ 
+-   generate_code(p, compiler, params,
+-                 nir, prog_data, cfg, perf,
+-                 params->stats, debug_enabled);
++   if (!generate_code(p, compiler, params,
++                      nir, prog_data, cfg, perf,
++                      params->stats, debug_enabled))
++      return NULL;
+ 
+    assert(prog_data->base.const_data_size == 0);
+    if (nir->constant_data_size > 0) {
+diff --git a/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp b/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp
+index 183ab8e5..4509ad2d 100644
+--- a/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp
++++ b/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp
+@@ -821,8 +821,14 @@ elk_compile_gs(const struct elk_compiler *compiler,
+                                          label, nir->info.name);
+             g.enable_debug(name);
+          }
+-         g.generate_code(v.cfg, v.dispatch_width, v.shader_stats,
+-                         v.performance_analysis.require(), params->base.stats);
++         if (g.generate_code(v.cfg, v.dispatch_width, v.shader_stats,
++                             v.performance_analysis.require(),
++                             params->base.stats) < 0) {
++            params->base.error_str =
++               ralloc_strdup(params->base.mem_ctx,
++                             "Shader too large to encode its jumps");
++            return NULL;
++         }
+          g.add_const_data(nir->constant_data, nir->constant_data_size);
+          return g.get_assembly();
+       }
+diff --git a/src/intel/compiler/elk/elk_vec4_tcs.cpp b/src/intel/compiler/elk/elk_vec4_tcs.cpp
+index a12c1a31..a91b4c52 100644
+--- a/src/intel/compiler/elk/elk_vec4_tcs.cpp
++++ b/src/intel/compiler/elk/elk_vec4_tcs.cpp
+@@ -444,8 +444,14 @@ elk_compile_tcs(const struct elk_compiler *compiler,
+                                         nir->info.name));
+       }
+ 
+-      g.generate_code(v.cfg, dispatch_width, v.shader_stats,
+-                      v.performance_analysis.require(), params->base.stats);
++      if (g.generate_code(v.cfg, dispatch_width, v.shader_stats,
++                          v.performance_analysis.require(),
++                          params->base.stats) < 0) {
++         params->base.error_str =
++            ralloc_strdup(params->base.mem_ctx,
++                          "Shader too large to encode its jumps");
++         return NULL;
++      }
+ 
+       g.add_const_data(nir->constant_data, nir->constant_data_size);
+ 
+diff --git a/src/intel/compiler/elk/meson.build b/src/intel/compiler/elk/meson.build
+index 893d4b93..1aa61b26 100644
+--- a/src/intel/compiler/elk/meson.build
++++ b/src/intel/compiler/elk/meson.build
+@@ -159,6 +159,7 @@ if with_tests
+         'elk_test_fs_combine_constants.cpp',
+         'elk_test_fs_copy_propagation.cpp',
+         'elk_test_fs_saturate_propagation.cpp',
++        'elk_test_jump_range.cpp',
+         'elk_test_simd_selection.cpp',
+         'elk_test_vec4_cmod_propagation.cpp',
+         'elk_test_vec4_copy_propagation.cpp',
+

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 25 Dec 2026 12:00:00 +0900
+Subject: [PATCH] elk/stela: one NIR optimization iteration past 32k instructions
+
+A huge shader pays each iteration in seconds, and the later ones rewrite
+little of it: past 32k instructions one iteration, two past 4096, eight
+for a small shader.
+
+---
+ src/intel/compiler/elk/elk_nir.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 5cc67d7..fdbb8fa 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -660,8 +660,9 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+    const int64_t started = os_time_get_nano();
+ 
+    /* Stela: a huge shader pays each iteration in seconds, and the later
+-    * ones rewrite little of it: two iterations, where a small one runs to
+-    * eight.
++    * ones rewrite little of it: two iterations to 32k instructions, one
++    * past that where the fixed-fragment shader's tens of thousands live,
++    * and eight for a small shader.
+     */
+    unsigned instructions = 0;
+    nir_foreach_function_impl(impl, nir) {
+@@ -670,7 +671,7 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+             instructions++;
+       }
+    }
+-   const unsigned max_iterations = instructions > 4096 ? 2 : 8;
++   const unsigned max_iterations = instructions > 32768 ? 1 : instructions > 4096 ? 2 : 8;
+ 
+    OPT(nir_opt_uub, &(nir_opt_uub_options){});
+ 

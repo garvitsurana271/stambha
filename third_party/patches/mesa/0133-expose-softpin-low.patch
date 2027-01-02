@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 16 Dec 2026 17:41:00 +0000
+Subject: [PATCH] hasvk/stela: expose softpin low-heap buffer addresses and
+ widen the low heap
+
+Haswell softpins every BO into the 32-bit low heap below 1 GiB that the
+base-0 global surface covers; expose bufferDeviceAddress and its extension
+when use_softpin is set so the Metal layer can fill its stage tables and
+plane-conversion arguments with those addresses. Shrink the fixed state
+pool address windows to move the low heap from 384 MiB to 192 MiB, giving
+softpin 832 MiB instead of 640 MiB where WindowServer's textures had run
+out of virtual addresses.
+---
+ src/intel/vulkan_hasvk/anv_device.c  |  8 ++++++--
+ src/intel/vulkan_hasvk/anv_private.h | 20 ++++++++++----------
+ 2 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 3116c093f7e999742ff009ef395e0d007399c29d..a1d51741dc486a63c63657a0e9cd6c9852856c2d 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -193,7 +193,10 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_8bit_storage                      = device->info.ver >= 8,
+       .KHR_16bit_storage                     = device->info.ver >= 8 && !device->instance->drirc.performance.no_16bit,
+       .KHR_bind_memory2                      = true,
+-      .KHR_buffer_device_address             = device->has_a64_buffer_access,
++      /* Stela: Haswell softpins every BO in the 32-bit low heap below
++       * 1 GiB, where the base-0 global surface covers raw accesses. */
++      .KHR_buffer_device_address             = device->has_a64_buffer_access ||
++                                              device->use_softpin,
+       .KHR_calibrated_timestamps             = device->has_reg_timestamp,
+       .KHR_copy_commands2                    = true,
+       .KHR_create_renderpass2                = true,
+@@ -464,7 +467,8 @@ get_features(const struct anv_physical_device *pdevice,
+       .separateDepthStencilLayouts         = true,
+       .hostQueryReset                      = true,
+       .timelineSemaphore                   = true,
+-      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access,
++      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access ||
++                                             pdevice->use_softpin,
+       .bufferDeviceAddressCaptureReplay    = pdevice->has_a64_buffer_access,
+       .bufferDeviceAddressMultiDevice      = false,
+       .vulkanMemoryModel                   = true,
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 45e8de0f8c4860af00d317b440c3bed251064a3c..175a1faf51271d0c200b728f05809e066ef9670a 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -168,17 +168,17 @@ struct intel_perf_query_result;
+  * buffer, limited to 1 GiB, and ELK uniformizes the SSBO surface index, so
+  * lanes cannot select between two half-range surfaces per address. */
+ #define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
+-#define GENERAL_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
+-#define LOW_HEAP_MIN_ADDRESS               0x000018000000ULL /* 384 MiB */
++#define GENERAL_STATE_POOL_MAX_ADDRESS     0x000000ffffffULL /* 16 MiB */
++#define LOW_HEAP_MIN_ADDRESS               0x00000c000000ULL /* 192 MiB */
+ #define LOW_HEAP_MAX_ADDRESS               0x0000003fffffffULL /* 1 GiB - 1 */
+-#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000004000000ULL /* 64 MiB */
+-#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000007ffffffULL /* 128 MiB */
+-#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000008000000ULL /* 128 MiB */
+-#define BINDING_TABLE_POOL_MAX_ADDRESS     0x00000bffffffULL /* 192 MiB */
+-#define SURFACE_STATE_POOL_MIN_ADDRESS     0x00000c000000ULL /* 192 MiB */
+-#define SURFACE_STATE_POOL_MAX_ADDRESS     0x000013ffffffULL /* 320 MiB */
+-#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000014000000ULL /* 320 MiB */
+-#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x000017ffffffULL /* 384 MiB */
++#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000001000000ULL /* 16 MiB */
++#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000001ffffffULL /* 32 MiB */
++#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000002000000ULL /* 32 MiB */
++#define BINDING_TABLE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
++#define SURFACE_STATE_POOL_MIN_ADDRESS     0x000004000000ULL /* 64 MiB */
++#define SURFACE_STATE_POOL_MAX_ADDRESS     0x000007ffffffULL /* 128 MiB */
++#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000008000000ULL /* 128 MiB */
++#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x00000bffffffULL /* 192 MiB */
+ #define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
+ #define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
+ #define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 17 Dec 2026 12:08:07 +0900
+Subject: [PATCH] hasvk/stela: give Gen7.5 a second 32-bit heap for
+ non-addressed BOs
+
+---
+ src/intel/vulkan_hasvk/anv_device.c  | 21 +++++++++++++++++++--
+ src/intel/vulkan_hasvk/anv_private.h | 10 ++++++++++
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index a1d51741dc486a63c63657a0e9cd6c9852856c2d..65ee21c42da44bea44bc0a42714e0b41b716e2a0 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2588,6 +2588,9 @@ VkResult anv_CreateDevice(
+       util_vma_heap_init(&device->vma_lo,
+                          LOW_HEAP_MIN_ADDRESS, LOW_HEAP_SIZE);
+ 
++      util_vma_heap_init(&device->vma_second,
++                         SECOND_HEAP_MIN_ADDRESS, SECOND_HEAP_SIZE);
++
+       util_vma_heap_init(&device->vma_cva, CLIENT_VISIBLE_HEAP_MIN_ADDRESS,
+                          CLIENT_VISIBLE_HEAP_SIZE);
+ 
+@@ -2819,6 +2822,7 @@ VkResult anv_CreateDevice(
+    if (!anv_use_relocations(physical_device)) {
+       util_vma_heap_finish(&device->vma_hi);
+       util_vma_heap_finish(&device->vma_cva);
++      util_vma_heap_finish(&device->vma_second);
+       util_vma_heap_finish(&device->vma_lo);
+    }
+  fail_queues:
+@@ -2882,6 +2886,7 @@ void anv_DestroyDevice(
+    if (!anv_use_relocations(device->physical)) {
+       util_vma_heap_finish(&device->vma_hi);
+       util_vma_heap_finish(&device->vma_cva);
++      util_vma_heap_finish(&device->vma_second);
+       util_vma_heap_finish(&device->vma_lo);
+    }
+ 
+@@ -2964,9 +2969,18 @@ anv_vma_alloc(struct anv_device *device,
+ 
+    /* Stela: a Gen7.5 GPU softpins within its 32-bit PPGTT, so no BO may
+     * take an address above it: the high and client-visible heaps are past
+-    * 4 GiB, and the kernel refuses such an exec_object.offset. */
++    * 4 GiB, and the kernel refuses such an exec_object.offset. BOs that may
++    * be reached through the base-0 raw-address surface stay in the low heap
++    * under 1 GiB; the rest use the second 32-bit heap, where images and CPU
++    * copies do not consume the raw-addressing window. */
+    if (device->info->ver < 8) {
+-      addr = util_vma_heap_alloc(&device->vma_lo, size, align);
++      if (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) {
++         addr = util_vma_heap_alloc(&device->vma_lo, size, align);
++      } else {
++         addr = util_vma_heap_alloc(&device->vma_second, size, align);
++         if (addr == 0)
++            addr = util_vma_heap_alloc(&device->vma_lo, size, align);
++      }
+       goto done;
+    }
+ 
+@@ -3014,6 +3028,9 @@ anv_vma_free(struct anv_device *device,
+    if (addr_48b >= LOW_HEAP_MIN_ADDRESS &&
+        addr_48b <= LOW_HEAP_MAX_ADDRESS) {
+       util_vma_heap_free(&device->vma_lo, addr_48b, size);
++   } else if (addr_48b >= SECOND_HEAP_MIN_ADDRESS &&
++              addr_48b <= SECOND_HEAP_MAX_ADDRESS) {
++      util_vma_heap_free(&device->vma_second, addr_48b, size);
+    } else if (addr_48b >= CLIENT_VISIBLE_HEAP_MIN_ADDRESS &&
+               addr_48b <= CLIENT_VISIBLE_HEAP_MAX_ADDRESS) {
+       util_vma_heap_free(&device->vma_cva, addr_48b, size);
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 0d16ccdfdc4a989441d5b0a9ec30ffb01c143163..3e21da5da02d7ea2cc0cb96860ac6e2efe105646 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -179,6 +179,13 @@ struct intel_perf_query_result;
+ #define SURFACE_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
+ #define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000004000000ULL /* 64 MiB */
+ #define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x000005ffffffULL /* 96 MiB */
++/* Stela: a second 32-bit heap for BOs no shader reaches by raw address
++ * (images, CPU copies, command buffers). Haswell's private PPGTT is 2 GiB
++ * (31 bits); the base-0 global surface covers only the first GiB, so BOs
++ * that need raw addressing stay in the low heap while the rest use the
++ * other GiB. */
++#define SECOND_HEAP_MIN_ADDRESS            0x00000040000000ULL /* 1 GiB */
++#define SECOND_HEAP_MAX_ADDRESS            0x0000007fffffffULL /* 2 GiB - 1 */
+ #define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
+ #define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
+ #define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */
+@@ -187,6 +194,8 @@ struct intel_perf_query_result;
+    (GENERAL_STATE_POOL_MAX_ADDRESS - GENERAL_STATE_POOL_MIN_ADDRESS + 1)
+ #define LOW_HEAP_SIZE               \
+    (LOW_HEAP_MAX_ADDRESS - LOW_HEAP_MIN_ADDRESS + 1)
++#define SECOND_HEAP_SIZE            \
++   (SECOND_HEAP_MAX_ADDRESS - SECOND_HEAP_MIN_ADDRESS + 1)
+ #define DYNAMIC_STATE_POOL_SIZE     \
+    (DYNAMIC_STATE_POOL_MAX_ADDRESS - DYNAMIC_STATE_POOL_MIN_ADDRESS + 1)
+ #define BINDING_TABLE_POOL_SIZE     \
+@@ -1030,6 +1039,7 @@ struct anv_device {
+ 
+     pthread_mutex_t                             vma_mutex;
+     struct util_vma_heap                        vma_lo;
++    struct util_vma_heap                        vma_second;
+     struct util_vma_heap                        vma_cva;
+     struct util_vma_heap                        vma_hi;
+ 

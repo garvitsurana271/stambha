@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 17 Dec 2026 23:14:54 +0900
+Subject: [PATCH] util/ralloc: handle failed rerzalloc before zeroing
+
+---
+ src/util/ralloc.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/util/ralloc.c b/src/util/ralloc.c
+index 5736dd6dd480ae2c54d6a8585ed950e718e98cdd..efee82dfb42a928a40b25bc52db6b0daabfc6ac4 100644
+--- a/src/util/ralloc.c
++++ b/src/util/ralloc.c
+@@ -207,6 +207,8 @@ rerzalloc_size(const void *ctx, void *ptr, size_t old_size, size_t new_size)
+ 
+    assert(ralloc_parent(ptr) == ctx);
+    ptr = resize(ptr, new_size);
++   if (ptr == NULL)
++      return NULL;
+ 
+    if (new_size > old_size)
+       memset((char *)ptr + old_size, 0, new_size - old_size);

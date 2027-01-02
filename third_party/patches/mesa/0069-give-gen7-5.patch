@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 4 Dec 2026 06:17:56 +0000
+Subject: [PATCH] hasvk/stela: give Gen7.5 the whole 31-bit PPGTT for its low
+ heap
+
+---
+ src/intel/vulkan_hasvk/anv_private.h | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 0dad50456d3ad6f99afc3b46a54a8923e004c04d..a68bb0948cf5194e029a9564cc8876871074e35d 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -146,12 +146,18 @@ struct intel_perf_query_result;
+  * 48-bit addresses.
+  */
+ /* Stela: a Gen7.5 GPU softpins inside its 32-bit PPGTT, whose kernel VM is
+- * under 2 GiB on this board. Every pool and the low heap sit below 1 GiB,
+- * where the kernel can pin them, instead of spanning 1 to 7 GiB. */
++ * under 2 GiB on this board. Every pool starts below 1 GiB, where the kernel
++ * can pin it, instead of spanning 1 to 7 GiB. The low heap takes the rest of
++ * the range below 1 GiB: Mesh and Metal workloads import tens-of-MiB buffers
++ * and ask for a 100 MiB mipmapped texture, and a 384 MiB low heap runs out of
++ * contiguous virtual address long before its physical memory. The heap stops
++ * at 1 GiB because the global surface that raw accesses use is a Gen7 raw
++ * buffer, limited to 1 GiB, and ELK uniformizes the SSBO surface index, so
++ * lanes cannot select between two half-range surfaces per address. */
+ #define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
+ #define GENERAL_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
+ #define LOW_HEAP_MIN_ADDRESS               0x000018000000ULL /* 384 MiB */
+-#define LOW_HEAP_MAX_ADDRESS               0x00002fffffffULL /* 768 MiB */
++#define LOW_HEAP_MAX_ADDRESS               0x0000003fffffffULL /* 1 GiB - 1 */
+ #define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000004000000ULL /* 64 MiB */
+ #define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000007ffffffULL /* 128 MiB */
+ #define BINDING_TABLE_POOL_MIN_ADDRESS     0x000008000000ULL /* 128 MiB */

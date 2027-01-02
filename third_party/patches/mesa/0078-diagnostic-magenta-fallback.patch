@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 03:47:20 +0000
+Subject: [PATCH] elk/stela: diagnostic magenta fallback for all fragment
+ shaders
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index e2346319abb36834136c8861e7aea3e72d635c37..b6375a8f9076a1dc2d9eff7941f6e7ab4c6cabff 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6613,6 +6613,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    bool allow_spilling = params->allow_spilling;
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
++   /* Stela diagnostic: replace every fragment shader's output with magenta,
++    * to prove that fragment writes reach the display surface. */
++   const bool magenta_all = true;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+@@ -6622,7 +6625,12 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    /* Stela: Core Animation's generic Vfx fragment shader is ~42k
+     * instructions and ELK takes minutes to compile it on Haswell. A solid
+     * magenta fill keeps the pipeline and display path alive for bring-up. */
+-   if (fixed_frag) {
++   if (fixed_frag || magenta_all) {
++      static bool logged = false;
++      if (!logged) {
++         mesa_logw("ELK FS magenta fallback active");
++         logged = true;
++      }
+       nir_builder b = nir_builder_init_simple_shader(
+          MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");
+       const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);

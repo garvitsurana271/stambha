@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 12:36:50 +0000
+Subject: [PATCH] elk/stela: keep the magenta fallback; 0.6.5 cannot background
+ a single 37 s compile
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 8fac484aeec6c530de4aaf1222da99e295176d1a..fc4193e710c5c45b4831104a50106737c08a47dc 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6613,12 +6613,34 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    bool allow_spilling = params->allow_spilling;
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
++   /* Stela: every fragment shader's output as solid magenta. On Haswell the
++    * generic Vfx shader is ~42k instructions and a single ELK compile takes
++    * ~37 s, which trips the guest's watchdog even with 0.6.5's background
++    * scheduling. */
++   const bool magenta_all = true;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
++   if (fixed_frag || magenta_all) {
++      static bool logged = false;
++      if (!logged) {
++         mesa_logw("ELK FS magenta fallback active");
++         logged = true;
++      }
++      nir_builder b = nir_builder_init_simple_shader(
++         MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");
++      const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
++      nir_variable *out_var =
++         nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
++      out_var->data.location = FRAG_RESULT_DATA0;
++      nir_def *color = nir_imm_vec4(&b, 1.0f, 0.0f, 1.0f, 1.0f);
++      nir_store_var(&b, out_var, color, 0xf);
++      nir = b.shader;
++   }
++
+    prog_data->base.stage = MESA_SHADER_FRAGMENT;
+    prog_data->base.total_scratch = 0;
+ 

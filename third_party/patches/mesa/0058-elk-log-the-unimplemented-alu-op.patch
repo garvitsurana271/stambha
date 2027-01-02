@@ -1,0 +1,35 @@
+From e44f388adcb0420e34f221cf2b2a86f1acccb3be Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 22:23:35 +0900
+Subject: [PATCH] elk: name the ALU operation that the vec4 backend does not
+ implement, instead of dying in the trap
+
+---
+ src/intel/compiler/elk/elk_vec4_nir.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 324cbfe3..37f26b38 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdio.h>
++
+ #include "elk_nir.h"
+ #include "elk_nir_private.h"
+ #include "elk_vec4.h"
+@@ -1743,6 +1745,8 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
+       UNREACHABLE("not reached: should be handled by ir_sub_to_add_neg");
+ 
+    default:
++      fprintf(stderr, "HASVK ALU unimplemented op=%u\n", (unsigned)instr->op);
++      nir_print_instr(&instr->instr, stderr);
+       UNREACHABLE("Unimplemented ALU operation");
+    }
+ 
+-- 
+2.55.0
+

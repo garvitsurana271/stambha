@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 04:37:36 +0000
+Subject: [PATCH] elk/stela: draw a screen-space gradient from the whole
+ fragment shader
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 7d22c593d8464eaf6f0eb89628ca2d055dc58099..cf1ecd19c8412023b8ce4a630038a3e9377da5d9 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6639,6 +6639,13 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * stable baseline sets this to true; the real-shader test sets it false
+     * and compiles the guest's own fragment shaders. */
+    const bool magenta_all = false;
++   /* Stela: the output-only gradient never reached the screen because the
++    * real fixed Vfx fragment shader takes ~55 s for ELK to compile and
++    * WindowServer gives up waiting (~299 s, no frame presented). Replacing
++    * the whole shader, as the solid magenta fallback does, compiles at once
++    * and draws a screen-space gradient: a visible pattern proves the present
++    * path works, and black means it does not. */
++   const bool gradient_all = true;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+@@ -6649,19 +6656,33 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+     * the guest's watchdog. A solid magenta fill keeps that pipeline and the
+     * display path alive; every other fragment shader compiles as it is. */
+-   if (magenta_all) {
++   if (magenta_all || gradient_all) {
+       static bool logged = false;
+       if (!logged) {
+-         mesa_logw("ELK FS magenta fallback active");
++         mesa_logw(gradient_all ? "ELK FS gradient fallback active"
++                                : "ELK FS magenta fallback active");
+          logged = true;
+       }
+       nir_builder b = nir_builder_init_simple_shader(
+-         MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");
++         MESA_SHADER_FRAGMENT, nir->options,
++         gradient_all ? "fixed_frag_lph_cpf_gradient"
++                      : "fixed_frag_lph_cpf_fallback");
+       const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+       nir_variable *out_var =
+          nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
+       out_var->data.location = FRAG_RESULT_DATA0;
+-      nir_def *color = nir_imm_vec4(&b, 1.0f, 0.0f, 1.0f, 1.0f);
++      nir_def *color;
++      if (gradient_all) {
++         nir_def *xy = nir_build_frag_coord(&b, 2);
++         nir_def *r = nir_fmul(&b, nir_channel(&b, xy, 0),
++                               nir_imm_float(&b, 1.0f / 1366.0f));
++         nir_def *g = nir_fmul(&b, nir_channel(&b, xy, 1),
++                               nir_imm_float(&b, 1.0f / 768.0f));
++         color = nir_vec4(&b, r, g, nir_imm_float(&b, 0.25f),
++                          nir_imm_float(&b, 1.0f));
++      } else {
++         color = nir_imm_vec4(&b, 1.0f, 0.0f, 1.0f, 1.0f);
++      }
+       nir_store_var(&b, out_var, color, 0xf);
+       nir = b.shader;
+    }

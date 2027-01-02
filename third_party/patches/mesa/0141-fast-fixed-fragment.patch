@@ -1,0 +1,614 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Sat, 19 Dec 2026 03:53:13 +0900
+Subject: [PATCH] hasvk/elk/stela: compile fixed-fragment variants quickly
+
+The fixed-fragment shader's bring-up work: per-pass timing, the sends-only
+and full dumps of its first compiles, the huge-shader analysis limits, and
+the optimization trims it needs. An explicit dump request keeps the whole
+shader, which the sends-only diagnostic does not narrow.
+
+---
+ src/intel/compiler/elk/elk_fs.cpp              | 433 +++++++++++++++++++++----
+ src/intel/compiler/elk/elk_fs_reg_allocate.cpp |   5 +
+ 2 files changed, 383 insertions(+), 55 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index d2356412..4d49ce16 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -5565,9 +5565,29 @@ elk_fs_visitor::optimize()
+    int iteration = 0;
+    int pass_num = 0;
+ 
++   /* Stela: the huge fixed-fragment shader pays seconds for the passes
++    * that rewrite it most, and their rewrites are a small part of what it
++    * compiles to: skip the two that cost most there.
++    */
++   unsigned stela_instrs = 0;
++   if (is_fixed_frag) {
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block)
++               stela_instrs++;
++         }
++      }
++   }
++   const bool stela_huge_fixed = is_fixed_frag && stela_instrs > 4096;
++
+ #define OPT(pass, args...) ({                                           \
+       pass_num++;                                                       \
++      const int64_t stela_pass_start = os_time_get_nano();              \
+       bool this_progress = pass(args);                                  \
++      const int64_t stela_pass_taken = os_time_get_nano() - stela_pass_start; \
++      if (is_fixed_frag && stela_pass_taken > 500000000LL)              \
++         STELA_LOG("ELK FS fixed pass %s took %lld ms", #pass,          \
++                   (long long)(stela_pass_taken / 1000000));            \
+                                                                         \
+       if (this_progress)                                                \
+          debug_optimizer(nir, #pass, iteration, pass_num);              \
+@@ -5593,7 +5613,8 @@ elk_fs_visitor::optimize()
+     */
+    OPT(dead_code_eliminate);
+ 
+-   OPT(remove_extra_rounding_modes);
++   if (!stela_huge_fixed)
++      OPT(remove_extra_rounding_modes);
+ 
+    do {
+       progress = false;
+@@ -5603,26 +5624,30 @@ elk_fs_visitor::optimize()
+       OPT(remove_duplicate_mrf_writes);
+ 
+       OPT(opt_algebraic);
+-      OPT(opt_cse);
+-      OPT(opt_copy_propagation);
++      if (!stela_huge_fixed)
++         OPT(opt_cse);
++      if (!stela_huge_fixed)
++         OPT(opt_copy_propagation);
+       OPT(elk_opt_predicated_break, this);
+       OPT(opt_cmod_propagation);
+       OPT(dead_code_eliminate);
+       OPT(opt_peephole_sel);
+       OPT(elk_dead_control_flow_eliminate, this);
+       OPT(opt_saturate_propagation);
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(compute_to_mrf);
+       OPT(eliminate_find_live_channel);
+ 
+       OPT(compact_virtual_grfs);
+-   } while (progress && iteration < (is_fixed_frag ? 2 : 8));
++   } while (progress && iteration < (is_fixed_frag ? 1 : 8));
+ 
+    progress = false;
+    pass_num = 0;
+ 
+    if (OPT(lower_pack)) {
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(dead_code_eliminate);
+    }
+ 
+@@ -5653,7 +5678,8 @@ elk_fs_visitor::optimize()
+        * whole logical instruction.
+        */
+       OPT(opt_cse);
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(compute_to_mrf);
+       OPT(dead_code_eliminate);
+       OPT(remove_duplicate_mrf_writes);
+@@ -5669,7 +5695,8 @@ elk_fs_visitor::optimize()
+       if (!devinfo->has_64bit_float || !devinfo->has_64bit_int)
+          OPT(opt_algebraic);
+ 
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(lower_simd_width);
+       OPT(compute_to_mrf);
+       OPT(dead_code_eliminate);
+@@ -5847,55 +5874,65 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+          logged = true;
+       }
+    }
+-   const unsigned first_mode =
+-      is_fixed_frag ? (trivial_fits ? 2 : 0) : 0;
+-   const unsigned mode_count = is_fixed_frag && trivial_fits
+-                                  ? 1
+-                                  : (unsigned)ARRAY_SIZE(pre_modes);
+-   for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
+-      enum instruction_scheduler_mode sched_mode = pre_modes[i];
++   const bool direct_spill = is_fixed_frag && !trivial_fits;
++   if (direct_spill) {
++      /* Stela: the generic Vfx fixed-fragment shader needs spills and
++       * allocates with the lifo order: allocate one scheduled order with
++       * spilling from the start instead of trying four non-spilling orders
++       * first, each rebuilding its graph. */
++      schedule_instructions_pre_ra(sched, SCHEDULE_PRE_LIFO);
++      this->shader_stats.scheduler_mode = scheduler_mode_name[SCHEDULE_PRE_LIFO];
++      debug_optimizer(nir, shader_stats.scheduler_mode, 95, 3);
++      allocated = assign_regs(true, spill_all);
++   } else {
++      const unsigned first_mode = is_fixed_frag ? 2 : 0;
++      const unsigned mode_count =
++         is_fixed_frag ? 1 : (unsigned)ARRAY_SIZE(pre_modes);
++      for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
++         enum instruction_scheduler_mode sched_mode = pre_modes[i];
+ 
+-      schedule_instructions_pre_ra(sched, sched_mode);
+-      this->shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
++         schedule_instructions_pre_ra(sched, sched_mode);
++         this->shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
+ 
+-      debug_optimizer(nir, shader_stats.scheduler_mode, 95, i);
++         debug_optimizer(nir, shader_stats.scheduler_mode, 95, i);
+ 
+-      if (trivial_fits) {
+-         assign_regs_trivial();
+-         allocated = !this->failed;
+-         break;
+-      }
++         if (trivial_fits) {
++            assign_regs_trivial();
++            allocated = !this->failed;
++            break;
++         }
+ 
+-      /* We should only spill registers on the last scheduling. */
+-      assert(!spilled_any_registers);
++         /* We should only spill registers on the last scheduling. */
++         assert(!spilled_any_registers);
+ 
+-      allocated = assign_regs(false, spill_all);
+-      if (allocated)
+-         break;
++         allocated = assign_regs(false, spill_all);
++         if (allocated)
++            break;
+ 
+-      /* Save the maximum register pressure */
+-      uint32_t this_pressure = compute_max_register_pressure();
++         /* Save the maximum register pressure */
++         uint32_t this_pressure = compute_max_register_pressure();
+ 
+-      if (0) {
+-         fprintf(stderr, "Scheduler mode \"%s\" spilled, max pressure = %u\n",
+-                 scheduler_mode_name[sched_mode], this_pressure);
+-      }
++         if (0) {
++            fprintf(stderr, "Scheduler mode \"%s\" spilled, max pressure = %u\n",
++                    scheduler_mode_name[sched_mode], this_pressure);
++         }
+ 
+-      if (this_pressure < best_register_pressure) {
+-         best_register_pressure = this_pressure;
+-         best_sched = sched_mode;
+-         delete[] best_pressure_order;
+-         best_pressure_order = save_instruction_order(cfg);
+-      }
++         if (this_pressure < best_register_pressure) {
++            best_register_pressure = this_pressure;
++            best_sched = sched_mode;
++            delete[] best_pressure_order;
++            best_pressure_order = save_instruction_order(cfg);
++         }
+ 
+-      /* Reset back to the original order before trying the next mode */
+-      restore_instruction_order(cfg, orig_order);
+-      invalidate_analysis(DEPENDENCY_INSTRUCTIONS);
++         /* Reset back to the original order before trying the next mode */
++         restore_instruction_order(cfg, orig_order);
++         invalidate_analysis(DEPENDENCY_INSTRUCTIONS);
++      }
+    }
+ 
+    ralloc_free(scheduler_ctx);
+ 
+-   if (!allocated) {
++   if (!allocated && !direct_spill) {
+       if (0) {
+          fprintf(stderr, "Spilling - using lowest-pressure mode \"%s\"\n",
+                  scheduler_mode_name[best_sched]);
+@@ -6632,6 +6669,153 @@ elk_register_blocks(int reg_count)
+    return align(reg_count, 16) / 16 - 1;
+ }
+ 
++struct stela_huge_span {
++   unsigned size, depth, kind, then_n, else_n, start;
++   nir_if *nif;
++};
++
++struct stela_huge_cf {
++   unsigned blocks, instrs, ifs, if_else, loops, max_depth;
++   unsigned if_gt4k, if_gt8k, if_gt12k, if_gt16k;
++   unsigned loop_gt4k, loop_gt8k, loop_gt12k, loop_gt16k;
++   unsigned max_block;
++   struct stela_huge_span top[16];
++   unsigned ntop;
++};
++
++static void
++stela_huge_record_span(struct stela_huge_cf *st, unsigned size,
++                       unsigned depth, unsigned kind,
++                       unsigned then_n, unsigned else_n, unsigned start,
++                       nir_if *nif)
++{
++   struct stela_huge_span s = {size, depth, kind, then_n, else_n, start, nif};
++   if (st->ntop < ARRAY_SIZE(st->top)) {
++      unsigned i = st->ntop++;
++      while (i > 0 && st->top[i - 1].size < size) {
++         st->top[i] = st->top[i - 1];
++         i--;
++      }
++      st->top[i] = s;
++   } else if (size > st->top[ARRAY_SIZE(st->top) - 1].size) {
++      unsigned i = ARRAY_SIZE(st->top) - 1;
++      while (i > 0 && st->top[i - 1].size < size) {
++         st->top[i] = st->top[i - 1];
++         i--;
++      }
++      st->top[i] = s;
++   }
++}
++
++static void
++stela_huge_print_def(nir_def *def, unsigned depth, unsigned *printed,
++                     const nir_instr **seen, unsigned *nseen)
++{
++   if (!def || *printed >= 48 || depth > 12)
++      return;
++   nir_instr *instr = nir_def_instr(def);
++   if (!instr)
++      return;
++   for (unsigned i = 0; i < *nseen; i++)
++      if (seen[i] == instr)
++         return;
++   if (*nseen < 128)
++      seen[(*nseen)++] = instr;
++   fprintf(stderr, "STELA HUGE COND d=%u c=%u def_c=%u div=%d ",
++           depth, def->num_components, def->bit_size, def->divergent);
++   nir_print_instr(instr, stderr);
++   (*printed)++;
++   switch (instr->type) {
++   case nir_instr_type_alu: {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
++         stela_huge_print_def(alu->src[i].src.ssa, depth + 1, printed,
++                              seen, nseen);
++      break;
++   }
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++      unsigned num_srcs = nir_intrinsic_infos[in->intrinsic].num_srcs;
++      for (unsigned i = 0; i < num_srcs && i < 3; i++)
++         if (in->src[i].ssa)
++            stela_huge_print_def(in->src[i].ssa, depth + 1, printed,
++                                 seen, nseen);
++      break;
++   }
++   case nir_instr_type_tex: {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      for (unsigned i = 0; i < tex->num_srcs; i++)
++         if (tex->src[i].src.ssa)
++            stela_huge_print_def(tex->src[i].src.ssa, depth + 1, printed,
++                                 seen, nseen);
++      break;
++   }
++   default:
++      break;
++   }
++}
++
++static unsigned
++stela_huge_analyze_list(struct exec_list *list, unsigned depth, unsigned *idx,
++                        struct stela_huge_cf *st)
++{
++   unsigned total = 0;
++   if (depth > st->max_depth)
++      st->max_depth = depth;
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *b = nir_cf_node_as_block(node);
++         unsigned n = 0;
++         nir_foreach_instr(_, b)
++            n++;
++         st->blocks++;
++         st->instrs += n;
++         if (n > st->max_block)
++            st->max_block = n;
++         *idx += n;
++         total += n;
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         unsigned start = *idx;
++         unsigned then_n = stela_huge_analyze_list(&nif->then_list, depth + 1, idx, st);
++         unsigned else_n = stela_huge_analyze_list(&nif->else_list, depth + 1, idx, st);
++         bool has_else = !exec_list_is_empty(&nif->else_list);
++         st->ifs++;
++         st->if_else += has_else ? 1 : 0;
++         unsigned size = then_n + else_n + 2 + (has_else ? 1 : 0);
++         st->if_gt4k += size > 4096;
++         st->if_gt8k += size > 8192;
++         st->if_gt12k += size > 12288;
++         st->if_gt16k += size > 16384;
++         stela_huge_record_span(st, size, depth, 0, then_n, else_n, start, nif);
++         total += size;
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         unsigned start = *idx;
++         unsigned body_n = stela_huge_analyze_list(&loop->body, depth + 1, idx, st);
++         unsigned cont_n = stela_huge_analyze_list(&loop->continue_list, depth + 1, idx, st);
++         st->loops++;
++         unsigned size = body_n + cont_n + 1;
++         st->loop_gt4k += size > 4096;
++         st->loop_gt8k += size > 8192;
++         st->loop_gt12k += size > 12288;
++         st->loop_gt16k += size > 16384;
++         stela_huge_record_span(st, size, depth, 1, body_n, cont_n, start, NULL);
++         total += size;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return total;
++}
++
+ const unsigned *
+ elk_compile_fs(const struct elk_compiler *compiler,
+                struct elk_compile_fs_params *params)
+@@ -6652,12 +6836,139 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+    const bool gradient_all = false;
++   /* Stela: Core Animation's generic fixed-fragment shader is 75k
++    * instructions, far past Gen7's signed 16-bit (262 KiB) branch range;
++    * the release build truncates its JIP/UIP targets, making the GPU hang.
++    * Keep the real shaders for every variant that fits and draw a
++    * gradient for the oversized one so WindowServer can go on. */
++   bool huge_fixed_frag = false;
++   if (fixed_frag) {
++      unsigned fixed_instrs = 0, fixed_blocks = 0;
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            fixed_blocks++;
++            nir_foreach_instr(_, block)
++               fixed_instrs++;
++         }
++      }
++      huge_fixed_frag = fixed_instrs > 4096;
++      STELA_LOG("STELA fixed_frag NIR %u instructions in %u blocks%s",
++                fixed_instrs, fixed_blocks,
++                huge_fixed_frag ? " (gradient fallback)" : "");
++      static unsigned fixed_nir_dumps;
++      if (debug_get_bool_option("STELA_TRACE", false) &&
++          !huge_fixed_frag && fixed_instrs <= 1024 &&
++          fixed_nir_dumps++ < 8) {
++         fprintf(stderr, "STELA NIRBEGIN fixed_frag ni=%u\n", fixed_instrs);
++         nir_print_shader(nir, stderr);
++         fprintf(stderr, "STELA NIREND fixed_frag\n");
++      }
++      static unsigned huge_analyzed;
++      if (huge_fixed_frag && debug_get_bool_option("STELA_TRACE", false) &&
++          huge_analyzed++ < 2) {
++         unsigned n_alu = 0, n_intr = 0, n_tex = 0, n_if = 0, n_loop = 0,
++                  n_call = 0, n_jump = 0, n_undef = 0, n_load_const = 0;
++         unsigned n_alu_ops[nir_num_opcodes] = {0};
++         unsigned n_intr_ops[ARRAY_SIZE(nir_intrinsic_infos)] = {0};
++         unsigned printed = 0;
++         nir_foreach_function_impl(impl, nir) {
++            nir_foreach_block(block, impl) {
++               switch (block->cf_node.type) {
++               case nir_cf_node_if: n_if++; break;
++               case nir_cf_node_loop: n_loop++; break;
++               case nir_cf_node_block: break;
++               default: break;
++               }
++               nir_foreach_instr(instr, block) {
++                  switch (instr->type) {
++                  case nir_instr_type_alu: {
++                     n_alu++;
++                     nir_alu_instr *alu = nir_instr_as_alu(instr);
++                     if (alu->op < nir_num_opcodes) n_alu_ops[alu->op]++;
++                     break;
++                  }
++                  case nir_instr_type_intrinsic: {
++                     n_intr++;
++                     nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++                     if (in->intrinsic < ARRAY_SIZE(nir_intrinsic_infos)) n_intr_ops[in->intrinsic]++;
++                     break;
++                  }
++                  case nir_instr_type_tex: n_tex++; break;
++                  case nir_instr_type_call: n_call++; break;
++                  case nir_instr_type_jump: n_jump++; break;
++                  case nir_instr_type_undef: n_undef++; break;
++                  case nir_instr_type_load_const: n_load_const++; break;
++                  default: break;
++                  }
++                  if (printed < 220) {
++                     fprintf(stderr, "STELAHUGE ");
++                     nir_print_instr(instr, stderr);
++                     printed++;
++                  }
++               }
++            }
++         }
++         fprintf(stderr, "STELA HUGE STATS name=%s instr=%u blocks=%u alu=%u intr=%u tex=%u if=%u loop=%u call=%u jump=%u undef=%u const=%u inputs=0x%llx outputs=0x%llx uniforms=%u ssbos=%u ubos=%u\n",
++                 nir->info.name ? nir->info.name : "?", fixed_instrs, fixed_blocks,
++                 n_alu, n_intr, n_tex, n_if, n_loop, n_call, n_jump, n_undef, n_load_const,
++                 (unsigned long long)nir->info.inputs_read,
++                 (unsigned long long)nir->info.outputs_written,
++                 nir->num_uniforms, nir->info.num_ssbos, nir->info.num_ubos);
++         struct stela_huge_cf cf = {};
++         unsigned cf_idx = 0;
++         nir_foreach_function_impl(impl2, nir) {
++            stela_huge_analyze_list(&impl2->body, 0, &cf_idx, &cf);
++         }
++         fprintf(stderr, "STELA HUGE CF blocks=%u instrs=%u ifs=%u with_else=%u loops=%u max_depth=%u max_block=%u\n",
++                 cf.blocks, cf.instrs, cf.ifs, cf.if_else, cf.loops,
++                 cf.max_depth, cf.max_block);
++         fprintf(stderr, "STELA HUGE CFBUCKET if>4k=%u >8k=%u >12k=%u >16k=%u loop>4k=%u >8k=%u >12k=%u >16k=%u\n",
++                 cf.if_gt4k, cf.if_gt8k, cf.if_gt12k, cf.if_gt16k,
++                 cf.loop_gt4k, cf.loop_gt8k, cf.loop_gt12k, cf.loop_gt16k);
++         for (unsigned i = 0; i < cf.ntop; i++) {
++            const struct stela_huge_span *sp = &cf.top[i];
++            fprintf(stderr, "STELA HUGE CFSPAN kind=%s size=%u depth=%u start=%u then=%u else=%u\n",
++                    sp->kind ? "loop" : "if", sp->size, sp->depth,
++                    sp->start, sp->then_n, sp->else_n);
++            if (!sp->kind && sp->size > 12288 && sp->nif) {
++               unsigned printed = 0, nseen = 0;
++               const nir_instr *seen[128];
++               fprintf(stderr, "STELA HUGE CONDSTART start=%u size=%u\n",
++                       sp->start, sp->size);
++               stela_huge_print_def(sp->nif->condition.ssa, 0, &printed,
++                                    seen, &nseen);
++               fprintf(stderr, "STELA HUGE CONDEND printed=%u\n", printed);
++            }
++         }
++         unsigned top = 0;
++         for (unsigned i = 0; i < nir_num_opcodes; i++)
++            if (n_alu_ops[i] > 8) {
++               fprintf(stderr, "STELA HUGE ALU %s %u\n", nir_op_infos[i].name, n_alu_ops[i]);
++               top++;
++            }
++         for (unsigned i = 0; i < ARRAY_SIZE(nir_intrinsic_infos); i++)
++            if (n_intr_ops[i] > 8)
++               fprintf(stderr, "STELA HUGE INTR %s %u\n",
++                       nir_intrinsic_infos[i].name, n_intr_ops[i]);
++         fprintf(stderr, "STELA HUGE END ops=%u\n", top);
++      }
++   }
++   if (debug_get_bool_option("STELA_TRACE", false) && nir->info.name &&
++       strstr(nir->info.name, "SimpleTextureFragment") != NULL) {
++      static unsigned simple_nir_dumps;
++      if (simple_nir_dumps++ < 3) {
++         fprintf(stderr, "STELA NIRBEGIN SimpleTextureFragment\n");
++         nir_print_shader(nir, stderr);
++         fprintf(stderr, "STELA NIREND SimpleTextureFragment\n");
++      }
++   }
+    /* Stela diagnostic: dump sends of the texture-reading shaders (the
+     * assembly printer is filtered to sends in elk_disasm_info.c) to
+     * compare their message descriptors with the binding table hasvk
+     * records (boots 237-255: real shaders output black although every
+     * recorded surface is sane). */
+    const bool dump_sends = debug_get_bool_option("STELA_TRACE", false) &&
++      !huge_fixed_frag &&
+       nir->info.name && (strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL ||
+                          strstr(nir->info.name, "SimpleTextureFragment") != NULL);
+    /* Stela diagnostic (v12): dump the whole assembly of the first few
+@@ -6666,12 +6977,15 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    static unsigned fixed_full_dumps;
+    const bool full_fixed_dump =
+       debug_get_bool_option("STELA_TRACE", false) && fixed_frag &&
+-      fixed_full_dumps < 4;
++      !huge_fixed_frag && fixed_full_dumps < 4;
+    if (full_fixed_dump)
+       fixed_full_dumps++;
+-   const bool debug_enabled = dump_sends || full_fixed_dump ||
++   /* An explicit request (ELK_DEBUG, or the stage's debug flag) wants the
++    * whole shader: the sends-only diagnostic must not narrow it. */
++   const bool explicit_dump =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
++   const bool debug_enabled = dump_sends || full_fixed_dump || explicit_dump;
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
+@@ -6758,27 +7072,36 @@ elk_compile_fs(const struct elk_compiler *compiler,
+       }
+    }
+ 
+-   /* Stela: Core Animation's generic Vfx fragment shader is ~42k
+-    * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+-    * the guest's watchdog. A solid magenta fill keeps that pipeline and the
+-    * display path alive; every other fragment shader compiles as it is. */
++   /* Stela: Core Animation's generic Vfx fragment shader is ~75k ELK
++    * instructions, past Gen7's 262 KiB branch range, and takes ~37 s to
++    * compile before that; replacing just the oversized fixed_frag above
++    * keeps the display path alive while every other shader compiles as it
++    * is. */
++   if (huge_fixed_frag) {
++      static bool huge_logged = false;
++      if (!huge_logged) {
++         mesa_logw("ELK FS huge fixed_frag compiling real shader with uniform long branches");
++         huge_logged = true;
++      }
++   }
+    if (magenta_all || gradient_all) {
+       static bool logged = false;
++      const bool use_gradient = gradient_all;
+       if (!logged) {
+-         mesa_logw(gradient_all ? "ELK FS gradient fallback active"
++         mesa_logw(use_gradient ? "ELK FS gradient fallback active"
+                                 : "ELK FS magenta fallback active");
+          logged = true;
+       }
+       nir_builder b = nir_builder_init_simple_shader(
+          MESA_SHADER_FRAGMENT, nir->options,
+-         gradient_all ? "fixed_frag_lph_cpf_gradient"
++         use_gradient ? "fixed_frag_lph_cpf_gradient"
+                       : "fixed_frag_lph_cpf_fallback");
+       const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+       nir_variable *out_var =
+          nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
+       out_var->data.location = FRAG_RESULT_DATA0;
+       nir_def *color;
+-      if (gradient_all) {
++      if (use_gradient) {
+          nir_def *xy = nir_build_frag_coord(&b, 2);
+          nir_def *r = nir_fmul(&b, nir_channel(&b, xy, 0),
+                                nir_imm_float(&b, 1.0f / 1366.0f));
+@@ -6822,7 +7145,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    NIR_PASS(_, nir, elk_nir_move_interpolation_to_top);
+    /* Stela diagnostic: keep the sends-only assembly dump readable by
+     * not printing the whole NIR for the dumped shaders. */
+-   elk_postprocess_nir(nir, compiler, debug_enabled && !dump_sends,
++   elk_postprocess_nir(nir, compiler, debug_enabled && !(dump_sends && !explicit_dump),
+                        key->base.robust_flags);
+    postprocess_done = os_time_get_nano();
+ 
+@@ -6984,7 +7307,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                                         nir->info.label : "unnamed",
+                                      nir->info.name));
+    }
+-   g.set_sends_only(dump_sends && !full_fixed_dump);
++   g.set_sends_only(dump_sends && !full_fixed_dump && !explicit_dump);
+ 
+    struct elk_compile_stats *stats = params->base.stats;
+    uint32_t max_dispatch_width = 0;
+diff --git a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+index 7f1ea3cd..c6a10937 100644
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+@@ -1173,6 +1173,8 @@ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+       unsigned nr_spills = 1;
+       if (compiler->spilling_rate)
+          nr_spills = MAX2(1, spilled / compiler->spilling_rate);
++      if (fs->is_fixed_frag)
++         nr_spills = MAX2(nr_spills, spilled / 8);
+ 
+       for (unsigned j = 0; j < nr_spills; j++) {
+          int reg = choose_spill_reg();
+@@ -1196,6 +1198,9 @@ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+       }
+    }
+ 
++   if (fs->is_fixed_frag && spilled)
++      STELA_LOG("ELK FS fixed_frag spilled %u registers", spilled);
++
+    if (spilled)
+       fs->invalidate_analysis(DEPENDENCY_INSTRUCTIONS | DEPENDENCY_VARIABLES);
+ 

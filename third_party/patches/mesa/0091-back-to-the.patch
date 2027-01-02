@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 15:17:43 +0000
+Subject: [PATCH] elk/stela: back to the stable magenta fallback
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 36 ++++++++++++++++++++-----------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index b1b63e4b40dd4f544855f1961f63dabecd8c974a..bfb08cadd9121cf55adc77536607ad9558d2790f 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6603,10 +6603,6 @@ elk_register_blocks(int reg_count)
+    return align(reg_count, 16) / 16 - 1;
+ }
+ 
+-/* Stela: please leave the real fragment shaders to compile. The display
+- * probes are held back for the first minutes so the generic Vfx shader has
+- * the machine while it compiles. */
+-
+ const unsigned *
+ elk_compile_fs(const struct elk_compiler *compiler,
+                struct elk_compile_fs_params *params)
+@@ -6617,20 +6613,36 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    bool allow_spilling = params->allow_spilling;
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
+-   /* Stela diagnostic: name the first 64 fragment shaders compiled. */
+-   {
+-      static unsigned logged;
+-      if (nir->info.name && logged < 64) {
+-         mesa_logw("ELK FS name %s", nir->info.name);
+-         logged++;
+-      }
+-   }
++   /* Stela: every fragment shader's output as solid magenta until the
++    * storage-image descriptor form the real shaders need is fixed. */
++   const bool magenta_all = true;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+    int64_t postprocess_done = 0, v8_done = 0;
+ 
++   /* Stela: Core Animation's generic Vfx fragment shader is ~42k
++    * instructions and ELK takes ~37 s to compile it on Haswell, which trips
++    * the guest's watchdog. A solid magenta fill keeps that pipeline and the
++    * display path alive; every other fragment shader compiles as it is. */
++   if (fixed_frag || magenta_all) {
++      static bool logged = false;
++      if (!logged) {
++         mesa_logw("ELK FS magenta fallback active");
++         logged = true;
++      }
++      nir_builder b = nir_builder_init_simple_shader(
++         MESA_SHADER_FRAGMENT, nir->options, "fixed_frag_lph_cpf_fallback");
++      const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
++      nir_variable *out_var =
++         nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
++      out_var->data.location = FRAG_RESULT_DATA0;
++      nir_def *color = nir_imm_vec4(&b, 1.0f, 0.0f, 1.0f, 1.0f);
++      nir_store_var(&b, out_var, color, 0xf);
++      nir = b.shader;
++   }
++
+    prog_data->base.stage = MESA_SHADER_FRAGMENT;
+    prog_data->base.total_scratch = 0;
+ 

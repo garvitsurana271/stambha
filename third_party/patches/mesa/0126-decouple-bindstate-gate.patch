@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Fri, 11 Dec 2026 04:15:26 +0000
+Subject: [PATCH] hasvk/stela: decouple BINDSTATE gate from EMITBATCH counter
+
+---
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 35b01ebd8605064621767dcdf987e9ca9527018a..785c5013402fcd662619721992bee394bb372414 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -338,7 +338,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+       static int emitbatch_logged;
+       const uint32_t *src = (const uint32_t *)other->start;
+       uint32_t nsrc = size / 4;
+-      for (uint32_t i = 0; i + 6 < nsrc && emitbatch_logged < 3; i++) {
++      for (uint32_t i = 0; i + 6 < nsrc; i++) {
+          uint32_t v = src[i];
+          if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
+              ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
+@@ -377,7 +377,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                         if (show > 14)
+                            show = 14;
+                         memcpy(buf, &copy_dst[j], show * 4);
+-                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
++                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
+                                   "%08x %08x %08x %08x %08x %08x %08x %08x "
+                                   "%08x %08x %08x %08x %08x %08x",
+                                   sub, j * 4,

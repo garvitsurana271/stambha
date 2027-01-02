@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 12:19:21 +0000
+Subject: [PATCH] elk/stela: dump the first fixed fragment compile too
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index a8879f92f8b45000b0ec08b0a7f4f1065df14d2e..14d422f6fe040586528e84a2da56fd3fd1657757 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6650,7 +6650,13 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * reach the working image although surfaces record correctly). */
+    const bool dump_clear =
+       nir->info.name && strstr(nir->info.name, "SimpleTextureFragment") != NULL;
+-   const bool debug_enabled = dump_clear ||
++   static bool dumped_fixed;
++   const bool dump_fixed =
++      nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL &&
++      !dumped_fixed;
++   if (dump_fixed)
++      dumped_fixed = true;
++   const bool debug_enabled = dump_clear || dump_fixed ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();

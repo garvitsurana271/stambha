@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 17 Dec 2026 18:33:00 +0900
+Subject: [PATCH] hasvk/elk/stela: log the linked VUE map and dump fixed
+ shaders
+
+---
+ src/intel/compiler/elk/elk_fs.cpp      | 13 +++++-
+ src/intel/compiler/elk/elk_vec4.cpp    | 15 ++++++-
+ src/intel/vulkan_hasvk/anv_pipeline.c  |  1 +
+ src/intel/vulkan_hasvk/genX_pipeline.c | 59 ++++++++++++++++++++++++++
+ 4 files changed, 85 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 3fd5572f..d2356412 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6660,7 +6660,16 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const bool dump_sends = debug_get_bool_option("STELA_TRACE", false) &&
+       nir->info.name && (strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL ||
+                          strstr(nir->info.name, "SimpleTextureFragment") != NULL);
+-   const bool debug_enabled = dump_sends ||
++   /* Stela diagnostic (v12): dump the whole assembly of the first few
++    * fixed_frag compiles, not only their sends, so the varying read and
++    * color math of the trivial full-screen shader can be inspected. */
++   static unsigned fixed_full_dumps;
++   const bool full_fixed_dump =
++      debug_get_bool_option("STELA_TRACE", false) && fixed_frag &&
++      fixed_full_dumps < 4;
++   if (full_fixed_dump)
++      fixed_full_dumps++;
++   const bool debug_enabled = dump_sends || full_fixed_dump ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+    const int64_t started = os_time_get_nano();
+@@ -6975,7 +6984,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                                         nir->info.label : "unnamed",
+                                      nir->info.name));
+    }
+-   g.set_sends_only(dump_sends);
++   g.set_sends_only(dump_sends && !full_fixed_dump);
+ 
+    struct elk_compile_stats *stats = params->base.stats;
+    uint32_t max_dispatch_width = 0;
+diff --git a/src/intel/compiler/elk/elk_vec4.cpp b/src/intel/compiler/elk/elk_vec4.cpp
+index b837df54..4bb92da6 100644
+--- a/src/intel/compiler/elk/elk_vec4.cpp
++++ b/src/intel/compiler/elk/elk_vec4.cpp
+@@ -13,8 +13,11 @@
+ #include "elk_dead_control_flow.h"
+ #include "elk_private.h"
+ #include "dev/intel_debug.h"
++#include "util/u_debug.h"
+ #include "util/u_math.h"
+ 
++#include <string.h>
++
+ #define MAX_INSTRUCTION (1 << 30)
+ 
+ using namespace elk;
+@@ -2538,7 +2541,17 @@ elk_compile_vs(const struct elk_compiler *compiler,
+    struct nir_shader *nir = params->base.nir;
+    const struct elk_vs_prog_key *key = params->key;
+    struct elk_vs_prog_data *prog_data = params->prog_data;
+-   const bool debug_enabled =
++   /* Stela diagnostic (v13): dump the final NIR and whole assembly of the
++    * first fixed_vert_lph_spc compiles, to check the vertex attribute
++    * half4 decode and the color_lin varying store the fragment shader
++    * reads. */
++   static unsigned fixed_vs_dumps;
++   const bool stela_vs_dump = debug_get_bool_option("STELA_TRACE", false) &&
++      nir->info.name && strstr(nir->info.name, "fixed_vert_lph_spc") &&
++      fixed_vs_dumps < 2;
++   if (stela_vs_dump)
++      fixed_vs_dumps++;
++   const bool debug_enabled = stela_vs_dump ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_VS);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 1579b267..df445e5a 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -881,6 +881,7 @@ anv_pipeline_compile_fs(const struct elk_compiler *compiler,
+       },
+       .key = &fs_stage->key.fs,
+       .prog_data = &fs_stage->prog_data.fs,
++      .vue_map = &prev_stage->prog_data.vue.vue_map,
+ 
+       .allow_spilling = true,
+    };
+diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
+index b9ac9237..75df60a4 100644
+--- a/src/intel/vulkan_hasvk/genX_pipeline.c
++++ b/src/intel/vulkan_hasvk/genX_pipeline.c
+@@ -113,6 +113,16 @@ emit_vertex_input(struct anv_graphics_pipeline *pipeline,
+    const uint32_t total_elems =
+       MAX2(1, elem_count + needs_svgs_elem + vs_prog_data->uses_drawid);
+ 
++   if (debug_get_bool_option("STELA_TRACE", false)) {
++      static int vin_head_traced;
++      if (vin_head_traced++ < 8) {
++         STELA_TRACE_LOG("STELA VINHEAD (v1): inputs=0x%llx elements=0x%x "
++                         "double=0x%x total=%u",
++                         (unsigned long long)inputs_read, elements,
++                         elements_double, total_elems);
++      }
++   }
++
+    uint32_t *p;
+ 
+    const uint32_t num_dwords = 1 + total_elems * 2;
+@@ -180,6 +190,20 @@ emit_vertex_input(struct anv_graphics_pipeline *pipeline,
+       };
+       GENX(VERTEX_ELEMENT_STATE_pack)(NULL, &p[1 + slot * 2], &element);
+ 
++      if (debug_get_bool_option("STELA_TRACE", false)) {
++         static int vin_attr_traced;
++         if (vin_attr_traced++ < 32) {
++            STELA_TRACE_LOG("STELA VIN (v1): attr=%u slot=%u format=%u binding=%u "
++                            "offset=%u ctrl=%u/%u/%u/%u",
++                            a, slot, (unsigned)format, binding,
++                            vi->attributes[a].offset,
++                            (unsigned)element.Component0Control,
++                            (unsigned)element.Component1Control,
++                            (unsigned)element.Component2Control,
++                            (unsigned)element.Component3Control);
++         }
++      }
++
+ #if GFX_VER >= 8
+       /* On Broadwell and later, we have a separate VF_INSTANCING packet
+        * that controls instancing.  On Haswell and prior, that's part of
+@@ -422,6 +446,41 @@ emit_3dstate_sbe(struct anv_graphics_pipeline *pipeline)
+          assert(source_attr == input_index);
+    }
+ 
++   if (debug_get_bool_option("STELA_TRACE", false)) {
++      static int sbe_traced;
++      if (sbe_traced++ < 16) {
++         STELA_TRACE_LOG("STELA SBE (v14): swizzle=%d attrs=%u flat=0x%x "
++                         "readoff=%u readlen=%u first=%d var0slot=%d "
++                         "valid=0x%llx inputs=0x%llx",
++                         sbe.AttributeSwizzleEnable,
++                         fs_prog_data->num_varying_inputs,
++                         fs_prog_data->flat_inputs,
++                         sbe.VertexURBEntryReadOffset,
++                         sbe.VertexURBEntryReadLength,
++                         first_slot,
++                         fs_input_map->varying_to_slot[VARYING_SLOT_VAR0],
++                         (unsigned long long)fs_input_map->slots_valid,
++                         (unsigned long long)fs_prog_data->inputs);
++         for (uint8_t idx = 0;
++              idx < fs_prog_data->urb_setup_attribs_count && idx < 4; idx++) {
++            uint8_t attr = fs_prog_data->urb_setup_attribs[idx];
++            int input_index = fs_prog_data->urb_setup[attr];
++            if (input_index < 0 || input_index >= 16)
++               continue;
++            STELA_TRACE_LOG("STELA SBEATTR (v1): idx=%u attr=%u input=%d src=%u "
++                            "const=%u ctrl=%u ov=%d%d%d%d",
++                            idx, attr, input_index,
++                            (unsigned)swiz.Attribute[input_index].SourceAttribute,
++                            (unsigned)swiz.Attribute[input_index].ConstantSource,
++                            (unsigned)swiz.Attribute[input_index].SwizzleControlMode,
++                            swiz.Attribute[input_index].ComponentOverrideX,
++                            swiz.Attribute[input_index].ComponentOverrideY,
++                            swiz.Attribute[input_index].ComponentOverrideZ,
++                            swiz.Attribute[input_index].ComponentOverrideW);
++         }
++      }
++   }
++
+    sbe.VertexURBEntryReadOffset = urb_entry_read_offset;
+    sbe.VertexURBEntryReadLength = DIV_ROUND_UP(max_source_attr + 1, 2);
+ #if GFX_VER >= 8
+-- 
+2.55.0
+

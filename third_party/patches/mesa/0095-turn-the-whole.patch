@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 04:52:14 +0000
+Subject: [PATCH] elk/stela: turn the whole-shader gradient back off
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 12 +++++-------
+ 1 file changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index cf1ecd19c8412023b8ce4a630038a3e9377da5d9..41d4cb3093d1e19845b18dfb2a6f4a077a0987f0 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6639,13 +6639,11 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * stable baseline sets this to true; the real-shader test sets it false
+     * and compiles the guest's own fragment shaders. */
+    const bool magenta_all = false;
+-   /* Stela: the output-only gradient never reached the screen because the
+-    * real fixed Vfx fragment shader takes ~55 s for ELK to compile and
+-    * WindowServer gives up waiting (~299 s, no frame presented). Replacing
+-    * the whole shader, as the solid magenta fallback does, compiles at once
+-    * and draws a screen-space gradient: a visible pattern proves the present
+-    * path works, and black means it does not. */
+-   const bool gradient_all = true;
++   /* Stela: the whole-shader gradient of build ea49653c proved the present
++    * path: the guest presented and the scanout read the gradient back
++    * (boot 226). The real shaders are back on; the fallbacks stay for the
++    * stable baseline and for a future present-path test. */
++   const bool gradient_all = false;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);

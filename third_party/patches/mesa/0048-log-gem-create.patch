@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:00:53 +0000
+Subject: [PATCH] hasvk: log GEM create and mmap ioctls, to name the one a
+ device creation waits in
+
+---
+ src/intel/vulkan_hasvk/anv_gem.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_gem.c b/src/intel/vulkan_hasvk/anv_gem.c
+index 63dfcfde61b139116fc3aa0e1da367d209f4a52c..e4b560efe2cde60f4e297502d6d39f22d630a2b1 100644
+--- a/src/intel/vulkan_hasvk/anv_gem.c
++++ b/src/intel/vulkan_hasvk/anv_gem.c
+@@ -29,6 +29,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ 
++#include <stdio.h>
+ #include "anv_private.h"
+ #include "common/i915/intel_defines.h"
+ #include "common/intel_gem.h"
+@@ -45,7 +46,9 @@ anv_gem_create(struct anv_device *device, uint64_t size)
+       .size = size,
+    };
+ 
++   fprintf(stderr, "HASVK GEM create size=%llu\n", (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_CREATE, &gem_create);
++   fprintf(stderr, "HASVK GEM create ret=%d handle=%u\n", ret, gem_create.handle);
+    if (ret != 0) {
+       /* FIXME: What do we do if this fails? */
+       return 0;
+@@ -79,7 +82,9 @@ anv_gem_mmap_offset(struct anv_device *device, uint32_t gem_handle,
+    assert(offset == 0);
+ 
+    /* Get the fake offset back */
++   fprintf(stderr, "HASVK GEM mmap_offset h=%u size=%llu\n", gem_handle, (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &gem_mmap);
++   fprintf(stderr, "HASVK GEM mmap_offset ret=%d off=%llu\n", ret, (unsigned long long) gem_mmap.offset);
+    if (ret != 0)
+       return MAP_FAILED;
+ 
+@@ -102,7 +107,9 @@ anv_gem_mmap_legacy(struct anv_device *device, uint32_t gem_handle,
+       .flags = flags,
+    };
+ 
++   fprintf(stderr, "HASVK GEM mmap_legacy h=%u size=%llu\n", gem_handle, (unsigned long long) size);
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_MMAP, &gem_mmap);
++   fprintf(stderr, "HASVK GEM mmap_legacy ret=%d\n", ret);
+    if (ret != 0)
+       return MAP_FAILED;
+ 

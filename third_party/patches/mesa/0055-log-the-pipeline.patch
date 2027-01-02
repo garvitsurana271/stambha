@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 08:20:57 +0000
+Subject: [PATCH] hasvk: log the pipeline layout's bindings and skip a surface
+ table overflow instead of writing past it
+
+---
+ .../anv_nir_apply_pipeline_layout.c            | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index d1da8dfd2357bb826433968d75868c32d47749a3..75d495b967975375d9fa30f3883bb1da63657c66 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1337,10 +1337,28 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+       const uint32_t array_size = binding->array_size;
+ 
++      {
++         static int traced;
++         if (traced++ < 48)
++            fprintf(stderr, "HASVK LAYOUT set=%u bind=%u count=%u array=%u data=%#x "
++                            "bindings=%u sets=%u surplus=%u\n",
++                    set, b, map->surface_count, array_size, binding->data,
++                    layout->set[set].layout->binding_count, layout->num_sets,
++                    set >= layout->num_sets || b >= layout->set[set].layout->binding_count);
++      }
++
+       if (binding->dynamic_offset_index >= 0)
+          state.has_dynamic_buffers = true;
+ 
+       if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
++         if (map->surface_count + array_size > MAX_BINDING_TABLE_SIZE) {
++            fprintf(stderr, "HASVK LAYOUT OVERFLOW set=%u bind=%u count=%u array=%u max=%u "
++                            "bindings=%u data=%#x\n",
++                    set, b, map->surface_count, array_size,
++                    MAX_BINDING_TABLE_SIZE,
++                    layout->set[set].layout->binding_count, binding->data);
++            continue;
++         }
+          assert(map->surface_count + array_size <= MAX_BINDING_TABLE_SIZE);
+          assert(!anv_descriptor_requires_bindless(pdevice, binding, false));
+          state.set[set].surface_offsets[b] = map->surface_count;

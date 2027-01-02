@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Mon, 7 Dec 2026 01:37:26 +0000
+Subject: [PATCH] hasvk/stela: global PPGTT surface for Gen7.5 raw buffer
+ access
+
+---
+ src/intel/vulkan_hasvk/anv_device.c           | 19 ++++
+ .../anv_nir_apply_pipeline_layout.c           | 92 +++++++++++++++++++
+ src/intel/vulkan_hasvk/anv_private.h          |  7 ++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  6 ++
+ 4 files changed, 124 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 6c48f4c795fbd8c75ff4fbc14fc403466c2d65e4..07db1c6249445ff1a265b253069fed693010ba46 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2721,6 +2721,25 @@ VkResult anv_CreateDevice(
+                        .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
+    assert(device->null_surface_state.offset == 0);
+ 
++   /* Stela: a buffer surface at base 0 covering the low heap (which stays
++    * below 1 GiB, Gen7's raw-buffer limit; see LOW_HEAP_MAX_ADDRESS).
++    * Gen7.5 has no A64 buffer access, so raw device-address accesses are
++    * lowered to untyped surface reads/writes through this surface at a
++    * reserved binding table index. */
++   device->global_surface_state =
++      anv_state_pool_alloc(&device->surface_state_pool,
++                           device->isl_dev.ss.size,
++                           device->isl_dev.ss.align);
++   anv_fill_buffer_surface_state(
++      device, device->global_surface_state,
++      anv_isl_format_for_descriptor_type(device,
++                                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
++      ISL_SWIZZLE_IDENTITY, ISL_SURF_USAGE_STORAGE_BIT,
++      (struct anv_address) { .bo = NULL, .offset = 0 },
++      0x40000000, 1);
++   fprintf(stderr, "HASVK DEV global surface offset=%u\n",
++           device->global_surface_state.offset);
++
+    fprintf(stderr, "HASVK DEV scratch_pool\n");
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index ecd41b389d7e08f976cc81b34469624c143b09ec..fb7788cb226f26f7e170b868e54fce197ce1381d 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -1231,6 +1231,80 @@ compare_binding_infos(const void *_a, const void *_b)
+    return a->binding - b->binding;
+ }
+ 
++/* Stela: on a device without A64 buffer access (Gen7.5), raw global accesses
++ * cannot be encoded. Rewrite them into SSBO accesses through a reserved
++ * binding table index whose surface state at base 0 covers the low heap,
++ * which stays below 1 GiB (Gen7's raw-buffer limit): an address becomes the
++ * SSBO offset. The index is a constant, as ELK uniformizes SSBO surface
++ * indices and cannot select a surface per lane. */
++struct stela_global_rewrite_state {
++   unsigned bti;
++};
++
++/* The SSBO offset for one raw address. */
++static nir_def *
++stela_global_offset(nir_builder *b, nir_def *address)
++{
++   if (address->bit_size != 32)
++      address = nir_u2u32(b, address);
++   return address;
++}
++
++static bool
++stela_lower_global_to_ssbo(nir_builder *b, nir_instr *instr, void *_state)
++{
++   struct stela_global_rewrite_state *state = _state;
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def *buffer = nir_imm_int(b, state->bti);
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global: {
++      nir_def *offset = stela_global_offset(b, intrin->src[0].ssa);
++      nir_def *load = nir_load_ssbo(
++         b, intrin->def.num_components, intrin->def.bit_size, buffer, offset,
++         .access = nir_intrinsic_access(intrin),
++         .align_mul = nir_intrinsic_align_mul(intrin),
++         .align_offset = nir_intrinsic_align_offset(intrin));
++      nir_def_replace(&intrin->def, load);
++      return true;
++   }
++   case nir_intrinsic_store_global: {
++      nir_def *offset = stela_global_offset(b, intrin->src[1].ssa);
++      nir_store_ssbo(b, intrin->src[0].ssa, buffer, offset,
++                     .access = nir_intrinsic_access(intrin),
++                     .align_mul = nir_intrinsic_align_mul(intrin),
++                     .align_offset = nir_intrinsic_align_offset(intrin),
++                     .write_mask = nir_intrinsic_write_mask(intrin));
++      nir_instr_remove(&intrin->instr);
++      return true;
++   }
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap: {
++      nir_def *offset = stela_global_offset(b, intrin->src[0].ssa);
++      nir_def *result;
++      if (intrin->intrinsic == nir_intrinsic_global_atomic) {
++         result = nir_ssbo_atomic(b, intrin->def.bit_size, buffer, offset,
++                                  intrin->src[1].ssa,
++                                  .atomic_op = nir_intrinsic_atomic_op(intrin));
++      } else {
++         result = nir_ssbo_atomic_swap(b, intrin->def.bit_size, buffer, offset,
++                                       intrin->src[1].ssa, intrin->src[2].ssa,
++                                       .atomic_op = nir_intrinsic_atomic_op(intrin));
++      }
++      nir_def_replace(&intrin->def, result);
++      return true;
++   }
++   default:
++      return false;
++   }
++}
++
+ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
+@@ -1492,6 +1566,24 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+    ralloc_free(mem_ctx);
+ 
++   /* Stela: reserve one binding table index for the surface state covering
++    * the low heap at base 0, and rewrite raw global accesses to SSBO
++    * accesses through it, since Gen7.5 cannot encode 64-bit buffer addresses.
++    */
++   if (!pdevice->has_a64_buffer_access &&
++       map->surface_count < MAX_BINDING_TABLE_SIZE) {
++      const unsigned global_bti = map->surface_count;
++      map->surface_to_descriptor[global_bti] =
++         (struct anv_pipeline_binding) {
++            .set = ANV_DESCRIPTOR_SET_GLOBAL,
++            .index = 0,
++         };
++      map->surface_count++;
++      struct stela_global_rewrite_state rewrite = { .bti = global_bti };
++      nir_shader_instructions_pass(shader, stela_lower_global_to_ssbo,
++                                   nir_metadata_control_flow, &rewrite);
++   }
++
+    /* Now that we're done computing the surface and sampler portions of the
+     * bind map, hash them.  This lets us quickly determine if the actual
+     * mapping has changed and not just a no-op pipeline change.
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index a68bb0948cf5194e029a9564cc8876871074e35d..966223e509106913031ddbee18a3620ad3b877f8 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1057,6 +1057,12 @@ struct anv_device {
+ 
+     struct anv_bo *                             trivial_batch_bo;
+     struct anv_state                            null_surface_state;
++    /* Stela: a buffer surface at base 0 covering the low heap, which raw
++     * device-address accesses use on Gen7.5, which has no A64 buffer access.
++     * The heap stays below 1 GiB because Gen7 raw buffers are limited to
++     * 1 GiB and ELK uniformizes the SSBO surface index, so a second surface
++     * for the upper half cannot be selected per lane. */
++    struct anv_state                            global_surface_state;
+ 
+     struct vk_pipeline_cache *                  default_pipeline_cache;
+     struct vk_pipeline_cache *                  internal_cache;
+@@ -1876,6 +1882,7 @@ anv_descriptor_set_write_template(struct anv_device *device,
+                                   const struct vk_descriptor_update_template *template,
+                                   const void *data);
+ 
++#define ANV_DESCRIPTOR_SET_GLOBAL           (UINT8_MAX - 6)
+ #define ANV_DESCRIPTOR_SET_NULL             (UINT8_MAX - 5)
+ #define ANV_DESCRIPTOR_SET_PUSH_CONSTANTS   (UINT8_MAX - 4)
+ #define ANV_DESCRIPTOR_SET_DESCRIPTORS      (UINT8_MAX - 3)
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index d1e5c243309df22e4c043a9df5ebadeaa2287f24..534671976ec73adb76ed3f694c0ca0698451e83d 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2161,6 +2161,12 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          bt_map[s] = 0;
+          break;
+ 
++      case ANV_DESCRIPTOR_SET_GLOBAL:
++         /* Stela: the device's base-0 surface covering the whole PPGTT. */
++         bt_map[s] = cmd_buffer->device->global_surface_state.offset +
++                     state_offset;
++         break;
++
+       case ANV_DESCRIPTOR_SET_COLOR_ATTACHMENTS:
+          /* Color attachment binding */
+          assert(shader->stage == MESA_SHADER_FRAGMENT);

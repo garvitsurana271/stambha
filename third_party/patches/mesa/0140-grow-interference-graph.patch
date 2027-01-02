@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 17 Dec 2026 23:14:54 +0900
+Subject: [PATCH] util/register_allocate: grow large graphs in steps
+
+---
+ src/util/register_allocate.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index daba52a48a2518917a8edef18f6d7a038210b0c3..c8eccf7d1c64ceccfa8541722da75c7b6f4add94 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -634,8 +634,19 @@ void
+ ra_resize_interference_graph(struct ra_graph *g, unsigned int count)
+ {
+    g->count = count;
+-   if (count > g->alloc)
+-      ra_realloc_interference_graph(g, g->alloc * 2);
++   if (count > g->alloc) {
++      unsigned alloc;
++      if (g->alloc < 4096) {
++         alloc = MAX2(g->alloc * 2, align(count, BITSET_WORDBITS));
++      } else {
++         /* The adjacency bitset grows quadratically, so doubling a large
++          * graph for one added spill node asks for four times the memory.
++          * Grow in small steps once the graph is large. */
++         alloc = MAX2(align(count, BITSET_WORDBITS),
++                      g->alloc + MAX2(64u, g->alloc / 64));
++      }
++      ra_realloc_interference_graph(g, alloc);
++   }
+ }
+ 
+ void ra_set_select_reg_callback(struct ra_graph *g,

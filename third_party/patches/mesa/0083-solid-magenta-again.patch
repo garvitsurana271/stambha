@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 8 Dec 2026 11:15:18 +0000
+Subject: [PATCH] elk/stela: solid magenta again until the storage descriptor
+ form is fixed
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 33e4713e9093c2875567932d730fa36a2de4ff81..bfb08cadd9121cf55adc77536607ad9558d2790f 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6613,6 +6613,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    bool allow_spilling = params->allow_spilling;
+    const bool fixed_frag =
+       nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
++   /* Stela: every fragment shader's output as solid magenta until the
++    * storage-image descriptor form the real shaders need is fixed. */
++   const bool magenta_all = true;
+    const bool debug_enabled =
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+@@ -6623,7 +6626,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+     * the guest's watchdog. A solid magenta fill keeps that pipeline and the
+     * display path alive; every other fragment shader compiles as it is. */
+-   if (fixed_frag) {
++   if (fixed_frag || magenta_all) {
+       static bool logged = false;
+       if (!logged) {
+          mesa_logw("ELK FS magenta fallback active");

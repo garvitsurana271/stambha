@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Thu, 3 Dec 2026 11:16:54 +0000
+Subject: [PATCH] elk: keep the generic Vfx fragment shader at SIMD8
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index 5251f17f88cd3cf4826065b67693f793d575bcf0..133272d123571ae03ab42dc0dfaef1bc9338d82f 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6590,8 +6590,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const struct elk_fs_prog_key *key = params->key;
+    struct elk_fs_prog_data *prog_data = params->prog_data;
+    bool allow_spilling = params->allow_spilling;
++   const bool fixed_frag =
++      nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL;
+    const bool debug_enabled =
+-      (nir->info.name && strstr(nir->info.name, "fixed_frag_lph_cpf") != NULL) ||
+       elk_should_print_shader(nir, params->base.debug_flag ?
+                                    params->base.debug_flag : DEBUG_WM);
+ 
+@@ -6663,7 +6664,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+                                "using SIMD8 when dual src blending.\n");
+    }
+ 
+-   if (!has_spilled &&
++   if (!has_spilled && !fixed_frag &&
+        (!v8 || v8->max_dispatch_width >= 16) &&
+        (INTEL_SIMD(FS, 16) || params->use_rep_send)) {
+       /* Try a SIMD16 compile */
+@@ -6694,7 +6695,7 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    const bool simd16_failed = v16 && !simd16_cfg;
+ 
+    /* Currently, the compiler only supports SIMD32 on SNB+ */
+-   if (!has_spilled &&
++   if (!has_spilled && !fixed_frag &&
+        (!v8 || v8->max_dispatch_width >= 32) &&
+        (!v16 || v16->max_dispatch_width >= 32) && !params->use_rep_send &&
+        devinfo->ver >= 6 && !simd16_failed &&

@@ -21,7 +21,19 @@
 //!   blob. APFS unlocks with (secret, wrapped KEK, wrapped VEK)
 //!   (`_apfs_keybag_unlock_record_tag` 0x481ed30). `aks_fv_verify_user` is
 //!   the same call with type 0 and no VEK: it asks only whether the secret
-//!   opens the verifier, and gets an empty key back.
+//!   opens the verifier, and gets an empty key back. With ACM data and no
+//!   secret it is ACM-authorized: libaks's `aks_fv_*` through
+//!   `AppleKeyStoreUserClient::handle_filevault` and
+//!   `AppleKeyStore::fv_unwrap_vek_with_acm` (26B123 kernelcache
+//!   0xfffffe0009d56a44, 0xfffffe0009d73254), as Software Update's
+//!   volume-owner check sends. The ACM data is the context's 16-byte handle,
+//!   and the secret the passphrase that context stands for
+//!   ([`Link::proven_passphrase`]). When it opens the KEK, the context gains
+//!   PasscodeValidated2, by which BootPolicy knows a volume owner's request.
+//!   That the SEP's AppleKeyStore does this is inferred from the call and
+//!   from what BootPolicy looks for. Stambha keeps no list of a volume's
+//!   owners: here a KEK this SEP wrapped stands for one. What it tells others
+//!   about owners is under **Owners** below.
 //! - SET_PROTECTION 0x47 (`__ipc_fv_set_protection` 0x2d5c62c, codec
 //!   0x2d46fa8): handle, parameters, operation, u64, three blobs -> blob.
 //!   APFS's `fv_set_protection` arguments x3..x5 are the three blobs. It
@@ -51,7 +63,20 @@
 //!   u64 at 8, "initialized" the byte at 16. `-[MacBuddyAppDelegate init]`
 //!   (0x10000b520..0x10000b628) calls a failed call, or a state provisioned
 //!   but not initialized, a bad security state and offers only "Erase and
-//!   Recover" ("Manually Reformatted Disk Detected").
+//!   Recover" ("Manually Reformatted Disk Detected"). libaks
+//!   `aks_fv_owners_exist` (26C91 0x187e1e938) sends 17 with u64 0 and no
+//!   blobs, and ignores what the output says: the call's success is the
+//!   answer. The output must still not be empty. For an empty one
+//!   `AppleKeyStoreUserClient::handle_filevault` (26C91 kernelcache
+//!   0xfffffe0009d84dd4) succeeds without setting the caller's output size,
+//!   so libaks (0x187e65cac) decodes its whole unwritten buffer and fails
+//!   with kIOReturnIOError. APFS calls the kext directly, so the empty
+//!   outputs above do not meet that path. The call names no volume.
+//!   opendirectoryd's `_securetoken_helpers_get_device_owner_state`
+//!   (PlistFile 0x2bb68) takes 0 as "owners exist", AKS's not-found
+//!   (0xe00002f0, SEP status -3 by `_err_sks_to_aks` 0xfffffe0009d8731c) as
+//!   "no owners" and any other error as an unknown state, on which
+//!   `VolumeHasOwners`, the macOS installer's check, fails.
 //! - GET_BLOB_STATE 0x48 (0x2d471f0): handle, parameters, wrapped VEK -> a
 //!   DER dictionary `_decode_fv_blob_state` (0x2d5f8ec) reads: `kt` type,
 //!   `kid` and `id` (16-byte octet strings), `f` flags, `kv` version, `sr`
@@ -61,6 +86,11 @@
 //!   `setDictionaryForVolume` publishes as `VEKUserProtected` and
 //!   `VEKSystemProtected`). `handle_is_vol_locked` reads the second as a
 //!   volume that can be unlocked during mount, and calls any other locked.
+//!   A wrapped KEK has a blob state too. Flags bit 12 is its user's
+//!   ownership: opendirectoryd's `__securetoken_helpers_verifier_is_owner`
+//!   (26C91 PlistFile 0x2e694) returns it for each unlock record of the
+//!   volume, `applekeystored` (0x10001fbdc) does the same, and `psm`
+//!   (0x1000037e8) prints it as "is owner".
 //!
 //! The inline key's flags bit 0 is `CP_RAW_KEY_WRAPPEDKEY`
 //! (`_cst_from_fvkey` 0x481bee4 passes it to `cpx_set_is_sep_wrapped_key`):
@@ -86,12 +116,30 @@
 //! it reports once. Dropping an unlock record's state releases nothing, as
 //! none is held. This SEP provisions no SIDP state, so the SIDP status is
 //! all zero, neither provisioned nor initialized; it reports that once.
+//!
+//! **Owners.** Stambha's SEP keeps no separate record of ownership. What it
+//! knows is the user each VEK is bound to: the KEK UUID in the VEK's header,
+//! which either seal authenticates under this machine's root when the VEK
+//! opens. So a volume whose class keys are loaded has an owner when its VEK
+//! is system-protected and was bound to a user's verifier with operation 3,
+//! as opendirectoryd binds the first user ([`Vek::owner`]). Another VEK that
+//! names the loaded volume does not change its owner. Operation 17
+//! succeeds while one is known, with an empty DER SEQUENCE for the output
+//! no caller reads (inferred), and that user's wrapped KEK has the owner
+//! flag. That these are the owners a real SEP would name is inferred. The
+//! blob state reads the KEK's UUID without its secret, so it authorizes
+//! nothing: an unwrap still opens the KEK. Without a known owner both refuse
+//! as an unimplemented call does, never with "no owners": the owner's volume
+//! may just not be loaded, and Software Update asks for no authorization on a
+//! Mac without owners (26C91 OSUpdate 0x1bfe8c2b4).
+//!
 //! Other protection operations, the remaining `fv` commands
 //! and other types refuse. [`media`] serves the container media keys under
 //! the same root and inline engine.
 use super::super::Entropy;
+use super::super::credentials::{Handle, Link};
 use super::Fields;
-use super::dictionary::{dictionary, number, tagged};
+use super::dictionary::{dictionary, number, tagged, wide_number};
 use crate::Result;
 use crate::inline_key::{Engine, KEY_AREA_BYTES, KEY_BYTES, SEALED_BYTES, open, seal};
 use alloc::{string::String, vec::Vec};
@@ -120,6 +168,7 @@ const RELEASE_UNLOCK_RECORD: u32 = 11;
 const COMMIT: u32 = 5;
 const REMOVE_VEK_STATE: u32 = 6;
 const RETAIN_UNLOCK_RECORD: u32 = 15;
+const OWNERS_EXIST: u32 = 17;
 const LOAD_CLASS_KEYS: u32 = 18;
 const UNLOAD_CLASS_KEYS: u32 = 19;
 const COMMIT_KEK: u32 = 22;
@@ -133,6 +182,8 @@ const SEP_WRAPPED: u32 = 1;
 /// Blob-state flags: `VEKUserProtected`, `VEKSystemProtected`.
 pub(super) const USER_PROTECTED: u32 = 1 << 2;
 pub(super) const SYSTEM_PROTECTED: u32 = 1 << 3;
+/// A wrapped KEK's blob-state flag: its user is an owner.
+const OWNER: u32 = 1 << 12;
 /// A wrapped VEK's flags: the seals it carries.
 const SYSTEM_SEAL: u32 = 1 << 2;
 const USER_SEAL: u32 = 1 << 3;
@@ -161,6 +212,7 @@ const UNRECORDED_COMMIT: &str =
 const UNRETAINED: &str = "SEP volume keys: retained unlock records do not outlive the sepOS start";
 const UNREAD_SEALED_SYSTEM: &str =
     "SEP volume keys: loading class keys does not interpret the sealed-System bit";
+const DERIVED_OWNERS: &str = "SEP volume keys: owners exist, as the users the loaded volumes' VEKs are bound to; ownership is not recorded apart from them";
 const NO_SIDP: &str =
     "SEP volume keys: SIDP provisioning is not modeled; its status reports none provisioned";
 
@@ -208,13 +260,15 @@ impl VolumeKeys {
     }
 
     /// Answer `command`'s `fields` with its reply fields. Degraded answers
-    /// are reported to `notes` once each.
+    /// are reported to `notes` once each. An ACM-authorized unwrap takes its
+    /// secret from `link` and credits the context there.
     pub(super) fn request(
         &mut self,
         command: u8,
         variant: u32,
         fields: &mut Fields<'_>,
         entropy: &mut dyn Entropy,
+        link: &mut dyn Link,
         notes: &mut dyn FnMut(String),
     ) -> Result<Vec<u8>> {
         if media::recognizes(command) {
@@ -287,12 +341,26 @@ impl VolumeKeys {
                 let secret = fields.blob()?;
                 let wrapped_kek = fields.blob()?;
                 let wrapped_vek = fields.blob()?;
-                if !fields.blob()?.is_empty() {
-                    return Err(refuse!(
-                        "SEP volume-key ACM-authorized unwrap is not modeled"
-                    ));
-                }
+                let acm = fields.blob()?;
                 fields.end()?;
+                let context: Option<Handle> = match acm {
+                    [] => None,
+                    _ => Some(acm.try_into().map_err(|_| {
+                        refuse!("SEP volume-key unwrap's ACM data is not a context handle")
+                    })?),
+                };
+                let proven = match &context {
+                    None => None,
+                    Some(_) if !secret.is_empty() || wrapped_kek.is_empty() => {
+                        return Err(refuse!(
+                            "SEP volume-key ACM-authorized unwrap carries a secret or no KEK"
+                        ));
+                    }
+                    Some(context) => Some(link.proven_passphrase(context).map_err(|_| {
+                        refuse!("SEP volume-key unwrap's ACM context holds no passphrase")
+                    })?),
+                };
+                let secret = proven.as_deref().map_or(secret, Vec::as_slice);
                 if kind == VERIFIER_TYPE && wrapped_vek.is_empty() {
                     self.open_kek(wrapped_kek, secret)?;
                     reply.blob(&[]);
@@ -300,6 +368,9 @@ impl VolumeKeys {
                 } else {
                     let vek = self.open_vek(wrapped_vek, secret, wrapped_kek)?;
                     self.inline_key(&mut reply, &vek)?;
+                }
+                if let Some(context) = &context {
+                    link.owner_validated(context, secret)?;
                 }
                 if variant == 1 {
                     reply.blob(&[]);
@@ -319,6 +390,15 @@ impl VolumeKeys {
                 match operation {
                     SET_USER_PROTECTION if value == 0 => {
                         output = self.set_user_protection(third, first, second)?;
+                    }
+                    OWNERS_EXIST if no_input => {
+                        if !self.class_keys.iter().any(|keys| keys.owner().is_some()) {
+                            return Err(refuse!(
+                                "SEP volume-key owners are not known: no loaded volume is bound to a user"
+                            ));
+                        }
+                        output = tagged(0x30, &[]);
+                        self.report(DERIVED_OWNERS, notes);
                     }
                     COMMIT if vek_only => {
                         Vek::parse(third)?;
@@ -345,9 +425,14 @@ impl VolumeKeys {
                     }
                     LOAD_CLASS_KEYS if value & !SEALED_SYSTEM == 0 => {
                         let vek = self.open_vek(third, first, second)?;
-                        let volume = Vek::parse(third)?.volume();
+                        let header = Vek::parse(third)?;
+                        let volume = header.volume();
                         self.class_keys.retain(|keys| keys.volume() != volume);
-                        self.class_keys.push(file_key::ClassKeys::new(volume, &vek));
+                        self.class_keys.push(file_key::ClassKeys::new(
+                            volume,
+                            header.owner(),
+                            &vek,
+                        ));
                         if value & SEALED_SYSTEM != 0 {
                             self.report(UNREAD_SEALED_SYSTEM, notes);
                         }
@@ -364,14 +449,40 @@ impl VolumeKeys {
                 reply.blob(&output);
             }
             GET_BLOB_STATE => {
-                let wrapped_vek = fields.blob()?;
+                let blob = fields.blob()?;
                 fields.end()?;
-                let vek = Vek::parse(wrapped_vek)?;
-                reply.blob(&vek.state());
+                reply.blob(&match kek_uuid(blob) {
+                    Ok(user) => self.owner_state(user)?,
+                    Err(_) => Vek::parse(blob)?.state(),
+                });
             }
             _ => return Err(refuse!("SEP volume-key command is not implemented")),
         }
         Ok(reply.0)
+    }
+
+    /// The blob state of `user`'s wrapped KEK, when `user` owns a loaded
+    /// volume. Only the owner flag has a known reader for a KEK, beside the
+    /// failure counters, which Stambha keeps none of; the type, the UUIDs and
+    /// the version are the ones a VEK's state would suggest (inferred).
+    fn owner_state(&self, user: [u8; UUID_BYTES]) -> Result<Vec<u8>> {
+        if !self
+            .class_keys
+            .iter()
+            .any(|keys| keys.owner() == Some(user))
+        {
+            return Err(refuse!(
+                "SEP volume-key KEK state is modeled only for a loaded volume's owner"
+            ));
+        }
+        Ok(dictionary(&[
+            (b"f", wide_number(OWNER)),
+            (b"id", tagged(4, &user)),
+            (b"kid", tagged(4, &user)),
+            (b"kt", number(WRAPPED_KEK as u8)),
+            (b"kv", number(1)),
+            (b"sr", tagged(4, &[0; 8])),
+        ]))
     }
 
     fn report(&mut self, note: &'static str, notes: &mut dyn FnMut(String)) {
@@ -444,9 +555,10 @@ impl VolumeKeys {
         blob
     }
 
-    /// A system-protected VEK, sealed also under the KEK `secret` opens.
+    /// A system-protected VEK, sealed also under the KEK `secret` opens. Its
+    /// user becomes the owner of the volume loaded with this very VEK.
     fn set_user_protection(
-        &self,
+        &mut self,
         blob: &[u8],
         secret: &[u8],
         wrapped_kek: &[u8],
@@ -454,7 +566,12 @@ impl VolumeKeys {
         let volume = Vek::parse(blob)?.volume();
         let vek = self.open_vek(blob, &[], &[])?;
         let kek = self.open_kek(wrapped_kek, secret)?;
-        Ok(self.seal_vek(volume, Some(&*vek), Some((kek.uuid, &*kek.key, &*vek))))
+        let bound = self.seal_vek(volume, Some(&*vek), Some((kek.uuid, &*kek.key, &*vek)));
+        let owner = Vek::parse(&bound)?.owner();
+        for keys in &mut self.class_keys {
+            keys.bind_owner(volume, &vek, owner);
+        }
+        Ok(bound)
     }
 
     /// The VEK in `blob`: system-protected without a KEK and secret,
@@ -538,6 +655,15 @@ impl<'a> Vek<'a> {
 
     fn volume(&self) -> [u8; UUID_BYTES] {
         self.uuid.try_into().unwrap()
+    }
+
+    /// The user a system-protected VEK is bound to. A VEK with only a user
+    /// seal was made for a KEK, not given to a user, and a KEK named like its
+    /// volume is APFS's "Disk User", a password without an account
+    /// (inferred). Trustworthy only once a seal of the VEK opened.
+    fn owner(&self) -> Option<[u8; UUID_BYTES]> {
+        let bound = self.flags & SYSTEM_SEAL != 0 && self.flags & USER_SEAL != 0;
+        (bound && self.kek != self.volume()).then_some(self.kek)
     }
 
     /// Its blob state, the dictionary `_decode_fv_blob_state` reads.

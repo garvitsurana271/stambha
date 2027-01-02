@@ -296,6 +296,11 @@ pub struct Options {
     /// `None` leaves the boot-command handoff unresolved.
     #[serde(default)]
     pub boot_command: Option<BootCommand>,
+    /// The AP nonce generator NVRAM holds (`com.apple.System.boot-nonce`),
+    /// which iBoot publishes as `/chosen boot-nonce`. `None` publishes
+    /// nothing and leaves the manifest as it was without this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_nonce: Option<u64>,
     /// The volume the kernel roots from (`/chosen apfs-preboot-uuid`,
     /// `boot-uuid`, `associated-volume-group`, `boot-objects-path`); `None`
     /// keeps the template's values.
@@ -330,6 +335,7 @@ impl Default for Options {
             security: SecurityPolicy::default(),
             osenvironment: None,
             boot_command: None,
+            boot_nonce: None,
             root: None,
             ecid: None,
             overlay: Vec::new(),

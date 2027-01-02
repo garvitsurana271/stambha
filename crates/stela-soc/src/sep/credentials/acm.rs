@@ -95,8 +95,10 @@
 //! locker, reads as off.
 //!
 //! **Model.** Only PassphraseEntered is added from the AP: PasscodeValidated
-//! comes from the keystore's verify ([`Link::passcode_validated`]), so no
-//! client can claim a passcode it did not give. The global set, other
+//! comes from the keystore's verify ([`Link::passcode_validated`]), and
+//! PasscodeValidated2, the volume owner's, from its volume-key unwrap
+//! ([`Link::owner_validated`]), so no client can claim a passcode it did not
+//! give. The global set, other
 //! credential types, credential lifetimes beyond their context, usage
 //! counts, operation counts, ACL parameters and constraints other than a
 //! boolean, context data parameters other than transport encryption, data
@@ -266,6 +268,9 @@ const HANDLE_TRIES: usize = 8;
 const CREDENTIALS_PER_SET: usize = 16;
 
 pub(super) const PASSCODE_VALIDATED: u32 = 1;
+/// PasscodeValidated2, which names a volume's crypto user and is what macOS's
+/// BootPolicy looks for (`_verifyBootPolicy`).
+const OWNER_VALIDATED: u32 = 10;
 const PASSPHRASE_ENTERED: u32 = 2;
 const CREDENTIAL_HEADER: usize = 0x20;
 const PASSPHRASE_DATA: usize = 0x88;
@@ -319,8 +324,21 @@ pub trait Link {
     /// failing that the extractable password, type 7).
     fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>>;
     fn exists(&self, context: &Handle) -> bool;
-    /// Give `context` a PasscodeValidated credential.
-    fn passcode_validated(&mut self, context: &Handle) -> Result<()>;
+    /// The passphrase `context` stands for: the later of the one its
+    /// PasscodeValidated credential was given for and the one typed into it
+    /// ([`Self::passphrase`]).
+    /// A verify may take the password from one context and credit another,
+    /// and a volume-key unwrap then names the credited one.
+    fn proven_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>>;
+    /// Give `context` a PasscodeValidated credential for `passphrase`, which
+    /// opened a user keybag. It stays in the SEP, for
+    /// [`Self::proven_passphrase`], as long as the credential.
+    fn passcode_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()>;
+    /// Give `context` a PasscodeValidated2 credential: `passphrase` opened a
+    /// volume owner's KEK. That is no keybag verify, so it gives no
+    /// PasscodeValidated, and a later verify of another password takes it
+    /// away.
+    fn owner_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()>;
 }
 
 /// No credential manager: every ACM reference is refused.
@@ -335,16 +353,28 @@ impl Link for Unlinked {
     fn exists(&self, _: &Handle) -> bool {
         false
     }
-    fn passcode_validated(&mut self, _: &Handle) -> Result<()> {
+    fn proven_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        self.passphrase(context)
+    }
+    fn passcode_validated(&mut self, _: &Handle, _: &[u8]) -> Result<()> {
         Err(refuse!(
             "SEP keybag verify names an ACM context, and no credential manager runs"
         ))
+    }
+    fn owner_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()> {
+        self.passcode_validated(context, passphrase)
     }
 }
 
 struct Credential {
     kind: u32,
+    /// [`Credentials::now`] when it was given (+0x10 of its header); a volume
+    /// owner's, when the password behind it was.
+    given: u64,
     data: Zeroizing<Vec<u8>>,
+    /// The passphrase a PasscodeValidated or a PasscodeValidated2 was given
+    /// for, kept as long as the credential. No request reads it.
+    proven: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// One item of a context's storage.
@@ -425,6 +455,48 @@ impl Credentials {
     /// The time, in milliseconds since boot, of the requests that follow.
     pub(in super::super) fn set_time(&mut self, milliseconds: u64) {
         self.now = milliseconds;
+    }
+
+    /// The contexts a volume owner's passcode was verified for
+    /// ([`Link::owner_validated`]), which a BootPolicy request may name as its
+    /// authorization. Deleting a context, or removing the credential from it,
+    /// ends that.
+    pub(in super::super) fn owner_contexts(&self) -> Vec<Handle> {
+        let owned = |set: &&Set| set.credentials.iter().any(|c| c.kind == OWNER_VALIDATED);
+        self.sets
+            .iter()
+            .filter(owned)
+            .map(|set| set.handle)
+            .collect()
+    }
+
+    /// Give `context` one credential of `kind`, in place of an earlier one.
+    fn credit(
+        &mut self,
+        context: &Handle,
+        kind: u32,
+        data: usize,
+        proven: &[u8],
+        given: u64,
+    ) -> Result<()> {
+        let set = self
+            .sets
+            .iter_mut()
+            .find(|set| set.handle == *context)
+            .ok_or(refuse!(
+                "SEP keystore verify's ACM context was deleted before the verify ended"
+            ))?;
+        set.credentials.retain(|credential| credential.kind != kind);
+        if set.credentials.len() >= CREDENTIALS_PER_SET {
+            set.credentials.remove(0);
+        }
+        set.credentials.push(Credential {
+            kind,
+            given,
+            data: Zeroizing::new(vec![0; data]),
+            proven: Some(Zeroizing::new(proven.to_vec())),
+        });
+        Ok(())
     }
 
     /// The contexts in the pool.
@@ -810,13 +882,16 @@ impl Credentials {
         if scope != SCOPE_CONTEXT || handle == GLOBAL_HANDLE {
             return Err(self.global("credential scope other than the context"));
         }
+        let given = self.now;
         let set = self.find(&handle)?;
         if set.credentials.len() >= CREDENTIALS_PER_SET {
             set.credentials.remove(0);
         }
         set.credentials.push(Credential {
             kind,
+            given,
             data: Zeroizing::new(data.to_vec()),
+            proven: None,
         });
         Ok(Vec::new())
     }
@@ -1043,12 +1118,24 @@ impl Credentials {
         if request.handle == GLOBAL_HANDLE {
             return Err(BAD_PARAMETER.into());
         }
-        if request.parameters != 0 {
+        let named = policy == policy::Policy::Boot && request.names_owner()?;
+        if named {
+            self.report(String::from(
+                "BootPolicy for a named user and token is not modeled: it is not satisfied",
+            ));
+        } else if !request.parameters.is_empty()
+            || (policy == policy::Policy::Boot && request.maximum_age != 0)
+        {
             self.report(String::from(
                 "ACL parameters, such as credential age limits, are not evaluated",
             ));
         }
+        let now = self.now;
         let set = self.find(&request.handle)?;
+        let owner = set.credentials.iter().any(|credential| {
+            credential.kind == OWNER_VALIDATED
+                && now.saturating_sub(credential.given) <= policy::OWNER_AGE
+        });
         let passcode = set
             .credentials
             .iter()
@@ -1056,9 +1143,10 @@ impl Credentials {
         let (satisfied, requirement) = match policy {
             policy::Policy::Biometrics => policy::biometrics(version),
             policy::Policy::Watch => policy::watch(),
+            policy::Policy::Boot => policy::boot(owner && !named),
             _ => policy::device_owner(policy, version, passcode),
         };
-        if satisfied && !request.preflight {
+        if satisfied && !request.preflight && policy != policy::Policy::Boot {
             self.report(String::from(
                 "credential usage counts are not kept: a PasscodeValidated credential lasts as long as its context",
             ));
@@ -1069,8 +1157,9 @@ impl Credentials {
     }
 }
 
-impl Link for Credentials {
-    fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+impl Credentials {
+    /// [`Link::passphrase`] and when it was typed.
+    fn typed(&self, context: &Handle) -> Result<(Zeroizing<Vec<u8>>, u64)> {
         let set = self
             .sets
             .iter()
@@ -1083,9 +1172,8 @@ impl Link for Credentials {
             .find(|credential| credential.kind == PASSPHRASE_ENTERED)
         {
             let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
-            return Ok(Zeroizing::new(
-                credential.data[8..8 + length as usize].to_vec(),
-            ));
+            let passphrase = &credential.data[8..8 + length as usize];
+            return Ok((Zeroizing::new(passphrase.to_vec()), credential.given));
         }
         // The passphrase the password sheet sets as context data, or its
         // extractable password when it sets that alone.
@@ -1101,31 +1189,70 @@ impl Link for Credentials {
             .ok_or(refuse!(
                 "SEP keybag verify's ACM context holds no entered passphrase"
             ))?;
-        Ok(item.data.clone())
+        Ok((item.data.clone(), item.set_at))
+    }
+
+    /// [`Link::proven_passphrase`] and when it was verified or typed.
+    fn stands_for(&self, context: &Handle) -> Result<(Zeroizing<Vec<u8>>, u64)> {
+        // The latest of the two kinds: a password typed after a verify is
+        // the one the context stands for now.
+        let set = self.sets.iter().find(|set| set.handle == *context);
+        let latest = set.and_then(|set| {
+            let mut latest = set.credentials.iter().rev();
+            latest.find(|c| matches!(c.kind, PASSCODE_VALIDATED | PASSPHRASE_ENTERED))
+        });
+        let proven = latest.and_then(|c| Some((c.proven.clone()?, c.given)));
+        proven.map_or_else(|| self.typed(context), Ok)
+    }
+}
+
+impl Link for Credentials {
+    fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.typed(context)?.0)
     }
 
     fn exists(&self, context: &Handle) -> bool {
         *context != NULL_HANDLE && self.sets.iter().any(|set| set.handle == *context)
     }
 
-    fn passcode_validated(&mut self, context: &Handle) -> Result<()> {
-        let set = self
-            .sets
-            .iter_mut()
-            .find(|set| set.handle == *context)
-            .ok_or(refuse!(
-                "SEP keybag verify's ACM context was deleted before the verify ended"
-            ))?;
-        set.credentials
-            .retain(|credential| credential.kind != PASSCODE_VALIDATED);
-        if set.credentials.len() >= CREDENTIALS_PER_SET {
-            set.credentials.remove(0);
+    fn proven_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(self.stands_for(context)?.0)
+    }
+
+    fn passcode_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()> {
+        // For another password the context stands for another user, whose
+        // ownership nothing showed.
+        if let Some(set) = self.sets.iter_mut().find(|set| set.handle == *context) {
+            let same = |c: &Credential| c.proven.as_ref().is_some_and(|p| p[..] == *passphrase);
+            if !set
+                .credentials
+                .iter()
+                .any(|c| c.kind == OWNER_VALIDATED && same(c))
+            {
+                set.credentials.retain(|c| c.kind != OWNER_VALIDATED);
+            }
         }
-        set.credentials.push(Credential {
-            kind: PASSCODE_VALIDATED,
-            data: Zeroizing::new(vec![0; PASSCODE_VALIDATED_DATA]),
-        });
-        Ok(())
+        self.credit(
+            context,
+            PASSCODE_VALIDATED,
+            PASSCODE_VALIDATED_DATA,
+            passphrase,
+            self.now,
+        )
+    }
+
+    fn owner_validated(&mut self, context: &Handle, passphrase: &[u8]) -> Result<()> {
+        // Its data (its flags, a user's and a token's UUID) is not modeled:
+        // no request reads it back, and a policy that compares the UUIDs is
+        // not satisfied by it.
+        //
+        // It is as old as the password the context stands for: an unwrap asks
+        // nobody for it again, so it cannot make BootPolicy's time start anew.
+        let given = match self.stands_for(context) {
+            Ok((known, given)) if known[..] == *passphrase => given,
+            _ => self.now,
+        };
+        self.credit(context, OWNER_VALIDATED, 0, passphrase, given)
     }
 }
 

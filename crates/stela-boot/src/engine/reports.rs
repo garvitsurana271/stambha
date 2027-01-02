@@ -803,6 +803,11 @@ pub(super) fn unmodeled_report<H: Host>(
     requests: Vec<String>,
 ) {
     static ORDER_NOTED: AtomicBool = AtomicBool::new(false);
+    for line in machine.take_update_site_lines() {
+        if first_report(&line) {
+            output::arguments(format_args!("UPDATE SITE {line}\n"));
+        }
+    }
     let requirements = machine.take_unmodeled();
     UNMODELED_REPORTED.fetch_add(
         (requirements.len() + requests.len()) as u64,

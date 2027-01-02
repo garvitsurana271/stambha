@@ -154,7 +154,11 @@ fn manifest_integer(manifest: &Manifest, name: &str) -> Result<u64> {
     }
 }
 
-/// Fill the template's typed `manifest-properties` slots with `MANP`.
+/// Fill the template's typed `manifest-properties` slots with `MANP`. A
+/// manifest can carry more properties of a kind than the template has slots:
+/// 26C62's (macOS 27.3) has eleven data properties for ten string slots.
+/// iBoot names none of them, so one without a free slot is appended under its
+/// own name.
 fn manifest_properties(writer: &mut Writer, manifest: &Manifest) -> Result<()> {
     for property in &manifest.properties {
         let (slot, value) = match &property.value {
@@ -178,15 +182,30 @@ fn manifest_properties(writer: &mut Writer, manifest: &Manifest) -> Result<()> {
             .properties
             .iter()
             .find(|p| p.name().starts_with(slot))
-            .map(|p| p.name().to_owned())
-            .ok_or_else(|| refuse!("no free {slot} slot for {name}", slot, name = property.name))?;
+            .map(|p| p.name().to_owned());
+        let value_hex = hex::encode(&value);
+        let source = match free {
+            Some(free) => {
+                node.replace_property(&free, &property.name, value)?;
+                format!("boot manifest MANP, in slot {free}")
+            }
+            None => {
+                require!(
+                    node.property(&property.name).is_none(),
+                    "{MANIFEST_PROPERTIES} already has a property {name}",
+                    MANIFEST_PROPERTIES,
+                    name = property.name
+                );
+                node.set_property(&property.name, value)?;
+                format!("boot manifest MANP, appended: the template has no free {slot} slot")
+            }
+        };
         writer.decisions.push(Decision {
             path: MANIFEST_PROPERTIES.into(),
             property: property.name.clone(),
-            value_hex: hex::encode(&value),
-            source: format!("boot manifest MANP, in slot {free}"),
+            value_hex,
+            source,
         });
-        node.replace_property(&free, &property.name, value)?;
     }
     Ok(())
 }

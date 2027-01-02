@@ -112,6 +112,10 @@ impl ParseState<'_> {
                 }
             }
             TIER2_CHECK => options.tier2_check = true,
+            GUEST_EAPFS => options.update_sites.eapfs = true,
+            GUEST_REDUCED_SECURITY => options.update_sites.reduced_security = true,
+            GUEST_HIDE_FDR_FAILURE => options.update_sites.hide_fdr_failure = true,
+            GUEST_LOCAL_POLICY_TRUST => options.update_sites.local_policy_trust = true,
             PACK_PRELOAD => {
                 let on = match value().ok_or(Error::PackPreload)? {
                     "on" => true,
@@ -190,7 +194,9 @@ impl ParseState<'_> {
             INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
             INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
+            PRODUCTION_BOARD => options.production_board = true,
             SINGLE_USER => options.single_user = true,
+            NO_BASESYSTEM_PIVOT => options.no_basesystem_pivot = true,
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_ORDER_BLENDS => options.gpu_order_blends = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
@@ -530,6 +536,12 @@ impl ParseState<'_> {
                     .map_err(|source| Error::BootCommandOrigin { value, source })?;
                 if options.boot_command.replace(command).is_some() {
                     return Err(Error::DuplicateBootCommand);
+                }
+            }
+            boot_selection::BOOT_NONCE_OPTION => {
+                let generator = number(value().ok_or(Error::MissingBootNonce)?)?;
+                if options.boot_nonce.replace(generator).is_some() {
+                    return Err(Error::DuplicateBootNonce);
                 }
             }
             boot_selection::UPGRADE_OPTION => options.upgrade = true,

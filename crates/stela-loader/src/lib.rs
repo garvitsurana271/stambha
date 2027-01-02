@@ -236,6 +236,11 @@ pub fn select_slice<'a>(
     })
 }
 
+/// The APFS containers `stela-formats`' tests make.
+#[cfg(test)]
+#[path = "../../stela-formats/src/apfs/tests/image.rs"]
+mod apfs_image;
+
 #[cfg(test)]
 mod tests {
     use super::*;

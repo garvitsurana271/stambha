@@ -19,6 +19,8 @@
 #include "compression.h"
 #include "files.h"
 #include "install_report.h"
+#include "ticket_alias.h"
+#include "ticket_copy.h"
 
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
@@ -132,6 +134,15 @@ StelaGPU::installPlugin(void *parameter, wait_result_t)
 	if (!stopping && context && buffer) {
 		gpu->setProperty(STELA_APP_PROPERTY, stelaDeliverApp(context, buffer));
 		stelaTellNoCompression(context, buffer);
+		// Last: it may wait for the Preboot volume, which nothing above needs.
+		// The provider may have gone away during all of the above.
+		auto provider = gpu->getProvider();
+		auto aliases = provider ? OSDynamicCast(OSData, provider->getProperty(STELA_TICKET_ALIAS_PROPERTY)) : nullptr;
+		if (aliases) {
+			int copies = stelaKeepTicketCopies(aliases, context, buffer,
+			    [](void *owner) { return static_cast<StelaGPU *>(owner)->isStopping(); }, gpu);
+			gpu->setProperty("StelaTicketCopies", copies < 0 ? "failed" : copies ? "written" : "current");
+		}
 	}
 	if (buffer) {
 		IOFreeData(buffer, kStelaChunk);

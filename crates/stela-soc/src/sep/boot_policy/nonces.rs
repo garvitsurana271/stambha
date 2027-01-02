@@ -47,14 +47,25 @@
 //!
 //! The native trust policy permits one unauthenticated proposal per nonce
 //! at a time, only for these empty bodies. A proposal belongs to its nonce's
-//! policy epoch ([`Nonces::policy_epoch`]): a commit or reset of that nonce,
-//! or an erase, withdraws it in the same write and requires a fresh
-//! transaction, so a stale proposal cannot commit. The other nonce's commit
-//! leaves it: a software update ends its recoveryOS nonce update while its
-//! local one is still open. xART's own writes, among them the SEP nonce a
-//! software update generates while its local proposal is live, do not stale
-//! it. This conservative conflict refusal is not evidence of Apple's private
-//! SEP arbitration or authorization rules.
+//! policy epoch ([`Nonces::policy_epoch`]): a commit of that nonce or an
+//! erase withdraws it in the same write and requires a fresh transaction, so
+//! a stale proposal cannot commit. The other nonce's commit leaves it: a
+//! software update ends its recoveryOS nonce update while its local one is
+//! still open. xART's own writes, among them the SEP nonce a software update
+//! generates while its local proposal is live, do not stale it. This
+//! conservative conflict refusal is not evidence of Apple's private SEP
+//! arbitration or authorization rules.
+//!
+//! **Reset** withdraws the proposal alone. The committed nonce is what the
+//! blessed policy is bound to, and no caller resets to be rid of it (26C91):
+//! the update brain resets both nonces when a stashed update is cancelled
+//! (`_reset_bootpolicy_nonces`, from `_MSUCommitStashWithPreflight_server`),
+//! and `kernelmanagerd`, `BootabilityBrain` and restored on their failure
+//! paths, all with an installed macOS that is to go on booting, or on a first
+//! install with nothing committed yet. libbootpolicy's own local reset goes
+//! on to `__remove_garbage_policies`, which asks for the blessed digests (16,
+//! 14) to know which policy files to keep. Only an erase clears a committed
+//! nonce, and it does so in the store.
 use super::{HEADER_BYTES, SUCCESS, delivered, not_supported, reply_header};
 use crate::sep::{
     Entropy,
@@ -141,6 +152,31 @@ fn stored<B: Backend>(store: &Nonces<B>, which: PolicyNonce) -> crate::Result<Op
     }
 }
 
+/// The digest of the local nonce update in progress, which a policy made
+/// during it binds as `lpnh`.
+pub(super) fn proposed_local<B: Backend>(
+    store: &Nonces<B>,
+) -> crate::Result<[u8; policy::DIGEST_BYTES]> {
+    let update = stored(store, PolicyNonce::MacOs)?.ok_or(refuse!(
+        "SEP LocalPolicy creation is outside a local policy nonce update"
+    ))?;
+    Ok(update.proposed_digest())
+}
+
+/// The digests a system recoveryOS policy of this machine can bind as
+/// `ronh`: the committed nonce's, and the live proposal's.
+pub(super) fn recovery_digests<B: Backend>(
+    store: &Nonces<B>,
+) -> crate::Result<alloc::vec::Vec<[u8; policy::DIGEST_BYTES]>> {
+    let committed = policy::committed_digest(store, PolicyNonce::Recovery)?;
+    // A stale proposal binds nothing, and leaves the committed policy as it is.
+    let proposed = stored(store, PolicyNonce::Recovery).ok().flatten();
+    Ok(committed
+        .into_iter()
+        .chain(proposed.map(|update| update.proposed_digest()))
+        .collect())
+}
+
 /// The proposals themselves are durable in the store; only the staged first
 /// recoveryOS nonce is kept here, for the boot that set it.
 #[derive(Default)]
@@ -155,18 +191,6 @@ impl PolicyNonces {
     /// whose recoveryOS LocalPolicy setup had Apple sign for its digest.
     pub(super) fn set_first_recovery(&mut self, nonce: [u8; POLICY_NONCE_BYTES]) {
         self.first_recovery = Some(Zeroizing::new(nonce));
-    }
-
-    /// The digest of the local nonce update in progress, which a policy made
-    /// during it binds as `lpnh`.
-    pub(super) fn proposed_local<B: Backend>(
-        &self,
-        store: &Nonces<B>,
-    ) -> crate::Result<[u8; policy::DIGEST_BYTES]> {
-        let update = stored(store, PolicyNonce::MacOs)?.ok_or(refuse!(
-            "SEP LocalPolicy creation is outside a local policy nonce update"
-        ))?;
-        Ok(update.proposed_digest())
     }
 
     pub(super) fn request<B: Backend>(
@@ -301,9 +325,8 @@ impl PolicyNonces {
             policy::commit(store, update).map_err(Refusal::unanswerable)?;
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else if command == nonce.reset {
-            // Withdraw the policy nonce and discard the live proposal in one
-            // write. The store owns uncertain commit poisoning, including
-            // failed reset.
+            // Discard the live proposal, if any. The store owns uncertain
+            // commit poisoning, including failed reset.
             policy::reset(store, nonce.which).map_err(Refusal::unanswerable)?;
             payload.output(&header).map_err(Refusal::unanswerable)?;
         } else {

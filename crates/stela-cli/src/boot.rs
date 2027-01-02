@@ -1263,6 +1263,8 @@ impl Prepare {
                     self.boot_args.as_deref().unwrap_or(DEFAULT_BOOT_ARGS),
                 )?,
             }),
+            // Only an update's start publishes NVRAM's AP nonce generator.
+            boot_nonce: None,
             // A restore ramdisk roots from itself as `md0`; an installed
             // system's root is named from its disk (`stela_loader::installed`).
             root: self.restore.then_some(Root::Ramdisk),

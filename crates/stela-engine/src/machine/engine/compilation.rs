@@ -1098,17 +1098,25 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // Blocks end before a device site, which no entry context names:
         // the store neither gives nor takes its page's blocks.
         let sited = !variant.single && self.page_has_device_sites(physical);
+        // Nor does the store name a block that ends before an update site
+        // ([`super::update_sites`]).
+        let update_site = self.before_update_site(physical, source);
         if let Some(fetched) = self.hle_compile(pc, physical, variant, source)? {
             return Ok(Some(fetched));
         }
         let reading = self.host.counter();
-        let stored = match variant.single || sited {
+        let stored = match variant.single || sited || update_site.is_some() {
             true => None,
             false => self.stored_page(pc, physical, source),
         };
         self.statistics.page_ticks += self.host.counter().wrapping_sub(reading);
         let preparation = self.preparation(variant);
         preparation.admit(source);
+        if update_site == Some(0) {
+            return self
+                .install_update_site(pc, physical, variant, source)
+                .map(Some);
+        }
         if sited && self.device_site(physical) {
             return self
                 .install_device_stub(pc, physical, variant, source)
@@ -1269,6 +1277,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .map_or(limit, |site| site.min(limit)),
             false => limit,
         };
+        let limit = update_site.map_or(limit, |site| site.min(limit));
         let prepared = preparation.prepare_window(source, pc, limit, whole);
         #[cfg(all(feature = "std", feature = "native-profile"))]
         if let Some(metrics) = &mut self.preparation_metrics {
@@ -1716,7 +1725,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 terminal,
                 physical,
             ));
-        } else if !single && !self.device_site(physical) {
+        } else if !single && !self.update_sites.installing && !self.device_site(physical) {
             let (successor, dynamic) = self
                 .complete_pointer_natively(code, code_bytes, terminal_pc, terminal)
                 .unwrap_or_default();
@@ -2754,7 +2763,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.retire_before(index, next_pc);
                 self.cpu.pc = next_pc;
                 let word = self.exit_word(index, next_pc)?;
-                self.completing(next_pc, |machine| machine.pointer_authentication(word))
+                let block = &self.code.blocks[index];
+                let physical = block.physical.wrapping_add(next_pc.wrapping_sub(block.pc));
+                self.completing(next_pc, |machine| {
+                    match machine.update_site(word, physical) {
+                        Some(step) => step,
+                        None => machine.pointer_authentication(word),
+                    }
+                })
             }
             Ok(ExitKind::Amx) => {
                 self.retire_before(index, next_pc);

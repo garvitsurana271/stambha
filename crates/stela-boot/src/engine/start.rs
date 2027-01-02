@@ -66,6 +66,7 @@ fn from_disk(
     let mut defaults = boot_bundle::Options {
         ecid: options.ecid,
         boot_command: options.boot_command,
+        boot_nonce: options.boot_nonce,
         boot_args: format!(
             "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1 \
              bcom.feature.flags=0x4",
@@ -109,6 +110,10 @@ fn from_disk(
     if single_user {
         defaults.boot_args.push_str(" -s");
     }
+    if options.no_basesystem_pivot && !options.upgrade && options.recovery.is_none() {
+        defaults.boot_args.push(' ');
+        defaults.boot_args.push_str(installed::NO_PIVOT_BOOT_ARG);
+    }
     bundle_repair::boot(if options.bundle_repair {
         stela_boot_core::bundle_repair::Boot::Repair
     } else if options.single_user {
@@ -116,6 +121,16 @@ fn from_disk(
     } else {
         stela_boot_core::bundle_repair::Boot::Normal
     });
+    if options.boot_command == Some(stela_loader::handoff::BootCommand::PostUpgrade)
+        && !options.update_sites.eapfs
+    {
+        output::arguments(format_args!(
+            "UPDATE this start finishes a macOS update that ran without {}: its ramdisk will \
+             have left the update's Cryptex1 out, and the start after this one will probably \
+             be of the old macOS, which takes the update back\n",
+            stela_boot_core::options::GUEST_EAPFS
+        ));
+    }
     let mut ecid = options.ecid;
     let result = if options.upgrade {
         bundle::upgrade_from_disk(partition, options.boot_volume, &defaults)
@@ -127,6 +142,11 @@ fn from_disk(
             volume: options.boot_volume,
             kexts: &kexts,
             adopt_ecid,
+            board: if options.production_board {
+                installed::TicketBoard::Production
+            } else {
+                installed::TicketBoard::Installed
+            },
             ..installed::Request::default()
         };
         let mut defaults = defaults;
@@ -146,6 +166,13 @@ fn from_disk(
         options.ecid = ecid;
     }
     let files = result.unwrap_or_else(|error| {
+        // NVRAM's request for the update went as this start was chosen.
+        if options.upgrade {
+            output::fatal(format_args!(
+                "the macOS update was not started: {error}. The next start is of the macOS \
+                 that was there before, where the update must be prepared again"
+            ));
+        }
         output::fatal(format_args!(
             "no boot bundle could be built from the Preboot volume: {error}"
         ))
@@ -680,6 +707,31 @@ fn open_host(
         options.development_board = manifest
             .target
             .is_some_and(|target| target.device_class.ends_with("dev"));
+        // Only the installed system starts as another board.
+        if options.production_board && built.is_some() && !options.upgrade {
+            // The kext keeps the production board's copy whichever board
+            // this boot is, so the boot after an update's is the AP one.
+            options.ticket_alias = manifest
+                .sources
+                .iter()
+                .find(|source| source.component == "Cryptex1 manifest")
+                .and_then(|source| stela_loader::stela_gpu::ticket_alias(&source.member));
+            if options.ticket_alias.is_none() {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD has no personalized Cryptex1 ticket to keep a copy of\n"
+                ));
+            } else if options.development_board {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD unavailable: no copy apticket.<target>ap.<ECID>.im4m holds the \
+                     development board's ticket yet; the system starts as its development board, \
+                     and its graphics kext writes the copy for the next start\n"
+                ));
+            } else {
+                output::arguments(format_args!(
+                    "PRODUCTION BOARD the system starts as a production board\n"
+                ));
+            }
+        }
         // A bundle runs at the DRAM base it was prepared for, its SoC's.
         if options.bundle && !options.dram_explicit {
             let base = manifest.options.dram_base;
@@ -1340,6 +1392,22 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
         hardware_step("describe-host");
         describe_host(&mut assigned.tree, gpu_gates.len(), canonical_ram.target());
     }
+    #[cfg(feature = "nvk")]
+    if let (Some(assigned), Some(record)) = (&mut assigned, &options.ticket_alias) {
+        for index in 0..gpu_gates.len() {
+            if let Err(error) =
+                stela_loader::stela_gpu::set_ticket_alias(&mut assigned.tree, index, record.clone())
+            {
+                crate::status::warn(&alloc::format!(
+                    "GPU {index}'s Cryptex1 ticket aliases have no place: {error}"
+                ));
+            }
+        }
+        output::arguments(format_args!(
+            "PRODUCTION BOARD the graphics kext keeps the Cryptex1 tickets' copies ({} gates)\n",
+            gpu_gates.len()
+        ));
+    }
     hardware_step("board");
     if let Some(assigned) = &assigned {
         board = Some(assigned_board(
@@ -1715,6 +1783,7 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         share_aliases: options.share_aliases(),
         refill_cap: options.refill_cap(),
         hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
+        update_sites: options.update_sites,
         tier2: super::tier2_options(options),
     };
     // The loader handle's last RAM copy preceded canonical registration; its

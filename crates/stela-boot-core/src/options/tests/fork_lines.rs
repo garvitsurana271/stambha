@@ -99,8 +99,32 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 32] {
+fn forks() -> [Fork; 36] {
     [
+        Fork {
+            valid: &["--guest-local-policy-trust"],
+            set: |o, _| o.update_sites.local_policy_trust = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--guest-hide-fdr-failure"],
+            set: |o, _| o.update_sites.hide_fdr_failure = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--guest-reduced-security"],
+            set: |o, _| o.update_sites.reduced_security = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--guest-eapfs"],
+            set: |o, _| o.update_sites.eapfs = true,
+            bad: &[],
+            duplicate: None,
+        },
         Fork {
             valid: &["--acpi-hardware"],
             set: |o, _| o.acpi_hardware = true,

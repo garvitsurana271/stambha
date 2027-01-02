@@ -1429,6 +1429,8 @@ fn run_machine<H: Host>(
         output::arguments(format_args!("HLE {}\n", hle.describe(&options.hle_off)));
     }
     machine.set_hle(hle);
+    machine.set_update_sites(options.update_sites);
+    output::arguments(format_args!("{}", update_sites_line(options)));
     let tier2 = tier2_options(options);
     machine.set_tier2(tier2);
     output::arguments(format_args!("{}", tier2_line(tier2)));
@@ -1909,6 +1911,19 @@ pub(crate) fn tier2_options(
     options
         .tier2_runs()
         .then(|| stela_engine::machine::engine::tier2::Tier2Options::on(options.tier2_check))
+}
+
+/// The boot's line naming the answers to macOS's updater the engine corrects,
+/// none with every option off.
+fn update_sites_line(options: &stela_boot_core::options::System) -> String {
+    match options.update_sites == Default::default() {
+        true => String::new(),
+        false => format!(
+            "UPDATE SITES on for a macOS software update: {:?}; what they do is logged as \
+             UPDATE SITE lines, once each\n",
+            options.update_sites
+        ),
+    }
 }
 
 /// The boot's line saying whether tier 2 runs.

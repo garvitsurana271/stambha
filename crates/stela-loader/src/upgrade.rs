@@ -24,7 +24,8 @@ use crate::{
     boot_policy::OsEnvironment,
     boot_selection::{BootVolume, VolumeType, uuid_text},
     im4m, im4p,
-    installed::{COMPONENT_LIMIT, KERNEL_LIMIT},
+    installed::{COMPONENT_LIMIT, KERNEL_LIMIT, plist_string},
+    kernel_collection::KernelCollection,
     local_policy::PolicyAuthority,
     root_selection::Root,
 };
@@ -37,8 +38,8 @@ use stela_contracts::refuse;
 use {
     stela_formats::apfs, stela_formats::apfs::ApfsError, stela_formats::apfs::Container,
     stela_formats::apfs::FileKind, stela_formats::apfs::Volume,
-    stela_formats::apfs::volume::ROOT_DIR_INO_NUM, stela_formats::img4,
-    stela_formats::payload::ReadAt, stela_formats::sha256,
+    stela_formats::apfs::volume::ROOT_DIR_INO_NUM, stela_formats::builds, stela_formats::img4,
+    stela_formats::payload::ReadAt, stela_formats::preboot, stela_formats::sha256,
 };
 
 /// The variant recorded for a bundle read from an Update volume.
@@ -216,6 +217,125 @@ fn inventory(root: &[Staged], firmware: Option<&[Staged]>) -> String {
         }
     }
     out
+}
+
+/// The kext whose `link_version__` the AP compares with the display
+/// coprocessor's, and that file-local variable's symbol. Release kernels keep
+/// it (26B123 and 26C62; [`builds::Build::dcp_link_version`]).
+const LINK_KEXT: &str = "com.apple.iokit.IOMobileGraphicsFamily-DCP";
+const LINK_VERSION: &str = "__ZL14link_version__";
+/// The step that refuses an update for its display link. iBoot has none: its
+/// coprocessor's firmware comes with the update.
+const LINK_STEP: &str = "dcp-link";
+
+/// The display coprocessor link version the update's kernel expects, when
+/// Stambha's display model speaks it. The kernel panics on any other ("link
+/// version mismatch"), after its ramdisk has begun, so an update of another
+/// is refused while the disk is still untouched. Only the version is
+/// compared: a kernel that kept it and changed the display's methods is not
+/// told apart.
+fn dcp_link(kernel: &[u8]) -> Result<u32, Failure> {
+    let refused = |why: String| {
+        let mut known: Vec<u32> = builds::RECOVERED
+            .iter()
+            .map(|build| build.dcp_link_version)
+            .collect();
+        known.dedup();
+        Failure {
+            result: IBEC_FAILURE,
+            step: LINK_STEP,
+            detail: format!("{why}; this Stambha knows {known:?}, and a newer one may know it"),
+        }
+    };
+    let version = KernelCollection::parse(kernel)
+        .and_then(|collection| collection.variable(kernel, LINK_KEXT, LINK_VERSION))
+        .map_err(|error| {
+            refused(format!(
+                "the update's display coprocessor link is not known ({error})"
+            ))
+        })?;
+    if !builds::RECOVERED
+        .iter()
+        .any(|build| build.dcp_link_version == version)
+    {
+        return Err(refused(format!(
+            "the update's display coprocessor link is version {version}"
+        )));
+    }
+    Ok(version)
+}
+
+/// Whether a Cryptex1 ticket of this machine is named for `target`'s
+/// development board. A Preboot volume that does not read names none, and is
+/// no reason to refuse the update: `gaps` has why.
+fn runs_as_development<R: ReadAt>(
+    container: &mut Container<R>,
+    ecid: Option<u64>,
+    target: &str,
+    gaps: &mut Vec<String>,
+) -> bool {
+    match preboot::cryptex1_ticket_boards(container, ecid) {
+        Ok(boards) => boards.iter().any(|board| *board == format!("{target}dev")),
+        Err(error) => {
+            gaps.push(format!(
+                "the Cryptex1 tickets could not be read: {error}; the update runs as the \
+                 production board"
+            ));
+            false
+        }
+    }
+}
+
+/// The product version and build an update installs, from the
+/// `SystemVersion.plist` of its proposed Cryptex1
+/// ([`preboot::proposed_system_versions`]): the boot bundle admits a build,
+/// and picks its protocol values, by name. Without exactly one that names
+/// both, or when the build it names would be served another display link than
+/// `link`, its kernel's, the newest build of that link stands in and the
+/// second value says why, so that a staged update is not refused for what
+/// macOS wrote beside it.
+fn target_version(proposed: &[(String, Vec<u8>)], link: u32) -> ((String, String), Option<String>) {
+    let stand_in = |why: String| {
+        let known = builds::RECOVERED
+            .iter()
+            .find(|build| build.dcp_link_version == link)
+            .unwrap_or(builds::DEFAULT);
+        (
+            (known.version.to_string(), known.build.to_string()),
+            Some(format!(
+                "{why}; the update boots with the protocol values of {} ({}), whose display \
+                 coprocessor link is its kernel's",
+                known.build, known.version
+            )),
+        )
+    };
+    let [(path, bytes)] = proposed else {
+        return stand_in(format!(
+            "Preboot has {} readable proposed Cryptex1 SystemVersion.plist files, not one",
+            proposed.len()
+        ));
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return stand_in(format!("{path} is not UTF-8"));
+    };
+    let field = |key: &str| {
+        let value = plist_string(text, key).ok().flatten();
+        value.filter(|value| !value.is_empty())
+    };
+    let (Some(version), Some(build)) = (field("ProductVersion"), field("ProductBuildVersion"))
+    else {
+        return stand_in(format!(
+            "{path} names no ProductVersion and ProductBuildVersion"
+        ));
+    };
+    match builds::find(&build) {
+        Ok(values) if values.dcp_link_version != link => stand_in(format!(
+            "{path} names {build}, which would be served link {}",
+            values.dcp_link_version
+        )),
+        // A build of another macOS version is refused by the bundle.
+        _ => ((version, build), None),
+    }
 }
 
 /// The manifest tag an object was personalized under: its payload type.
@@ -671,6 +791,7 @@ pub fn prepare<R: ReadAt>(
             refuse!("{failure}", %failure)
         })?;
     }
+    let link = dcp_link(&kernel.bytes).map_err(|failure| refuse!("{failure}", %failure))?;
     let tree = DeviceTree::parse(&device_tree.bytes)
         .map_err(|error| refuse!("update DeviceTree: {error}", %error))?;
     let product_type = tree
@@ -687,13 +808,25 @@ pub fn prepare<R: ReadAt>(
         Some(im4m::Value::Integer(v)) => u32::try_from(*v).ok(),
         _ => None,
     };
+    // A development install's update runs as its development board: the
+    // update ramdisk's restored_update hides FDR failures only for a
+    // hw-model ending in DEV (26B131 0x10014b730), and a development restore
+    // left FDR unprovisioned. The name of this machine's Cryptex1 ticket
+    // tells, even when a copy also names it after the production board.
+    let target = target_type.to_ascii_lowercase();
+    let mut gaps = Vec::new();
+    let development = runs_as_development(reader.container, options.ecid, &target, &mut gaps);
+    // A Preboot volume that does not read names none either.
+    let proposed = preboot::proposed_system_versions(reader.container).unwrap_or_default();
+    let ((product_version, product_build), version_gap) = target_version(&proposed, link);
+    gaps.extend(version_gap);
     let extra: Vec<Input> = trust_caches.iter().skip(1).map(Decoded::input).collect();
     let inputs = Inputs {
         target: Target {
             product_type,
-            device_class: format!("{}ap", target_type.to_ascii_lowercase()),
-            product_version: String::new(),
-            product_build: String::new(),
+            device_class: format!("{target}{}", if development { "dev" } else { "ap" }),
+            product_version,
+            product_build,
             variant: UPDATE_VARIANT.into(),
             chip_id: id("CHIP"),
             board_id: id("BORD"),
@@ -737,6 +870,7 @@ pub fn prepare<R: ReadAt>(
         source: ramdisk.source,
     };
     let mut bundle = boot_bundle::prepare_owned(&inputs, owned, &options)?;
+    bundle.manifest.unresolved.extend(gaps);
     if manifest_bytes.is_none() {
         bundle
             .manifest
@@ -830,6 +964,9 @@ pub fn prepare_disk<R: ReadAt>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apfs_image::Image;
+    use crate::installed::tests::Memory;
+    use stela_formats::apfs::volume::APFS_VOL_ROLE_PREBOOT;
 
     fn staged(path: &str, kind: Option<&[u8; 4]>) -> Staged {
         Staged {
@@ -1020,6 +1157,153 @@ mod tests {
         })
         .unwrap();
         assert_eq!((taken, set_aside), (usual, None));
+    }
+
+    fn system_version(version: &str, build: &str) -> Vec<u8> {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+             \t<key>ProductBuildVersion</key>\n\t<string>{build}</string>\n\
+             \t<key>ProductVersion</key>\n\t<string>{version}</string>\n</dict>\n</plist>\n"
+        )
+        .into_bytes()
+    }
+
+    fn proposed(bytes: Vec<u8>) -> (String, Vec<u8>) {
+        ("G/cryptex1/proposed/SystemVersion.plist".into(), bytes)
+    }
+
+    #[test]
+    fn an_update_boots_as_the_build_its_proposed_cryptex1_names() {
+        // Without a name the bundle refused "macOS build  is not supported".
+        assert!(builds::find("").is_err());
+        let ((version, build), gap) =
+            target_version(&[proposed(system_version("27.2.1", "26B131"))], 213);
+        assert_eq!(
+            (version.as_str(), build.as_str(), gap),
+            ("27.2.1", "26B131", None)
+        );
+        // The bundle admits it with its nearest build's values.
+        assert_eq!(builds::find(&build).unwrap().build, "26B123");
+        // Another macOS version stays named, for the bundle to refuse.
+        let other = target_version(&[proposed(system_version("28.0", "27A100"))], 214);
+        assert_eq!(other.0.1, "27A100");
+        assert!(builds::find(&other.0.1).is_err());
+    }
+
+    #[test]
+    fn without_one_readable_proposed_cryptex1_the_kernels_link_picks_the_build() {
+        let truncated = b"<plist><dict><key>ProductVersion</key><string>27.2".to_vec();
+        for (files, why) in [
+            (vec![], "0 readable proposed"),
+            (
+                vec![
+                    proposed(system_version("27.2.1", "26B131")),
+                    proposed(system_version("27.3", "26C62")),
+                ],
+                "2 readable proposed",
+            ),
+            (vec![proposed(Vec::new())], "names no ProductVersion"),
+            (
+                vec![proposed(b"bplist00".to_vec())],
+                "names no ProductVersion",
+            ),
+            (vec![proposed(truncated)], "names no ProductVersion"),
+            (
+                vec![proposed(system_version("27.2.1", ""))],
+                "names no ProductVersion",
+            ),
+            (vec![proposed(vec![0xff, 0xfe])], "is not UTF-8"),
+        ] {
+            for (link, stands_in) in [(214, "26C62"), (213, "26B123"), (211, "26A434")] {
+                let ((_, build), gap) = target_version(&files, link);
+                assert_eq!(build, stands_in);
+                assert_eq!(builds::find(&build).unwrap().dcp_link_version, link);
+                let gap = gap.unwrap();
+                assert!(gap.contains(why), "{gap}");
+                assert!(
+                    gap.contains(&format!("protocol values of {stands_in}")),
+                    "{gap}"
+                );
+            }
+        }
+        // So does the link of a build whose nearest one has another.
+        let early = [proposed(system_version("27.3", "26C50"))];
+        let ((_, build), gap) = target_version(&early, 214);
+        assert_eq!(build, "26C62");
+        assert!(gap.unwrap().contains("names 26C50"));
+    }
+
+    #[test]
+    fn an_update_beside_a_preboot_volume_that_does_not_read_runs_as_the_production_board() {
+        let ticket = "group/cryptex1/current/apticket.j473dev.1A2B.im4m";
+        let runs = |damaged: bool| {
+            let mut image = Image::new();
+            let files = image.files(&[(ticket, b"ticket")], false);
+            image.volume(APFS_VOL_ROLE_PREBOOT, [0x11; 16], files, &[]);
+            let mut bytes = image.finish();
+            if damaged {
+                // The checksum of the tree this name is in no longer holds.
+                let name = b"apticket.j473dev";
+                let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+                bytes[at] ^= 1;
+            }
+            let mut container = Container::open(Memory(bytes), 0).unwrap();
+            let boards = preboot::cryptex1_ticket_boards(&mut container, None);
+            assert_eq!(boards.is_err(), damaged);
+            let mut gaps = Vec::new();
+            let development = runs_as_development(&mut container, None, "j473", &mut gaps);
+            (development, gaps.join("\n"))
+        };
+        assert_eq!(runs(false), (true, String::new()));
+        let (development, gaps) = runs(true);
+        assert!(!development);
+        assert!(
+            gaps.contains("the Cryptex1 tickets could not be read"),
+            "{gaps}"
+        );
+    }
+
+    #[test]
+    fn an_update_whose_kernel_expects_an_unknown_display_link_is_refused() {
+        use crate::kernel_collection::tests::kext_fixture;
+        for link in [211, 213, 214] {
+            let kernel = kext_fixture(LINK_KEXT, &[LINK_VERSION], link);
+            assert_eq!(dcp_link(&kernel).unwrap(), link);
+        }
+        for (kernel, why) in [
+            (
+                kext_fixture(LINK_KEXT, &[LINK_VERSION], 299),
+                "link is version 299; this Stambha knows [214, 213, 211]",
+            ),
+            (
+                kext_fixture(LINK_KEXT, &["_other"], 214),
+                "link is not known",
+            ),
+            (
+                kext_fixture("com.example.kext", &[LINK_VERSION], 214),
+                "link is not known",
+            ),
+            (b"not a kernelcache".to_vec(), "link is not known"),
+            (Vec::new(), "link is not known"),
+        ] {
+            let failure = dcp_link(&kernel).unwrap_err();
+            assert_eq!((failure.result, failure.step), (IBEC_FAILURE, LINK_STEP));
+            assert!(failure.detail.contains(why), "{}", failure.detail);
+            assert!(failure.detail.contains("this Stambha knows"));
+        }
+    }
+
+    /// The kernelcache of 26C62 itself (`~/re`, never in the repository).
+    #[test]
+    fn the_link_version_of_26c62s_kernelcache_is_the_recorded_one() {
+        let path = std::env::var_os("HOME")
+            .map(|home| std::path::Path::new(&home).join("re/kc-26C62/kernelcache.img"));
+        let Some(kernel) = path.and_then(|path| std::fs::read(path).ok()) else {
+            std::eprintln!("SKIPPED: ~/re/kc-26C62/kernelcache.img is absent");
+            return;
+        };
+        let expected = builds::find("26C62").unwrap().dcp_link_version;
+        assert_eq!(dcp_link(&kernel).unwrap(), expected);
     }
 
     #[test]

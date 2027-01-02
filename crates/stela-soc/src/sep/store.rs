@@ -273,9 +273,10 @@ impl<B: Backend> Nonces<B> {
     }
 
     /// What a pending update of the `which` policy nonce binds to: it changes
-    /// with every commit or reset of that nonce and every erase, and with
-    /// nothing else. The other nonce's commits leave it (a software update
-    /// ends its recoveryOS nonce update while its local one is still open).
+    /// with every commit of that nonce and every erase, and with nothing else:
+    /// a reset withdraws the proposal itself. The other nonce's commits leave
+    /// it (a software update ends its recoveryOS nonce update while its local
+    /// one is still open).
     /// xART's writes (the SEP nonce a software update's personalization
     /// generates, firmware and AP slot commitments) leave it, so they do not
     /// stale a proposal that update made. It is durable, as the proposals
@@ -397,19 +398,19 @@ impl<B: Backend> Nonces<B> {
     }
 
     /// Commit a BootPolicy nonce (the SEP keeps the raw nonce; its SHA-384
-    /// digest is the policy's `ronh`/`lpnh`). `None` clears it. In the same
-    /// write the nonce's epoch advances and its proposal, which can no
+    /// digest is the policy's `ronh`/`lpnh`). Only an erase clears it. In the
+    /// same write the nonce's epoch advances and its proposal, which can no
     /// longer commit, is withdrawn: an update's `end` commits its proposal
     /// and ends it at once.
     pub fn commit_policy_nonce(
         &mut self,
         which: PolicyNonce,
-        nonce: Option<[u8; POLICY_NONCE_BYTES]>,
+        nonce: [u8; POLICY_NONCE_BYTES],
     ) -> Result<()> {
         let mut next = self.state()?.clone();
         match which {
-            PolicyNonce::Recovery => next.recovery_policy = nonce,
-            PolicyNonce::MacOs => next.macos_policy = nonce,
+            PolicyNonce::Recovery => next.recovery_policy = Some(nonce),
+            PolicyNonce::MacOs => next.macos_policy = Some(nonce),
         }
         let epoch = &mut next.policy_epochs[which as usize];
         *epoch = epoch.wrapping_add(1);
@@ -795,7 +796,7 @@ mod tests {
             .propose(PolicyNonce::Recovery, Some([7; 32]))
             .unwrap();
         reopened
-            .commit_policy_nonce(PolicyNonce::MacOs, Some([9; 32]))
+            .commit_policy_nonce(PolicyNonce::MacOs, [9; 32])
             .unwrap();
         let mut reopened = Nonces::open(&roots(), reopened.into_backend()).unwrap();
         assert_eq!(reopened.policy_epoch(PolicyNonce::MacOs), Ok(1));

@@ -85,6 +85,9 @@ pub const ALT_BOOT_VOLUME: &[u8] = b"alt-boot-volume";
 pub const BOOT_COMMAND: &[u8] = b"boot-command";
 pub const ONE_TIME_BOOT_COMMAND: &[u8] = b"one-time-boot-command";
 pub const RECOVERY_BOOT_MODE: &[u8] = b"recovery-boot-mode";
+/// AppleMobileApNonce's generator of the AP nonce, which a software update
+/// is personalized for.
+pub const BOOT_NONCE: &[u8] = b"com.apple.System.boot-nonce";
 pub const AUTO_BOOT: &[u8] = b"auto-boot";
 pub const AUTO_BOOT_ONCE: &[u8] = b"auto-boot-once";
 pub const UPGRADE_RETRY: &[u8] = b"upgrade-retry";
@@ -370,6 +373,9 @@ pub struct Selection {
     /// A macOS boot that is the automatic Metal plugin repair's maintenance
     /// boot (`--bundle-repair`), which [`BUNDLE_REPAIR`] asked for.
     pub bundle_repair: bool,
+    /// A software update's AP nonce generator ([`BOOT_NONCE`]), for
+    /// `--boot-nonce`.
+    pub boot_nonce: Option<u64>,
 }
 
 impl Selection {
@@ -442,6 +448,7 @@ pub fn select(variables: &Variables) -> Result<Selection> {
         paired_on_disk: false,
         system_on_disk: false,
         bundle_repair: false,
+        boot_nonce: None,
     };
     if let Some(value) = lookup(variables, AUTO_BOOT)
         && !flag(AUTO_BOOT, value)?
@@ -496,6 +503,7 @@ pub fn select(variables: &Variables) -> Result<Selection> {
         }
         selection.target = Target::Upgrade;
         selection.command = Some(Command::Upgrade);
+        selection.boot_nonce = boot_nonce(variables);
         check_volume(&selection)?;
         return Ok(selection);
     }
@@ -651,8 +659,24 @@ pub const NO_RECOVERY_REFUSAL: &str = "NVRAM boots recoveryOS";
 /// A macOS boot that is the automatic Metal plugin repair's single-user
 /// maintenance boot ([`BUNDLE_REPAIR`]).
 pub const BUNDLE_REPAIR_OPTION: &str = "--bundle-repair";
+/// The AP nonce generator iBoot publishes as `/chosen boot-nonce`, passed
+/// for a software update's start ([`boot_nonce`]).
+pub const BOOT_NONCE_OPTION: &str = "--boot-nonce";
+
+/// NVRAM's AP nonce generator ([`BOOT_NONCE`]) in the one form
+/// AppleMobileApNonce takes, `0x` and sixteen hexadecimal digits (26A434
+/// `_retrieveNonce`); `None` when it holds none.
+fn boot_nonce(variables: &Variables) -> Option<u64> {
+    let text = core::str::from_utf8(strip(lookup(variables, BOOT_NONCE)?)).ok()?;
+    let digits = text.strip_prefix("0x")?;
+    (digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(digits, 16).ok())
+        .flatten()
+}
+
 /// What the engine is told only by NVRAM.
-const NVRAM_OPTIONS: [&str; 7] = [
+const NVRAM_OPTIONS: [&str; 8] = [
+    BOOT_NONCE_OPTION,
     BOOT_VOLUME_OPTION,
     SAFE_BOOT_OPTION,
     UPGRADE_OPTION,
@@ -737,7 +761,18 @@ pub fn route(options: &str, selection: Option<&Selection>) -> Result<(String, St
                 crate::handoff::BootCommand::Upgrade,
             )?;
             extra.push(UPGRADE_OPTION.into());
-            format!("macOS update from the Update volume ({reasons})")
+            let mut log = format!("macOS update from the Update volume ({reasons})");
+            match selection.boot_nonce {
+                Some(generator) => {
+                    extra.push(BOOT_NONCE_OPTION.into());
+                    extra.push(format!("{generator:#018x}"));
+                }
+                None => log.push_str(
+                    "; NVRAM holds no com.apple.System.boot-nonce generator, so the update may \
+                     refuse its personalized files",
+                ),
+            }
+            log
         }
         Target::RecoveryMode => {
             return Err(refuse!(

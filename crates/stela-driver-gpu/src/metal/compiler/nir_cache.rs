@@ -127,9 +127,11 @@ impl NirCache {
     }
 
     /// Keeps `shader`, `bytes` of NIR, under `key`; lent once when `lent`.
-    /// Shaders over a quarter of the budget are not kept, and an equal key
-    /// already held keeps its own: `shader` is then the caller's to release
-    /// (`Returned::Release`) unless lent.
+    /// An equal key already held keeps its own: `shader` is then the
+    /// caller's to release (`Returned::Release`) unless lent. A shader of
+    /// any size is kept, one past the budget until the next needs room: a
+    /// deferred compilation's call takes it from here, and defers it again
+    /// while it is missing.
     pub(super) fn insert(
         &mut self,
         key: [u8; 32],
@@ -137,7 +139,7 @@ impl NirCache {
         bytes: usize,
         lent: bool,
     ) -> Returned {
-        if self.held.contains_key(&key) || bytes > self.budget / 4 {
+        if self.held.contains_key(&key) {
             return Returned::Release;
         }
         self.evict(bytes);
@@ -545,14 +547,28 @@ mod tests {
         assert_eq!((cache.entries(), cache.bytes()), (0, 0));
     }
 
+    /// A deferred compilation reaches its call only through the cache: one
+    /// refused for its size would compile again at each run of the call.
     #[test]
-    fn a_shader_past_a_quarter_of_the_budget_is_not_kept() {
+    fn a_shader_of_any_size_is_kept_and_goes_as_any_other_does() {
         let mut cache = NirCache::new(400);
+        cache.insert([1; 32], shader(0x10), 100, false);
+        cache.unpin();
+        // More than the budget: the rest makes room, and it stays past the
+        // call that adopted it.
         assert_eq!(
-            cache.insert([1; 32], shader(0x10), 101, true),
-            Returned::Release
+            cache.insert([2; 32], shader(0x20), 500, false),
+            Returned::Kept
         );
-        assert_eq!(cache.entries(), 0);
+        assert_eq!(cache.take_doomed(), [ShaderCode(0x10)]);
+        cache.unpin();
+        assert!(cache.lend(&[2; 32]).is_some());
+        assert_eq!(cache.release(ShaderCode(0x20)), Returned::Kept);
+        cache.unpin();
+        // The next shader takes its place.
+        cache.insert([3; 32], shader(0x30), 100, false);
+        assert_eq!(cache.take_doomed(), [ShaderCode(0x20)]);
+        assert_eq!((cache.entries(), cache.bytes()), (1, 100));
     }
 
     #[test]

@@ -348,6 +348,37 @@ fn a_deferred_compilation_runs_outside_and_the_call_finds_it() {
     assert!(compiler.report().contains("nir_hits=1"));
 }
 
+/// A shader whose NIR takes the cache's whole budget reaches the call that
+/// deferred it, which compiles it once. Our fork's first start of macOS 27.4
+/// had a call of WindowServer's that waited until macOS ended it, one job
+/// compiled again at each of the call's runs; that its shader was too large
+/// for the cache is inferred.
+#[test]
+fn a_deferred_compilation_of_any_size_reaches_its_call() {
+    let (mut compiler, library) = caching();
+    let lock = compiler.compile_lock(core::hint::spin_loop);
+    let specialization = Specialization::default();
+    compiler.nir = Some(NirCache::new(nir_bytes(ptr::null_mut())));
+    compiler.set_deferring(true);
+    assert_eq!(
+        compiler.compile(library, "kernel", &specialization),
+        Err(DEFERRED)
+    );
+    let job = compiler.take_deferred().unwrap();
+    compiler.end_call();
+    // Another connection's turn adopts it, and ends.
+    compiler.adopt(job.run_outside(&lock.hold(core::hint::spin_loop)));
+    compiler.end_call();
+    compiler.set_deferring(true);
+    let shader = compiler
+        .compile(library, "kernel", &specialization)
+        .unwrap();
+    assert!(compiler.take_deferred().is_none());
+    compiler.release(shader.code);
+    compiler.end_call();
+    assert_eq!((calls().1, calls().2), (1, 0));
+}
+
 /// A call that goes on past a deferral, as a commit does, leaves a job for
 /// each compilation it misses, up to the bound, and compiles none in its
 /// turn; its next run finds them and leaves a job for the rest.

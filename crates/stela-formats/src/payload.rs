@@ -116,6 +116,25 @@ impl<R: ReadAt + ?Sized> ReadAt for &mut R {
     }
 }
 
+/// Random-access writes to the same file or partition a [`ReadAt`] reads;
+/// each call writes all of `bytes`.
+pub trait WriteAt: ReadAt {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+    /// Make every completed write durable before returning: callers order
+    /// dependent writes with it.
+    fn flush(&mut self) -> Result<(), Self::Error>;
+}
+
+impl<W: WriteAt + ?Sized> WriteAt for &mut W {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        (**self).write_at(offset, bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        (**self).flush()
+    }
+}
+
 /// A member's bytes in order. `Ok(0)` ends the member.
 pub trait MemberRead {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, PayloadError>;

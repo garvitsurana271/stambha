@@ -60,7 +60,8 @@ identity="${STELA_SIGN_IDENTITY:--}"
 if [[ "$identity" == - ]]; then
     codesign --force --sign - "$app"
 else
-    codesign --force --options runtime --timestamp --sign "$identity" "$app"
+    # The hardened runtime lets the app ask for the logout only with an entitlement.
+    codesign --force --options runtime --timestamp --entitlements "$package/Packaging/Stela.entitlements" --sign "$identity" "$app"
 fi
 codesign --verify --strict "$app"
 

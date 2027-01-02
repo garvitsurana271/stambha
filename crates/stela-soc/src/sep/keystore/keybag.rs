@@ -458,6 +458,13 @@ pub(super) struct Pending {
     then: Option<Then>,
 }
 
+/// What a successful verify gives: PasscodeValidated for `context`, for the
+/// passphrase that opened the bag.
+pub(super) struct Grant {
+    pub(super) context: Handle,
+    pub(super) passphrase: Zeroizing<Vec<u8>>,
+}
+
 enum Then {
     /// Seal a new bag with the derived KEK and give it a handle.
     Create(Bag),
@@ -474,7 +481,7 @@ enum Then {
     Verify {
         handle: i32,
         uuid: [u8; UUID_BYTES],
-        grant: Option<Handle>,
+        grant: Option<Grant>,
     },
     /// The old secret's KEK is derived: open the passcode seed with it, then
     /// derive the new secret's KEK over `salt`.
@@ -647,7 +654,7 @@ pub(super) struct Keybags {
     /// Once-per-boot progress lines waiting for [`Keybags::drain`].
     queued: Vec<String>,
     /// The ACM context the last successful verify grants PasscodeValidated.
-    granted: Option<Handle>,
+    granted: Option<Grant>,
 }
 
 fn mac(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
@@ -685,7 +692,7 @@ impl Keybags {
 
     /// The ACM context a verify just completed for gains PasscodeValidated:
     /// taken once, by the keystore, before it answers.
-    pub(super) fn take_grant(&mut self) -> Option<Handle> {
+    pub(super) fn take_grant(&mut self) -> Option<Grant> {
         self.granted.take()
     }
 
@@ -1038,6 +1045,10 @@ impl Keybags {
                 } else {
                     Zeroizing::new(secret.to_vec())
                 };
+                let grant = grant.map(|context| Grant {
+                    context,
+                    passphrase: secret.clone(),
+                });
                 let bag = self.find(handle)?;
                 if !bag.header.has_passcode() {
                     if !secret.is_empty() {

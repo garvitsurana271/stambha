@@ -274,7 +274,13 @@ fn set(element: Element<'_>) -> Result<Cursor<'_>, SignatureError> {
     Ok(Cursor(element.value))
 }
 
-fn digest_for(body: Element<'_>, payload_type: [u8; 4]) -> Result<&[u8], SignatureError> {
+/// The SHA-384 digest `property` of the manifest object `object`, which is
+/// `MANP` for the manifest's own properties.
+fn digest_in(
+    body: Element<'_>,
+    object: [u8; 4],
+    property: [u8; 4],
+) -> Result<Option<&[u8; 48]>, SignatureError> {
     let mut body = set(body)?;
     let (name, entries) = named(body.next_element()?)?;
     if name != *b"MANB" {
@@ -308,23 +314,34 @@ fn digest_for(body: Element<'_>, payload_type: [u8; 4]) -> Result<&[u8], Signatu
                 ));
             }
             property_names.push(property_name);
-            if name == payload_type && property_name == *b"DGST" {
-                if value.class != 0
-                    || value.tag != 4
-                    || value.constructed
-                    || value.value.len() != 48
-                {
-                    return Err(SignatureError::Violation(
-                        SignatureViolation::DigestAlgorithm,
-                    ));
-                }
-                digest = Some(value.value);
+            if name == object && property_name == property {
+                let octets = value.class == 0 && value.tag == 4 && !value.constructed;
+                digest = Some(value.value.try_into().ok().filter(|_| octets).ok_or(
+                    SignatureError::Violation(SignatureViolation::DigestAlgorithm),
+                )?);
             }
         }
     }
-    digest.ok_or(SignatureError::Violation(
+    Ok(digest)
+}
+
+fn digest_for(body: Element<'_>, payload_type: [u8; 4]) -> Result<&[u8; 48], SignatureError> {
+    digest_in(body, payload_type, *b"DGST")?.ok_or(SignatureError::Violation(
         SignatureViolation::MissingPayload,
     ))
+}
+
+/// The SHA-384 digest `property` of `manifest`'s object `object`, or of the
+/// manifest itself for `MANP`. This checks no signature.
+pub fn digest_property(
+    manifest: &[u8],
+    object: [u8; 4],
+    property: [u8; 4],
+) -> Result<Option<[u8; 48]>, SignatureError> {
+    let mut fields = der::sequence(manifest)?;
+    fields.take(22)?;
+    fields.take(2)?;
+    Ok(digest_in(fields.take(17)?, object, property)?.copied())
 }
 
 /// Verify signatures and IM4P digest binding using the supplied certificates.
@@ -350,7 +367,7 @@ pub fn inspect(payload: &[u8], manifest: &[u8]) -> Result<Evidence, SignatureErr
     let body = fields.take(17)?;
     let digest = digest_for(body, payload_type)?;
     let payload_sha384: [u8; 48] = Sha384::digest(payload).into();
-    if digest != payload_sha384 {
+    if *digest != payload_sha384 {
         return Err(SignatureError::Violation(SignatureViolation::PayloadDigest));
     }
     // Parse the remaining fields here too, so no trailing or duplicate
@@ -367,6 +384,19 @@ pub fn inspect(payload: &[u8], manifest: &[u8]) -> Result<Evidence, SignatureErr
 /// Verify the manifest signature without asserting coverage of any payload.
 /// Useful when an IPSW supplies a manifest that does not cover SEP at all.
 pub fn verify_manifest(manifest: &[u8]) -> Result<ManifestEvidence, SignatureError> {
+    verify_chain(manifest, None)
+}
+
+/// Verify that the one certificate `manifest` supplies signed it and was
+/// itself signed by `root`, a key the caller trusts: the chain of an
+/// Apple-signed LocalPolicy (26C91 libbootpolicy
+/// `_verify_chain_img4_v2_with_crack_callback` +0x261b4, which wants exactly
+/// its built-in root and one certificate).
+pub fn verify_issued_by(manifest: &[u8], root: &Key) -> Result<ManifestEvidence, SignatureError> {
+    verify_chain(manifest, Some(root))
+}
+
+fn verify_chain(manifest: &[u8], root: Option<&Key>) -> Result<ManifestEvidence, SignatureError> {
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(SignatureError::Violation(SignatureViolation::ManifestLimit));
     }
@@ -412,6 +442,14 @@ pub fn verify_manifest(manifest: &[u8]) -> Result<ManifestEvidence, SignatureErr
             ));
         }
         issuer.key.verify(child.tbs, child.signature, child.hash)?;
+    }
+    if let Some(root) = root {
+        if certificates.len() != 1 {
+            return Err(SignatureError::Violation(
+                SignatureViolation::CertificateLimit,
+            ));
+        }
+        root.verify(leaf.tbs, leaf.signature, leaf.hash)?;
     }
     Ok(ManifestEvidence {
         manifest_sha384: Sha384::digest(manifest).into(),

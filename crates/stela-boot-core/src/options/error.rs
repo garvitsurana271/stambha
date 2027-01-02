@@ -129,6 +129,8 @@ pub enum Error {
     MissingBootCommand,
     BootCommandByte,
     DuplicateBootCommand,
+    MissingBootNonce,
+    DuplicateBootNonce,
     RecoverySelection,
     MissingDumpRange,
     DumpRange,
@@ -310,6 +312,8 @@ impl Error {
             Self::MissingBootCommand => "missing boot command",
             Self::BootCommandByte => "boot command is not a byte",
             Self::DuplicateBootCommand => "duplicate boot command",
+            Self::MissingBootNonce => "missing boot nonce generator",
+            Self::DuplicateBootNonce => "duplicate boot nonce generator",
             Self::RecoverySelection => {
                 "--paired-recovery and --system-recovery name one recoveryOS"
             }
@@ -365,7 +369,7 @@ impl Constraint {
             Self::DevelopmentRestore => "--development-restore requires --install",
             Self::VerifyDependency => "--verify-on-read applies to --install and --restore-study",
             Self::PrebootSelection => {
-                "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --upgrade, --paired-recovery and --system-recovery \
+                "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --production-board, --upgrade, --paired-recovery and --system-recovery \
                  choose a --preboot boot"
             }
             Self::UpgradeSelection => "--upgrade is neither a safe-mode boot nor a recoveryOS",

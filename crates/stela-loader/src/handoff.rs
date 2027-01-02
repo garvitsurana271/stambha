@@ -73,6 +73,30 @@ pub fn apply_boot_command(
     Ok((decisions, vec![]))
 }
 
+/// Publish NVRAM's AP nonce generator as iBoot does, `/chosen boot-nonce`:
+/// its eight little-endian bytes. A software update is personalized for
+/// their SHA-384, the nonce macOS's AppleMobileApNonce derives from the same
+/// variable, and its ramdisk derives the nonce again from this property.
+pub fn apply_boot_nonce(
+    tree: &mut DeviceTree,
+    generator: Option<u64>,
+) -> Result<(Vec<Decision>, Vec<String>)> {
+    let Some(generator) = generator else {
+        // [`unproduced`] lists it.
+        return Ok((vec![], vec![]));
+    };
+    require!(
+        tree.node(CHOSEN).is_some(),
+        "DeviceTree has no {CHOSEN}",
+        CHOSEN
+    );
+    let value = generator.to_le_bytes().to_vec();
+    tree.set_property(CHOSEN, "boot-nonce", value.clone())?;
+    let source = "NVRAM com.apple.System.boot-nonce".into();
+    let decision = decision(CHOSEN, "boot-nonce", &value, source);
+    Ok((vec![decision], vec![]))
+}
+
 fn decision(path: &str, property: &str, value: &[u8], source: String) -> Decision {
     Decision {
         path: path.into(),
@@ -378,6 +402,10 @@ fn unproduced(tree: &DeviceTree) -> Vec<String> {
          clock rates are not in machine::soc"
             .into(),
     ];
+    // A software update's start has it ([`apply_boot_nonce`]).
+    if tree.property(CHOSEN, "boot-nonce").is_some() {
+        gaps.retain(|gap: &String| !gap.starts_with("/chosen boot-nonce:"));
+    }
     if tree.node("/arm-io/sep").is_some() {
         gaps.push(
             "/arm-io/sep sepfw-loaded, sepfw-booted, sep-boot-slot; /arm-io/sep/iop-sep-nub \
@@ -525,6 +553,30 @@ mod tests {
         assert_eq!(gaps.len(), 1);
         assert!(tree.property(CHOSEN, "boot-command").is_none());
         assert!(tree.node("/chosen/handoff").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_boot_nonce_is_the_generators_little_endian_bytes() -> Result<()> {
+        const GENERATOR: u64 = 0xc228_4264_6043_de00;
+        let mut tree = tree();
+        // No node to publish it in is refused, not a panic.
+        tree.node_mut(ROOT).unwrap().children.clear();
+        assert!(apply_boot_nonce(&mut tree, Some(GENERATOR)).is_err());
+        tree.ensure_child(ROOT, "chosen")?;
+        let (decisions, gaps) = apply_boot_nonce(&mut tree, None)?;
+        assert!(decisions.is_empty() && gaps.is_empty());
+        assert!(tree.property(CHOSEN, "boot-nonce").is_none());
+        let (decisions, gaps) = apply_boot_nonce(&mut tree, Some(GENERATOR))?;
+        assert_eq!((decisions.len(), gaps.len()), (1, 0));
+        let value = &tree.property(CHOSEN, "boot-nonce").unwrap().value;
+        assert_eq!(value[..], GENERATOR.to_le_bytes());
+        // The nonce an update of 26B123 was personalized for with this
+        // generator in NVRAM begins so.
+        assert_eq!(
+            hex::encode(&crate::im4m::sha384(value)[..8]),
+            "fc489d19f3d4e2c2"
+        );
         Ok(())
     }
 

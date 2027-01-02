@@ -524,6 +524,18 @@ fn round_trip(text: &str) -> System {
 }
 
 #[test]
+fn a_start_without_the_base_system_needs_a_preboot_selection() {
+    let ordinary = round_trip(&format!("--system --preboot {DISK}"));
+    assert!(!ordinary.no_basesystem_pivot);
+    let selected = round_trip(&format!("--system --preboot {DISK} {NO_BASESYSTEM_PIVOT}"));
+    assert!(selected.no_basesystem_pivot);
+    assert_eq!(
+        System::parse(&format!("--system {NO_BASESYSTEM_PIVOT}")),
+        Err(Error::Constraint(Constraint::PrebootSelection))
+    );
+}
+
+#[test]
 fn single_user_needs_a_preboot_selection() {
     let selected = round_trip(&format!("--system --preboot {DISK} {SINGLE_USER}"));
     assert!(selected.single_user);
@@ -683,6 +695,68 @@ fn maintenance_writes_require_an_explicit_preboot_selection() {
         System::parse(&format!("--system {MAINTENANCE_WRITE}")),
         Err(Error::Constraint(Constraint::PrebootSelection))
     );
+}
+
+#[test]
+fn an_updates_boot_nonce_round_trips_and_is_one_number_of_a_preboot_boot() {
+    let update = format!("--system --preboot {DISK} --upgrade");
+    assert_eq!(round_trip(&update).boot_nonce, None);
+    for generator in [0, 0xc228_4264_6043_de00, u64::MAX] {
+        let given = round_trip(&format!("{update} --boot-nonce {generator:#018x}"));
+        assert_eq!(given.boot_nonce, Some(generator));
+    }
+    for (line, error) in [
+        (format!("{update} --boot-nonce"), Error::MissingBootNonce),
+        (
+            format!("{update} --boot-nonce 0x1 --boot-nonce 0x1"),
+            Error::DuplicateBootNonce,
+        ),
+        (
+            "--system --boot-nonce 0x1".into(),
+            Error::Constraint(Constraint::PrebootSelection),
+        ),
+    ] {
+        assert_eq!(System::parse(&line).err(), Some(error), "{line}");
+    }
+    // Seventeen digits are more than the generator's eight bytes.
+    assert!(System::parse(&format!("{update} --boot-nonce 0x10000000000000000")).is_err());
+}
+
+#[test]
+fn the_production_board_is_a_choice_of_an_explicit_preboot_boot() {
+    let ordinary = round_trip(&format!("--system --preboot {DISK}"));
+    assert!(!ordinary.production_board);
+    assert!(!ordinary.to_string().contains(PRODUCTION_BOARD));
+    let production = round_trip(&format!("--system --preboot {DISK} {PRODUCTION_BOARD}"));
+    assert!(production.production_board);
+    assert!(production.to_string().contains(PRODUCTION_BOARD));
+    assert_eq!(
+        System::parse(&format!("--system {PRODUCTION_BOARD}")),
+        Err(Error::Constraint(Constraint::PrebootSelection))
+    );
+}
+
+#[test]
+fn the_guest_is_told_which_software_update_options_its_boot_has() {
+    let every = [
+        PRODUCTION_BOARD,
+        GUEST_EAPFS,
+        GUEST_REDUCED_SECURITY,
+        GUEST_HIDE_FDR_FAILURE,
+        GUEST_LOCAL_POLICY_TRUST,
+    ];
+    let line = format!("--system --preboot {DISK} {}", every.join(" "));
+    let mut options = round_trip(&line);
+    assert_eq!(options.update_options(), every.join(" "));
+    // One value of the host record, whole.
+    assert!(options.update_options().len() <= stela_loader::stela_gpu::HOST_TEXT_BYTES);
+    // Asked for, and the system started as its development board all the same.
+    options.development_board = true;
+    assert_eq!(options.update_options(), every[1..].join(" "));
+    let one = round_trip(&format!("--system --preboot {DISK} {GUEST_EAPFS}"));
+    assert_eq!(one.update_options(), GUEST_EAPFS);
+    let none = round_trip(&format!("--system --preboot {DISK}"));
+    assert_eq!(none.update_options(), "none");
 }
 
 #[test]

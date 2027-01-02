@@ -309,6 +309,8 @@ impl Shaped {
         // iBoot deletes the environments once one is applied.
         self.security
             .extend(handoff::remove_environments(&mut self.tree));
+        let applied = handoff::apply_boot_nonce(&mut self.tree, options.boot_nonce)?;
+        self.record(applied);
         let applied = handoff::apply(&mut self.tree, inputs.target.chip_id)?;
         self.record(applied);
         let applied = handoff::apply_boot_command(&mut self.tree, options.boot_command)?;

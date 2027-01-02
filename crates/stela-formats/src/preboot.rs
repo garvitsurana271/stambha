@@ -42,6 +42,15 @@ pub const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plis
 pub const CRYPTEX_SYSTEM_VERSION: &str = "cryptex1/current/SystemVersion.plist";
 /// Where the volume group keeps its active Cryptex1.
 const CRYPTEX_CURRENT: &str = "cryptex1/current";
+/// The `SystemVersion.plist` of the Cryptex1 a prepared software update
+/// proposes, which the update installs (26B123 to 26B131:
+/// `ramrod_splat_cleanup` removes `<group>/cryptex1/proposed` when an apply
+/// is abandoned).
+const CRYPTEX_PROPOSED_SYSTEM_VERSION: &str = "cryptex1/proposed/SystemVersion.plist";
+/// The largest `SystemVersion.plist` this reads.
+pub const SYSTEM_VERSION_LIMIT: u64 = 64 * 1024;
+/// A manifest is some ten kilobytes; more behind a payload is damage.
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 /// The SEP firmware on the iBootSystemContainer's iSCPreboot volume, which
 /// `seputil` loads at boot.
 const SEP_FIRMWARE: &str = "SFR/current/sep-firmware.img4";
@@ -350,17 +359,51 @@ pub fn local_policies<R: ReadAt>(
     Ok(policies)
 }
 
+/// Which board's name a machine's Cryptex1 ticket is taken under when it is
+/// there under more than one: restored names it after the board it installed
+/// as, and a copy may give the same ticket a production board's name so
+/// that the system can start as that board (libignition finds the ticket by
+/// the booted `hw.target`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TicketBoard {
+    /// A development board's name (`<target>dev`) first: the board a
+    /// development restore installed the system as, which it starts as.
+    #[default]
+    Installed,
+    /// A production board's name (`<target>ap`) first (`--production-board`).
+    Production,
+}
+
+impl TicketBoard {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Installed => "dev",
+            Self::Production => "ap",
+        }
+    }
+}
+
 /// The one of `names` that is the Cryptex1 ticket personalized for `ecid`,
 /// `apticket.<board>.<ECID>.im4m`. restored writes the ECID in upper-case
 /// hexadecimal without leading zeros (26A434 `ramrod_splat_write_personalized_ticket`
 /// names ECID 0xe9c9c9e095a32 `apticket.j775dev.E9C9C9E095A32.im4m`), and
-/// libignition looks for the same name.
+/// libignition looks for the same name. Of several boards' names, `board`'s
+/// comes first, then the first in byte order: never the directory's order.
 fn cryptex1_ticket_name<'a>(
-    mut names: impl Iterator<Item = &'a str>,
+    names: impl Iterator<Item = &'a str>,
     ecid: u64,
+    board: TicketBoard,
 ) -> Option<&'a str> {
     let suffix = format!(".{ecid:X}.im4m");
-    names.find(|name| name.starts_with("apticket.") && name.ends_with(&suffix))
+    let mut found: Vec<&str> = names
+        .filter(|name| name.starts_with("apticket.") && name.ends_with(&suffix))
+        .collect();
+    found.sort_unstable();
+    found
+        .iter()
+        .copied()
+        .find(|name| cryptex1_ticket_model(name).is_some_and(|m| m.ends_with(board.suffix())))
+        .or_else(|| found.first().copied())
 }
 
 /// The ECID a personalized Cryptex1 ticket's name carries
@@ -410,34 +453,164 @@ pub fn cryptex1_ticket_model(path: &str) -> Option<&str> {
 
 /// The machine's personalized Cryptex1 manifest and its path, from the volume
 /// group's `cryptex1/current`; `None` when the group has none.
+///
+/// A production board's name is taken only while it holds the development
+/// board's ticket byte for byte: it is a copy, and an update rewrites the
+/// ticket itself. Until the copy is there again, or when it cannot be read,
+/// the system starts as its development board.
 pub fn cryptex1_ticket<R: ReadAt>(
     container: &mut Container<R>,
     preboot: &Volume,
     group: &str,
     ecid: u64,
+    board: TicketBoard,
 ) -> Result<Option<(String, Vec<u8>)>> {
-    let path = format!("{group}/{CRYPTEX_CURRENT}");
+    let directory_path = format!("{group}/{CRYPTEX_CURRENT}");
     let device = &mut container.device;
-    let Ok(directory) = preboot.lookup(device, &path, true) else {
+    let Ok(directory) = preboot.lookup(device, &directory_path, true) else {
         return Ok(None);
     };
     let entries = preboot.entries(device, directory.oid)?;
-    let regular = entries
+    let names: Vec<&str> = entries
         .iter()
         .filter(|entry| entry.kind == FileKind::Regular)
-        .map(|entry| entry.name.as_str());
-    let Some(name) = cryptex1_ticket_name(regular, ecid) else {
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let ticket = take_cryptex1_ticket(&names, ecid, board, |name| {
+        let path = format!("{directory_path}/{name}");
+        let inode = preboot.lookup(device, &path, true)?;
+        if inode.size > LOCAL_POLICY_LIMIT {
+            return Err(PrebootError::Object(format!(
+                "{path} is larger than a manifest"
+            )));
+        }
+        Ok(preboot.read(device, &inode)?)
+    })?;
+    Ok(ticket.map(|(name, bytes)| (format!("{directory_path}/{name}"), bytes)))
+}
+
+/// [`cryptex1_ticket`]'s choice among a directory's files `names`, `read`
+/// giving the bytes of one.
+fn take_cryptex1_ticket<'a>(
+    names: &[&'a str],
+    ecid: u64,
+    board: TicketBoard,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Option<(&'a str, Vec<u8>)>> {
+    let named = |board| cryptex1_ticket_name(names.iter().copied(), ecid, board);
+    let Some(name) = named(board) else {
         return Ok(None);
     };
-    let path = format!("{path}/{name}");
-    let inode = preboot.lookup(device, &path, true)?;
-    if inode.size > LOCAL_POLICY_LIMIT {
-        return Err(PrebootError::Object(format!(
-            "{path} is larger than a manifest"
-        )));
+    let original = named(TicketBoard::Installed)
+        .filter(|original| *original != name)
+        .filter(|original| cryptex1_ticket_model(original).is_some_and(|m| m.ends_with("dev")));
+    let Some(original) = original else {
+        return Ok(Some((name, read(name)?)));
+    };
+    let ticket = read(original)?;
+    let holds = read(name).is_ok_and(|copy| copy == ticket);
+    Ok(Some((if holds { name } else { original }, ticket)))
+}
+
+/// The boards the container's personalized Cryptex1 tickets are named for
+/// (`apticket.<board>.<ECID>.im4m` in any volume group's `cryptex1/current`),
+/// lower case, sorted, each once: the board a restore installed the system
+/// as, and any a copy adds. With `ecid`, only that machine's tickets count
+/// when there are any: a group may keep another's, and a stick made again has
+/// another ECID than the one that installed. A group that cannot be read has none, and
+/// neither has a container without a Preboot volume.
+pub fn cryptex1_ticket_boards<R: ReadAt>(
+    container: &mut Container<R>,
+    ecid: Option<u64>,
+) -> Result<Vec<String>> {
+    let Ok(preboot) = container.volume_with_role(APFS_VOL_ROLE_PREBOOT) else {
+        return Ok(Vec::new());
+    };
+    let device = &mut container.device;
+    let root = preboot.entries(device, crate::apfs::volume::ROOT_DIR_INO_NUM)?;
+    let mut names = Vec::new();
+    for group in root
+        .iter()
+        .filter(|entry| entry.kind == FileKind::Directory)
+    {
+        let path = format!("{}/{CRYPTEX_CURRENT}", group.name);
+        let Ok(directory) = preboot.lookup(device, &path, true) else {
+            continue;
+        };
+        let Ok(entries) = preboot.entries(device, directory.oid) else {
+            continue;
+        };
+        let files = entries
+            .iter()
+            .filter(|entry| entry.kind == FileKind::Regular);
+        names.extend(files.map(|entry| entry.name.clone()));
     }
-    let bytes = preboot.read(device, &inode)?;
-    Ok(Some((path, bytes)))
+    Ok(personalized_boards(&names, ecid))
+}
+
+/// [`cryptex1_ticket_boards`] of the files `names`.
+fn personalized_boards(names: &[String], ecid: Option<u64>) -> Vec<String> {
+    let boards = |ecid: Option<u64>| -> Vec<String> {
+        let own = |name: &&String| {
+            cryptex1_ticket_ecid(name).is_some_and(|own| ecid.is_none_or(|ecid| ecid == own))
+        };
+        let models = names
+            .iter()
+            .filter(own)
+            .filter_map(|name| cryptex1_ticket_model(name));
+        models.map(str::to_ascii_lowercase).collect()
+    };
+    let mut found = boards(ecid);
+    if found.is_empty() {
+        found = boards(None);
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The `SystemVersion.plist` of every volume group's proposed Cryptex1, with
+/// its path: the version a prepared software update installs. Empty without a
+/// Preboot volume or a prepared update.
+pub fn proposed_system_versions<R: ReadAt>(
+    container: &mut Container<R>,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    group_files(
+        container,
+        CRYPTEX_PROPOSED_SYSTEM_VERSION,
+        SYSTEM_VERSION_LIMIT,
+    )
+}
+
+/// The file at `path` under each System volume group's Preboot directory,
+/// with its full path. One that is absent, not a file, larger than `limit` or
+/// not read is left out.
+fn group_files<R: ReadAt>(
+    container: &mut Container<R>,
+    path: &str,
+    limit: u64,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let preboot = match container.volume_with_role(APFS_VOL_ROLE_PREBOOT) {
+        Err(ApfsError::NotFound(_)) => return Ok(Vec::new()),
+        volume => volume?,
+    };
+    let groups = system_groups(container)?;
+    let groups = volume_groups(container, &preboot, &groups)?;
+    let device = &mut container.device;
+    let mut found = Vec::new();
+    for group in groups {
+        let path = format!("{group}/{path}");
+        let Ok(inode) = preboot.lookup(device, &path, true) else {
+            continue;
+        };
+        if inode.kind != FileKind::Regular || inode.size.max(inode.logical_size()) > limit {
+            continue;
+        }
+        if let Ok(bytes) = preboot.read(device, &inode) {
+            found.push((path, bytes));
+        }
+    }
+    Ok(found)
 }
 
 /// The SEP firmware image of the machine's iBootSystemContainer, with its
@@ -488,6 +661,66 @@ pub fn root_snapshot_name(root_hash: &str) -> String {
     format!("com.apple.os.update-{}", root_hash.to_ascii_uppercase())
 }
 
+/// The cookie of a software update's template migration, in a volume group's
+/// directory of the Preboot volume. launchd (26C62) looks for it when macOS
+/// was reached through the Recovery volume's BaseSystem image, and then runs
+/// `templateMigrator` there in place of a normal start. A start that roots
+/// from the System volume does not look there.
+pub const TEMPLATE_MIGRATION_COOKIE: &str = "var/db/.com.apple.templatemigration";
+
+/// Whether `group` has a pending template migration
+/// ([`TEMPLATE_MIGRATION_COOKIE`]). What the cookie holds is not looked at.
+pub fn template_migration_pending<R: ReadAt>(
+    container: &mut Container<R>,
+    group: &str,
+) -> Result<bool> {
+    let preboot = container.volume_with_role(APFS_VOL_ROLE_PREBOOT)?;
+    let path = format!("{group}/{TEMPLATE_MIGRATION_COOKIE}");
+    match preboot.lookup(&mut container.device, &path, false) {
+        Ok(_) => Ok(true),
+        Err(ApfsError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The volume group's one System volume.
+fn system_volume<R: ReadAt>(container: &mut Container<R>, group: &str) -> Result<Volume> {
+    let mut systems: Vec<Volume> = container
+        .volumes()?
+        .into_iter()
+        .filter(|v| {
+            v.role == APFS_VOL_ROLE_SYSTEM && uuid_text(&v.volume_group).eq_ignore_ascii_case(group)
+        })
+        .collect();
+    match systems.len() {
+        1 => Ok(systems.remove(0)),
+        0 => Err(PrebootError::System(format!(
+            "volume group {group} has no System volume"
+        ))),
+        count => Err(PrebootError::System(format!(
+            "volume group {group} has {count} System volumes"
+        ))),
+    }
+}
+
+/// The volume group's System volume as the root snapshot `root_hash` names
+/// ([`root_snapshot_name`]) keeps it, its `xid` the snapshot's; `None` when
+/// the volume has no such snapshot.
+pub fn root_snapshot<R: ReadAt>(
+    container: &mut Container<R>,
+    group: &str,
+    root_hash: &str,
+) -> Result<Option<Volume>> {
+    let system = system_volume(container, group)?;
+    let device = &mut container.device;
+    let name = root_snapshot_name(root_hash);
+    let snapshots = system.snapshots(device)?;
+    match snapshots.iter().find(|snapshot| snapshot.name == name) {
+        Some(snapshot) => Ok(Some(system.snapshot(device, snapshot)?)),
+        None => Ok(None),
+    }
+}
+
 /// The seal of the file system the volume group's System volume roots from:
 /// the snapshot `root_hash` names, as a sealed live file system cannot be a
 /// root and may have lost its seal since, or else `apfs_root_to_xid`'s. `None`
@@ -497,32 +730,15 @@ pub fn system_seal<R: ReadAt>(
     group: &str,
     root_hash: Option<&str>,
 ) -> Result<Option<Seal>> {
-    let systems: Vec<Volume> = container
-        .volumes()?
-        .into_iter()
-        .filter(|v| {
-            v.role == APFS_VOL_ROLE_SYSTEM && uuid_text(&v.volume_group).eq_ignore_ascii_case(group)
-        })
-        .collect();
-    match &systems[..] {
-        [system] => {
-            let device = &mut container.device;
-            let named = root_hash
-                .map(|hash| system.snapshot_seal(device, &root_snapshot_name(hash)))
-                .transpose()?
-                .flatten();
-            match named {
-                Some(seal) => Ok(Some(seal)),
-                None => Ok(system.root_seal(device)?),
-            }
-        }
-        [] => Err(PrebootError::System(format!(
-            "volume group {group} has no System volume"
-        ))),
-        _ => Err(PrebootError::System(format!(
-            "volume group {group} has {} System volumes",
-            systems.len()
-        ))),
+    let system = system_volume(container, group)?;
+    let device = &mut container.device;
+    let named = root_hash
+        .map(|hash| system.snapshot_seal(device, &root_snapshot_name(hash)))
+        .transpose()?
+        .flatten();
+    match named {
+        Some(seal) => Ok(Some(seal)),
+        None => Ok(system.root_seal(device)?),
     }
 }
 
@@ -545,6 +761,12 @@ pub fn manifest<R: ReadAt>(
         .size
         .checked_sub(tail as u64)
         .ok_or_else(|| PrebootError::Object(format!("{}: truncated IMG4", object.path)))?;
+    if bytes > MANIFEST_LIMIT {
+        return Err(PrebootError::Object(format!(
+            "{}: {bytes} bytes follow its payload, more than a manifest has",
+            object.path
+        )));
+    }
     let mut rest =
         vec![0u8; usize::try_from(bytes).map_err(|_| ApfsError::Malformed("object size"))?];
     stream.read_at(tail as u64, &mut rest)?;
@@ -616,6 +838,88 @@ mod tests {
     }
 
     #[test]
+    fn a_production_copy_is_started_from_only_while_it_matches_the_original() {
+        const DEV: &str = "apticket.j473dev.12.im4m";
+        const AP: &str = "apticket.j473ap.12.im4m";
+        let taken = |names: &[&str], board, copy: Option<&'static str>| {
+            let read = |name: &str| match (name, copy) {
+                (DEV, _) => Ok(b"ticket".to_vec()),
+                (AP, Some(copy)) => Ok(copy.as_bytes().to_vec()),
+                _ => Err(PrebootError::Object("unreadable".into())),
+            };
+            let ticket = take_cryptex1_ticket(names, 0x12, board, read).ok()?;
+            ticket.map(|(name, bytes)| (String::from(name), bytes))
+        };
+        let is = |name: &str, bytes: &str| Some((name.into(), bytes.as_bytes().to_vec()));
+        let (both, production) = ([AP, DEV], TicketBoard::Production);
+        assert_eq!(taken(&both, production, Some("ticket")), is(AP, "ticket"));
+        // An update rewrote the development board's ticket, or the copy cannot
+        // be read: the system starts as that board.
+        assert_eq!(taken(&both, production, Some("older")), is(DEV, "ticket"));
+        assert_eq!(taken(&both, production, None), is(DEV, "ticket"));
+        // Not asked for, the copy is not even read.
+        assert_eq!(
+            taken(&both, TicketBoard::Installed, None),
+            is(DEV, "ticket")
+        );
+        // A production install has its own ticket and no other.
+        assert_eq!(taken(&[AP], production, Some("own")), is(AP, "own"));
+        assert_eq!(taken(&[AP], production, None), None);
+    }
+
+    #[test]
+    fn a_tickets_board_counts_for_the_machine_it_was_personalized_for() {
+        let names = [
+            "apticket.J473dev.12.im4m",
+            "apticket.j473ap.13.im4m",
+            "apticket.j474dev.im4m",
+            "os.dmg",
+        ]
+        .map(String::from);
+        assert_eq!(personalized_boards(&names, Some(0x12)), ["j473dev"]);
+        assert_eq!(personalized_boards(&names, Some(0x13)), ["j473ap"]);
+        // A stick made again has another ECID, and no ticket at all is none.
+        for ecid in [None, Some(0x14)] {
+            assert_eq!(personalized_boards(&names, ecid), ["j473ap", "j473dev"]);
+        }
+        assert!(personalized_boards(&names[2..], None).is_empty());
+    }
+
+    #[test]
+    fn a_ticket_copied_under_a_second_board_is_taken_under_the_board_asked_for() {
+        const ECID: u64 = 0x1234_5678_9abc_def0;
+        // restored's name and a copy's, in either directory order.
+        let names = [
+            "apticket.j473dev.123456789ABCDEF0.im4m",
+            "apticket.j473ap.123456789ABCDEF0.im4m",
+            "apticket.j473dev.im4m",
+        ];
+        let mut reversed = names;
+        reversed.reverse();
+        for order in [names, reversed] {
+            assert_eq!(
+                cryptex1_ticket_name(order.into_iter(), ECID, TicketBoard::Installed),
+                Some("apticket.j473dev.123456789ABCDEF0.im4m")
+            );
+            assert_eq!(
+                cryptex1_ticket_name(order.into_iter(), ECID, TicketBoard::Production),
+                Some("apticket.j473ap.123456789ABCDEF0.im4m")
+            );
+        }
+        // Without the asked-for board's name, the one there is.
+        let dev_only = ["apticket.j473dev.123456789ABCDEF0.im4m"];
+        assert_eq!(
+            cryptex1_ticket_name(dev_only.into_iter(), ECID, TicketBoard::Production),
+            Some("apticket.j473dev.123456789ABCDEF0.im4m")
+        );
+        let ap_only = ["apticket.j473ap.123456789ABCDEF0.im4m"];
+        assert_eq!(
+            cryptex1_ticket_name(ap_only.into_iter(), ECID, TicketBoard::Installed),
+            Some("apticket.j473ap.123456789ABCDEF0.im4m")
+        );
+    }
+
+    #[test]
     fn the_cryptex1_ticket_is_the_one_personalized_for_the_machine() {
         let names = [
             "apticket.j473dev.im4m",
@@ -624,10 +928,17 @@ mod tests {
             "os.dmg",
         ];
         assert_eq!(
-            cryptex1_ticket_name(names.into_iter(), 0xc118_e934_9665_abb9),
+            cryptex1_ticket_name(
+                names.into_iter(),
+                0xc118_e934_9665_abb9,
+                TicketBoard::Installed
+            ),
             Some("apticket.j473dev.C118E9349665ABB9.im4m")
         );
-        assert_eq!(cryptex1_ticket_name(names.into_iter(), 2), None);
+        assert_eq!(
+            cryptex1_ticket_name(names.into_iter(), 2, TicketBoard::Installed),
+            None
+        );
         // An ECID shorter than 16 digits is named without leading zeros.
         let names = [
             "apticket.j775dev.im4m",
@@ -635,7 +946,11 @@ mod tests {
             "apticket.j775dev.E9C9C9E095A32.im4m",
         ];
         assert_eq!(
-            cryptex1_ticket_name(names.into_iter(), 0xe_9c9c_9e09_5a32),
+            cryptex1_ticket_name(
+                names.into_iter(),
+                0xe_9c9c_9e09_5a32,
+                TicketBoard::Installed
+            ),
             Some("apticket.j775dev.E9C9C9E095A32.im4m")
         );
         assert_eq!(
@@ -678,6 +993,81 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_groups_file_is_read_up_to_its_limit() -> Result<()> {
+        let mut container = Container::open(fixture(), 0)?;
+        // The fixture has no prepared update.
+        assert!(proposed_system_versions(&mut container)?.is_empty());
+        let (_, sets) = candidates(&mut container)?;
+        let object = sets[0].require(b"krnl")?;
+        let group = &sets[0].volume_group;
+        let path = object.path.strip_prefix(&format!("{group}/")).unwrap();
+        let [(full, bytes)] = &group_files(&mut container, path, object.bytes)?[..] else {
+            panic!("one file");
+        };
+        assert_eq!((full, bytes.len() as u64), (&object.path, object.bytes));
+        // Too large, a directory, absent, or outside the group: left out.
+        assert!(group_files(&mut container, path, object.bytes - 1)?.is_empty());
+        for path in ["boot", "cryptex1", "", "boot/active/SystemVersion.plist"] {
+            assert!(
+                group_files(&mut container, path, u64::MAX)?.is_empty(),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_snapshot_is_read_as_it_was_and_a_prepared_updates_version_beside_it() -> Result<()> {
+        use crate::apfs::tests::{Memory, image::Image};
+        let group = [0x11; 16];
+        let name = uuid_text(&group);
+        let mut image = Image::new();
+        let old = image.files(&[(SYSTEM_VERSION, b"old")], true);
+        let new = image.files(&[(SYSTEM_VERSION, b"new")], true);
+        let hash = |files: crate::apfs::tests::image::Files| hex::encode(files.seal.unwrap());
+        let (first, second) = (
+            root_snapshot_name(&hash(old)),
+            root_snapshot_name(&hash(new)),
+        );
+        let live = image.files(&[], false);
+        let other = "com.apple.os.update-MSUPrepareUpdate";
+        // A software update names one for the boot directory too.
+        let directory = root_snapshot_name(&"5E".repeat(48));
+        let pending = format!("{second}.pending");
+        let snapshots = [
+            (first.as_str(), 5, old),
+            (pending.as_str(), 8, live),
+            (second.as_str(), 9, new),
+            (directory.as_str(), 12, live),
+            (other, 13, live),
+        ];
+        image.volume(APFS_VOL_ROLE_SYSTEM, group, live, &snapshots);
+        let proposed = format!("{name}/{CRYPTEX_PROPOSED_SYSTEM_VERSION}");
+        let stray = format!("other/{CRYPTEX_PROPOSED_SYSTEM_VERSION}");
+        let marker = format!("{name}/boot/active");
+        let files: [(&str, &[u8]); 3] = [(&proposed, b"plist"), (&stray, b"stray"), (&marker, b"")];
+        let preboot = image.files(&files, false);
+        image.volume(APFS_VOL_ROLE_PREBOOT, group, preboot, &[]);
+        let mut container = Container::open(Memory(image.finish()), 0)?;
+        for (files, xid, text) in [(old, 5, b"old"), (new, 9, b"new")] {
+            let root = root_snapshot(&mut container, &name, &hash(files))?.unwrap();
+            assert_eq!(root.xid, xid);
+            let device = &mut container.device;
+            let inode = root.lookup(device, SYSTEM_VERSION, true)?;
+            assert_eq!(root.read(device, &inode)?, text);
+            let seal = system_seal(&mut container, &name, Some(&hash(files)))?.unwrap();
+            assert_eq!(seal.root, files.seal.unwrap());
+        }
+        assert!(root_snapshot(&mut container, &name, "00")?.is_none());
+        assert!(root_snapshot(&mut container, "other", &hash(old)).is_err());
+        assert_eq!(
+            proposed_system_versions(&mut container)?,
+            [(proposed, b"plist".to_vec())]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn the_root_snapshot_is_named_for_the_root_hash_as_on_an_installed_disk() {
         assert_eq!(
             root_snapshot_name("9a91edbd"),
@@ -710,6 +1100,8 @@ mod tests {
         // The fixture names its directory by neither file.
         assert_eq!(active(&mut container, &preboot, &set.volume_group)?, None);
         assert!(local_policies(&mut container, &preboot, &set.volume_group)?.is_empty());
+        // Nor does it have a Cryptex1 ticket under any board's name.
+        assert!(cryptex1_ticket_boards(&mut container, None)?.is_empty());
         // The fixture has a Preboot volume only.
         assert!(matches!(
             system_seal(&mut container, &set.volume_group, None),

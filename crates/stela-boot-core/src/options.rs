@@ -69,6 +69,9 @@ pub const DISPLAY_SIZE: &str = "--display-size";
 /// [`DISPLAY_SIZE`]'s value that keeps the monitor's own mode.
 pub const DISPLAY_SIZE_NATIVE: &str = "native";
 pub const MAINTENANCE_WRITE: &str = "--maintenance-write";
+/// Starts a development install as its target's production board
+/// ([`System::production_board`]).
+pub const PRODUCTION_BOARD: &str = "--production-board";
 /// The stick holds an undo journal for a macOS update in place
 /// (`stela_runtime::pc::undo_journal`), which a boot settles first.
 pub const UNDO_JOURNAL: &str = stela_loader::mount_interface::UNDO_JOURNAL_OPTION;
@@ -139,6 +142,8 @@ impl fmt::Display for AmxModel {
 }
 /// Boots the installed system to its single-user shell.
 pub const SINGLE_USER: &str = "--single-user";
+/// Roots the installed system without the Recovery volume's BaseSystem image.
+pub const NO_BASESYSTEM_PIVOT: &str = "--no-basesystem-pivot";
 /// Keeps the newest presented frame at one logged address.
 pub const SCANOUT_MIRROR: &str = "--scanout-mirror";
 pub const WIFI: &str = "--wifi";
@@ -581,6 +586,19 @@ pub const TIER2: &str = "--tier2";
 /// start, and a block whose end differs goes for good, tier 1's end
 /// standing. A debug mode, hand-written as [`TIER2`] is.
 pub const TIER2_CHECK: &str = "--tier2-check";
+/// A software update commits its Cryptex1 in its own ramdisk, as on a Mac whose
+/// Data volume supports eAPFS. Hand-written, for a boot that updates macOS.
+pub const GUEST_EAPFS: &str = "--guest-eapfs";
+/// A software update sees the Reduced Security a Stambha boot is, where macOS
+/// assumes Full. Hand-written, as [`GUEST_EAPFS`] is.
+pub const GUEST_REDUCED_SECURITY: &str = "--guest-reduced-security";
+/// A software update goes on without the factory data an install made here has
+/// not, as Apple's restore does on a development board. Hand-written, as
+/// [`GUEST_EAPFS`] is.
+pub const GUEST_HIDE_FDR_FAILURE: &str = "--guest-hide-fdr-failure";
+/// macOS decodes the LocalPolicies this machine's SEP signs, which have no
+/// certificate of Apple's. Hand-written, as [`GUEST_EAPFS`] is.
+pub const GUEST_LOCAL_POLICY_TRUST: &str = "--guest-local-policy-trust";
 
 /// Reads the rest of a translation pack read on demand into memory in the
 /// background once the guest runs (`--pack-preload on|off`, off unless
@@ -812,8 +830,22 @@ pub struct System {
     pub preboot: Option<Target>,
     /// Allow SIP-protected filesystem writes for this explicit maintenance boot.
     pub maintenance_write: bool,
+    /// Start a development install's system as its target's production
+    /// board (`…AP`) once the graphics kext keeps a copy of its Cryptex1
+    /// ticket under that board's name, beside restored's `…DEV` one
+    /// (`--production-board`): `hw.target`, which Software Update, MobileAsset
+    /// and macOS installers check, then names a board they support. Upgrades
+    /// and restores of the same disk stay on the development board, whose
+    /// FDR policy they need.
+    pub production_board: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
+    /// Root the installed system from its own volume, without the kernel's
+    /// pivot through the paired recoveryOS's BaseSystem image. An update
+    /// replaces that image while it is prepared: when it is then not
+    /// installed, the old kernel can panic on the new image at every start
+    /// (`imageboot_pivot_image`, 27.2.1 with 27.3's).
+    pub no_basesystem_pivot: bool,
     /// This boot is the automatic Metal plugin repair NVRAM asked for
     /// (`--bundle-repair`, never from `stela.cfg`): single-user with
     /// filesystem protection off, its console driven by the engine
@@ -839,6 +871,9 @@ pub struct System {
     pub safe_boot: bool,
     /// The entry origin kept after NVRAM's one-shot command is consumed.
     pub boot_command: Option<BootCommand>,
+    /// NVRAM's AP nonce generator for an update's start (`--boot-nonce`),
+    /// published as `/chosen boot-nonce`.
+    pub boot_nonce: Option<u64>,
     /// NVRAM chose a staged macOS update (`--upgrade`): build from the
     /// Preboot disk's Update volume.
     pub upgrade: bool,
@@ -887,6 +922,10 @@ pub struct System {
     /// The disk's system was installed by a development restore, so it boots
     /// as the same development board; set from its bundle, not a flag.
     pub development_board: bool,
+    /// The alias record of the Cryptex1 tickets the StelaGPU kext keeps a
+    /// production board's copy of (`stela_loader::stela_gpu::ticket_alias`),
+    /// for `--production-board`; set from the bundle, not a flag.
+    pub ticket_alias: Option<Vec<u8>>,
     /// Answer device accesses no model implements and list them
     /// (`--survey`): research runs only.
     pub survey: bool,
@@ -1029,6 +1068,9 @@ pub struct System {
     pub tier2: Option<bool>,
     /// Check tier 2 ([`TIER2_CHECK`]), which runs it.
     pub tier2_check: bool,
+    /// The answers the engine corrects for a macOS software update
+    /// ([`GUEST_EAPFS`] and the others); none by default.
+    pub update_sites: stela_engine::machine::engine::UpdateSites,
     /// Preload the translation pack in the background ([`PACK_PRELOAD`]):
     /// `None` unless given, which does not preload ([`Self::pack_preload`]).
     pub pack_preload: Option<bool>,
@@ -1184,7 +1226,9 @@ impl Default for System {
             boot_volume: None,
             safe_boot: false,
             maintenance_write: false,
+            production_board: false,
             single_user: false,
+            no_basesystem_pivot: false,
             bundle_repair: false,
             scanout_mirror: false,
             gpu_order_blends: false,
@@ -1192,6 +1236,7 @@ impl Default for System {
             intel_ccs: false,
             nvme_apst_off: false,
             boot_command: None,
+            boot_nonce: None,
             upgrade: false,
             recovery: None,
             storage: None,
@@ -1210,6 +1255,7 @@ impl Default for System {
             undo_journal: None,
             development_restore: false,
             development_board: false,
+            ticket_alias: None,
             survey: false,
             idle_skip: false,
             input: false,
@@ -1252,6 +1298,7 @@ impl Default for System {
             core_trial: false,
             tier2: None,
             tier2_check: false,
+            update_sites: Default::default(),
             pack_preload: None,
             host_cursor: None,
             store_esp: false,
@@ -1477,6 +1524,38 @@ impl System {
     /// else [`AsusMode::Performance`].
     pub fn asus_mode(&self) -> AsusMode {
         self.asus_mode.unwrap_or_default()
+    }
+
+    /// The options for a macOS software update that this boot has, as they
+    /// are written, for the guest's `StelaHost` (`UpdateOptions`): Stambha.app
+    /// names the ones that are missing before macOS downloads an update.
+    /// [`GUEST_REDUCED_SECURITY`] is the one an update can go through without.
+    /// `none` when there is none of them, so that this is not taken for a
+    /// `stela.efi` that does not say it.
+    /// [`PRODUCTION_BOARD`] is one only when the system did start as its
+    /// production board; the first boot with it has no Cryptex1 ticket for that
+    /// yet.
+    pub fn update_options(&self) -> String {
+        let sites = &self.update_sites;
+        let has = [
+            (
+                PRODUCTION_BOARD,
+                self.production_board && !self.development_board,
+            ),
+            (GUEST_EAPFS, sites.eapfs),
+            (GUEST_REDUCED_SECURITY, sites.reduced_security),
+            (GUEST_HIDE_FDR_FAILURE, sites.hide_fdr_failure),
+            (GUEST_LOCAL_POLICY_TRUST, sites.local_policy_trust),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect::<Vec<_>>()
+        .join(" ");
+        if has.is_empty() {
+            String::from("none")
+        } else {
+            has
+        }
     }
 
     /// Whether the ITLB keeps its contexts across a TLBI of everything and
@@ -1871,9 +1950,12 @@ impl fmt::Display for System {
             boot_selection::BOOT_COMMAND_OPTION,
             self.boot_command.map(|command| command as u8),
         )?;
+        line.value(boot_selection::BOOT_NONCE_OPTION, self.boot_nonce.map(Hex))?;
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
+        line.flag(PRODUCTION_BOARD, self.production_board)?;
         line.flag(SINGLE_USER, self.single_user)?;
+        line.flag(NO_BASESYSTEM_PIVOT, self.no_basesystem_pivot)?;
         line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_ORDER_BLENDS, self.gpu_order_blends)?;
@@ -1993,6 +2075,13 @@ impl fmt::Display for System {
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
+        line.flag(GUEST_EAPFS, self.update_sites.eapfs)?;
+        line.flag(GUEST_REDUCED_SECURITY, self.update_sites.reduced_security)?;
+        line.flag(GUEST_HIDE_FDR_FAILURE, self.update_sites.hide_fdr_failure)?;
+        line.flag(
+            GUEST_LOCAL_POLICY_TRUST,
+            self.update_sites.local_policy_trust,
+        )?;
         line.value(
             PACK_PRELOAD,
             self.pack_preload.map(|on| if on { "on" } else { "off" }),

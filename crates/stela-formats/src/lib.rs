@@ -2,6 +2,9 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #[cfg_attr(all(test, not(feature = "std")), macro_use)]
 extern crate alloc;
+// For `apfs/tests/image.rs`, which `stela-loader`'s tests share.
+#[cfg(test)]
+extern crate self as stela_formats;
 
 pub mod apfs;
 pub mod boot_bundle;

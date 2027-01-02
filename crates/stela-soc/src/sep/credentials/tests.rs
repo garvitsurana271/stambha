@@ -536,7 +536,7 @@ fn biometric_policies_are_never_satisfied_without_biometry() {
         );
     }
     // A validated passcode does not satisfy biometry.
-    credentials.passcode_validated(&handle).unwrap();
+    credentials.passcode_validated(&handle, b"").unwrap();
     assert_eq!(
         ask(
             &mut credentials,
@@ -818,7 +818,7 @@ fn device_owner_policy_is_satisfied_only_after_the_passcode_is_validated() {
         ),
         (0, device_owner_reply(1, 0xdd))
     );
-    credentials.passcode_validated(&handle).unwrap();
+    credentials.passcode_validated(&handle, b"").unwrap();
     assert_eq!(
         ask(
             &mut credentials,
@@ -910,16 +910,9 @@ fn policy_requests_follow_the_recovered_layout() {
         ),
         (NO_CONTEXT, Vec::new())
     );
-    refused(
-        &mut credentials,
-        3,
-        &verify_policy(&handle, b"BootPolicy", false),
-    );
-    refused(
-        &mut credentials,
-        3,
-        &verify_policy(&handle, b"BootPolicy", false),
-    );
+    let unknown = verify_policy(&handle, b"NoSuchPolicy", false);
+    refused(&mut credentials, 3, &unknown);
+    refused(&mut credentials, 3, &unknown);
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
@@ -930,7 +923,7 @@ fn contexts_are_independent_and_the_pool_keeps_acms_bounds() {
     let mut entropy = counter();
     let (first, _) = create(&mut credentials, &mut entropy);
     let (second, _) = create(&mut credentials, &mut entropy);
-    credentials.passcode_validated(&first).unwrap();
+    credentials.passcode_validated(&first, b"").unwrap();
     let policy = |credentials: &mut Credentials, handle: &Handle| {
         ask(
             credentials,
@@ -948,7 +941,7 @@ fn contexts_are_independent_and_the_pool_keeps_acms_bounds() {
         (1, 0)
     );
     ask(&mut credentials, &mut entropy, 2, &first);
-    assert!(credentials.passcode_validated(&first).is_err());
+    assert!(credentials.passcode_validated(&first, b"").is_err());
     assert_eq!(policy(&mut credentials, &second), 0);
 
     // 0xc0 non-auto-disposable contexts at most.
@@ -1063,7 +1056,7 @@ fn the_watch_policy_is_never_satisfied_without_a_watch() {
         );
     }
     // A validated passcode is no watch.
-    credentials.passcode_validated(&handle).unwrap();
+    credentials.passcode_validated(&handle, b"").unwrap();
     assert_eq!(
         ask(
             &mut credentials,
@@ -1600,4 +1593,98 @@ fn a_boolean_acl_constraint_answers_itself_and_any_other_is_refused() {
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("tag 0x31"), "{notes:?}");
+}
+
+#[test]
+fn an_owners_credential_goes_with_its_context_or_its_removal() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let removed = |kind| type_and_scope(&handle, kind, 1);
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    assert_eq!(credentials.owner_contexts(), [handle]);
+    // It is no keybag verify: macOS's own policies stay unsatisfied.
+    let policy = verify_policy(&handle, b"DeviceOwnerAuthentication", true);
+    assert_eq!(ask(&mut credentials, &mut entropy, 3, &policy).1[0], 0);
+    // Again, or a verify of the same password, changes nothing.
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    credentials.passcode_validated(&handle, b"pw").unwrap();
+    assert_eq!(credentials.owner_contexts(), [handle]);
+    assert_eq!(ask(&mut credentials, &mut entropy, 3, &policy).1[0], 1);
+    // Another user's verify in the same context is no owner's.
+    credentials.passcode_validated(&handle, b"other").unwrap();
+    assert!(credentials.owner_contexts().is_empty());
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    assert_eq!(ask(&mut credentials, &mut entropy, 9, &removed(10)).0, 0);
+    assert!(credentials.owner_contexts().is_empty());
+    // A password typed later is the one the context stands for.
+    assert_eq!(*credentials.proven_passphrase(&handle).unwrap(), b"other");
+    let typed = add_passphrase(&handle, b"typed", 1);
+    assert_eq!(ask(&mut credentials, &mut entropy, 5, &typed).0, 0);
+    assert_eq!(*credentials.proven_passphrase(&handle).unwrap(), b"typed");
+    // The proven passphrase goes with the credential it was given for.
+    for kind in [1, 2] {
+        assert_eq!(ask(&mut credentials, &mut entropy, 9, &removed(kind)).0, 0);
+    }
+    assert!(credentials.proven_passphrase(&handle).is_err());
+    ask(&mut credentials, &mut entropy, 2, &handle);
+    assert!(credentials.owner_validated(&handle, b"pw").is_err());
+}
+
+/// Software Update asks BootPolicy after the user typed the password into its
+/// sheet: a volume owner's credential satisfies it for a quarter of an hour,
+/// and nothing else does.
+#[test]
+fn a_volume_owners_password_satisfies_boot_policy_for_a_quarter_of_an_hour() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    credentials.set_time(5_000);
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let policy = verify_policy(&handle, b"BootPolicy", false);
+    // A lone passcode leaf: type 1, its state, +8 1, 4 bytes of data, the
+    // flags 0x30.
+    let reply = |satisfied: bool| {
+        [satisfied.into(), 1, 1 + u32::from(satisfied), 1, 4, 0x30]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    let mut asked =
+        |credentials: &mut Credentials, policy: &[u8]| ask(credentials, &mut entropy, 3, policy);
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(false)));
+    // A user's password that opened no volume owner's key.
+    credentials.passcode_validated(&handle, b"pw").unwrap();
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(false)));
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(true)));
+    // Asked again it holds, and one name without the other decides nothing.
+    let with = |list: &[(u32, &[u8])]| [&policy[..], &parameters(list)].concat();
+    let (user, token) = ((6, &[1; 16][..]), (7, &[2; 16][..]));
+    for list in [&[][..], &[user], &[token]] {
+        assert_eq!(asked(&mut credentials, &with(list)), (0, reply(true)));
+    }
+    // A named owner is not the credential's, which names none.
+    let named = with(&[user, token]);
+    assert_eq!(asked(&mut credentials, &named), (0, reply(false)));
+    for list in [&[(6, &[1; 15][..])][..], &[user, user]] {
+        assert_eq!(asked(&mut credentials, &with(list)).0, BAD_PARAMETER);
+    }
+    // The global set, and a context that is gone.
+    let global = verify_policy(&[0xff; 16], b"BootPolicy", false);
+    assert_eq!(asked(&mut credentials, &global).0, BAD_PARAMETER);
+    let gone = verify_policy(&[9; 16], b"BootPolicy", false);
+    assert_eq!(asked(&mut credentials, &gone).0, NO_CONTEXT);
+    credentials.set_time(5_000 + 900_000);
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(true)));
+    credentials.set_time(5_000 + 900_001);
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(false)));
+    // Another unwrap with the password the context keeps is no newer.
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(false)));
+    // The password again, and then another user's in the same context.
+    credentials.passcode_validated(&handle, b"pw").unwrap();
+    credentials.owner_validated(&handle, b"pw").unwrap();
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(true)));
+    credentials.passcode_validated(&handle, b"other").unwrap();
+    assert_eq!(asked(&mut credentials, &policy), (0, reply(false)));
 }

@@ -40,8 +40,11 @@
 //! a Preboot directory: its objects carry one manifest whose SHA-384 is the
 //! directory's name, that manifest records the digest of every object the
 //! boot loads, and the BaseSystem image exists. `<group>/boot/active`
-//! narrows the choice; no LocalPolicy is read, since its signature is the
-//! SEP's. The image is not read before the boot: it is a UDIF image, which
+//! narrows the choice, and of several paired directories that check, as a
+//! software update leaves, the installed system's is taken; no LocalPolicy
+//! is read, since its signature is the SEP's.
+//!
+//! The image is not read before the boot: it is a UDIF image, which
 //! Stela's `no_std` reader does not open, so its seal is compared with the
 //! forwarded root hash by APFS's `validate_root_hash` at the image root, and
 //! the bundle lists that as unresolved.
@@ -52,7 +55,7 @@ use crate::{
     boot_policy::{IMAGE_BOOT_ARGS, OsEnvironment, SealedVolume},
     boot_selection::{BootVolume, VolumeType, uuid_text},
     im4m,
-    installed::{COMPONENT_LIMIT, KERNEL_LIMIT, plist_string},
+    installed::{self, COMPONENT_LIMIT, KERNEL_LIMIT, plist_string},
     root_selection::Root,
 };
 use alloc::{format, string::String, vec, vec::Vec};
@@ -64,7 +67,9 @@ use {
     stela_formats::apfs::volume::APFS_VOL_ROLE_PREBOOT,
     stela_formats::apfs::volume::APFS_VOL_ROLE_RECOVERY, stela_formats::img4,
     stela_formats::payload::ReadAt, stela_formats::payload::gpt::Guid, stela_formats::preboot,
-    stela_formats::preboot::BootSet, stela_formats::preboot::SYSTEM_VERSION, stela_formats::sha256,
+    stela_formats::preboot::BootSet, stela_formats::preboot::CRYPTEX_SYSTEM_VERSION,
+    stela_formats::preboot::SYSTEM_VERSION, stela_formats::preboot::SYSTEM_VERSION_LIMIT,
+    stela_formats::sha256,
 };
 
 /// The RecoveryOSContainer (`Apple_APFS_Recovery`) partition type.
@@ -335,8 +340,46 @@ fn evaluate<R: ReadAt>(
     Ok(evidence)
 }
 
+/// Which of the paired directories `qualified` is of the system its volume
+/// group starts: the only one named as that system's boot directory is.
+fn paired_with_installed<R: ReadAt>(
+    container: &mut Container<R>,
+    qualified: &[(BootSet, Evidence)],
+    notes: &mut Vec<String>,
+) -> Option<usize> {
+    let mut found = Vec::new();
+    let mut groups: Vec<&str> = Vec::new();
+    for (set, _) in qualified {
+        if groups.contains(&set.volume_group.as_str()) {
+            continue;
+        }
+        groups.push(&set.volume_group);
+        let hash = match installed::installed_boot_hash(container, &set.volume_group) {
+            Ok(hash) => hash,
+            Err(error) => {
+                notes.push(format!(
+                    "{}'s installed system: {error:#}",
+                    set.volume_group
+                ));
+                continue;
+            }
+        };
+        found.extend(qualified.iter().position(|(other, _)| {
+            other.volume_group == set.volume_group
+                && hash
+                    .as_ref()
+                    .is_some_and(|hash| other.boot_hash.eq_ignore_ascii_case(hash))
+        }));
+    }
+    match found[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
 /// The boot directory of `found` the evidence shows to be bootable:
-/// `<group>/boot/active`'s when it names one, else the one that checks.
+/// `<group>/boot/active`'s when it names one, else the one that checks, of
+/// several paired ones the installed system's.
 pub fn select<R: ReadAt>(
     container: &mut Container<R>,
     found: &Found,
@@ -376,6 +419,16 @@ pub fn select<R: ReadAt>(
             ));
         }
     }
+    // A software update leaves the paired recoveryOS of the system it
+    // replaced beside its own.
+    if qualified.len() > 1
+        && found.kind == Kind::Paired
+        && let Some(at) = paired_with_installed(container, &qualified, &mut refused)
+    {
+        let (set, mut evidence) = qualified.swap_remove(at);
+        evidence.named_by = Some("the installed system's boot hash".into());
+        return Ok((set, evidence));
+    }
     match qualified.len() {
         1 => Ok(qualified.remove(0)),
         0 => Err(refuse!(
@@ -389,7 +442,7 @@ pub fn select<R: ReadAt>(
                 .iter()
                 .map(|(set, _)| set.directory())
                 .collect::<Vec<_>>();
-            Err(refuse!("{count} boot directories of the {label} qualify ({directories}), and no boot/active names one", count, label = found.kind.label(), directories = directories.join(", ")).into())
+            Err(refuse!("{count} boot directories of the {label} qualify ({directories}), and neither boot/active nor the installed system names one ({refused})", count, label = found.kind.label(), directories = directories.join(", "), refused = refused.join(" | ")).into())
         }
     }
 }
@@ -521,14 +574,42 @@ impl<R: ReadAt> Reader<'_, R> {
     /// `ProductVersion` and `ProductBuildVersion` from the directory's group
     /// on the volume, when it has a `SystemVersion.plist`; for the paired
     /// copy, otherwise from the restore objects of the same manifest on the
-    /// container's Preboot volume ([`Self::restore_version`]).
+    /// container's Preboot volume ([`Self::restore_version`]), or from the
+    /// installed system it is paired with ([`Self::installed_version`]).
     fn system_version(&mut self) -> Result<Option<(String, String)>> {
         let path = format!("{}/{SYSTEM_VERSION}", self.set.volume_group);
         let volume = self.volume;
         match version_at(&mut self.container.device, volume, &path)? {
-            None if self.kind == Kind::Paired => self.restore_version(),
+            None if self.kind == Kind::Paired => match self.restore_version()? {
+                None => Ok(self.installed_version()),
+                found => Ok(found),
+            },
             found => Ok(found),
         }
+    }
+
+    /// The installed system's version, as its own start reads it, when this
+    /// directory is that system's: both are of one build. A software update
+    /// replaces the directory and leaves `restore/` as the restore wrote it.
+    /// One that does not read is as none.
+    fn installed_version(&mut self) -> Option<(String, String)> {
+        let group = &self.set.volume_group;
+        let installed = installed::installed_boot_hash(self.container, group).ok()??;
+        if !installed.eq_ignore_ascii_case(&self.set.boot_hash) {
+            return None;
+        }
+        let preboot = self
+            .container
+            .volume_with_role(APFS_VOL_ROLE_PREBOOT)
+            .ok()?;
+        for file in [CRYPTEX_SYSTEM_VERSION, SYSTEM_VERSION] {
+            let path = format!("{group}/{file}");
+            let found = version_at(&mut self.container.device, &preboot, &path).ok()?;
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// The version restored records beside the restore source's boot
@@ -604,6 +685,11 @@ fn version_at<R: ReadAt>(
         Err(ApfsError::NotFound(_)) => return Ok(None),
         found => found.within(|| refuse!("{path}", path))?,
     };
+    require!(
+        inode.size.max(inode.logical_size()) <= SYSTEM_VERSION_LIMIT,
+        "{path} is larger than {SYSTEM_VERSION_LIMIT} bytes",
+        path
+    );
     let bytes = volume
         .read(device, &inode)
         .within(|| refuse!("{path}", path))?;
@@ -870,6 +956,9 @@ mod tests {
     use anyhow::Result;
     use {stela_formats::apfs::object::fletcher64, stela_formats::payload::gpt};
 
+    use crate::apfs_image::Image;
+    use crate::installed::tests as made;
+
     const GROUP: &str = "A304C51B-D22F-4CDD-829D-3E30CB5BD87B";
 
     #[test]
@@ -998,6 +1087,95 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("no bootable boot directory"), "{error}");
+    }
+
+    fn paired(disk: Vec<u8>) -> Result<(String, String), String> {
+        let mut disk = made::Memory(disk);
+        let found = find(&mut disk, Kind::Paired, None).unwrap().remove(0);
+        let mut container = Container::open(&mut disk, 0).unwrap();
+        let (set, evidence) = select(&mut container, &found).map_err(|e| e.to_string())?;
+        Ok((set.boot_hash, evidence.named_by.unwrap_or_default()))
+    }
+
+    #[test]
+    fn of_two_paired_recoveryos_the_installed_systems_starts() {
+        let mut image = Image::new();
+        let old = made::system(&mut image, "26B131");
+        let new = made::system(&mut image, "26C62");
+        let disk = |preboot: &[&made::System], cryptex: &str, recovery: &[&made::System]| {
+            let cryptex = made::plist(cryptex);
+            let mut image = image.clone();
+            made::recovery_volume(&mut image, recovery);
+            made::disk(image, preboot, &[&old, &new], &old.hash, &cryptex)
+        };
+        let by = "the installed system's boot hash";
+        for (cryptex, installed) in [("26C62", &new), ("26B131", &old)] {
+            let disk = disk(&[&old, &new], cryptex, &[&old, &new]);
+            assert_eq!(paired(disk).unwrap(), (installed.hash.clone(), by.into()));
+        }
+        // One directory alone starts as before, whatever is installed.
+        let alone = disk(&[&old, &new], "26C62", &[&old]);
+        assert_eq!(paired(alone).unwrap(), (old.hash.clone(), String::new()));
+        // The installed system's own directory is damaged: not the other.
+        let mut damaged = new.clone();
+        damaged.recovery[0].1.truncate(100);
+        assert!(paired(disk(&[&old, &new], "26C62", &[&damaged, &old])).is_err());
+        // Neither directory is of an installed system.
+        let other = made::system(&mut image.clone(), "26A434");
+        let error = paired(disk(&[&other], "26C62", &[&old, &new])).unwrap_err();
+        assert!(error.contains("2 boot directories"), "{error}");
+        assert!(error.contains("nor the installed system"), "{error}");
+        // Nor is there a Preboot volume to say.
+        let mut lone = image.clone();
+        made::recovery_volume(&mut lone, &[&old, &new]);
+        assert!(paired(lone.finish()).is_err());
+    }
+
+    #[test]
+    fn the_paired_recoveryos_is_of_the_system_that_starts_in_every_state() {
+        let mut image = Image::new();
+        let [a, b, c] = ["26B123", "26B131", "26C62"].map(|build| made::system(&mut image, build));
+        let d = made::again(&b, "26B131");
+        made::recovery_volume(&mut image, &[&a, &b, &c, &d]);
+        for state in made::states(&image, [&a, &b, &c, &d]) {
+            // The start after an update's own is as macOS's is.
+            if !state.post_upgrade {
+                let (hash, _) = paired(state.disk).unwrap();
+                assert_eq!(hash, state.starts, "{}", state.what);
+            }
+        }
+    }
+
+    #[test]
+    fn an_updated_paired_recoveryos_has_the_version_of_its_installed_system() {
+        let mut image = Image::new();
+        let old = made::system(&mut image, "26B131");
+        let new = made::system(&mut image, "26C62");
+        let version = |directory: &made::System, cryptex: &[u8]| {
+            let mut image = image.clone();
+            made::recovery_volume(&mut image, &[&old, &new]);
+            let bytes = made::disk(image, &[&old, &new], &[&old, &new], &new.hash, cryptex);
+            let mut disk = made::Memory(bytes);
+            let found = find(&mut disk, Kind::Paired, None).unwrap().remove(0);
+            let mut container = Container::open(&mut disk, 0).unwrap();
+            let named = |set: &&BootSet| set.boot_hash == directory.hash;
+            let version = Reader {
+                container: &mut container,
+                volume: &found.volume,
+                set: found.sets.iter().find(named).unwrap(),
+                kind: Kind::Paired,
+            }
+            .system_version();
+            version.unwrap()
+        };
+        let installed = Some(("27.3".to_string(), "26C62".to_string()));
+        assert_eq!(version(&new, &made::plist("26C62")), installed);
+        // The replaced system's directory is not said to be of that build.
+        assert_eq!(version(&old, &made::plist("26C62")), None);
+        let long = made::plist(&"9".repeat(70_000));
+        for cryptex in [&b""[..], b"<plist/>", b"bplist00", &[0xff; 9], &long] {
+            assert_eq!(version(&new, cryptex), None);
+        }
     }
 
     #[test]

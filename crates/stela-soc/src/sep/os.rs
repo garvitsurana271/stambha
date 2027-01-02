@@ -312,15 +312,22 @@ impl SepOs {
             credentials::ID => {
                 credentials::request(frame, &mut payload, &mut services.credentials, entropy)
             }
-            boot_policy::ID => services
-                .xart
-                .policy_store_mut()
-                .map_err(|reason| Refusal::answered(reason, boot_policy::not_supported(frame)))
-                .and_then(|store| {
-                    services
-                        .boot_policy
-                        .request(frame, &mut payload, store, entropy)
-                }),
+            boot_policy::ID => {
+                // A LocalPolicy request may name an ACM context that holds
+                // the volume owner's verified passcode.
+                services
+                    .boot_policy
+                    .set_owner_contexts(&services.credentials.owner_contexts());
+                services
+                    .xart
+                    .policy_store_mut()
+                    .map_err(|reason| Refusal::answered(reason, boot_policy::not_supported(frame)))
+                    .and_then(|store| {
+                        services
+                            .boot_policy
+                            .request(frame, &mut payload, store, entropy)
+                    })
+            }
             _ => Err(Refusal::unanswerable(
                 "SEP application service has no native handler",
             )),

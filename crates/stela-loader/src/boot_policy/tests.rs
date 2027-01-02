@@ -86,6 +86,55 @@ fn a_kext_grant_relaxes_only_the_kext_flags_and_names_its_digests() -> Result<()
 }
 
 #[test]
+fn a_manifest_with_more_properties_than_the_template_has_slots_is_published_whole() -> Result<()> {
+    let publish = |properties: &[(&str, &[u8])]| {
+        let entries: Vec<_> = properties
+            .iter()
+            .map(|(name, value)| entry(name, &der(&[0x04], value)))
+            .collect();
+        let boot = im4m::parse(&manifest(&entries, &[]))?;
+        let mut tree = tree();
+        let mut writer = Writer {
+            tree: &mut tree,
+            decisions: Vec::new(),
+        };
+        manifest_properties(&mut writer, &boot)?;
+        let decisions = writer.decisions;
+        anyhow::Ok((tree, decisions))
+    };
+    // Four data properties for the three string slots.
+    let properties: [(&str, &[u8]); 4] = [
+        ("apmv", b"27.3"),
+        ("love", b"26.3.62.0.0,0"),
+        ("srvc", b"c"),
+        ("tatp", b"t"),
+    ];
+    let (tree, decisions) = publish(&properties)?;
+    for (name, bytes) in properties {
+        let property = tree.property(MANIFEST_PROPERTIES, name).unwrap();
+        assert_eq!(property.value, bytes, "{name}");
+    }
+    let appended: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.source.contains("appended"))
+        .map(|d| d.property.as_str())
+        .collect();
+    assert_eq!(appended, ["tatp"]);
+    // An appended property replaces none that is there, be it the
+    // manifest's own or the node's name.
+    for name in ["love", "name"] {
+        let mut twice = properties;
+        twice[3].0 = name;
+        let error = publish(&twice).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("already has a property {name}")),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reduced_security_is_expressed_as_device_tree_data() -> Result<()> {
     let mut tree = tree();
     let boot = boot_manifest();

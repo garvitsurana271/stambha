@@ -294,6 +294,8 @@ pub(crate) mod tests {
     use super::*;
     use alloc::vec::Vec;
 
+    pub(crate) mod image;
+
     /// An in-memory source.
     pub(crate) struct Memory(pub Vec<u8>);
 

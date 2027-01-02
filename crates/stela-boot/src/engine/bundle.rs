@@ -503,6 +503,9 @@ pub fn from_disk(
             .as_deref()
             .unwrap_or("evidence alone")
     ));
+    for note in installed.evidence.notes.iter().chain(&installed.pivot) {
+        output::arguments(format_args!("PREBOOT {note}\n"));
+    }
     let manifest = serde_json::to_vec(&installed.bundle.manifest)
         .map_err(|error| refuse!("bundle.json: {error}", %error))?;
     let mut files = vec![(String::from(MANIFEST_FILE), manifest)];

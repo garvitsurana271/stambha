@@ -896,3 +896,50 @@ fn macos_sleep_and_wake_round_trips_repeat() {
         );
     }
 }
+
+#[test]
+fn a_boot_policy_request_is_authorized_by_the_credential_managers_owner_contexts() {
+    use crate::sep::credentials::{Link, tests as acm};
+    let mut os = SepOs::new(None)
+        .with_services(store(), false, None)
+        .unwrap();
+    map_shared(&mut os, shm(0x1234_4000, 0x20)).unwrap();
+    register(&mut os, boot_policy::ID, 0x1c000, 0x14000);
+    let mut ram = stela_contracts::dma::test_support::Ram::new(0x10_0000, 0x30000);
+    let credentials = &mut os.services.as_mut().unwrap().credentials;
+    let (context, _) = acm::create(credentials, &mut acm::counter());
+    // SiDP's finalize, 0x4d, under the context: the BootPolicy result.
+    let mut finalize = |os: &mut SepOs| {
+        ram.bytes[..0x124].fill(0);
+        ram.bytes[..4].copy_from_slice(b"hcPB");
+        ram.bytes[4..8].copy_from_slice(&0x4du32.to_le_bytes());
+        ram.bytes[0x20..0x22].copy_from_slice(&16u16.to_le_bytes());
+        ram.bytes[0x22..0x32].copy_from_slice(&context);
+        let request = Frame {
+            service: boot_policy::ID,
+            tag: 2,
+            opcode: 0,
+            parameter: 0,
+            data: 0x124,
+        };
+        assert!(reply(os, request).unwrap().is_empty());
+        let (_, frames) = dma_step(os, &mut ram);
+        assert_eq!(frames.len(), 1);
+        u32::from_le_bytes(ram.bytes[0x1c004..0x1c008].try_into().unwrap())
+    };
+    assert_eq!(finalize(&mut os), 7, "a context nobody typed a password in");
+    let manager = |os: &mut SepOs, owner| {
+        let credentials = &mut os.services.as_mut().unwrap().credentials;
+        match owner {
+            true => credentials.owner_validated(&context, b"pw").unwrap(),
+            false => credentials.passcode_validated(&context, b"pw").unwrap(),
+        }
+    };
+    manager(&mut os, false);
+    assert_eq!(finalize(&mut os), 7, "a user who is no volume owner");
+    manager(&mut os, true);
+    assert_eq!(finalize(&mut os), 0);
+    let credentials = &mut os.services.as_mut().unwrap().credentials;
+    acm::ask(credentials, &mut acm::counter(), 2, &context);
+    assert_eq!(finalize(&mut os), 7, "a deleted context");
+}

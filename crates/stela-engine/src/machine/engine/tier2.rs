@@ -359,6 +359,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let limit = self
             .hle_entry_after(pc, physical, source)
             .map_or(limit, |entry| entry.min(limit));
+        // Nor into an update site, whose own block stays as it is.
+        let limit = match self.before_update_site(physical, source) {
+            Some(0) => return Promotion::Unchanged,
+            Some(site) => site.min(limit),
+            None => limit,
+        };
         let first = self.preparation(variant);
         first.admit(source);
         let preparation = self.preparation(Self::traced(variant));

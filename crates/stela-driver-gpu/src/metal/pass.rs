@@ -173,6 +173,16 @@ pub struct ExtendedPlanes {
     pub storage: ResourceId,
     /// `enum stela_metal_texel_encoding`.
     pub encoding: u32,
+    /// Whether `storage` is the IOSurface's full-float working image rather
+    /// than the texture's own half floats, whose backing kind the pipeline
+    /// metadata ([`StorageAttachment`](crate::metal::shader::StorageAttachment))
+    /// must match: only a tracked IOSurface has one.
+    pub working: bool,
+    /// The IOSurface's ID the attachment names, zero for none.
+    pub surface: u32,
+    /// The IOSurface texture this attachment is of (its slab id): the
+    /// writer a committing encode publishes for [`Self::surface`].
+    pub texture: u32,
     pub extent: [u32; 2],
     pub layers: u32,
     /// The address of the first texel's color word and alpha byte in an
@@ -298,6 +308,9 @@ pub struct RenderPassPlan<T> {
     /// ([`Rendering::note`](crate::metal::vulkan::command::Rendering::note)),
     /// zero for none.
     pub note: u32,
+    /// Stela diagnostics: the IOSurface the first attachment lies in and the
+    /// seed the guest reported encoding the pass, when it names one.
+    pub surface: Option<(u32, u32)>,
 }
 
 /// `tileWidth`, `tileHeight`, `threadgroupMemoryLength` and
@@ -737,6 +750,7 @@ pub fn render_pass<T: Copy + Eq>(
         sample_locations,
         inputs: AttachmentInputs::default(),
         note: 0,
+        surface: None,
     })
 }
 

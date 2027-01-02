@@ -63,7 +63,7 @@ use super::{
     },
     stitching::{StitchedGraph, StitchedNode},
     vertex::{Attribute, STRIDE_DYNAMIC, StageInputDescriptor, VertexDescriptor, VertexFormat},
-    vulkan::{object::ShaderCode, physical::PhysicalDevice},
+    vulkan::{DriverId, object::ShaderCode, physical::PhysicalDevice},
 };
 use alloc::{
     borrow::Cow,
@@ -81,7 +81,7 @@ use core::{
 use triomphe::Arc;
 
 use library_cache::{LoadedLibrary, ModuleSource, Selected};
-pub use nir_cache::{CompileGuard, CompileLock, SharedHold};
+pub use nir_cache::{CompileGuard, CompileLock, SharedHold, set_park};
 use nir_cache::{NirCache, ReflectionCache, ReflectionKey, Returned};
 pub use pins::{PinnedNir, pin_nir};
 
@@ -330,6 +330,10 @@ pub struct AirCompiler {
     deferred: Vec<CompileJob>,
     /// A reflection the cache missed, deferred as a compilation is.
     reflecting: Option<ReflectJob>,
+    /// The key and entry of the last deferred reflection, for the report
+    /// while it runs: a stuck one names itself. The key keeps another
+    /// reflection's completion from clearing this entry.
+    deferred_entry: Option<(ReflectionKey, String)>,
     /// A stitched library deferred as a compilation is, what such jobs
     /// made for their calls' next runs, and the functions of the AIR the
     /// last one taken stitched, for its library's listing.
@@ -397,8 +401,14 @@ const STITCHED: usize = 16;
 /// again for the rest. Each holds its library until it ran.
 const LEFT_PER_CALL: usize = 8;
 
-/// The NIR budget of a device's compiled shaders.
-pub const NIR_BUDGET: usize = 96 << 20;
+/// The NIR budget of a device's compiled shaders. Core Animation's generic
+/// Vfx shader, and the other huge fixed-fragment shaders, are larger than a
+/// quarter of the budget, so their NIR was not kept and every pipeline state
+/// using them compiled them again; half the budget is the most one shader
+/// may take, which keeps a 25 MiB fixed-fragment shader.
+/// The most NIR the boot keeps for its device: the shaders the guest makes
+/// again, within it.
+pub const NIR_BUDGET: usize = 64 << 20;
 
 // SAFETY: the target's NIR options are the driver's, read from any thread.
 unsafe impl Send for AirCompiler {}
@@ -427,6 +437,12 @@ impl AirCompiler {
     pub unsafe fn new(service: Service, device: &PhysicalDevice) -> Self {
         let limits = &device.limits;
         let mesh = limits.mesh;
+        // Haswell's hasvk has no fragment shader interlock, so it reports no
+        // raster order groups; ELK's FS backend still lowers the interlock
+        // intrinsics with its software fence. Let the AIR translator use that
+        // path for the storage-attachment shaders WindowServer needs.
+        let hasvk = device.identity.driver_id == DriverId::IntelOpenSourceMesa
+            && !device.features.descriptor_indexing;
         let varying_components = limits
             .max_vertex_output_components
             .min(limits.max_fragment_input_components);
@@ -447,7 +463,7 @@ impl AirCompiler {
             max_mesh_vertices: mesh.map_or(0, |mesh| mesh.max_mesh_output_vertices),
             max_mesh_primitives: mesh.map_or(0, |mesh| mesh.max_mesh_output_primitives),
             stencil_export: limits.stencil_export.into(),
-            raster_order_groups: device.features.fragment_shader_pixel_interlock.into(),
+            raster_order_groups: (device.features.fragment_shader_pixel_interlock || hasvk).into(),
             fragment_tests: super::capabilities::fragment_tests(device).into(),
             // Metal's atomic_float adds on device and threadgroup memory;
             // a device without Vulkan's adds there (ANV before LSC) takes
@@ -465,6 +481,17 @@ impl AirCompiler {
             .into_iter()
             .filter(|(supported, _)| !supported)
             .fold(0, |memory, (_, bit)| memory | bit),
+            // A device without native non-uniform image array indexing
+            // declares Emulations::UNIFORM_IMAGE_INDEXING; the AIR translator
+            // marks the accesses and the driver's lowering loops over
+            // uniform indices.
+            uniform_image_indexing: (!device
+                .features
+                .shader_sampled_image_array_non_uniform_indexing
+                || !device
+                    .features
+                    .shader_storage_image_array_non_uniform_indexing)
+                .into(),
         };
         // The boot image mounts the linked AIR compiler. Hosted all-feature
         // builds also expose `Service::linked`, but only pull in its external
@@ -490,6 +517,7 @@ impl AirCompiler {
             deferring: false,
             deferred: Vec::new(),
             reflecting: None,
+            deferred_entry: None,
             stitching: None,
             stitched: Kept::new(STITCHED),
             listed: None,
@@ -720,6 +748,15 @@ impl AirCompiler {
             result,
             packed,
         } = reflected;
+        // Another reflection may have deferred while this one ran, replacing
+        // the entry: clear only the entry this reflection left.
+        if self
+            .deferred_entry
+            .as_ref()
+            .is_some_and(|(deferred, _)| deferred == &key)
+        {
+            self.deferred_entry = None;
+        }
         self.keep_serialized(&digest, packed.as_deref());
         match (result, self.reflections.as_mut()) {
             (Some((reflection, provenance)), Some(cache)) => {
@@ -744,6 +781,13 @@ impl AirCompiler {
             nir.unpin();
         }
         self.release_doomed();
+    }
+
+    /// Forgets the entry of a deferred reflection whose job was dropped
+    /// without running: only the call that left it (or the job adopting it)
+    /// names it, and neither will.
+    pub fn forget_deferred(&mut self) {
+        self.deferred_entry = None;
     }
 
     fn release_doomed(&mut self) {
@@ -775,7 +819,7 @@ impl AirCompiler {
                     nir.evictions,
                 )
             });
-        alloc::format!(
+        let mut line = alloc::format!(
             "GPU COMPILER reflected={} reflections={} reflections_restored={} nir_hits={hits} \
              nir_misses={misses} compiled={} restored={}/{} deferred={} nir={entries}/{}M \
              evicted={evicted} recalled={} recompiled={}",
@@ -789,7 +833,20 @@ impl AirCompiler {
             bytes >> 20,
             self.recalled,
             self.recompiled,
-        )
+        );
+        if let Some((_, entry)) = &self.deferred_entry {
+            line.push_str(&alloc::format!(" entry={entry:?}"));
+        }
+        if let Some(nir) = &self.nir
+            && (nir.rejected != 0 || nir.largest > (8 << 20))
+        {
+            line.push_str(&alloc::format!(
+                " diag_nir_largest={}M diag_nir_rejected={}",
+                nir.largest >> 20,
+                nir.rejected
+            ));
+        }
+        line
     }
 
     /// The reflection of `entry` of `library` with function constant
@@ -832,6 +889,8 @@ impl AirCompiler {
                     .ok_or(Error::Invalid("unknown library"))?
                     .clone();
                 self.deferrals += 1;
+                self.deferred_entry = Some((key.clone(), String::from(entry)));
+                super::device::pass_times::note_job_entry(digest, entry);
                 self.reflecting = Some(ReflectJob {
                     service: self.service,
                     library,
@@ -1055,6 +1114,14 @@ impl Compiler for AirCompiler {
                 .collect::<Result<Vec<_>>>()?;
             stitch_digest(&selected, sources, graphs)
         };
+        super::device::pass_times::note_job_entry(
+            key,
+            &sources
+                .iter()
+                .map(|function| function.entry.as_str())
+                .collect::<alloc::vec::Vec<_>>()
+                .join("+"),
+        );
         // What a job stitched for the call's last run; a refusal it met
         // the turn repeats, so the call reports it.
         let refused = match self.stitched.take(&key, 0) {
@@ -1639,6 +1706,45 @@ impl AirCompiler {
                 hasher.update(limit.to_le_bytes());
             }
             let digest: [u8; 32] = hasher.finalize().into();
+            super::device::pass_times::note_job_entry(digest, entry);
+            // Stela: the function constants that select a fixed_frag variant:
+            // some specializations have no texture sample at all and write
+            // black, while others sample the texture and write real content.
+            if entry.contains("fixed_frag_lph_cpf") {
+                static SEEN: [core::sync::atomic::AtomicU64; 64] =
+                    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+                use core::sync::atomic::Ordering;
+                let prefix = u64::from_le_bytes(digest[..8].try_into().unwrap());
+                let at = (prefix as usize) % SEEN.len();
+                if SEEN[at].load(Ordering::Relaxed) != prefix
+                    && SEEN[at]
+                        .compare_exchange(0, prefix, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let line = alloc::format!(
+                        "STELA FIXED CONSTANTS key={:02x}{:02x}{:02x}{:02x} values={:?} args={} samplers={:#x}\n",
+                        digest[0],
+                        digest[1],
+                        digest[2],
+                        digest[3],
+                        specialization.constants,
+                        specialization.bicubic_arguments,
+                        specialization.bicubic_samplers
+                    );
+                    #[cfg(all(feature = "metal-linked", target_os = "uefi"))]
+                    {
+                        unsafe extern "C" {
+                            fn stela_libc_log(text: *const u8, size: usize);
+                        }
+                        // SAFETY: `line` lives through the call.
+                        unsafe { stela_libc_log(line.as_ptr(), line.len()) };
+                    }
+                    #[cfg(not(all(feature = "metal-linked", target_os = "uefi")))]
+                    {
+                        let _ = line;
+                    }
+                }
+            }
             digest
         });
         // The bitcode lives in the libraries the job holds.
@@ -1839,6 +1945,50 @@ pub struct Finished {
     restored: Option<bool>,
 }
 
+/// Diagnostics: the boot's monotonic clock and log, for a job phase that ran
+/// past [`SLOW_JOB_NANOS`]. The host build's jobs are not measured.
+fn job_clock() -> u64 {
+    #[cfg(all(feature = "metal-linked", target_os = "uefi"))]
+    {
+        unsafe extern "C" {
+            fn stela_libc_now_ns() -> u64;
+        }
+        // SAFETY: the boot's C library clock, callable from any processor.
+        unsafe { stela_libc_now_ns() }
+    }
+    #[cfg(not(all(feature = "metal-linked", target_os = "uefi")))]
+    {
+        0
+    }
+}
+
+fn note_slow_job(phase: &str, name: &str, started: u64) {
+    if started == 0 {
+        return;
+    }
+    let elapsed = job_clock().saturating_sub(started);
+    if elapsed < SLOW_JOB_NANOS {
+        return;
+    }
+    let line = alloc::format!("STELA JOB SLOW {phase} {name} {} ms\n", elapsed / 1_000_000);
+    #[cfg(all(feature = "metal-linked", target_os = "uefi"))]
+    {
+        unsafe extern "C" {
+            fn stela_libc_log(text: *const u8, size: usize);
+        }
+        // SAFETY: `line` lives through the call, which only writes its bytes.
+        unsafe { stela_libc_log(line.as_ptr(), line.len()) };
+    }
+    #[cfg(not(all(feature = "metal-linked", target_os = "uefi")))]
+    {
+        let _ = line;
+    }
+}
+
+/// A job phase at or past this time is logged (with `--stela-trace` builds
+/// only when the platform routes the line): a slice should end far sooner.
+const SLOW_JOB_NANOS: u64 = 30_000_000;
+
 impl CompileJob {
     /// Compiles outside the compiler, under its held lock, and serializes
     /// the NIR for the next boot, when that keeps it. The caller holds the
@@ -1850,7 +2000,10 @@ impl CompileJob {
     /// [`Self::run_outside`], for a [`Job`] whose runner holds the lock:
     /// the stored NIR deserialized, where it is, else the compilation.
     fn complete(self) -> Finished {
-        if let Some((shader, recalled)) = self.restore() {
+        let restore_started = job_clock();
+        let restored = self.restore();
+        note_slow_job("restore", &self.name, restore_started);
+        if let Some((shader, recalled)) = restored {
             return Finished {
                 key: self.key.expect("a deferred compilation has its key"),
                 result: Ok(shader),
@@ -1859,9 +2012,16 @@ impl CompileJob {
             };
         }
         let serializing = self.serializing;
+        let run_started = job_clock();
         let result = self.run();
+        note_slow_job("air", &self.name, run_started);
         let serialized = match &result {
-            Ok((shader, _)) if serializing => serialize(shader.code),
+            Ok((shader, _)) if serializing => {
+                let serialize_started = job_clock();
+                let serialized = serialize(shader.code);
+                note_slow_job("serialize", &self.name, serialize_started);
+                serialized
+            }
             _ => None,
         };
         Finished {
@@ -2038,13 +2198,16 @@ impl CompileJob {
             .enumerate()
             .filter(|(_, attachment)| attachment.is_some())
             .fold(0, |mask, (index, _)| mask | 1 << index);
+        let started = job_clock();
+        let bytes = nir_bytes(shader);
+        note_slow_job("nir bytes", &self.name, started);
         (
             CompiledShader {
                 code: ShaderCode(shader as usize as u64),
                 interface,
                 provenance: self.provenance.clone(),
             },
-            nir_bytes(shader),
+            bytes,
         )
     }
 }
@@ -2074,7 +2237,7 @@ unsafe extern "C" {
 
 /// Every limit of `target`, which the NIR it compiles depends on, in the
 /// order of its fields; the driver's NIR options are keyed by its build.
-fn target_limits(target: &ffi::Target) -> [u32; 12] {
+fn target_limits(target: &ffi::Target) -> [u32; 13] {
     let ffi::Target {
         nir: _,
         max_instructions,
@@ -2089,6 +2252,7 @@ fn target_limits(target: &ffi::Target) -> [u32; 12] {
         raster_order_groups,
         fragment_tests,
         float_add_by_swap,
+        uniform_image_indexing,
     } = *target;
     [
         max_instructions,
@@ -2103,6 +2267,7 @@ fn target_limits(target: &ffi::Target) -> [u32; 12] {
         raster_order_groups,
         fragment_tests,
         float_add_by_swap,
+        uniform_image_indexing,
     ]
 }
 

@@ -36,6 +36,158 @@ stela_air_md_string(LLVMValueRef value, const char *expected)
    return length == strlen(expected) && !memcmp(string, expected, length);
 }
 
+/* Set while a huge render module's inspection skips inlining: an argument's
+ * only use may then be a call passing it to a helper that ignores it, while
+ * the inlined module finds the argument unused. Inspection runs under the
+ * compiler's one-LLVM-operation lock, so this is set and cleared around one
+ * stage walk at a time. */
+static bool reflect_lazy;
+
+/* Set when an argument-use walk stopped at its depth bound: the answer is
+ * then inconclusive (a deep helper may still ignore the argument), so the
+ * air.arg_unused validation must not reject the entry on it. */
+static bool argument_inconclusive;
+
+/* Results of one argument-use walk, by parameter and remaining depth: a
+ * chain of helpers passing the same parameter around would otherwise be
+ * rescanned combinatorially on a huge module. */
+struct argument_walk {
+   LLVMValueRef value[64];
+   unsigned depth[64];
+   /* Whether a use by a callee's return counts: the call's result is used. */
+   bool returned[64];
+   /* Zero: not seen, one: being walked (a cycle, taken as read),
+    * two: unused, three: read. */
+   unsigned state[64];
+   unsigned count;
+   /* Steps left before the walk gives up: a memo this small cannot hold
+    * every parameter of a huge lazy module, and rescanning without a bound
+    * is exponential in the chain of repeated calls. Running out answers
+    * read (argument_inconclusive), so validation never rejects on it. */
+   unsigned budget;
+};
+
+static unsigned
+argument_memo(struct argument_walk *walk, LLVMValueRef value, unsigned depth,
+              bool returned)
+{
+   for (unsigned i = 0; i < walk->count; i++) {
+      stela_slice_point();
+      if (walk->value[i] == value && walk->depth[i] == depth &&
+          walk->returned[i] == returned)
+         return walk->state[i];
+   }
+   return 0;
+}
+
+static void
+argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth,
+                  bool returned, unsigned state)
+{
+   for (unsigned i = 0; i < walk->count; i++) {
+      stela_slice_point();
+      if (walk->value[i] == value && walk->depth[i] == depth &&
+          walk->returned[i] == returned) {
+         walk->state[i] = state;
+         return;
+      }
+   }
+   if (walk->count < sizeof(walk->value) / sizeof(walk->value[0])) {
+      walk->value[walk->count] = value;
+      walk->depth[walk->count] = depth;
+      walk->returned[walk->count] = returned;
+      walk->state[walk->count] = state;
+      walk->count++;
+   }
+}
+
+/* Whether `param` is read, following direct calls into the module's own
+ * functions (bounded) so both inspections agree. An external or indirect
+ * call may read it: those count as uses. Each call is scanned once per
+ * parameter, and a parameter's answer is reused at the same depth. */
+static bool
+argument_read(LLVMValueRef param, unsigned depth, bool returned,
+              struct argument_walk *walk)
+{
+   if (walk->budget == 0) {
+      argument_inconclusive = true;
+      return true;
+   }
+   walk->budget--;
+   switch (argument_memo(walk, param, depth, returned)) {
+   case 1:
+   case 3:
+      return true;
+   case 2:
+      return false;
+   default:
+      break;
+   }
+   argument_remember(walk, param, depth, returned, 1);
+   LLVMValueRef last = NULL;
+   for (LLVMUseRef use = LLVMGetFirstUse(param); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
+      LLVMValueRef user = LLVMGetUser(use);
+      if (!user || LLVMGetValueKind(user) != LLVMInstructionValueKind)
+         goto found;
+      LLVMOpcode opcode = LLVMGetInstructionOpcode(user);
+      if (opcode != LLVMCall && opcode != LLVMInvoke) {
+         /* A callee's return is a read only when the call's result is:
+          * inlined, an unused call disappears. */
+         if (opcode == LLVMRet && !returned)
+            continue;
+         goto found;
+      }
+      /* A call passing the parameter more than once is one use site: its
+       * operands are scanned once. */
+      if (user == last)
+         continue;
+      last = user;
+      LLVMValueRef callee = LLVMGetCalledValue(user);
+      if (!callee || LLVMGetValueKind(callee) != LLVMFunctionValueKind ||
+          LLVMIsDeclaration(callee))
+         goto found;
+      if (depth >= 8) {
+         argument_inconclusive = true;
+         goto found;
+      }
+      unsigned count = LLVMGetNumArgOperands(user);
+      /* What the callee returns reaches a caller only if the call's result
+       * is used somewhere. */
+      bool result_used = LLVMGetFirstUse(user) != NULL;
+      for (unsigned i = 0; i < count; i++) {
+         stela_slice_point();
+         if (LLVMGetOperand(user, i) != param)
+            continue;
+         if (i >= LLVMCountParams(callee))
+            goto found;
+         LLVMValueRef target = LLVMGetParam(callee, i);
+         if (!target || argument_read(target, depth + 1, result_used, walk))
+            goto found;
+      }
+   }
+   argument_remember(walk, param, depth, returned, 2);
+   return false;
+found:
+   argument_remember(walk, param, depth, returned, 3);
+   return true;
+}
+
+/* Whether argument `param` is read: [`argument_read`] where inlining was
+ * skipped, the plain first use otherwise. */
+static bool
+argument_used(LLVMValueRef param)
+{
+   if (!reflect_lazy)
+      return LLVMGetFirstUse(param) != NULL;
+   argument_inconclusive = false;
+   struct argument_walk walk = {0};
+   walk.budget = 1u << 14;
+   /* The entry's return is the shader's output: a parameter it returns is
+    * read. */
+   return argument_read(param, 0, true, &walk);
+}
+
 /* Whether a module flag's name is in AIR's namespace. */
 static bool
 air_flag(LLVMValueRef value)
@@ -154,6 +306,7 @@ storage_size(struct stela_air_metadata *t, LLVMTypeRef type, unsigned depth, uns
       if (LLVMIsOpaqueStruct(type))
          return fail(t, STELA_AIR_TYPE, "globals require fixed integer or floating storage");
       for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) {
+         stela_slice_point();
          uint64_t field;
          if (!storage_size(t, LLVMStructGetTypeAtIndex(type, i), depth + 1, budget, &field))
             return false;
@@ -210,6 +363,7 @@ stela_air_metadata_constructors(LLVMModuleRef module)
        LLVMGetTypeKind(type) != LLVMArrayTypeKind)
       return NULL;
    for (unsigned i = 0; i < LLVMGetArrayLength2(type); i++) {
+      stela_slice_point();
       LLVMValueRef entry = LLVMGetAggregateElement(entries, i);
       if (!entry || LLVMGetNumOperands(entry) != 3 || !LLVMIsAConstantInt(LLVMGetOperand(entry, 0)) ||
           !static_init(LLVMGetOperand(entry, 1)))
@@ -347,6 +501,7 @@ dyld_table(LLVMValueRef global)
                     strcmp(section, "air.dyld_flat_table")))
       return false;
    for (LLVMUseRef use = LLVMGetFirstUse(global); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (!LLVMIsAConstant(user))
          return false;
@@ -367,6 +522,7 @@ stela_air_metadata_globals(struct stela_air_metadata *t, bool *threadgroup)
    t->constructed = constructors != NULL;
    for (LLVMValueRef global = LLVMGetFirstGlobal(t->module); global;
         global = LLVMGetNextGlobal(global)) {
+      stela_slice_point();
       struct stela_air_global info;
       if (++count > AIR_MAX_GLOBALS)
          return fail(t, STELA_AIR_LIMIT, "global count exceeded");
@@ -435,6 +591,7 @@ module_flags(struct stela_air_metadata *t)
    if (!stela_air_named_md(t, "llvm.module.flags", flags, &count))
       return false;
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned field_count, behavior, value, key;
       if (!stela_air_md_node(t, flags[i], fields, &field_count) || field_count != 3)
@@ -479,6 +636,7 @@ stela_air_metadata_validate(struct stela_air_metadata *t)
       return fail(t, STELA_AIR_METADATA, "invalid AIR constructor list");
    for (LLVMNamedMDNodeRef node = LLVMGetFirstNamedMetadata(t->module); node;
         node = LLVMGetNextNamedMetadata(node)) {
+      stela_slice_point();
       size_t size;
       const char *name = LLVMGetNamedMetadataName(node, &size);
       /* A library's module lists every entry point it defines, of any
@@ -511,6 +669,7 @@ stela_air_metadata_validate(struct stela_air_metadata *t)
       return false;
    unsigned seen = 0;
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned fields_count;
       if (!stela_air_md_node(t, nodes[i], fields, &fields_count) || fields_count != 1 ||
@@ -598,6 +757,7 @@ primitive_type(LLVMValueRef name, unsigned *components)
                            "half"};
    for (unsigned i = 0; i < ARRAY_SIZE(scalar); i++) {
       for (unsigned n = 1; n <= 4; n++) {
+         stela_slice_point();
          char type[16];
          if (n == 1)
             snprintf(type, sizeof(type), "%s", scalar[i]);
@@ -706,40 +866,78 @@ array_type(const char **name, unsigned *bytes, unsigned length)
    return value == length && *bytes;
 }
 
-/* Whether value is used, directly or through constant expressions, in fn. */
-static bool
-used_in(LLVMValueRef value, LLVMValueRef fn, unsigned depth)
+/* Open-addressed set of function pointers for [`entry_facts`]'s walk; an
+ * empty slot is NULL. */
+static LLVMValueRef *
+pointer_set_slot(LLVMValueRef *set, size_t capacity, LLVMValueRef value)
 {
-   for (LLVMUseRef use = LLVMGetFirstUse(value); use; use = LLVMGetNextUse(use)) {
-      LLVMValueRef user = LLVMGetUser(use);
-      if (LLVMIsAInstruction(user) ? LLVMGetBasicBlockParent(LLVMGetInstructionParent(user)) == fn :
-          LLVMIsAConstantExpr(user) && depth < 8 && used_in(user, fn, depth + 1))
-         return true;
-   }
-   return false;
+   size_t mask = capacity - 1;
+   size_t at = ((size_t)value >> 3) & mask;
+   while (set[at] && set[at] != value)
+      at = (at + 1) & mask;
+   return &set[at];
 }
 
-/* Whether fn uses a threadgroup global. */
+/* Adds `value`, growing the set when it fills; false when allocation fails
+ * (the caller propagates incomplete facts instead of walking on). */
 static bool
-uses_threadgroup(struct stela_air_metadata *m, LLVMValueRef fn)
+pointer_set_insert(LLVMValueRef **set, size_t *capacity, size_t *count, LLVMValueRef value)
 {
-   LLVMValueRef constructors = stela_air_metadata_constructors(m->module);
-   for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
-        global = LLVMGetNextGlobal(global)) {
-      struct stela_air_global info;
-      if (global == constructors || retention_list(global) || dyld_table(global) ||
-          stela_air_metadata_is_function_constant(m, global) || stela_air_log_only(global))
-         continue;
-      if (stela_air_metadata_global(m, global, &info) && !info.constant && used_in(global, fn, 0))
-         return true;
+   if (!*capacity || (*count + 1) * 10 >= *capacity * 7) {
+      size_t grown = *capacity ? *capacity * 2 : 64;
+      LLVMValueRef *next = calloc(grown, sizeof(*next));
+      if (!next)
+         return false;
+      for (size_t i = 0; i < *capacity; i++) {
+         if ((*set)[i])
+            *pointer_set_slot(next, grown, (*set)[i]) = (*set)[i];
+      }
+      free(*set);
+      *set = next;
+      *capacity = grown;
+   }
+   LLVMValueRef *slot = pointer_set_slot(*set, *capacity, value);
+   if (!*slot) {
+      *slot = value;
+      (*count)++;
+   }
+   return true;
+}
+
+static bool
+pointer_set_contains(LLVMValueRef *set, size_t capacity, LLVMValueRef value)
+{
+   return capacity != 0 && *pointer_set_slot(set, capacity, value) == value;
+}
+
+/* Whether `use`'s instruction is in `set`'s functions, through constant
+ * expressions (bounded). */
+static bool
+owner_in_set(LLVMUseRef use, LLVMValueRef *set, size_t capacity, unsigned depth)
+{
+   LLVMValueRef user = LLVMGetUser(use);
+   if (!user)
+      return false;
+   if (LLVMGetValueKind(user) == LLVMInstructionValueKind) {
+      LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInstructionParent(user));
+      return pointer_set_contains(set, capacity, fn);
+   }
+   if (LLVMIsAConstantExpr(user) && depth < 8) {
+      for (LLVMUseRef inner = LLVMGetFirstUse(user); inner; inner = LLVMGetNextUse(inner))
+         if (owner_in_set(inner, set, capacity, depth + 1))
+            return true;
    }
    return false;
 }
 
 /* The bytes of the threadgroup globals fn uses, in module order at their
  * alignments, and whether it calls air.discard_fragment. Globals are
- * qualified by compilation, which refuses the rest; here they add nothing. */
-static void
+ * qualified by compilation, which refuses the rest; here they add nothing.
+ * Both facts are transitive over the call graph: a lazy inspection (a huge
+ * entry inlining was skipped for) must still see a helper's discard and
+ * globals, or pipeline planning decides self-tests/early tests on facts
+ * the later compile contradicts. */
+static bool
 entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threadgroup_bytes,
             bool *discards)
 {
@@ -748,27 +946,94 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    struct stela_air_error observed_error = {0};
    struct stela_air_metadata observed = *m;
    observed.error = &observed_error;
+   /* Every function reachable from `fn`, entry first, by a worklist walk. */
+   LLVMValueRef *seen = NULL;
+   size_t seen_count = 0, seen_capacity = 0;
+   LLVMValueRef *work = NULL;
+   size_t work_count = 0, work_capacity = 0;
+   LLVMValueRef *set = NULL;
+   size_t set_capacity = 0, set_count = 0;
+   bool collected = true;
+   #define PUSH(list, count, capacity, value)                                                     \
+      do {                                                                                       \
+         if ((count) == (capacity)) {                                                            \
+            size_t grown = (capacity) ? (capacity) * 2 : 16;                                     \
+            void *next = realloc((list), grown * sizeof(LLVMValueRef));                              \
+            if (!next) {                                                                         \
+               collected = false;                                                                \
+               break;                                                                            \
+            }                                                                                    \
+            (list) = next;                                                                       \
+            (capacity) = grown;                                                                  \
+         }                                                                                       \
+         (list)[(count)++] = (value);                                                            \
+      } while (0)
+   PUSH(work, work_count, work_capacity, fn);
+   while (collected && work_count) {
+      stela_slice_point();
+      LLVMValueRef current = work[--work_count];
+      if (pointer_set_contains(set, set_capacity, current))
+         continue;
+      if (!pointer_set_insert(&set, &set_capacity, &set_count, current)) {
+         collected = false;
+         break;
+      }
+      PUSH(seen, seen_count, seen_capacity, current);
+      if (!collected)
+         break;
+      for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(current); block;
+           block = LLVMGetNextBasicBlock(block)) {
+         stela_slice_point();
+         for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
+              inst = LLVMGetNextInstruction(inst)) {
+            stela_slice_point();
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
+            size_t bytes = 0;
+            const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
+            *discards |= name && bytes == strlen("air.discard_fragment") &&
+                         !memcmp(name, "air.discard_fragment", bytes);
+            if (name)
+               PUSH(work, work_count, work_capacity, callee);
+            if (!collected)
+               break;
+         }
+         if (!collected)
+            break;
+      }
+   }
+   #undef PUSH
+   if (!collected) {
+      /* Allocation failed mid-walk: facts would be incomplete, and a
+       * discarding helper could be missed entirely. Propagate instead of
+       * publishing entry-only facts as complete. */
+      free(seen);
+      free(work);
+      free(set);
+      return false;
+   }
    for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
         global = LLVMGetNextGlobal(global)) {
+      stela_slice_point();
       struct stela_air_global info;
       observed_error.kind = STELA_AIR_OK;
       if (!stela_air_metadata_global(&observed, global, &info))
          continue;
-      if (!info.constant && used_in(global, fn, 0))
-         *threadgroup_bytes = (*threadgroup_bytes + info.alignment - 1) / info.alignment *
-                                 info.alignment + info.size;
-   }
-   for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
-        block = LLVMGetNextBasicBlock(block)) {
-      for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
-           inst = LLVMGetNextInstruction(inst)) {
-         LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
-         size_t bytes = 0;
-         const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
-         *discards |= name && bytes == strlen("air.discard_fragment") &&
-                      !memcmp(name, "air.discard_fragment", bytes);
+      if (!info.constant) {
+         for (LLVMUseRef use = LLVMGetFirstUse(global); use; use = LLVMGetNextUse(use)) {
+            stela_slice_point();
+            if (owner_in_set(use, set, set_capacity, 0)) {
+               *threadgroup_bytes = (*threadgroup_bytes + info.alignment - 1) / info.alignment *
+                                        info.alignment +
+                                    info.size;
+               break;
+            }
+         }
       }
    }
+   free(seen);
+   free(work);
+   free(set);
+   return true;
 }
 
 /* This is reflection admission, not a change to executable/NIR admission.
@@ -807,6 +1072,7 @@ complete_reflection(struct stela_air_metadata *m, LLVMValueRef fn,
       "no-builtins", "no-infs-fp-math", "no-nans-fp-math", "no-signed-zeros-fp-math",
       "no-trapping-math", "stack-protector-buffer-size", "unsafe-fp-math"};
    for (unsigned a = 0; a < count; a++) {
+      stela_slice_point();
       if (!LLVMIsStringAttribute(attributes[a]))
          continue;
       unsigned bytes;
@@ -818,6 +1084,7 @@ complete_reflection(struct stela_air_metadata *m, LLVMValueRef fn,
          return false;
    }
    for (unsigned a = 0; a < kernel->count; a++) {
+      stela_slice_point();
       const struct stela_air_argument *arg = &kernel->arguments[a];
       if (!arg->is_buffer)
          continue;
@@ -837,6 +1104,7 @@ complete_reflection(struct stela_air_metadata *m, LLVMValueRef fn,
          return false;
       LLVMGetAttributesAtIndex(fn, arg->buffer.argument + 1, attributes);
       for (unsigned i = 0; i < count; i++) {
+         stela_slice_point();
          if (!LLVMIsStringAttribute(attributes[i]))
             continue;
          unsigned bytes;
@@ -855,6 +1123,7 @@ stage_text(const char *s, size_t n)
 {
    if (!s || !n || n > 4096) return false;
    for (size_t i = 0; i < n;) {
+      stela_slice_point();
       unsigned a = (unsigned char)s[i++], value, count, minimum;
       if (!a) return false;
       if (a < 0x80) continue;
@@ -864,6 +1133,7 @@ stage_text(const char *s, size_t n)
       else return false;
       if (count > n - i) return false;
       while (count--) {
+         stela_slice_point();
          unsigned b = (unsigned char)s[i++];
          if ((b & 0xc0) != 0x80) return false;
          value = (value << 6) | (b & 63);
@@ -926,6 +1196,7 @@ stela_air_metadata_function_constants(struct stela_air_metadata *t,
    if (!stela_air_named_md(t, "air.function_constants", nodes, count))
       return false;
    for (unsigned i = 0; i < *count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned field_count, index;
       struct stela_air_function_constant *constant = &constants[i];
@@ -965,6 +1236,7 @@ stela_air_metadata_is_function_constant(struct stela_air_metadata *t, LLVMValueR
       return false;
    LLVMGetNamedMetadataOperands(t->module, "air.function_constants", nodes);
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[5];
       unsigned field_count = LLVMIsAMDNode(nodes[i]) ? LLVMGetMDNodeNumOperands(nodes[i]) : 0;
       if (field_count < 4 || field_count > 5)
@@ -1014,6 +1286,7 @@ stela_air_metadata_sampler_states(struct stela_air_metadata *t, LLVMValueRef *gl
    if (!stela_air_named_md(t, "air.sampler_states", nodes, count))
       return false;
    for (unsigned i = 0; i < *count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned field_count;
       if (!stela_air_md_node(t, nodes[i], fields, &field_count) || field_count != 2 ||
@@ -1039,6 +1312,7 @@ stela_air_metadata_sampler_state(struct stela_air_metadata *t, LLVMValueRef glob
       return false;
    LLVMGetNamedMetadataOperands(t->module, "air.sampler_states", nodes);
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[2];
       if (LLVMIsAMDNode(nodes[i]) && LLVMGetMDNodeNumOperands(nodes[i]) == 2) {
          LLVMGetMDNodeOperands(nodes[i], fields);
@@ -1157,6 +1431,7 @@ output_reflection(struct stela_air_metadata *m, const LLVMValueRef *fields, unsi
 {
    bool qualified = false;
    for (; f < n;) {
+      stela_slice_point();
       LLVMValueRef key = fields[f++];
       if (stela_air_md_string(key, "air.arg_type_name")) {
          if (io->type_name || f == n ||
@@ -1231,6 +1506,7 @@ imageblock_data(struct stela_air_metadata *m, const LLVMValueRef *fields, unsign
 {
    unsigned size = 0;
    for (; f + 1 < n; f++) {
+      stela_slice_point();
       if (stela_air_md_string(fields[f], "air.imageblock_data_size") &&
           !stela_air_md_uint(fields[f + 1], &size))
          size = 0;
@@ -1355,11 +1631,13 @@ mesh_outputs(struct stela_air_metadata *m, struct stela_air_render *r, LLVMValue
    unsigned positions = 0;
    for (unsigned list = 0; list < 2; list++) {
       for (unsigned i = 0; i < counts[list]; i++) {
+         stela_slice_point();
          struct stela_air_stage_io *io = &r->outputs[entry->output_count];
          if (!mesh_output(m, lists[list][i], list == 1, io))
             return false;
          io->argument = entry->output_count;
          for (unsigned j = 0; j < entry->output_count; j++) {
+            stela_slice_point();
             const struct stela_air_stage_io *other = &r->outputs[j];
             /* Mesh data is also set by its data index. */
             if (same_output(io, other) ||
@@ -1449,6 +1727,7 @@ argument_field(struct stela_air_metadata *m, struct stela_air_kernel *kernel, LL
    unsigned type_name_bytes = 0;
    LLVMValueRef info = NULL;
    for (unsigned f = 2; f < count;) {
+      stela_slice_point();
       LLVMValueRef key = operands[f++];
       unsigned *number = stela_air_md_string(key, "air.address_space") ? &field->buffer.address_space :
                          stela_air_md_string(key, "air.buffer_size") ? &buffer_size :
@@ -1574,6 +1853,7 @@ structure_field_count(struct stela_air_metadata *m, LLVMValueRef node, unsigned 
       return false;
    *fields = 0;
    for (unsigned i = 0; i < count;) {
+      stela_slice_point();
       bool inlined = stela_air_md_string(operands[i], "air.struct_type_info");
       unsigned inner = 1, elements = 1;
       if (i + (inlined ? INLINED : MEMBER) > count ||
@@ -1616,6 +1896,7 @@ structure_fields(struct stela_air_metadata *m, struct stela_air_kernel *kernel, 
       return false;
    *ids = 0;
    for (unsigned i = 0; i < count;) {
+      stela_slice_point();
       bool inlined = stela_air_md_string(operands[i], "air.struct_type_info");
       const LLVMValueRef *member = &operands[inlined ? i + 2 : i];
       unsigned offset, size, elements, id;
@@ -1700,6 +1981,7 @@ layout_argument(struct stela_air_metadata *m, LLVMValueRef node,
    const char *type_name = NULL;
    unsigned type_name_bytes = 0, access, ignored;
    for (unsigned f = 2; f < count;) {
+      stela_slice_point();
       LLVMValueRef key = operands[f++];
       unsigned *number = stela_air_md_string(key, "air.address_space") ? &member->buffer.address_space :
                          stela_air_md_string(key, "air.arg_type_size") ? &member->buffer.type_size :
@@ -1769,6 +2051,7 @@ stela_air_layout_members(const struct stela_air_inspection *info,
    LLVMGetMDNodeOperands(node, operands);
    bool visited = true;
    for (unsigned i = 0; visited && i < count;) {
+      stela_slice_point();
       struct stela_air_layout_member member = {0};
       if (stela_air_md_string(operands[i], "air.struct_type_info")) {
          if (i + 2 > count) {
@@ -1845,6 +2128,7 @@ control_point_input(struct stela_air_metadata *m, struct stela_air_render *r,
       return fail(m, STELA_AIR_ARGUMENT, "unsupported patch control point function parameters");
    io->members = &r->members[r->member_count];
    for (unsigned i = 0; i < members; i++) {
+      stela_slice_point();
       struct stela_air_struct_member *member = &r->members[r->member_count++];
       io->member_count++;
       LLVMValueRef info[AIR_MAX_METADATA_OPERANDS];
@@ -1853,6 +2137,7 @@ control_point_input(struct stela_air_metadata *m, struct stela_air_render *r,
       if (!stela_air_md_node(m, fields[3 + i], info, &info_count))
          return false;
       for (unsigned f = 0; f < info_count;) {
+         stela_slice_point();
          LLVMValueRef key = info[f++];
          if (!located && stela_air_md_string(key, "air.location_index") && f + 2 <= info_count &&
              stela_air_md_uint(info[f], &member->location) &&
@@ -1949,8 +2234,10 @@ calls_imageblock(LLVMValueRef fn)
 {
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
          size_t bytes = 0;
          const char *name =
@@ -1989,6 +2276,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
    kernel->imageblock_size = 0;
    kernel->implicit_imageblock = false;
    for (unsigned a = 0; a < argc; a++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned fields_count, index;
       if (!stela_air_md_node(t, args[a], fields, &fields_count) || fields_count < 2 ||
@@ -2022,6 +2310,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
       /* Texture and sampler arrays are passed by value. */
       LLVMTypeRef byval = NULL;
       for (unsigned attribute = 0; attribute < attributes_count; attribute++) {
+         stela_slice_point();
          if (LLVMIsTypeAttribute(attributes[attribute])) {
             if (byval || LLVMGetEnumAttributeKind(attributes[attribute]) !=
                             LLVMGetEnumAttributeKindForName("byval", strlen("byval")))
@@ -2073,6 +2362,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          *input = (struct stela_air_stage_io){.argument = index, .semantic = STELA_AIR_ATTACHMENT,
                                               .absent = !claims};
          for (unsigned f = 2; f + 1 < fields_count; f++) {
+            stela_slice_point();
             if (stela_air_md_string(fields[f], "air.arg_type_name") &&
                 metadata_text(t, fields[f + 1], &input->type_name, &input->type_name_bytes))
                input->primitive = primitive_type(fields[f + 1], &input->components);
@@ -2083,7 +2373,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
              input->location >= STELA_AIR_ATTACHMENTS || !input->components ||
              !stage_type_matches(LLVMTypeOf(param), input->primitive, input->components))
             return fail(t, STELA_AIR_METADATA, "invalid render target input");
-         input->used = LLVMGetFirstUse(param) != NULL;
+         input->used = argument_used(param);
          kernel->arguments[a] = (struct stela_air_argument){
             .value = param, .used = input->used, .absent = !claims,
             .name = input->name, .name_bytes = input->name_bytes};
@@ -2100,7 +2390,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          if (!imageblock_data(t, fields, 2, fields_count, LLVMTypeOf(param), input,
                               &render->entry.imageblock_bytes))
             return false;
-         input->used = LLVMGetFirstUse(param) != NULL;
+         input->used = argument_used(param);
          kernel->arguments[a] = (struct stela_air_argument){
             .value = param, .used = input->used, .absent = !claims,
             .name = input->name, .name_bytes = input->name_bytes};
@@ -2116,9 +2406,10 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          struct stela_air_argument block = {.value = param, .is_imageblock = true,
                                             .implicit_imageblock = implicit_layout,
                                             .absent = !claims,
-                                            .used = LLVMGetFirstUse(param) != NULL ||
+                                            .used = argument_used(param) ||
                                                     calls_imageblock(fn)};
          for (unsigned f = 2; f + 1 < fields_count; f++) {
+            stela_slice_point();
             if (stela_air_md_string(fields[f], "air.imageblock_data_size") &&
                 !stela_air_md_uint(fields[f + 1], &size))
                size = 0;
@@ -2196,6 +2487,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
       const char *name = NULL, *type_name = NULL;
       unsigned name_bytes = 0, type_name_bytes = 0;
       for (unsigned f = first_field; f < fields_count;) {
+         stela_slice_point();
          LLVMValueRef key = fields[f++];
          if (texture && (stela_air_md_string(key, "air.sample") || stela_air_md_string(key, "air.read") ||
                          stela_air_md_string(key, "air.write") || stela_air_md_string(key, "air.read_write"))) {
@@ -2495,11 +2787,11 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          io->texture = texture_desc; io->sampler = sampler_desc; io->builtin = builtin;
          io->name = name; io->name_bytes = name_bytes;
          io->type_name = type_name; io->type_name_bytes = type_name_bytes;
-         io->used = LLVMGetFirstUse(param) != NULL;
+         io->used = argument_used(param);
          io->absent = absent;
          io->conditional = conditional;
          io->layout = (const struct stela_air_layout *)struct_info;
-         if (unused && io->used)
+         if (unused && io->used && !(reflect_lazy && argument_inconclusive))
             return fail(t, STELA_AIR_METADATA, "used stage argument marked unused");
       }
       kernel->arguments[a] = (struct stela_air_argument) {
@@ -2512,7 +2804,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          .builtin = builtin,
          .plain_buffer_type = primitive != STELA_AIR_PRIMITIVE_UNKNOWN,
          .name = name, .name_bytes = name_bytes, .type_name = type_name, .type_name_bytes = type_name_bytes,
-         .primitive = primitive, .type_components = type_components, .used = LLVMGetFirstUse(param) != NULL,
+         .primitive = primitive, .type_components = type_components, .used = argument_used(param),
          .absent = absent, .conditional = conditional,
       };
    }
@@ -2536,6 +2828,7 @@ entry_limits(struct stela_air_metadata *m, LLVMValueRef node, enum stela_air_sta
    if (max_mesh_threadgroups)
       *max_mesh_threadgroups = 0;
    for (unsigned i = 3; i < n; i++) {
+      stela_slice_point();
       LLVMValueRef pair[AIR_MAX_METADATA_OPERANDS];
       unsigned count, value;
       if (!stela_air_md_node(m, fields[i], pair, &count) || count != 2 ||
@@ -2609,6 +2902,7 @@ stela_air_metadata_kernel(struct stela_air_metadata *t, LLVMValueRef fn,
       return false;
    bool valid = true;
    for (unsigned i = 0; valid && i < kernels.count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned count;
       if (!stela_air_md_node(t, kernels.nodes[i], fields, &count) || count < 3) {
@@ -2648,9 +2942,6 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
    bool threadgroup;
    if (!stela_air_metadata_globals(m, &threadgroup))
       return false;
-   /* A kernel of the same module may have threadgroup memory. */
-   if (threadgroup && !compute && uses_threadgroup(m, fn))
-      return fail(m, STELA_AIR_TARGET, "render functions have no threadgroup memory");
    *r = (struct stela_air_render){0};
    r->entry.stage = stage;
    r->entry.framebuffer_fetch_present = m->framebuffer_fetch_present;
@@ -2666,6 +2957,7 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
       struct stela_air_list nodes;
       if (!stela_air_named_list(m, lists[list], &nodes)) return false;
       for (unsigned i = 0; valid && i < nodes.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned fields_count;
          if (!stela_air_md_node(m, nodes.nodes[i], fields, &fields_count) || fields_count < 3 ||
@@ -2691,8 +2983,15 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
       return fail(m, STELA_AIR_METADATA, "selected entry is not a supported render stage");
    r->entry.input_count = r->arguments.count;
    r->entry.inputs = r->inputs; r->entry.outputs = r->outputs;
-   entry_facts(m, fn, &r->entry.threadgroup_bytes, &r->entry.discards);
+   if (!entry_facts(m, fn, &r->entry.threadgroup_bytes, &r->entry.discards))
+      return fail(m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
+   // The facts are transitive: a lazy reflection that skipped inlining
+   // still sees a helper's threadgroup load, so the stage restriction holds
+   // for both inspections.
+   if (threadgroup && !compute && r->entry.threadgroup_bytes != 0)
+      return fail(m, STELA_AIR_TARGET, "render functions have no threadgroup memory");
    for (unsigned i = 0; i < r->entry.input_count; i++) {
+      stela_slice_point();
       struct stela_air_stage_io *io = &r->inputs[i];
       /* Control points name their members instead. */
       if (io->semantic != STELA_AIR_CONTROL_POINTS &&
@@ -2738,6 +3037,7 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
       return fail(m, STELA_AIR_TYPE, "render return/output count mismatch");
    unsigned positions = 0;
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       struct stela_air_stage_io *io = &r->outputs[i];
       io->argument = i;
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
@@ -2835,6 +3135,7 @@ stela_air_metadata_stage_map(struct stela_air_metadata *m, const struct stela_ai
    if (!max_slots || max_slots > 32 || count > max_slots || (count && !rows))
       return fail(m, STELA_AIR_INPUT, "invalid explicit render varying map/budget");
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       const struct stela_air_varying_slot *v = &rows[i];
       if (!stage_text(v->identifier, v->identifier_bytes) || v->location >= max_slots ||
           !stage_varying(v->primitive) || !v->components || v->components > 4)
@@ -2846,12 +3147,15 @@ stela_air_metadata_stage_map(struct stela_air_metadata *m, const struct stela_ai
       }
    }
    for (unsigned direction = 0; direction < 2; direction++) {
+      stela_slice_point();
       const struct stela_air_stage_io *io = direction ? r->entry.outputs : r->entry.inputs;
       unsigned n = direction ? r->entry.output_count : r->entry.input_count;
       for (unsigned i = 0; i < n; i++) {
+         stela_slice_point();
          if (io[i].semantic != STELA_AIR_VARYING || io[i].absent) continue;
          unsigned j;
          for (j = 0; j < count; j++) {
+            stela_slice_point();
             if (rows[j].identifier_bytes == io[i].identifier_bytes &&
                 !memcmp(rows[j].identifier, io[i].identifier, io[i].identifier_bytes)) break;
          }
@@ -2882,12 +3186,14 @@ stela_air_link_stage_io(const struct stela_air_stage_entry *vs,
    struct stela_air_varying_slot result[AIR_MAX_ARGUMENTS];
    unsigned n = 0;
    for (unsigned i = 0; i < vs->output_count; i++) {
+      stela_slice_point();
       const struct stela_air_stage_io *v = &vs->outputs[i];
       if (v->semantic != STELA_AIR_VARYING) continue;
       if (!stage_text(v->identifier, v->identifier_bytes) || !stage_varying(v->primitive) ||
           !v->components || v->components > 4 || n == max_slots || n == capacity)
          return fail(&m, STELA_AIR_LIMIT, "vertex varying type/identifier/slot limit");
       for (unsigned j = 0; j < n; j++) {
+         stela_slice_point();
          if (v->identifier_bytes == result[j].identifier_bytes &&
              !memcmp(v->identifier, result[j].identifier, v->identifier_bytes))
             return fail(&m, STELA_AIR_METADATA, "duplicate vertex varying map identifier");
@@ -2897,10 +3203,12 @@ stela_air_link_stage_io(const struct stela_air_stage_entry *vs,
       n++;
    }
    for (unsigned i = 0; i < fs->input_count; i++) {
+      stela_slice_point();
       const struct stela_air_stage_io *f = &fs->inputs[i];
       if (f->semantic != STELA_AIR_VARYING || f->absent) continue;
       unsigned j;
       for (j = 0; j < n; j++) {
+         stela_slice_point();
          if (f->identifier_bytes == result[j].identifier_bytes &&
              stage_text(f->identifier, f->identifier_bytes) &&
              !memcmp(f->identifier, result[j].identifier, f->identifier_bytes)) break;
@@ -2954,6 +3262,7 @@ command_use(LLVMModuleRef module)
    };
    unsigned use = 0;
    for (LLVMValueRef fn = LLVMGetFirstFunction(module); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       size_t bytes;
       const char *name = LLVMGetValueName2(fn, &bytes);
       const char *dot = bytes > 4 ? memchr(name + 4, '.', bytes - 4) : NULL;
@@ -2984,10 +3293,12 @@ entry_stage(struct stela_air_metadata *m, const char *entry, unsigned *stage)
    LLVMValueRef fn = LLVMGetNamedFunction(m->module, entry);
    bool valid = true;
    for (unsigned list = 0; valid && fn && list < ARRAY_SIZE(entry_lists); list++) {
+      stela_slice_point();
       struct stela_air_list nodes;
       if (!stela_air_named_list(m, entry_lists[list], &nodes))
          return false;
       for (unsigned i = 0; valid && i < nodes.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned fields_count;
          if (!stela_air_md_node(m, nodes.nodes[i], fields, &fields_count) || !fields_count)
@@ -3030,8 +3341,10 @@ stitched_arguments(struct stela_air_metadata *m, LLVMValueRef fn,
                                                     (unsigned)strlen(texture_metadata));
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
          size_t bytes = 0;
          const char *name =
@@ -3061,6 +3374,7 @@ stitched_arguments(struct stela_air_metadata *m, LLVMValueRef fn,
             if (!stela_air_md_node(m, described, fields, &field_count) || field_count != 4)
                return fail(m, STELA_AIR_METADATA, "a stitched texture's description");
             for (unsigned i = 0; i < field_count; i++) {
+               stela_slice_point();
                if (!LLVMIsAConstantInt(fields[i]))
                   return fail(m, STELA_AIR_METADATA, "a stitched texture's description");
             }
@@ -3079,6 +3393,7 @@ stitched_arguments(struct stela_air_metadata *m, LLVMValueRef fn,
          }
          bool held = false;
          for (unsigned i = 0; !held && i < *count; i++) {
+            stela_slice_point();
             struct stela_air_argument_info *earlier = &args[i];
             if (earlier->kind != read.kind)
                continue;
@@ -3102,6 +3417,12 @@ stitched_arguments(struct stela_air_metadata *m, LLVMValueRef fn,
    }
    return true;
 }
+
+/* A stage reflection of a large library reads only its entry's manifest;
+ * the compile that follows verifies the module and inlines the entry again.
+ * Doing both here costs minutes on a library of tens of megabytes, while the
+ * guest waits for a screen. */
+#define AIR_REFLECT_LAZY_BYTES (8u * 1024u * 1024u)
 
 static bool
 inspect(const void *bitcode, size_t size, const struct stela_air_constants *constants,
@@ -3143,6 +3464,8 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       const char *name;
       size_t name_bytes;
       struct stela_air_kernel kernel;
+      uint64_t threadgroup_bytes;
+      bool discards;
    } *entries = NULL;
    struct stela_air_list kernels = {0};
    if (!parsed || error->kind != STELA_AIR_OK) {
@@ -3155,8 +3478,9 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       stage = (enum stela_air_stage)*listed_stage;
    }
    m.render = stage != 0;
+   bool lazy = m.render && entry_name && size > AIR_REFLECT_LAZY_BYTES;
    char *verification = NULL;
-   if (LLVMVerifyModule(m.module, LLVMReturnStatusAction, &verification)) {
+   if (!lazy && LLVMVerifyModule(m.module, LLVMReturnStatusAction, &verification)) {
       fail(&m, STELA_AIR_VERIFY, "%s", verification ? verification : "invalid LLVM module");
       LLVMDisposeMessage(verification);
       goto done;
@@ -3173,7 +3497,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
    if (!stela_air_metadata_layout(&m) || !stela_air_metadata_validate(&m))
       goto done;
    bool ready = constants && stela_air_prepare_constants(&m, constants, &prepared);
-   if (!stela_air_inline_calls(&m, NULL, 0, 0))
+   if (!lazy && !stela_air_inline_calls(&m, NULL, 0, 0))
       goto done;
    if (!stela_air_metadata_target(&m, target)) {
       fail(&m, STELA_AIR_TARGET, "AIR version and target triple disagree");
@@ -3194,6 +3518,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       .commands = command_use(m.module),
       .metadata = &m,
    };
+   reflect_lazy = lazy;
    if (m.render) {
       struct stela_air_render render = {.entry = {.stage = stage}};
       if (stage != STELA_AIR_VISIBLE &&
@@ -3210,6 +3535,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       LLVMValueRef fn = LLVMGetNamedFunction(m.module, entry_name);
       unsigned selected = kernels.count;
       for (unsigned i = 0; fn && selected == kernels.count && i < kernels.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned fields_count;
          if (stela_air_md_node(&m, kernels.nodes[i], fields, &fields_count) && fields_count &&
@@ -3236,6 +3562,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
    /* Validate the complete manifest BEFORE the first callback. A later invalid
     * entry cannot publish a partially accepted library through this interface. */
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned fields_count;
       if (!stela_air_md_node(&m, kernels.nodes[i], fields, &fields_count) || fields_count < 3 ||
@@ -3259,9 +3586,21 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       if (!stela_air_metadata_kernel(&m, entries[i].fn, &entries[i].kernel))
          goto done;
    }
+   /* Every entry's transitive facts are collected before the first callback:
+    * an allocation failure in a later entry must not publish earlier ones. */
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
+      if (!entry_facts(&m, entries[i].fn, &entries[i].threadgroup_bytes,
+                       &entries[i].discards)) {
+         fail(&m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
+         goto done;
+      }
+   }
+   for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       struct stela_air_argument_info args[AIR_MAX_ARGUMENTS];
       for (unsigned a = 0; a < entries[i].kernel.count; a++) {
+         stela_slice_point();
          const struct stela_air_argument *arg = &entries[i].kernel.arguments[a];
          args[a] = (struct stela_air_argument_info) {
             .buffer = arg->buffer,
@@ -3287,9 +3626,8 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
          .reflection_complete = complete_reflection(&m, entries[i].fn, &entries[i].kernel),
          .max_threads = entries[i].kernel.max_threads,
          .imageblock_bytes = entries[i].kernel.imageblock_size,
+         .threadgroup_bytes = entries[i].threadgroup_bytes,
       };
-      bool discards;
-      entry_facts(&m, entries[i].fn, &entry.threadgroup_bytes, &discards);
       if (!visit(&info, &entry, data)) {
          fail(&m, STELA_AIR_LIMIT, "AIR manifest receiver refused entry");
          goto done;
@@ -3297,6 +3635,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
    }
    success = true;
 done:
+   reflect_lazy = false;
    stela_air_list_release(&kernels);
    stela_air_release_constructed_constants(&prepared);
    free(entries);
@@ -3391,6 +3730,7 @@ stela_air_functions(const void *bitcode, size_t size, stela_air_visit_function v
       struct stela_air_list nodes;
       visited = stela_air_named_list(&m, entry_lists[list], &nodes);
       for (unsigned i = 0; visited && i < nodes.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned fields_count;
          visited = stela_air_md_node(&m, nodes.nodes[i], fields, &fields_count) && fields_count &&
@@ -3419,6 +3759,7 @@ listed_entry(struct stela_air_metadata *m, LLVMValueRef fn)
       if (!stela_air_named_list(m, entry_lists[list], &nodes))
          return false;
       for (unsigned i = 0; !listed && i < nodes.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned fields_count;
          listed = stela_air_md_node(m, nodes.nodes[i], fields, &fields_count) && fields_count &&
@@ -3442,6 +3783,7 @@ stela_air_exports(const void *bitcode, size_t size, stela_air_visit_function vis
    bool visited = parse_metadata(&m, bitcode, size, &context);
    for (LLVMValueRef fn = visited ? LLVMGetFirstFunction(m.module) : NULL; visited && fn;
         fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       size_t name_bytes;
       const char *name = LLVMGetValueName2(fn, &name_bytes);
       bool intrinsic = (name_bytes > 4 && !memcmp(name, "air.", 4)) ||

@@ -1,9 +1,12 @@
 //! Driver acknowledgements required before releasing possibly queued objects.
 use super::super::*;
-use crate::metal::nvidia::{Chip, fixture::nvk};
+use crate::metal::{
+    binding::HeapArray,
+    nvidia::{Chip, fixture::nvk},
+};
 use alloc::sync::Arc;
 use core::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -183,7 +186,11 @@ fn backend(device: ash::Device, drops: &Arc<AtomicUsize>) -> NativeBackend {
             layout: vk::DescriptorSetLayout::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
+            counts: [0; 5],
+            slots: core::array::from_fn(|_| Vec::new()),
+            bound: false,
         },
+        retired_heaps: VecDeque::new(),
         null_sampler: vk::Sampler::null(),
         layout: vk::PipelineLayout::null(),
         command_pool: vk::CommandPool::null(),
@@ -578,5 +585,286 @@ fn idle_steps_wait_briefly_each_and_end_at_the_idle_bound() {
     unsafe {
         ManuallyDrop::drop(&mut stepped.exporter);
         ManuallyDrop::drop(&mut stepped._entry);
+    }
+}
+
+/// Descriptor heap calls of a plain (no update-after-bind) device.
+struct HeapCalls {
+    pools: Cell<u64>,
+    sets: Cell<u64>,
+    created: Cell<u32>,
+    destroyed: RefCell<Vec<u64>>,
+    updates: Cell<u32>,
+    writes: Cell<u32>,
+    dst_set: Cell<u64>,
+    /// (binding, element, image view, sampler, texel view) of the last update.
+    copied: RefCell<Vec<(u32, u32, u64, u64, u64)>>,
+}
+
+unsafe extern "system" fn create_heap_pool(
+    device: vk::Device,
+    info: *const vk::DescriptorPoolCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    output: *mut vk::DescriptorPool,
+) -> vk::Result {
+    // SAFETY: the fixture owns the kept HeapCalls and Vulkan arguments.
+    let (calls, info) = unsafe { (&*(device.as_raw() as *const HeapCalls), &*info) };
+    assert_eq!(info.max_sets, 1);
+    let next = calls.pools.get() + 1;
+    calls.pools.set(next);
+    calls.created.set(calls.created.get() + 1);
+    // SAFETY: the caller provides a writable handle.
+    unsafe { output.write(vk::DescriptorPool::from_raw(next)) };
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn allocate_heap_set(
+    device: vk::Device,
+    info: *const vk::DescriptorSetAllocateInfo<'_>,
+    output: *mut vk::DescriptorSet,
+) -> vk::Result {
+    // SAFETY: as in create_heap_pool.
+    let (calls, info) = unsafe { (&*(device.as_raw() as *const HeapCalls), &*info) };
+    assert_eq!(info.descriptor_set_count, 1);
+    let next = calls.sets.get() + 1;
+    calls.sets.set(next);
+    // SAFETY: the caller provides a writable handle.
+    unsafe { output.write(vk::DescriptorSet::from_raw(next)) };
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn update_heap(
+    device: vk::Device,
+    count: u32,
+    writes: *const vk::WriteDescriptorSet<'_>,
+    copies: u32,
+    _: *const vk::CopyDescriptorSet,
+) {
+    // SAFETY: as in create_heap_pool; the caller provides `count` writes.
+    let calls = unsafe { &*(device.as_raw() as *const HeapCalls) };
+    let writes = unsafe { core::slice::from_raw_parts(writes, count as usize) };
+    assert_eq!(copies, 0);
+    calls.updates.set(calls.updates.get() + 1);
+    calls.writes.set(count);
+    let mut copied = calls.copied.borrow_mut();
+    copied.clear();
+    for write in writes {
+        calls.dst_set.set(write.dst_set.as_raw());
+        let (view, sampler, texel) = if write.p_image_info.is_null() {
+            // SAFETY: a texel write carries one buffer view.
+            (0, 0, unsafe { (*write.p_texel_buffer_view).as_raw() })
+        } else {
+            // SAFETY: an image or sampler write carries one image info.
+            let info = unsafe { &*write.p_image_info };
+            (info.image_view.as_raw(), info.sampler.as_raw(), 0)
+        };
+        copied.push((
+            write.dst_binding,
+            write.dst_array_element,
+            view,
+            sampler,
+            texel,
+        ));
+    }
+}
+
+unsafe extern "system" fn destroy_heap_pool(
+    device: vk::Device,
+    pool: vk::DescriptorPool,
+    _: *const vk::AllocationCallbacks<'_>,
+) {
+    // SAFETY: as in create_heap_pool.
+    let calls = unsafe { &*(device.as_raw() as *const HeapCalls) };
+    calls.destroyed.borrow_mut().push(pool.as_raw());
+}
+
+unsafe extern "system" fn free_heap_buffers(
+    device: vk::Device,
+    _: vk::CommandPool,
+    count: u32,
+    _: *const vk::CommandBuffer,
+) {
+    // SAFETY: as in create_heap_pool; fake buffers are never dereferenced.
+    let _ = unsafe { &*(device.as_raw() as *const HeapCalls) };
+    let _ = count;
+}
+
+#[test]
+fn a_plain_heap_rotates_generations_while_work_is_in_flight() {
+    let calls = HeapCalls {
+        pools: Cell::new(10),
+        sets: Cell::new(100),
+        created: Cell::new(0),
+        destroyed: RefCell::new(Vec::new()),
+        updates: Cell::new(0),
+        writes: Cell::new(0),
+        dst_set: Cell::new(0),
+        copied: RefCell::new(Vec::new()),
+    };
+    // SAFETY: only these typed callbacks are invoked and HeapCalls stays live.
+    let device = unsafe {
+        ash::Device::load_with(
+            |name| match name.to_bytes() {
+                b"vkCreateDescriptorPool" => create_heap_pool as *const c_void,
+                b"vkAllocateDescriptorSets" => allocate_heap_set as *const c_void,
+                b"vkUpdateDescriptorSets" => update_heap as *const c_void,
+                b"vkDestroyDescriptorPool" => destroy_heap_pool as *const c_void,
+                b"vkFreeCommandBuffers" => free_heap_buffers as *const c_void,
+                _ => core::ptr::null(),
+            },
+            vk::Device::from_raw(&calls as *const HeapCalls as u64),
+        )
+    };
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut backend = ManuallyDrop::new(backend(device, &drops));
+    let features = &mut backend.snapshot.features;
+    features.descriptor_binding_sampled_image_update_after_bind = false;
+    features.descriptor_binding_storage_image_update_after_bind = false;
+    features.descriptor_binding_uniform_texel_buffer_update_after_bind = false;
+    features.descriptor_binding_storage_texel_buffer_update_after_bind = false;
+    features.descriptor_binding_update_unused_while_pending = false;
+    let counts = [2u32, 1, 1, 1, 1];
+    backend.heap.layout = vk::DescriptorSetLayout::from_raw(5);
+    backend.heap.pool = vk::DescriptorPool::from_raw(10);
+    backend.heap.set = vk::DescriptorSet::from_raw(20);
+    backend.heap.counts = counts;
+    backend.heap.slots = core::array::from_fn(|array| {
+        let mut slots = Vec::new();
+        slots.resize(counts[array] as usize, None);
+        slots
+    });
+
+    // Nothing pending: writes go straight into the current set.
+    for (index, descriptor) in [
+        (0, Descriptor::SampledImage(ImageView(31))),
+        (1, Descriptor::SampledImage(ImageView(32))),
+        (0, Descriptor::StorageImage(ImageView(41))),
+        (0, Descriptor::Sampler(Sampler(51))),
+        (0, Descriptor::UniformTexelBuffer(BufferView(61))),
+        (0, Descriptor::StorageTexelBuffer(BufferView(71))),
+    ] {
+        backend.write_descriptor(index, descriptor).unwrap();
+    }
+    assert_eq!(calls.updates.get(), 6);
+    assert_eq!(calls.created.get(), 0);
+    assert_eq!(backend.descriptor_write_blocked(), Ok(false));
+
+    backend.command_pool = vk::CommandPool::from_raw(2);
+    for buffer in [81u64, 82] {
+        backend.in_flight.push_back(InFlight {
+            buffers: CommandBuffers::One(vk::CommandBuffer::from_raw(buffer)),
+            timeline: vk::Semaphore::null(),
+            value: 0,
+        });
+    }
+
+    // The two submissions above were recorded with the current set.
+    backend.heap.bound = true;
+
+    // Work pending: the write goes to a fresh generation copying the host
+    // copy of every slot in one batched update; the old pool waits.
+    calls.updates.set(0);
+    backend
+        .write_descriptor(1, Descriptor::SampledImage(ImageView(33)))
+        .unwrap();
+    assert_eq!(calls.created.get(), 1);
+    assert_eq!(backend.heap.pool, vk::DescriptorPool::from_raw(11));
+    assert_eq!(backend.heap.set, vk::DescriptorSet::from_raw(101));
+    assert!(!backend.heap.bound);
+    assert_eq!(backend.retired_heaps.len(), 1);
+    assert_eq!(
+        backend.retired_heaps[0].pool,
+        vk::DescriptorPool::from_raw(10)
+    );
+    assert_eq!(backend.retired_heaps[0].remaining, 2);
+    assert_eq!(calls.updates.get(), 1, "one batched update per generation");
+    assert_eq!(calls.writes.get(), 6, "every written slot is copied");
+    assert_eq!(calls.dst_set.get(), 101);
+    {
+        let copied = calls.copied.borrow();
+        let sampled = HeapArray::SampledImages.raw();
+        assert!(copied.contains(&(sampled, 0, 31, 0, 0)));
+        assert!(copied.contains(&(sampled, 1, 33, 0, 0)));
+        assert!(!copied.contains(&(sampled, 1, 32, 0, 0)), "replaced slot");
+        assert!(copied.contains(&(HeapArray::StorageImages.raw(), 0, 41, 0, 0)));
+        assert!(copied.contains(&(HeapArray::Samplers.raw(), 0, 0, 51, 0)));
+        assert!(copied.contains(&(HeapArray::UniformTexelBuffers.raw(), 0, 0, 0, 61)));
+        assert!(copied.contains(&(HeapArray::StorageTexelBuffers.raw(), 0, 0, 0, 71)));
+    }
+    assert_eq!(backend.descriptor_write_blocked(), Ok(false));
+
+    // No submission was recorded with the new generation yet: further
+    // writes go straight into it, without another pool or full copy.
+    calls.updates.set(0);
+    calls.dst_set.set(0);
+    backend
+        .write_descriptor(0, Descriptor::Sampler(Sampler(52)))
+        .unwrap();
+    assert_eq!(calls.created.get(), 1);
+    assert_eq!(backend.heap.pool, vk::DescriptorPool::from_raw(11));
+    assert_eq!(backend.heap.set, vk::DescriptorSet::from_raw(101));
+    assert_eq!(backend.retired_heaps.len(), 1);
+    assert_eq!(calls.updates.get(), 1);
+    assert_eq!(calls.writes.get(), 1);
+    assert_eq!(calls.dst_set.get(), 101);
+    assert!(
+        calls
+            .copied
+            .borrow()
+            .contains(&(HeapArray::Samplers.raw(), 0, 0, 52, 0))
+    );
+
+    // One more submission binds that generation; the next write while it
+    // is pending retires it too, with the three pending submissions ahead
+    // of its destruction.
+    backend.in_flight.push_back(InFlight {
+        buffers: CommandBuffers::One(vk::CommandBuffer::from_raw(83)),
+        timeline: vk::Semaphore::null(),
+        value: 0,
+    });
+    backend.heap.bound = true;
+    calls.updates.set(0);
+    backend
+        .write_descriptor(0, Descriptor::Sampler(Sampler(53)))
+        .unwrap();
+    assert_eq!(calls.created.get(), 2);
+    assert_eq!(backend.heap.pool, vk::DescriptorPool::from_raw(12));
+    assert_eq!(backend.heap.set, vk::DescriptorSet::from_raw(102));
+    assert_eq!(backend.retired_heaps.len(), 2);
+    assert_eq!(
+        backend.retired_heaps[0].pool,
+        vk::DescriptorPool::from_raw(10)
+    );
+    assert_eq!(backend.retired_heaps[0].remaining, 2);
+    assert_eq!(
+        backend.retired_heaps[1].pool,
+        vk::DescriptorPool::from_raw(11)
+    );
+    assert_eq!(backend.retired_heaps[1].remaining, 3);
+    assert_eq!(calls.updates.get(), 1);
+    assert_eq!(calls.writes.get(), 6);
+    assert_eq!(calls.dst_set.get(), 102);
+    {
+        let copied = calls.copied.borrow();
+        assert!(copied.contains(&(HeapArray::SampledImages.raw(), 1, 33, 0, 0)));
+        assert!(copied.contains(&(HeapArray::Samplers.raw(), 0, 0, 53, 0)));
+        assert!(!copied.contains(&(HeapArray::Samplers.raw(), 0, 0, 52, 0)));
+    }
+
+    // Each completion counts down both retired generations; only after the
+    // last possible reader of each is drained are their pools destroyed,
+    // and the current one is kept.
+    backend.free_completed(1);
+    assert!(calls.destroyed.borrow().is_empty());
+    assert_eq!(backend.retired_heaps[0].remaining, 1);
+    assert_eq!(backend.retired_heaps[1].remaining, 2);
+    backend.free_completed(2);
+    assert_eq!(*calls.destroyed.borrow(), [10, 11]);
+    assert!(backend.retired_heaps.is_empty());
+    assert_eq!(backend.heap.pool, vk::DescriptorPool::from_raw(12));
+    // SAFETY: as in the tests above; the fake buffers own nothing.
+    unsafe {
+        ManuallyDrop::drop(&mut backend.exporter);
+        ManuallyDrop::drop(&mut backend._entry);
     }
 }

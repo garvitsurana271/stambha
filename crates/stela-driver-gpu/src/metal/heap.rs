@@ -65,9 +65,15 @@ pub fn heap(
         descriptor.size <= capabilities.limits.max_buffer_length,
         "heap size",
     )?;
+    let mut memory = resource::memory(descriptor.options)?;
+    // A buffer placed in the heap may ask for its device address
+    // (SHADER_DEVICE_ADDRESS), which Vulkan allows only in memory allocated
+    // with DEVICE_ADDRESS: the backend drops the flag where the device has
+    // no such feature.
+    memory.device_address = true;
     Ok(HeapPlan {
         size: descriptor.size,
-        memory: resource::memory(descriptor.options)?,
+        memory,
     })
 }
 

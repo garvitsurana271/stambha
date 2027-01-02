@@ -23,7 +23,8 @@ mesa_src = third_party / 'mesa/src'
 llvm_include = include_directories('llvm/include', third_party / 'llvm/llvm/include')
 inc_gpu = include_directories('..')
 foreach name : ['inc_include', 'inc_src', 'idep_mesautil', 'idep_nir',
-                'idep_nir_headers', 'dep_thread', 'dep_dl', 'dep_m', 'prog_python']
+                'idep_nir_headers', 'dep_thread', 'dep_dl', 'dep_m', 'prog_python',
+                'idep_gtest']
   set_variable(name, mesa.get_variable(name))
 endforeach
 if with_nvidia
@@ -948,6 +949,23 @@ if with_intel
     link_with : [libisl],
   )
   test('stela_elk', stela_elk_test, suite : 'stela')
+  stela_elk_nir_loop = custom_target(
+    'elk_nir_loop.h',
+    output : 'elk_nir_loop.h',
+    command : [prog_python, files('tests/gen_elk_nir_loop.py'),
+               meson.project_source_root() / 'subprojects/mesa/src/intel/compiler/elk/elk_nir.c',
+               '@OUTPUT@'],
+    build_always_stale : true,
+  )
+  stela_elk_bench_test = executable(
+    'stela_elk_bench_test',
+    ['tests/elk_bench.cpp', 'tests/elk_bench_loop.c', stela_elk_nir_loop],
+    include_directories : ['.', inc_include, inc_src, inc_gpu, inc_intel],
+    dependencies : [idep_gtest, idep_intel_compiler_elk,
+                    idep_intel_compiler_gen, idep_intel_dev, idep_mesautil],
+    link_with : [libisl],
+  )
+  test('stela_elk_bench', stela_elk_bench_test, suite : 'stela', timeout : 900)
   stela_brw_test = executable(
     'stela_brw_test',
     'tests/brw.c',

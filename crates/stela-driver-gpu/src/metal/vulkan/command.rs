@@ -74,6 +74,9 @@ pub struct Rendering {
     /// ([`PassNote`](crate::metal::device::pass_times::PassNote)), zero
     /// for none; recording ignores it.
     pub note: u32,
+    /// Stela diagnostics: the pass target's IOSurface and the seed the guest
+    /// reported encoding it, for correlating draws with surfaces.
+    pub surface: Option<(u32, u32)>,
 }
 
 /// `VkViewport`.

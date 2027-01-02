@@ -3,6 +3,7 @@
 #include "threadgroup.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "vulkan/vulkan_core.h"
 #include <assert.h>
@@ -41,6 +42,16 @@ static_assert(STELA_METAL_SAMPLER_STATES == AIR_MAX_SAMPLER_STATES,
 static_assert(sizeof(struct stela_metal_bindings) == STELA_METAL_BINDINGS_BYTES,
               "metal/compiler.rs mirrors the bindings");
 static_assert(STELA_METAL_BINDINGS == AIR_MAX_ARGUMENTS, "every argument may be a binding");
+
+/* Diagnostics: logs a Metal compiler phase that ran past 30 ms. */
+static void
+stela_metal_slow(const char *name, const char *phase, int64_t started)
+{
+   const int64_t ns = os_time_get_nano() - started;
+   if (ns >= 30000000LL)
+      fprintf(stderr, "STELA METAL SLOW %s %s %lld ms\n",
+              name ? name : "?", phase, (long long)(ns / 1000000));
+}
 
 /* Reports the first error; always false. */
 static bool
@@ -279,6 +290,11 @@ static bool
 add_output(struct reflecting *r, const struct stela_air_stage_io *io)
 {
    struct stela_metal_reflection *out = r->out;
+   /* A false function constant leaves the output out: its NIR stores
+    * nothing, and as a producer varying it would only add a hole to the
+    * linked interface and its VUE. */
+   if (io->absent)
+      return true;
    switch (io->semantic) {
    case STELA_AIR_VARYING: return add_varying(r, io);
    case STELA_AIR_RENDER_TARGET:
@@ -1005,13 +1021,18 @@ helpers_read_mapped_memory(nir_shader *shader)
       functions++;
    if (functions != 1)
       return;
+   int64_t phase = os_time_get_nano();
    nir_divergence_analysis(shader);
+   stela_metal_slow(shader->info.name, "divergence", phase);
+   phase = os_time_get_nano();
    nir_opt_load_skip_helpers_options options = {
       .no_add_divergence = true,
       .intrinsic_cb = helper_read_moves,
    };
    if (!nir_opt_load_skip_helpers(shader, &options))
       return;
+   stela_metal_slow(shader->info.name, "skip_helpers", phase);
+   phase = os_time_get_nano();
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_builder b = nir_builder_create(impl);
    nir_def *helper = NULL, *table = NULL;
@@ -1039,6 +1060,7 @@ helpers_read_mapped_memory(nir_shader *shader)
       }
    }
    nir_progress(true, impl, helper ? nir_metadata_control_flow : nir_metadata_all);
+   stela_metal_slow(shader->info.name, "helper_rewrite", phase);
 }
 
 /* Whether the driver gave options for every stage. */
@@ -1162,6 +1184,7 @@ stela_metal_compile_reflected(const void *air, size_t size, const char *entry,
       .linked_function_count = specialization->linked_function_count,
       .max_call_stack_depth = specialization->max_call_stack_depth,
       .round_toward_zero = specialization->round_toward_zero != 0,
+      .uniform_image_indexing = target->uniform_image_indexing != 0,
    };
    if (compute) {
       memcpy(resources.workgroup_size, specialization->workgroup_size,
@@ -1256,14 +1279,23 @@ stela_metal_compile_reflected(const void *air, size_t size, const char *entry,
       [STELA_METAL_MESH] = MESA_SHADER_MESH, [STELA_METAL_OBJECT] = MESA_SHADER_TASK,
    };
    mesa_shader_stage built = patch ? MESA_SHADER_TESS_EVAL : nir_stages[stage];
+   int64_t phase = os_time_get_nano();
    shader = stela_air_metal_stage_to_nir(air, size, entry, target->nir[built], &options, error);
+   if (shader)
+      stela_metal_slow(entry, "air_stage", phase);
 done:
    if (shader) {
+      int64_t phase = os_time_get_nano();
       thread_memory_to_registers(shader);
+      stela_metal_slow(entry, "thread_memory", phase);
+      phase = os_time_get_nano();
       helpers_read_mapped_memory(shader);
+      stela_metal_slow(entry, "helpers_total", phase);
+      phase = os_time_get_nano();
       uint32_t memory = target->float_add_by_swap;
       if (memory)
          nir_shader_intrinsics_pass(shader, swap_float_add, nir_metadata_none, &memory);
+      stela_metal_slow(entry, "swap_add", phase);
    }
    free(owned_reflection);
    return shader;
@@ -1311,6 +1343,10 @@ stela_metal_deserialize(const void *data, size_t size, const struct stela_metal_
       return NULL;
    }
    shader->options = target->nir[shader->info.stage];
+   if (!shader->options->support_16bit_alu) {
+      bool rtz = nir_is_rounding_mode_rtz(shader->info.float_controls_execution_mode, 16);
+      stela_air_lower_fp16_alu(shader, rtz);
+   }
    return shader;
 }
 

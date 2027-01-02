@@ -175,6 +175,63 @@ pub(super) fn descriptor_write(
     }
 }
 
+/// Writes every `(index, descriptor)` into `set`'s heap arrays in the one
+/// `update_descriptor_sets` call `update` makes. A fresh heap generation
+/// takes the whole of the previous one this way instead of one driver
+/// call per slot.
+pub(super) fn descriptor_writes(
+    set: vk::DescriptorSet,
+    entries: impl IntoIterator<Item = (u32, Descriptor)>,
+    update: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
+) {
+    // The per-slot infos live in these arrays, stable once the writes
+    // borrow them. Each plan entry is (array, element index, image slot,
+    // texel slot); only the slot its descriptor kind uses is meaningful.
+    let mut images: Vec<vk::DescriptorImageInfo> = Vec::new();
+    let mut texels: Vec<vk::BufferView> = Vec::new();
+    let mut plan: Vec<(HeapArray, u32, Option<usize>, usize)> = Vec::new();
+    for (index, descriptor) in entries {
+        let array = descriptor.array();
+        match descriptor {
+            Descriptor::SampledImage(view) | Descriptor::StorageImage(view) => {
+                images.push(vk::DescriptorImageInfo {
+                    sampler: vk::Sampler::null(),
+                    image_view: handle(view.0),
+                    image_layout: vk::ImageLayout::GENERAL,
+                });
+                plan.push((array, index, Some(images.len() - 1), 0));
+            }
+            Descriptor::Sampler(sampler) => {
+                images.push(vk::DescriptorImageInfo {
+                    sampler: handle(sampler.0),
+                    image_view: vk::ImageView::null(),
+                    image_layout: vk::ImageLayout::GENERAL,
+                });
+                plan.push((array, index, Some(images.len() - 1), 0));
+            }
+            Descriptor::UniformTexelBuffer(view) | Descriptor::StorageTexelBuffer(view) => {
+                texels.push(handle(view.0));
+                plan.push((array, index, None, texels.len() - 1));
+            }
+        }
+    }
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = plan
+        .iter()
+        .map(|&(array, index, image, texel)| {
+            let base = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(array.raw())
+                .dst_array_element(index)
+                .descriptor_type(descriptor_type(array));
+            match image {
+                Some(slot) => base.image_info(&images[slot..slot + 1]),
+                None => base.texel_buffer_view(&texels[texel..texel + 1]),
+            }
+        })
+        .collect();
+    update(&writes);
+}
+
 pub(super) fn buffer<T>(
     info: &BufferInfo,
     build: impl FnOnce(&vk::BufferCreateInfo<'_>) -> Result<T>,

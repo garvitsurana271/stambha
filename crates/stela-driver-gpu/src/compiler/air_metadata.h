@@ -14,6 +14,11 @@ extern "C" {
 #define AIR_MAX_RENDER_TARGETS 8u
 #define AIR_MAX_PATCH_CONTROL_POINTS 32u
 #define AIR_MAX_METADATA_OPERANDS 256
+
+/* A deferred GPU compile's slice point, called in long walks over LLVM and
+ * metadata: Stela's boot links the strong one, which gives the job's
+ * processor back here; a host build links Mesa's weak default. */
+void stela_slice_point(void);
 /* Operands of a module-wide list: its entry points or visible functions,
  * which a library compiled from source lists all of in one module. */
 #define AIR_MAX_LISTED (1u << 16)

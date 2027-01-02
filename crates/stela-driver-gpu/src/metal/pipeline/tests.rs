@@ -115,7 +115,7 @@ fn render_pipeline_with_vertex_layout_and_blending() {
     descriptor.targets.raster_sample_count = 4;
     descriptor.input_primitive_topology = PrimitiveTopologyClass::Triangle;
 
-    let plan = render_pipeline(&capabilities, &descriptor).unwrap();
+    let plan = render_pipeline(&capabilities, &descriptor, 0).unwrap();
     let info = &plan.info;
     assert_eq!(
         info.stages,
@@ -170,7 +170,7 @@ fn render_pipelines_validate_their_interfaces() {
     let mut mismatch = descriptor(&vertex, Some(&fragment));
     mismatch.targets.color_attachments[0] = color(PixelFormat::Rgba8Unorm);
     assert_eq!(
-        render_pipeline(&capabilities, &mismatch).unwrap_err(),
+        render_pipeline(&capabilities, &mismatch, 0).unwrap_err(),
         Error::Invalid("fragment output type does not match its attachment")
     );
 
@@ -180,14 +180,14 @@ fn render_pipelines_validate_their_interfaces() {
         ..color(PixelFormat::Rgba8Uint)
     };
     assert_eq!(
-        render_pipeline(&capabilities, &blend_integer).unwrap_err(),
+        render_pipeline(&capabilities, &blend_integer, 0).unwrap_err(),
         Error::Invalid("integer attachments cannot blend")
     );
 
     let mut depth_as_color = descriptor(&vertex, None);
     depth_as_color.targets.color_attachments[0] = color(PixelFormat::Depth32Float);
     assert!(matches!(
-        render_pipeline(&capabilities, &depth_as_color),
+        render_pipeline(&capabilities, &depth_as_color, 0),
         Err(Error::Invalid(_))
     ));
 
@@ -195,7 +195,7 @@ fn render_pipelines_validate_their_interfaces() {
     mixed.targets.depth_attachment_pixel_format = Some(PixelFormat::Depth32FloatStencil8);
     mixed.targets.stencil_attachment_pixel_format = Some(PixelFormat::Stencil8);
     assert_eq!(
-        render_pipeline(&capabilities, &mixed).unwrap_err(),
+        render_pipeline(&capabilities, &mixed, 0).unwrap_err(),
         Error::Invalid("depth and stencil attachments share one combined format")
     );
 
@@ -207,17 +207,17 @@ fn render_pipelines_validate_their_interfaces() {
             patch_control_point: false
         }];
     });
-    assert!(render_pipeline(&capabilities, &descriptor(&stage_in, None)).is_err());
+    assert!(render_pipeline(&capabilities, &descriptor(&stage_in, None), 0).is_err());
 
     let mut samples = descriptor(&vertex, None);
     samples.targets.raster_sample_count = 3;
     assert_eq!(
-        render_pipeline(&capabilities, &samples).unwrap_err(),
+        render_pipeline(&capabilities, &samples, 0).unwrap_err(),
         Error::Invalid("raster sample count")
     );
     samples.targets.raster_sample_count = 16;
     assert_eq!(
-        render_pipeline(&capabilities, &samples).unwrap_err(),
+        render_pipeline(&capabilities, &samples, 0).unwrap_err(),
         Error::Unsupported("raster sample count")
     );
 
@@ -225,12 +225,12 @@ fn render_pipelines_validate_their_interfaces() {
         interface.patch = Some(QUAD);
     });
     assert!(matches!(
-        render_pipeline(&capabilities, &descriptor(&patch, None)),
+        render_pipeline(&capabilities, &descriptor(&patch, None), 0),
         Err(Error::Invalid(_))
     ));
 
     let wrong_stage = shader(Stage::Fragment, 1, |_| {});
-    assert!(render_pipeline(&capabilities, &descriptor(&wrong_stage, None)).is_err());
+    assert!(render_pipeline(&capabilities, &descriptor(&wrong_stage, None), 0).is_err());
 }
 
 const QUAD: Patch = Patch {
@@ -333,7 +333,7 @@ fn dual_source_blending_uses_attachment_zero() {
         destination_rgb_blend_factor: MtlBlendFactor::OneMinusSource1Color,
         ..color(PixelFormat::Rgba16Float)
     };
-    let plan = render_pipeline(&capabilities, &dual).unwrap();
+    let plan = render_pipeline(&capabilities, &dual, 0).unwrap();
     assert_eq!(
         plan.info.color_blend[0].dst_color,
         BlendFactor::OneMinusSrc1Color
@@ -341,7 +341,7 @@ fn dual_source_blending_uses_attachment_zero() {
 
     dual.targets.color_attachments[1] = color(PixelFormat::Rgba16Float);
     assert_eq!(
-        render_pipeline(&capabilities, &dual).unwrap_err(),
+        render_pipeline(&capabilities, &dual, 0).unwrap_err(),
         Error::Invalid("dual-source blending writes only color attachment 0")
     );
 }
@@ -360,7 +360,7 @@ fn blended_extended_range_attachments_blend_as_storage() {
         blending_enabled: true,
         ..color(PixelFormat::Rgba16Float)
     };
-    let attachments = storage_attachments(&capabilities, &fragment, &targets).unwrap();
+    let attachments = storage_attachments(&capabilities, &fragment, &targets, 0).unwrap();
     let first = attachments[0].expect("the blended extended-range attachment");
     assert!(first.blend);
     assert_eq!(first.format, Format::R16G16B16A16Sfloat.raw());
@@ -369,8 +369,47 @@ fn blended_extended_range_attachments_blend_as_storage() {
     // A pipeline that cannot test fragments first leaves them to the blend
     // unit.
     targets.alpha_to_coverage_enabled = true;
-    let attachments = storage_attachments(&capabilities, &fragment, &targets).unwrap();
+    let attachments = storage_attachments(&capabilities, &fragment, &targets, 0).unwrap();
     assert!(attachments.iter().all(Option::is_none));
+}
+
+/// A two-plane extended-range attachment's Vulkan format and storage metadata
+/// follow its backing: the IOSurface working image's full floats when the pass
+/// attaches one, the texture's own half floats otherwise.
+#[test]
+fn extended_range_attachments_name_their_backing_layout() {
+    let capabilities = capabilities();
+    let vertex = shader(Stage::Vertex, 1, |_| {});
+    let mut descriptor = descriptor(&vertex, None);
+    descriptor.targets.color_attachments[0] = color(PixelFormat::Rgb10A8_2pXr10);
+    let working = working_attachments(&descriptor.targets);
+    assert_eq!(working, 1);
+    let formats = |working| {
+        render_pipeline(&capabilities, &descriptor, working)
+            .unwrap()
+            .info
+            .color_formats
+    };
+    assert_eq!(formats(working)[0], Some(Format::R32G32B32A32Sfloat));
+    assert_eq!(formats(0)[0], Some(Format::R16G16B16A16Sfloat));
+
+    // A fragment function reading the attachment accesses it as storage.
+    let mut fragment = interface(Stage::Fragment);
+    fragment.attachment_reads = 1;
+    let storage = |working| {
+        storage_attachments(&capabilities, &fragment, &descriptor.targets, working).unwrap()[0]
+            .unwrap()
+    };
+    let full = storage(working);
+    assert_eq!(
+        (full.format, full.bytes),
+        (Format::R32G32B32A32Sfloat.raw(), 16)
+    );
+    let half = storage(0);
+    assert_eq!(
+        (half.format, half.bytes),
+        (Format::R16G16B16A16Sfloat.raw(), 8)
+    );
 }
 
 #[test]
@@ -379,7 +418,7 @@ fn lines_rasterize_as_apple_gpus_draw_them() {
     let vertex = shader(Stage::Vertex, 1, |_| {});
     let mut lines = descriptor(&vertex, None);
     let mode = |lines: &RenderPipelineDescriptor| {
-        render_pipeline(&capabilities, lines)
+        render_pipeline(&capabilities, lines, 0)
             .unwrap()
             .info
             .line_rasterization
@@ -399,12 +438,12 @@ fn rasterization_disabled_drops_the_fragment_stage() {
     let mut descriptor = descriptor(&vertex, Some(&fragment));
     descriptor.targets.rasterization_enabled = false;
     descriptor.max_vertex_amplification_count = 2;
-    let plan = render_pipeline(&capabilities(), &descriptor).unwrap();
+    let plan = render_pipeline(&capabilities(), &descriptor, 0).unwrap();
     assert_eq!(plan.info.stages, [(ShaderStages::VERTEX, ShaderCode(1))]);
     assert!(!plan.rasterization_enabled);
     assert_eq!(plan.amplification_count, 2);
     descriptor.max_vertex_amplification_count = 3;
-    assert!(render_pipeline(&capabilities(), &descriptor).is_err());
+    assert!(render_pipeline(&capabilities(), &descriptor, 0).is_err());
 }
 
 #[test]
@@ -425,7 +464,7 @@ fn mesh_pipelines_keep_the_fragment_for_their_variants() {
         },
         payload_memory_length: 0,
     };
-    let plan = mesh_render_pipeline(&capabilities(), &descriptor).unwrap();
+    let plan = mesh_render_pipeline(&capabilities(), &descriptor, 0).unwrap();
     assert_eq!(plan.info.stages, [(ShaderStages::FRAGMENT, ShaderCode(3))]);
     let threads = plan.mesh.unwrap();
     let limits = &capabilities().limits;
@@ -449,10 +488,10 @@ fn mesh_pipelines_keep_the_fragment_for_their_variants() {
         ))
     );
     descriptor.payload_memory_length = limits.max_object_payload_length + 1;
-    assert!(mesh_render_pipeline(&capabilities(), &descriptor).is_err());
+    assert!(mesh_render_pipeline(&capabilities(), &descriptor, 0).is_err());
     descriptor.payload_memory_length = 0;
     descriptor.object_function = Some(&mesh);
-    assert!(mesh_render_pipeline(&capabilities(), &descriptor).is_err());
+    assert!(mesh_render_pipeline(&capabilities(), &descriptor, 0).is_err());
 }
 
 /// A kernel's imageblock compiles for the encoder's size, even the
@@ -767,15 +806,15 @@ fn framebuffer_reads_of_multisampled_attachments_take_multisampled_storage() {
     fragment.attachment_reads = 1;
     let mut targets = RenderTargets::default();
     targets.color_attachments[0] = color(PixelFormat::Bgra8Unorm);
-    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    let attachments = storage_attachments(&anv, &fragment, &targets, 0).unwrap();
     assert!(attachments[0].is_some());
 
     targets.raster_sample_count = 4;
     assert_eq!(
-        storage_attachments(&anv, &fragment, &targets).unwrap_err(),
+        storage_attachments(&anv, &fragment, &targets, 0).unwrap_err(),
         Error::Unsupported("framebuffer reads of multisampled attachments")
     );
-    assert!(storage_attachments(&nvk, &fragment, &targets).unwrap()[0].is_some());
+    assert!(storage_attachments(&nvk, &fragment, &targets, 0).unwrap()[0].is_some());
 
     // A multisampled extended-range blend falls back to the blend unit.
     let fragment = interface(Stage::Fragment);
@@ -783,11 +822,11 @@ fn framebuffer_reads_of_multisampled_attachments_take_multisampled_storage() {
         blending_enabled: true,
         ..color(PixelFormat::Bgra10Xr)
     };
-    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    let attachments = storage_attachments(&anv, &fragment, &targets, 0).unwrap();
     assert!(attachments.iter().all(Option::is_none));
-    assert!(storage_attachments(&nvk, &fragment, &targets).unwrap()[0].is_some());
+    assert!(storage_attachments(&nvk, &fragment, &targets, 0).unwrap()[0].is_some());
     targets.raster_sample_count = 1;
-    assert!(storage_attachments(&anv, &fragment, &targets).unwrap()[0].is_some());
+    assert!(storage_attachments(&anv, &fragment, &targets, 0).unwrap()[0].is_some());
 
     let mut formats = [None; MAX_COLOR_ATTACHMENTS];
     formats[0] = Some(PixelFormat::Bgra8Unorm);
@@ -817,12 +856,12 @@ fn a_framebuffer_reading_depth_writer_tests_single_sample_fragments_on_anv() {
     targets.color_attachments[0] = color(PixelFormat::Rgba16Float);
     targets.depth_attachment_pixel_format = Some(PixelFormat::Depth32Float);
     assert!(!tests_first(&fragment, &targets));
-    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    let attachments = storage_attachments(&anv, &fragment, &targets, 0).unwrap();
     assert!(attachments[0].is_some());
 
     targets.raster_sample_count = 4;
     assert_eq!(
-        storage_attachments(&anv, &fragment, &targets).unwrap_err(),
+        storage_attachments(&anv, &fragment, &targets, 0).unwrap_err(),
         Error::Unsupported("framebuffer reads of multisampled attachments")
     );
 }

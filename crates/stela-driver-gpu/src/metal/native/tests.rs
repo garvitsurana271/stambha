@@ -20,6 +20,60 @@ mod lifecycle;
 mod submission;
 
 #[test]
+fn a_software_driver_matches_by_id_and_a_hardware_driver_by_pci() {
+    use crate::metal::vulkan::{
+        DriverId, PhysicalDeviceType,
+        physical::{Identity, PciBusInfo},
+    };
+    let pci = PciBusInfo {
+        domain: 0,
+        bus: 0,
+        device: 2,
+        function: 0,
+    };
+    let identity = |driver_id, pci_bus| Identity {
+        api_version: 0,
+        driver_id,
+        driver_version: 0,
+        vendor_id: 0x8086,
+        device_id: 0x0a16,
+        pipeline_cache_uuid: [0; 16],
+        device_type: PhysicalDeviceType::IntegratedGpu,
+        device_name: alloc::string::String::from("llvmpipe"),
+        conformance_version: [0; 4],
+        pci_bus,
+    };
+    // lavapipe has no PCI function; the software stack takes it by id.
+    assert!(super::NativeBackend::serves(
+        &identity(DriverId::MesaLlvmPipe, None),
+        pci,
+        true
+    ));
+    assert!(!super::NativeBackend::serves(
+        &identity(DriverId::MesaNvk, None),
+        pci,
+        true
+    ));
+    // A hardware driver must still be the GPU's own function, and never a
+    // software device presented in its place.
+    assert!(super::NativeBackend::serves(
+        &identity(DriverId::MesaNvk, Some(pci)),
+        pci,
+        false
+    ));
+    assert!(!super::NativeBackend::serves(
+        &identity(DriverId::MesaNvk, Some(PciBusInfo { device: 3, ..pci })),
+        pci,
+        false
+    ));
+    assert!(!super::NativeBackend::serves(
+        &identity(DriverId::MesaLlvmPipe, Some(pci)),
+        pci,
+        false
+    ));
+}
+
+#[test]
 fn only_nvk_is_asked_for_internal_representations() {
     use crate::metal::vulkan::DriverId;
     assert!(super::reads_representations(DriverId::MesaNvk));
@@ -100,6 +154,7 @@ fn memory() -> crate::metal::vulkan::physical::Memory {
 #[test]
 fn memory_candidates_put_preferred_types_first() {
     let shared_cached = MemoryRequest {
+        device_address: false,
         required: M::HOST_VISIBLE | M::HOST_COHERENT,
         preferred: M::HOST_CACHED,
         mapped: true,
@@ -109,6 +164,7 @@ fn memory_candidates_put_preferred_types_first() {
         [2, 1, 3]
     );
     let write_combined = MemoryRequest {
+        device_address: false,
         preferred: M::DEVICE_LOCAL,
         ..shared_cached
     };
@@ -126,6 +182,7 @@ fn memory_candidates_put_preferred_types_first() {
 #[test]
 fn mapped_requests_need_host_visible_memory() {
     let private = MemoryRequest {
+        device_address: false,
         required: M::DEVICE_LOCAL,
         preferred: M::EMPTY,
         mapped: false,
@@ -135,6 +192,7 @@ fn mapped_requests_need_host_visible_memory() {
         [0, 3]
     );
     let mapped = MemoryRequest {
+        device_address: false,
         mapped: true,
         ..private
     };

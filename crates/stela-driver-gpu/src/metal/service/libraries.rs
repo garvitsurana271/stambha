@@ -168,9 +168,13 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     }
 
     pub(super) fn new_function(&mut self, call: &mut Call) -> Result<(), Fault> {
+        let trace = self.trace;
+        trace("new_function step=enter");
         self.device.timing().begin(Timed::NewFunction);
         let request: NewFunctionRequest = call.request()?;
+        trace("new_function step=request");
         let library = self.object::<LibraryId>(call.connection, request.library)?;
+        trace("new_function step=library");
         let memory = &mut *call.memory;
         let name = text(&memory.read(request.name)?)?;
         let values = wire::read_array::<ConstantRecord>(&memory.read(request.constants)?)?
@@ -191,6 +195,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 })
             })
             .collect::<Result<Vec<_>, Fault>>()?;
+        trace("new_function step=constants");
         let values = (request.specialized != 0).then_some(values.as_slice());
         let specialized = match request.specialized_name.length {
             0 => None,
@@ -204,6 +209,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         );
         // A name the library lacks is Metal's nil answer, not a refusal:
         // Core Image looks for its kernels library by library.
+        trace("new_function step=device");
         let function =
             self.device
                 .new_function(library, &name, values)
@@ -211,11 +217,16 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     NO_FUNCTION => Fault::new(Status::Declined, "no function of that name"),
                     error => error.into(),
                 })?;
+        trace("new_function step=device-done");
         if let Some(specialized) = &specialized {
             self.device.name_function(function, specialized)?;
         }
+        trace("new_function step=name");
         let handle = self.hold(call.connection, Object::Function(function))?;
-        call.reply(&handle)
+        trace("new_function step=hold");
+        let answered = call.reply(&handle);
+        trace("new_function step=reply");
+        answered
     }
 
     pub(super) fn function_reflection(&mut self, call: &mut Call) -> Result<(), Fault> {

@@ -305,6 +305,26 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     surface,
                     seed,
                 };
+                if let Some(texture) = texture
+                    && let Some(root) = self.device.texture_root(texture)
+                {
+                    // Stela diagnostics: when the guest's seed for a surface
+                    // changes, name the CPU-visible contents of the texture
+                    // over it, so a surface sampled as zero says whether the
+                    // guest's own buffer is already zero before the GPU reads
+                    // it.
+                    let changed = crate::metal::device::pass_times::surface_of(root.0)
+                        != Some((surface, seed));
+                    crate::metal::device::pass_times::note_surface(root.0, surface, seed);
+                    if changed && let Some(sample) = self.device.surface_texture_note(root) {
+                        // Stela diagnostics: queued on the device, not this
+                        // turn's note slot, which a later pipeline's note
+                        // would overwrite before the turn answers.
+                        self.device.push_surface_note(alloc::format!(
+                            "surface={surface} seed={seed} {sample}"
+                        ));
+                    }
+                }
                 match (flags & SurfaceUse::SEED_ONLY != 0, texture) {
                     (true, Some(_)) => commands.seeds.push(note),
                     (true, None) => {

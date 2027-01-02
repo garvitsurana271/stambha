@@ -1736,9 +1736,10 @@ fn every_target_limit_keys_the_nir_a_compilation_stores() {
         raster_order_groups: 10,
         fragment_tests: 11,
         float_add_by_swap: 12,
+        uniform_image_indexing: 13,
     };
     let limits = target_limits(&base);
-    assert_eq!(limits, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(limits, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
     // Where the driver's NIR options live is no limit: it differs by boot.
     let moved = ffi::Target {
         nir: [ptr::dangling(); NIR_STAGES],

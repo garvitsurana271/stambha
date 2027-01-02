@@ -108,6 +108,7 @@ static void
 specialize(LLVMValueRef storage, LLVMValueRef value, bool defined)
 {
    for (LLVMUseRef use = LLVMGetFirstUse(storage), next; use; use = next) {
+      stela_slice_point();
       next = LLVMGetNextUse(use);
       LLVMValueRef user = LLVMGetUser(use);
       LLVMValueRef folded =
@@ -137,6 +138,7 @@ normalize_predicates(LLVMModuleRef module)
    static const char prefix[] = "air.normalize_function_constant_predicate.";
    LLVMBuilderRef builder = NULL;
    for (LLVMValueRef fn = LLVMGetFirstFunction(module), next; fn; fn = next) {
+      stela_slice_point();
       next = LLVMGetNextFunction(fn);
       size_t bytes;
       const char *name = LLVMGetValueName2(fn, &bytes);
@@ -145,6 +147,7 @@ normalize_predicates(LLVMModuleRef module)
       if (!builder)
          builder = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
       for (LLVMUseRef use = LLVMGetFirstUse(fn), after; use; use = after) {
+         stela_slice_point();
          after = LLVMGetNextUse(use);
          LLVMValueRef call = LLVMGetUser(use);
          LLVMTypeRef type = LLVMTypeOf(call);
@@ -175,8 +178,10 @@ stela_air_specialized_name(const char *name, size_t name_bytes,
    bool started = false;
    unsigned last = 0;
    for (unsigned taken = 0; taken < count; taken++) {
+      stela_slice_point();
       const struct stela_air_constant_value *next = NULL;
       for (unsigned i = 0; i < count; i++) {
+         stela_slice_point();
          if ((!started || values[i].index > last) && (!next || values[i].index < next->index))
             next = &values[i];
       }
@@ -202,6 +207,7 @@ stela_air_specialize_constants(struct stela_air_metadata *m,
                                const struct stela_air_constant_value *values, unsigned count)
 {
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       for (unsigned j = 0; j < i; j++) {
          if (values[j].index == values[i].index)
             return fail(m, STELA_AIR_INPUT, "duplicate function constant value");
@@ -215,6 +221,7 @@ stela_air_specialize_constants(struct stela_air_metadata *m,
    if (!stela_air_metadata_function_constants(m, constants, storage, &constant_count))
       return false;
    for (unsigned i = 0; i < constant_count; i++) {
+      stela_slice_point();
       const struct stela_air_constant_value *value = NULL;
       for (unsigned j = 0; j < count && !value; j++)
          value = values[j].index == constants[i].index ? &values[j] : NULL;
@@ -243,6 +250,7 @@ plain(LLVMValueRef value, unsigned depth)
        LLVMIsAConstantAggregateZero(value) || LLVMIsUndef(value))
       return true;
    for (int i = 0; i < LLVMGetNumOperands(value); i++) {
+      stela_slice_point();
       if (!plain(LLVMGetOperand(value, (unsigned)i), depth + 1))
          return false;
    }
@@ -258,6 +266,7 @@ cast_conversions(LLVMModuleRef clone)
    const size_t prefix_bytes = strlen(prefix);
    LLVMBuilderRef builder = LLVMCreateBuilderInContext(LLVMGetModuleContext(clone));
    for (LLVMValueRef fn = LLVMGetFirstFunction(clone); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       size_t bytes;
       const char *name = LLVMGetValueName2(fn, &bytes);
       if (bytes <= prefix_bytes || memcmp(name, prefix, prefix_bytes))
@@ -269,6 +278,7 @@ cast_conversions(LLVMModuleRef clone)
          continue;
       bool to_signed = name[prefix_bytes] == 's', from_signed = from_kind[1] == 's';
       for (LLVMUseRef use = LLVMGetFirstUse(fn), next; use; use = next) {
+         stela_slice_point();
          next = LLVMGetNextUse(use);
          LLVMValueRef call = LLVMGetUser(use);
          if (!LLVMIsACallInst(call) || LLVMGetNumArgOperands(call) != 1)
@@ -337,6 +347,7 @@ fold_constructors(LLVMModuleRef clone, LLVMPassBuilderOptionsRef options)
       return true;
    uint64_t count = LLVMGetArrayLength2(LLVMTypeOf(entries));
    for (uint64_t i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef fn = LLVMGetOperand(LLVMGetAggregateElement(entries, (unsigned)i), 1);
       if (!LLVMIsAFunction(fn) || LLVMIsDeclaration(fn))
          continue;
@@ -365,8 +376,10 @@ evaluate_constants(LLVMModuleRef original, LLVMModuleRef clone,
    unsigned count = 0;
    LLVMValueRef global = LLVMGetFirstGlobal(original);
    for (LLVMValueRef copy = LLVMGetFirstGlobal(clone); copy && global;
-        copy = LLVMGetNextGlobal(copy), global = LLVMGetNextGlobal(global))
+        copy = LLVMGetNextGlobal(copy), global = LLVMGetNextGlobal(global)) {
+      stela_slice_point();
       count += !LLVMIsGlobalConstant(copy) && stela_air_metadata_constructed(global);
+   }
    LLVMValueRef *storage = malloc(3 * (size_t)MAX2(count, 1) * sizeof(*storage));
    if (!storage)
       return false;
@@ -376,6 +389,7 @@ evaluate_constants(LLVMModuleRef original, LLVMModuleRef clone,
    global = LLVMGetFirstGlobal(original);
    for (LLVMValueRef copy = LLVMGetFirstGlobal(clone); copy && global;
         copy = LLVMGetNextGlobal(copy), global = LLVMGetNextGlobal(global)) {
+      stela_slice_point();
       if (LLVMIsGlobalConstant(copy) || !stela_air_metadata_constructed(global))
          continue;
       result->globals[result->count] = global;
@@ -399,6 +413,7 @@ evaluate_constants(LLVMModuleRef original, LLVMModuleRef clone,
    if (!constructed(clone))
       return false;
    for (unsigned i = 0; i < result->count; i++) {
+      stela_slice_point();
       result->values[i] = LLVMGetInitializer(copies[i]);
       if (!plain(result->values[i], 0))
          return false;
@@ -417,7 +432,9 @@ leaf_constructor(LLVMValueRef entry)
        !use || LLVMGetUser(use) != entry || LLVMGetNextUse(use))
       return false;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block; block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (LLVMIsAInvokeInst(inst) || LLVMIsACallBrInst(inst))
             return false;
          if (LLVMIsACallInst(inst)) {
@@ -442,6 +459,7 @@ stela_air_prepare_constants(struct stela_air_metadata *m, const struct stela_air
    if (functions > AIR_MAX_ARGUMENTS)
       return false;
    for (unsigned i = 0; i < functions; i++) {
+      stela_slice_point();
       if (!leaf_constructor(LLVMGetAggregateElement(entries, i)))
          return false;
    }
@@ -466,6 +484,7 @@ prepared_matches(LLVMModuleRef module, const struct stela_air_constructed_consta
 {
    unsigned index = 0;
    for (LLVMValueRef global = LLVMGetFirstGlobal(module); global; global = LLVMGetNextGlobal(global)) {
+      stela_slice_point();
       if (!stela_air_metadata_constructed(global))
          continue;
       if (index == prepared->count || prepared->globals[index++] != global)
@@ -479,6 +498,7 @@ static bool
 loaded_and_stored(LLVMValueRef global)
 {
    for (LLVMUseRef use = LLVMGetFirstUse(global); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       bool load = LLVMIsALoadInst(user) && LLVMGetOperand(user, 0) == global;
       bool store = LLVMIsAStoreInst(user) && LLVMGetOperand(user, 1) == global &&
@@ -503,6 +523,7 @@ widen_bool_globals(LLVMModuleRef module)
    LLVMTypeRef bit = LLVMInt1TypeInContext(context), byte = LLVMInt8TypeInContext(context);
    LLVMBuilderRef builder = NULL;
    for (LLVMValueRef global = LLVMGetFirstGlobal(module), next; global; global = next) {
+      stela_slice_point();
       next = LLVMGetNextGlobal(global);
       LLVMValueRef initializer = LLVMGetInitializer(global);
       if (LLVMGlobalGetValueType(global) != bit || !loaded_and_stored(global) ||
@@ -532,6 +553,7 @@ widen_bool_globals(LLVMModuleRef module)
       if (section && *section)
          LLVMSetSection(wide, section);
       for (LLVMUseRef use = LLVMGetFirstUse(global), after; use; use = after) {
+         stela_slice_point();
          after = LLVMGetNextUse(use);
          LLVMValueRef access = LLVMGetUser(use);
          LLVMPositionBuilderBefore(builder, access);
@@ -583,6 +605,7 @@ stela_air_construct_prepared_constants(struct stela_air_metadata *m,
       prepared = &evaluated;
    }
    for (unsigned i = 0; i < prepared->count; i++) {
+      stela_slice_point();
       LLVMSetInitializer(prepared->globals[i], prepared->values[i]);
       LLVMSetGlobalConstant(prepared->globals[i], true);
    }
@@ -592,6 +615,7 @@ stela_air_construct_prepared_constants(struct stela_air_metadata *m,
       dropped[i] = LLVMGetOperand(LLVMGetAggregateElement(entries, i), 1);
    LLVMDeleteGlobal(constructors);
    for (unsigned i = 0; i < functions; i++) {
+      stela_slice_point();
       bool listed = false;
       for (unsigned j = 0; j < i; j++)
          listed |= dropped[j] == dropped[i];
@@ -660,6 +684,7 @@ null_rooted(LLVMValueRef pointer, unsigned depth)
              null_rooted(LLVMGetOperand(pointer, 2), depth - 1);
    case LLVMPHI:
       for (unsigned i = 0; i < LLVMCountIncoming(pointer); i++) {
+         stela_slice_point();
          if (!null_rooted(LLVMGetIncomingValue(pointer, i), depth - 1))
             return false;
       }
@@ -674,6 +699,7 @@ accesses_null(LLVMBasicBlockRef block)
 {
    for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
         inst = LLVMGetNextInstruction(inst)) {
+      stela_slice_point();
       LLVMValueRef pointer = LLVMIsALoadInst(inst) ? LLVMGetOperand(inst, 0) :
                              LLVMIsAStoreInst(inst) ? LLVMGetOperand(inst, 1) : NULL;
       if (pointer && null_rooted(pointer, 8))
@@ -692,6 +718,7 @@ avoid_null(struct stela_air_metadata *m, LLVMValueRef fn, bool *avoided)
       return fail(m, STELA_AIR_ALLOCATION, "null access set allocation failed");
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       if (accesses_null(block))
          _mesa_set_add(undefined, block);
    }
@@ -700,6 +727,7 @@ avoid_null(struct stela_air_metadata *m, LLVMValueRef fn, bool *avoided)
       grew = false;
       for (LLVMBasicBlockRef block = LLVMGetLastBasicBlock(fn); block;
            block = LLVMGetPreviousBasicBlock(block)) {
+         stela_slice_point();
          LLVMValueRef end = LLVMGetBasicBlockTerminator(block);
          unsigned successors = LLVMGetNumSuccessors(end);
          bool all = successors && !_mesa_set_search(undefined, block);
@@ -714,6 +742,7 @@ avoid_null(struct stela_air_metadata *m, LLVMValueRef fn, bool *avoided)
    LLVMTypeRef flag = LLVMInt1TypeInContext(LLVMGetModuleContext(m->module));
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); undefined->entries && block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       LLVMValueRef end = LLVMGetBasicBlockTerminator(block);
       if (LLVMGetInstructionOpcode(end) != LLVMCondBr)
          continue;
@@ -733,6 +762,7 @@ stela_air_fold_absent(struct stela_air_metadata *m, LLVMValueRef fn,
                       const struct stela_air_argument *arguments, unsigned count)
 {
    for (unsigned i = 0; i < count; i++) {
+      stela_slice_point();
       LLVMValueRef value = arguments[i].value;
       if (arguments[i].absent && arguments[i].is_buffer)
          LLVMReplaceAllUsesWith(value, LLVMConstPointerNull(LLVMTypeOf(value)));

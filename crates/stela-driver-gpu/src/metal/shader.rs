@@ -299,6 +299,17 @@ pub struct Interface {
 }
 
 impl Interface {
+    /// Whether the function reads its argument table: it uses a buffer, a
+    /// texture or a sampler, or fetches stage-in attributes (a kernel's
+    /// stage-in reads the table too). A function that uses none loads
+    /// nothing from the table, whatever the encoder bound to it.
+    pub fn reads_table(&self) -> bool {
+        !self.buffers.is_empty()
+            || !self.textures.is_empty()
+            || !self.samplers.is_empty()
+            || !self.attributes.is_empty()
+    }
+
     /// Checks that every slot fits the argument table and appears once.
     pub fn validate(&self) -> Result<()> {
         fn unique(indices: impl Iterator<Item = u32> + Clone, limit: u32) -> bool {
@@ -592,7 +603,9 @@ pub const DYNAMIC_BICUBIC: u32 = (1 << MAX_SAMPLER_BINDINGS) - 1;
 /// texel in primitive order.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct StorageAttachment {
-    /// The raw `VkFormat` realizing its pixel format, and its texel bytes.
+    /// The raw `VkFormat` of its storage view - its pixel format's
+    /// realization, or the full-float working image of an IOSurface's
+    /// two-plane extended-range attachment - and its texel bytes.
     pub format: u32,
     pub bytes: u32,
     /// Whether it blends; its `MTLColorWriteMask`; its `MTLBlendOperation`s

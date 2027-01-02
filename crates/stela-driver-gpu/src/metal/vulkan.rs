@@ -214,6 +214,8 @@ raw_enum! {
     pub enum DriverId: u32 {
         MesaRadv = 3,
         IntelOpenSourceMesa = 6,
+        /// Mesa's CPU software Vulkan driver, lavapipe (llvmpipe).
+        MesaLlvmPipe = 13,
         MesaVenus = 22,
         MesaNvk = 24,
     }

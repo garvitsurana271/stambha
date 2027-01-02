@@ -98,8 +98,10 @@ visit(struct stela_air_metadata *m, struct hash_table *states, LLVMValueRef fn, 
    bool reaches = false;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = defined_callee(inst);
          if (callee && !tables && is_dispatcher(callee))
             callee = NULL;
@@ -119,6 +121,7 @@ static bool
 called(LLVMValueRef fn)
 {
    for (LLVMUseRef use = LLVMGetFirstUse(fn); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (LLVMIsACallInst(user) && LLVMGetCalledValue(user) == fn)
          return true;
@@ -130,6 +133,7 @@ bool
 stela_air_has_defined_calls(LLVMModuleRef module)
 {
    for (LLVMValueRef fn = LLVMGetFirstFunction(module); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       if (stela_air_defined_function(fn) && called(fn))
          return true;
    }
@@ -198,8 +202,10 @@ entry_calls(LLVMValueRef entry, unsigned limit)
    struct entry_calls calls = {0};
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(entry); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst && calls.instructions <= limit;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          calls.instructions++;
          LLVMValueRef callee = defined_callee(inst);
          if (!callee)
@@ -220,7 +226,9 @@ release(LLVMValueRef entry, bool dispatchers)
 {
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(entry); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = defined_callee(inst);
          if (callee && is_dispatcher(callee) == dispatchers)
             LLVMRemoveCallSiteEnumAttribute(inst, LLVMAttributeFunctionIndex, attribute("noinline"));
@@ -235,8 +243,10 @@ drop_dispatches(LLVMValueRef entry)
 {
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(entry); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       LLVMValueRef next;
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = next) {
+         stela_slice_point();
          next = LLVMGetNextInstruction(inst);
          LLVMValueRef callee = defined_callee(inst);
          if (!callee || !is_dispatcher(callee))
@@ -269,10 +279,13 @@ unroll(struct stela_air_metadata *m, LLVMValueRef entry, unsigned depth, unsigne
    if (cyclic)
       return fail(m, STELA_AIR_INSTRUCTION, "recursive calls outside function tables are unsupported");
    for (LLVMValueRef fn = LLVMGetFirstFunction(m->module); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
            block = LLVMGetNextBasicBlock(block)) {
+         stela_slice_point();
          for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
               inst = LLVMGetNextInstruction(inst)) {
+            stela_slice_point();
             LLVMValueRef callee = defined_callee(inst);
             if (callee) {
                hold(inst);
@@ -307,6 +320,7 @@ can_prune_calls(LLVMValueRef entry)
    bool branch = false, call = false;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(entry); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       LLVMOpcode opcode = LLVMGetInstructionOpcode(LLVMGetBasicBlockTerminator(block));
       branch |= opcode == LLVMCondBr || opcode == LLVMSwitch;
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst && !call;
@@ -331,10 +345,13 @@ match_call_types(LLVMModuleRef module)
    LLVMContextRef context = LLVMGetModuleContext(module);
    LLVMBuilderRef builder = LLVMCreateBuilderInContext(context);
    for (LLVMValueRef fn = LLVMGetFirstFunction(module); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
            block = LLVMGetNextBasicBlock(block)) {
+         stela_slice_point();
          LLVMValueRef next;
          for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = next) {
+            stela_slice_point();
             next = LLVMGetNextInstruction(inst);
             LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
             if (!callee || !LLVMIsAFunction(callee) || LLVMIsDeclaration(callee))
@@ -412,8 +429,10 @@ inlined_size(struct hash_table *sizes, LLVMValueRef fn, unsigned depth)
    uint64_t size = 0;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = defined_callee(inst);
          size += callee && callee != fn && depth < MAX_CALL_DEPTH ?
                     inlined_size(sizes, callee, depth + 1) : 1;
@@ -476,6 +495,7 @@ holds_pointer(LLVMTypeRef type, unsigned depth)
       return depth > 64 || holds_pointer(LLVMGetElementType(type), depth + 1);
    case LLVMStructTypeKind:
       for (unsigned i = 0; i < LLVMCountStructElementTypes(type); i++) {
+         stela_slice_point();
          if (depth > 64 || holds_pointer(LLVMStructGetTypeAtIndex(type, i), depth + 1))
             return true;
       }
@@ -509,6 +529,7 @@ stored_pointer(LLVMValueRef address, unsigned depth)
    if (depth > 16)
       return true;
    for (LLVMUseRef use = LLVMGetFirstUse(address); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (LLVMIsAStoreInst(user)) {
          if (LLVMGetOperand(user, 1) == address &&
@@ -555,6 +576,7 @@ thread_pointer_memory(LLVMValueRef pointer, unsigned depth)
              thread_pointer_memory(LLVMGetOperand(pointer, 2), depth + 1);
    if (LLVMIsAPHINode(pointer)) {
       for (unsigned i = 0; i < LLVMCountIncoming(pointer); i++) {
+         stela_slice_point();
          if (thread_pointer_memory(LLVMGetIncomingValue(pointer, i), depth + 1))
             return true;
       }
@@ -571,6 +593,7 @@ spill_crossing(LLVMBuilderRef builder, LLVMValueRef fn, const struct shared_call
 {
    LLVMValueRef next;
    for (LLVMValueRef inst = LLVMGetFirstInstruction(s->block); inst; inst = next) {
+      stela_slice_point();
       next = LLVMGetNextInstruction(inst);
       struct hash_entry *entry = _mesa_hash_table_search(s->parts, inst);
       if (!entry)
@@ -602,6 +625,7 @@ spill_crossing(LLVMBuilderRef builder, LLVMValueRef fn, const struct shared_call
       LLVMValueRef slot = LLVMBuildAlloca(builder, type, "");
       LLVMBuildStore(builder, pointer ? LLVMGetUndef(type) : LLVMConstNull(type), slot);
       for (LLVMUseRef use = LLVMGetFirstUse(inst); use;) {
+         stela_slice_point();
          LLVMValueRef user = LLVMGetUser(use);
          if (!crosses(s, use, part)) {
             use = LLVMGetNextUse(use);
@@ -651,6 +675,7 @@ share_calls(LLVMBuilderRef builder, LLVMValueRef fn, const struct shared_calls *
    LLVMReplaceAllUsesWith(LLVMBasicBlockAsValue(s->block), LLVMBasicBlockAsValue(parts[n]));
    for (unsigned i = 0; i < predecessor_count; i++) {
       for (unsigned k = 0; k < LLVMGetNumSuccessors(predecessors[i]); k++) {
+         stela_slice_point();
          if (LLVMGetSuccessor(predecessors[i], k) == parts[n])
             LLVMSetSuccessor(predecessors[i], k, s->block);
       }
@@ -659,6 +684,7 @@ share_calls(LLVMBuilderRef builder, LLVMValueRef fn, const struct shared_calls *
    unsigned part = 0;
    LLVMValueRef next;
    for (LLVMValueRef inst = LLVMGetFirstInstruction(s->block); inst; inst = next) {
+      stela_slice_point();
       next = LLVMGetNextInstruction(inst);
       if (shared_call(s, inst)) {
          part++;
@@ -727,11 +753,13 @@ gather_calls(struct shared_calls *s, LLVMBasicBlockRef block, LLVMValueRef calle
 {
    LLVMValueRef term = LLVMGetBasicBlockTerminator(block);
    for (unsigned k = 0; term && k < LLVMGetNumSuccessors(term); k++) {
+      stela_slice_point();
       if (LLVMGetSuccessor(term, k) == block)
          return false;
    }
    unsigned users = 0;
    for (LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(block)); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       if (!LLVMIsATerminatorInst(LLVMGetUser(use)) || ++users > 256)
          return false;
    }
@@ -740,6 +768,7 @@ gather_calls(struct shared_calls *s, LLVMBasicBlockRef block, LLVMValueRef calle
    s->count = 0;
    _mesa_hash_table_clear(s->parts, NULL);
    for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = LLVMGetNextInstruction(inst)) {
+      stela_slice_point();
       _mesa_hash_table_insert(s->parts, inst, (void *)(uintptr_t)(s->count + 1));
       if (defined_callee(inst) == callee) {
          if (s->count == SHARED_CALL_MAX_CALLS || LLVMGetNumOperandBundles(inst) ||
@@ -760,6 +789,7 @@ gather_calls(struct shared_calls *s, LLVMBasicBlockRef block, LLVMValueRef calle
     * memory holding pointers (MPS kernels pass each call its own struct of
     * buffer addresses), which SROA could then not promote. */
    for (unsigned a = 0; a < LLVMGetNumArgOperands(s->calls[0]); a++) {
+      stela_slice_point();
       LLVMValueRef first = LLVMGetOperand(s->calls[0], a);
       if (!holds_pointer(LLVMTypeOf(first), 0))
          continue;
@@ -792,12 +822,14 @@ share_repeated_calls(struct stela_air_metadata *m, struct hash_table *shareable)
    LLVMBuilderRef builder = LLVMCreateBuilderInContext(LLVMGetModuleContext(m->module));
    bool ok = sizes && s.parts && builder;
    for (LLVMValueRef fn = LLVMGetFirstFunction(m->module); fn && ok; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       if (!stela_air_defined_function(fn) ||
           LLVMGetEnumAttributeAtIndex(fn, LLVMAttributeFunctionIndex, attribute("optnone")))
          continue;
       bool shared = false;
       for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
            block = LLVMGetNextBasicBlock(block)) {
+         stela_slice_point();
          hash_table_foreach(shareable, entry) {
             LLVMValueRef callee = (LLVMValueRef)entry->key;
             if (callee == fn || inlined_size(sizes, callee, 0) < (uintptr_t)entry->data ||
@@ -839,6 +871,7 @@ promote_inlined_memory(struct stela_air_metadata *m)
       return true;
    LLVMPassBuilderOptionsRef options = NULL;
    for (LLVMValueRef fn = LLVMGetFirstFunction(m->module); fn; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       LLVMBasicBlockRef entry = stela_air_defined_function(fn) ? LLVMGetEntryBasicBlock(fn) : NULL;
       bool allocates = false;
       for (LLVMValueRef inst = entry ? LLVMGetFirstInstruction(entry) : NULL; inst && !allocates;
@@ -870,6 +903,7 @@ inline_calls(struct stela_air_metadata *m, LLVMValueRef entry, unsigned max_call
       return fail(m, STELA_AIR_ALLOCATION, "call graph allocation failed");
    bool walked = true, inlined = false, recursive = false;
    for (LLVMValueRef fn = LLVMGetFirstFunction(m->module); fn && walked; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       m->unoptimized |= LLVMGetEnumAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
                                                     attribute("optnone")) != NULL;
       if (!stela_air_defined_function(fn))
@@ -884,6 +918,7 @@ inline_calls(struct stela_air_metadata *m, LLVMValueRef entry, unsigned max_call
       return fail(m, STELA_AIR_ALLOCATION, "call graph allocation failed");
    }
    for (LLVMValueRef fn = LLVMGetFirstFunction(m->module); fn && walked; fn = LLVMGetNextFunction(fn)) {
+      stela_slice_point();
       struct hash_entry *state = _mesa_hash_table_search(states, fn);
       if (!state || (uintptr_t)state->data != ACYCLIC || !called(fn))
          continue;
@@ -944,6 +979,7 @@ name_references(struct stela_air_metadata *m)
       return false;
    bool named = true;
    for (unsigned i = 0; named && i < nodes.count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned field_count, length;
       if (!stela_air_md_node(m, nodes.nodes[i], fields, &field_count)) {
@@ -980,6 +1016,7 @@ hide_entry_points(struct stela_air_metadata *m)
       if (!stela_air_named_list(m, stages[stage], &nodes))
          return false;
       for (unsigned i = 0; hidden && i < nodes.count; i++) {
+         stela_slice_point();
          LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
          unsigned field_count;
          if (!stela_air_md_node(m, nodes.nodes[i], fields, &field_count))
@@ -1083,6 +1120,7 @@ rename_copy(struct stela_air_metadata *m, LLVMModuleRef module, unsigned copy)
    for (unsigned kind = 0; kind < 2; kind++) {
       for (LLVMValueRef value = values[kind]; value;
            value = kind ? LLVMGetNextGlobal(value) : LLVMGetNextFunction(value)) {
+         stela_slice_point();
          /* LLVM's appending lists, such as llvm.compiler.used and
           * llvm.global_ctors, merge by their names. */
          if (LLVMIsDeclaration(value) || LLVMGetLinkage(value) == LLVMInternalLinkage ||
@@ -1116,6 +1154,7 @@ static void
 release_specialized_calls(struct specialized_calls *calls)
 {
    for (unsigned i = 0; i < calls->count; i++) {
+      stela_slice_point();
       free(calls->calls[i]);
       free(calls->definitions[i]);
    }
@@ -1169,6 +1208,7 @@ note_specialized_calls(struct stela_air_metadata *m, LLVMModuleRef module,
       return fail(m, error.kind, error.detail);
    bool noted = true;
    for (unsigned i = 0; noted && i < nodes.count; i++) {
+      stela_slice_point();
       LLVMValueRef fields[AIR_MAX_METADATA_OPERANDS];
       unsigned field_count;
       if (!stela_air_md_node(&linked, nodes.nodes[i], fields, &field_count)) {
@@ -1203,6 +1243,7 @@ note_aliases(struct stela_air_metadata *m, const struct stela_air_module *linked
    if (linked->alias_count && !linked->aliases)
       return fail(m, STELA_AIR_INPUT, "invalid linked function aliases");
    for (unsigned i = 0; i < linked->alias_count; i++) {
+      stela_slice_point();
       const struct stela_air_alias *alias = &linked->aliases[i];
       if (!alias->definition || !alias->name)
          return fail(m, STELA_AIR_INPUT, "invalid linked function aliases");
@@ -1223,6 +1264,7 @@ static void
 resolve_specialized_calls(struct stela_air_metadata *m, const struct specialized_calls *calls)
 {
    for (unsigned i = 0; i < calls->count; i++) {
+      stela_slice_point();
       LLVMValueRef called = LLVMGetNamedFunction(m->module, calls->calls[i]);
       LLVMValueRef defined = LLVMGetNamedFunction(m->module, calls->definitions[i]);
       if (!called || !LLVMIsDeclaration(called) || !defined || LLVMIsDeclaration(defined))
@@ -1314,6 +1356,7 @@ static LLVMValueRef
 dispatcher(struct dispatching *d, LLVMTypeRef type)
 {
    for (unsigned i = 0; i < d->count; i++) {
+      stela_slice_point();
       if (d->types[i] == type)
          return d->dispatchers[i];
    }
@@ -1392,6 +1435,7 @@ dispatch_calls(struct dispatching *d, LLVMValueRef pointer, LLVMValueRef handle)
 {
    LLVMUseRef use;
    while ((use = LLVMGetFirstUse(pointer))) {
+      stela_slice_point();
       LLVMValueRef call = LLVMGetUser(use);
       if (LLVMIsABitCastInst(call) && LLVMTypeOf(call) == LLVMTypeOf(pointer)) {
          LLVMReplaceAllUsesWith(call, pointer);
@@ -1463,6 +1507,7 @@ table_sizes(struct stela_air_metadata *m)
    LLVMUseRef use;
    bool lowered = true;
    while (lowered && (use = LLVMGetFirstUse(size))) {
+      stela_slice_point();
       LLVMValueRef call = LLVMGetUser(use);
       lowered = LLVMIsACallInst(call) && LLVMGetCalledValue(call) == size;
       if (!lowered) {
@@ -1493,6 +1538,7 @@ null_tables(struct stela_air_metadata *m)
       return fail(m, STELA_AIR_TYPE, "unsupported air.get_null_visible_function_table");
    LLVMUseRef use;
    while ((use = LLVMGetFirstUse(get))) {
+      stela_slice_point();
       LLVMValueRef call = LLVMGetUser(use);
       if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != get)
          return fail(m, STELA_AIR_INSTRUCTION, "air.get_null_visible_function_table is only called");
@@ -1521,6 +1567,7 @@ table_nulls(struct stela_air_metadata *m)
    LLVMUseRef use;
    bool lowered = true;
    while (lowered && (use = LLVMGetFirstUse(is_null))) {
+      stela_slice_point();
       LLVMValueRef call = LLVMGetUser(use);
       lowered = LLVMIsACallInst(call) && LLVMGetCalledValue(call) == is_null;
       if (!lowered) {
@@ -1567,6 +1614,7 @@ stela_air_dispatch_tables(struct stela_air_metadata *m,
    }
    LLVMUseRef use;
    while (dispatched && (use = LLVMGetFirstUse(get))) {
+      stela_slice_point();
       LLVMValueRef call = LLVMGetUser(use);
       if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != get) {
          dispatched = fail(m, STELA_AIR_INSTRUCTION, "air.get_function_pointer_visible_function_table is only called");

@@ -31,7 +31,7 @@ use crate::metal::{
         ColorAttachmentDescriptor, ComputePipelineDescriptor, MAX_COLOR_ATTACHMENTS,
         MeshRenderPipelineDescriptor, RenderPipelineDescriptor, RenderTargets, StageThreads,
         TessellatedVertex, TessellationDescriptor, compute_pipeline, mesh_render_pipeline,
-        render_pipeline, tessellation,
+        render_pipeline, tessellation, working_attachments,
     },
     pixel_format::{BlockKernel, PixelFormat},
     resource::TextureDescriptor,
@@ -72,6 +72,8 @@ struct MockResolver {
     layouts: Vec<GeneratedLayoutKey>,
     /// The bicubic samplers of each render variant asked for.
     bicubic: Vec<[u32; 2]>,
+    /// The working mask of each render variant asked for.
+    backings: Vec<u32>,
     /// The topology class of each variant bound.
     topology_classes: Vec<PrimitiveTopologyClass>,
 }
@@ -116,8 +118,10 @@ impl Resolver for MockResolver {
         _: &RenderPipelineState,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline> {
         self.bicubic.push(bicubic);
+        self.backings.push(working);
         self.topology_classes.push(class);
         Ok(Pipeline(
             800 + u64::from(bicubic[0] | bicubic[1] << 16) + (class.raw() << 40),
@@ -331,7 +335,7 @@ pub(crate) fn render_state(amplification: u64) -> RenderPipelineState {
         max_vertex_amplification_count: amplification,
         tessellation: None,
     };
-    let plan = render_pipeline(&capabilities(), &descriptor).unwrap();
+    let plan = render_pipeline(&capabilities(), &descriptor, 0).unwrap();
     RenderPipelineState {
         id: 0,
         pipeline: Some(Pipeline(42)),
@@ -340,6 +344,7 @@ pub(crate) fn render_state(amplification: u64) -> RenderPipelineState {
         indirect: None,
         bicubic: [0; 2],
         outdated: false,
+        working: 0,
     }
 }
 
@@ -402,11 +407,12 @@ fn patch_state_of(
     RenderPipelineState {
         id: 1,
         pipeline: Some(Pipeline(43)),
-        plan: render_pipeline(&capabilities(), &descriptor).unwrap(),
+        plan: render_pipeline(&capabilities(), &descriptor, 0).unwrap(),
         interfaces: alloc::vec![evaluation.interface],
         indirect: None,
         bicubic: [0; 2],
         outdated: false,
+        working: 0,
     }
 }
 
@@ -675,7 +681,7 @@ fn mesh_thread_draws_cover_the_grid_with_the_first_stage() {
         let state = RenderPipelineState {
             id: 2,
             pipeline: None,
-            plan: mesh_render_pipeline(&capabilities(), &descriptor).unwrap(),
+            plan: mesh_render_pipeline(&capabilities(), &descriptor, 0).unwrap(),
             interfaces: object
                 .then(|| object_function.clone())
                 .into_iter()
@@ -684,6 +690,7 @@ fn mesh_thread_draws_cover_the_grid_with_the_first_stage() {
             indirect: None,
             bicubic: [0; 2],
             outdated: false,
+            working: 0,
         };
         let mut resolver = MockResolver::default();
         let mut commands = CommandBuffer::new(FEATURES);
@@ -717,6 +724,56 @@ fn mesh_thread_draws_cover_the_grid_with_the_first_stage() {
                 .contains(&Command::DrawMeshTasks(groups))
         );
     }
+}
+
+/// A mesh pipeline's fragment function compiles once, for an IOSurface's
+/// working image: drawing into a two-plane extended-range texture's own half
+/// floats is refused.
+#[test]
+fn mesh_draws_of_half_float_extended_attachments_are_refused() {
+    let color = texture(PixelFormat::Rgb10A8_2pXr10);
+    let mut targets = RenderTargets::default();
+    targets.color_attachments[0].pixel_format = Some(PixelFormat::Rgb10A8_2pXr10);
+    let mesh_function = interface(Stage::Mesh);
+    let descriptor = MeshRenderPipelineDescriptor {
+        object_function: None,
+        mesh_function: &mesh_function,
+        fragment_function: None,
+        targets,
+        max_vertex_amplification_count: 1,
+        object_threads: StageThreads::default(),
+        mesh_threads: StageThreads::default(),
+        payload_memory_length: 0,
+    };
+    let state = RenderPipelineState {
+        id: 2,
+        pipeline: None,
+        plan: mesh_render_pipeline(&capabilities(), &descriptor, working_attachments(&targets))
+            .unwrap(),
+        interfaces: alloc::vec![mesh_function.clone()],
+        indirect: None,
+        bicubic: [0; 2],
+        outdated: false,
+        working: working_attachments(&targets),
+    };
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let mut plan = pass(&color, StoreAction::Store, false);
+    plan.inputs.extended_planes[0] = Some(crate::metal::pass::ExtendedPlanes {
+        extent: [32, 32],
+        ..Default::default()
+    });
+    commands
+        .begin_render(&mut resolver, plan, None, Vec::new())
+        .unwrap();
+    commands.set_render_pipeline_state(&state).unwrap();
+    assert_eq!(
+        commands.draw_mesh_threads(&mut resolver, [1, 1, 1], [1, 1, 1], [1, 1, 1]),
+        Err(Error::Unsupported(
+            "mesh draws with a two-plane extended-range attachment that is not an IOSurface \
+             working image"
+        ))
+    );
 }
 
 fn buffer(id: u64, length: u64) -> BufferRef {
@@ -870,6 +927,43 @@ fn draws_bind_no_variant_for_samplers_their_pipeline_filters_bicubically() {
         .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
         .unwrap();
     assert!(resolver.bicubic.is_empty());
+}
+
+/// A draw binds a variant of its pipeline when the pass attaches a two-plane
+/// extended-range texture's own half floats where the base pipeline's metadata
+/// names an IOSurface's full-float working image; a pass attaching the working
+/// image draws with the base.
+#[test]
+fn draws_bind_the_variant_of_their_attachment_backing() {
+    let color = texture(PixelFormat::Rgb10A8_2pXr10);
+    let record = |working: bool| {
+        let mut resolver = MockResolver::default();
+        let mut commands = CommandBuffer::new(FEATURES);
+        let mut plan = pass(&color, StoreAction::Store, false);
+        plan.inputs.extended_planes[0] = Some(crate::metal::pass::ExtendedPlanes {
+            working,
+            extent: [32, 32],
+            ..Default::default()
+        });
+        commands
+            .begin_render(&mut resolver, plan, None, Vec::new())
+            .unwrap();
+        let mut state = render_state(1);
+        state.plan.color_formats[0] = Some(PixelFormat::Rgb10A8_2pXr10);
+        state.working = 1;
+        commands.set_render_pipeline_state(&state).unwrap();
+        commands
+            .set_render_buffer(Stage::Vertex, Some(buffer(3, 256)), 0, 2)
+            .unwrap();
+        commands
+            .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+            .unwrap();
+        commands.end_encoding(&mut resolver).unwrap();
+        commit(commands, &mut resolver, (Semaphore(1), 1));
+        (resolver.bicubic, resolver.backings)
+    };
+    assert_eq!(record(true), (Vec::new(), Vec::new()));
+    assert_eq!(record(false), (alloc::vec![[0, 0]], alloc::vec![0]));
 }
 
 /// A pipeline without an input primitive topology on a device that fixes
@@ -1310,6 +1404,48 @@ fn passes_place_imageblock_data_in_whole_tiles() {
     assert_eq!(word(table, at), 32);
     assert_eq!(word(table, at + 4), 64);
     assert_ne!(double(table, at + 8), 0);
+}
+
+/// A tile function's storage metadata names an IOSurface's working image: a
+/// pass attaching a two-plane extended-range texture's own half floats is
+/// refused.
+#[test]
+fn tile_functions_of_half_float_extended_attachments_are_refused() {
+    let dispatch = |working: bool| {
+        let color = texture(PixelFormat::Rgb10A8_2pXr10);
+        let mut resolver = MockResolver::default();
+        let mut commands = CommandBuffer::new(FEATURES);
+        let mut plan = pass(&color, StoreAction::Store, false);
+        plan.inputs.extended_planes[0] = Some(crate::metal::pass::ExtendedPlanes {
+            working,
+            extent: [16, 8],
+            ..Default::default()
+        });
+        commands
+            .begin_render(&mut resolver, plan, None, Vec::new())
+            .unwrap();
+        let mut formats = [None; MAX_COLOR_ATTACHMENTS];
+        formats[0] = Some(PixelFormat::Rgb10A8_2pXr10);
+        let target =
+            crate::metal::pipeline::tile_target(&capabilities(), &formats, 1, false).unwrap();
+        commands
+            .set_tile_pipeline_state(&kernel_state(true), target)
+            .unwrap();
+        let threads = Size {
+            width: 16,
+            height: 8,
+            depth: 1,
+        };
+        commands.dispatch_threads_per_tile(&mut resolver, threads)
+    };
+    dispatch(true).unwrap();
+    assert_eq!(
+        dispatch(false).unwrap_err(),
+        Error::Unsupported(
+            "tile functions of a two-plane extended-range attachment that is not an IOSurface \
+             working image"
+        )
+    );
 }
 
 /// A tile dispatch runs between pass instances: a threadgroup of the tile's
@@ -2465,6 +2601,29 @@ fn surface_plane_conversions_cover_what_the_pass_drew() {
     let none = record(&[]);
     assert_eq!(none.len(), 1);
     assert_eq!(none[0].0, 0);
+}
+
+/// Encode records name the segment they ride in, and merging segments that
+/// wait for nothing keeps them naming the merged one: a refused suffix
+/// publishes no encode of its own, while the submitted prefix's still do.
+#[test]
+fn encodes_follow_their_segments_when_unwaited_ones_merge() {
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    commands.planes.note_encoded(7, 70, 0);
+    commands
+        .recorder
+        .start_segment(alloc::vec![(Semaphore(1), 1)]);
+    commands.planes.note_encoded(8, 80, 1);
+    // A segment waiting for nothing joins the one before it.
+    commands.recorder.start_segment(Vec::new());
+    commands.planes.note_encoded(9, 90, 2);
+    commands.finish(&mut resolver, (Semaphore(2), 1)).unwrap();
+    assert_eq!(commands.recorder.segments.len(), 2);
+    assert_eq!(
+        commands.planes.take_encoded(),
+        [(7, 70, 0), (8, 80, 1), (9, 90, 1)]
+    );
 }
 
 /// A pass whose fragments mark an IOSurface working image's dirty tiles

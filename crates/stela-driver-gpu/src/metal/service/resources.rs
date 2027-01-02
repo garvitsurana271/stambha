@@ -163,9 +163,35 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     pub(super) fn new_texture(&mut self, call: &mut Call) -> Result<(), Fault> {
         self.device.timing().begin(Timed::NewTexture);
         let descriptor = texture_descriptor(&call.request()?)?;
-        let texture = self.device.new_texture(&descriptor)?;
-        let response = self.adopt_texture(call.connection, texture)?;
-        call.reply(&response)
+        // The request as the platform's log names it, for any step's
+        // failure: the descriptor and the step, which the device's own
+        // refusal line cannot know after the image was made.
+        let what = alloc::format!(
+            "{:?} {}x{}x{} levels={} layers={} samples={} usage={:#x} options={:?}",
+            descriptor.pixel_format,
+            descriptor.width,
+            descriptor.height,
+            descriptor.depth,
+            descriptor.mipmap_level_count,
+            descriptor.array_length,
+            descriptor.sample_count,
+            descriptor.usage.bits(),
+            descriptor.options,
+        );
+        let texture = match self.device.new_texture(&descriptor) {
+            Ok(texture) => texture,
+            Err(error) => {
+                self.noted = Some(alloc::format!("new texture {what}: {error:?}"));
+                return Err(error.into());
+            }
+        };
+        match self.adopt_texture(call.connection, texture) {
+            Ok(response) => call.reply(&response),
+            Err(fault) => {
+                self.noted = Some(alloc::format!("new texture {what}: adoption: {fault}"));
+                Err(fault)
+            }
+        }
     }
 
     pub(super) fn new_texture_view(&mut self, call: &mut Call) -> Result<(), Fault> {
@@ -201,23 +227,37 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 )
                 .into());
             }
-            self.device.new_extended_plane_texture(
+            let texture = self.device.new_extended_plane_texture(
                 buffer,
                 &descriptor,
                 [
                     plane(request.offset, request.bytes_per_row),
                     plane(request.second_offset, request.second_bytes_per_row),
                 ],
-            )?
+            )?;
+            if let (Some(imported), Ok(buffer)) = (
+                self.device.buffer_imported(buffer),
+                self.device.buffer(buffer),
+            ) {
+                crate::metal::device::pass_times::note_buffer(imported, buffer.length);
+            }
+            texture
         } else if request.surface_format != 0 && descriptor.pixel_format.extended_words().is_some()
         {
             // An IOSurface's opaque extended-range texture ('w30r'), whose
             // codes the display and other processes read.
-            self.device.new_extended_word_texture(
+            let texture = self.device.new_extended_word_texture(
                 buffer,
                 &descriptor,
                 plane(request.offset, request.bytes_per_row),
-            )?
+            )?;
+            if let (Some(imported), Ok(buffer)) = (
+                self.device.buffer_imported(buffer),
+                self.device.buffer(buffer),
+            ) {
+                crate::metal::device::pass_times::note_buffer(imported, buffer.length);
+            }
+            texture
         } else if descriptor.pixel_format.planes().is_some() {
             if request.second_bytes_per_row == 0 {
                 return Err(Fault::malformed(
@@ -361,7 +401,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     pub(super) fn new_sampler(&mut self, call: &mut Call) -> Result<(), Fault> {
         let descriptor = sampler_descriptor(&call.request()?)?;
         // Shaders apply both, reading the sampler's flags.
-        if descriptor.bicubic() || !descriptor.normalized_coordinates {
+        let admitted = descriptor.bicubic() || !descriptor.normalized_coordinates;
+        if admitted {
             self.admit_bicubic(call.connection)?;
         }
         let sampler = self.device.new_sampler(&descriptor)?;
@@ -369,6 +410,25 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             self.adopt(call.connection, Object::Sampler(sampler), |device| {
                 device.sampler_resource_id(sampler)
             })?;
+        let mut note = if admitted {
+            self.noted.take().unwrap_or_default()
+        } else {
+            alloc::string::String::new()
+        };
+        if !note.is_empty() {
+            note.push_str("; ");
+        }
+        note.push_str(&alloc::format!(
+            "new sampler connection={} id={:#06x} normalized={} filter={:?}/{:?} mip={:?} addr={:?}",
+            call.connection,
+            resource_id.0,
+            descriptor.normalized_coordinates,
+            descriptor.min_filter,
+            descriptor.mag_filter,
+            descriptor.mip_filter,
+            descriptor.address_modes
+        ));
+        self.noted = Some(note);
         call.reply(&SamplerResponse {
             handle: handle.handle,
             resource_id: resource_id.0,

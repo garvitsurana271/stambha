@@ -35,7 +35,7 @@ use crate::metal::{
         TessellationControlPointIndexType,
     },
     binding::{ArgumentTable, GeneratedSequence, PushConstants, ResolveArguments, ResolveSlot},
-    error::{Error, Result, ensure},
+    error::{Error, Result, ensure, require},
     hazard::{RENDER_PASS, Use},
     indirect::{
         IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandBufferId,
@@ -259,6 +259,20 @@ impl CommandBuffer {
         // pipeline the commands set scales them in its control stage only
         // if it enables scaling.
         let render = render(&mut self.encoder)?;
+        // The class pipelines' fragments compile once, for the working image
+        // of every two-plane extended-range attachment: their color formats
+        // and storage metadata assume it, and generated commands bind no
+        // variant.
+        require(
+            render
+                .pass()
+                .inputs
+                .extended_planes
+                .iter()
+                .all(|planes| planes.is_none_or(|planes| planes.working)),
+            "GPU-resident draws with a two-plane extended-range attachment that is not an \
+             IOSurface working image",
+        )?;
         let scales = !descriptor.inherit_pipeline_state
             || render
                 .pipeline
@@ -632,7 +646,13 @@ impl CommandBuffer {
         mut arguments: ResolveArguments,
     ) -> Result<u64> {
         let sequences = self.resolve_targets(resolver, &mut arguments)?;
-        // The commands' tables copy the encoder's, as they stand.
+        // The commands' tables copy the encoder's, as they stand. The
+        // resolve kernel reads its targets through the table, which needs a
+        // buffer device address.
+        ensure(
+            self.bindings.buffer_addresses || !self.bindings.kernel_table_bound(),
+            "a kernel stage table needs a buffer device address",
+        )?;
         self.bindings
             .flush(&mut self.recorder, resolver, &[Stage::Kernel])?;
         arguments.constants = self.bindings.constants;

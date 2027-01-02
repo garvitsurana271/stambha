@@ -109,6 +109,44 @@ fn a_shared_texture_is_read_through_host_memory_a_gpu_copy_filled() {
 }
 
 #[test]
+fn an_image_read_back_returns_the_pattern_the_gpu_wrote() {
+    let mut device = device_on(MockBackend::new());
+    let texture = texture(
+        &mut device,
+        StorageMode::Private,
+        PixelFormat::Rgba8Unorm,
+        4,
+    );
+    let image = device.texture_image(texture).unwrap();
+    let descriptor = *device.texture_descriptor(texture).unwrap();
+    // A self-made pattern, as a pass would have stored it in the image.
+    let pattern: Vec<u8> = (0..32u8).map(|byte| byte.wrapping_mul(37)).collect();
+    device.backend.image_bytes.insert(image.0, pattern.clone());
+    let strides = Strides {
+        bytes_per_row: 16,
+        bytes_per_image: 0,
+    };
+    let read_back = device
+        .begin_image_read_back(5, image, &descriptor, &whole(4), strides, 32)
+        .unwrap();
+    assert!(
+        !device.read_back_complete(&read_back).unwrap(),
+        "readable only once the copy completed"
+    );
+    device.backend.finish();
+    assert!(device.read_back_complete(&read_back).unwrap());
+    let mut read = [0; 32];
+    read_back
+        .write_out::<()>(|offset, run| {
+            read[offset as usize..][..run.len()].copy_from_slice(run);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read, pattern[..], "the pattern reads back exactly");
+    device.end_read_back(read_back);
+}
+
+#[test]
 fn a_read_back_decodes_what_the_image_stores() {
     let mut device = device_on(MockBackend::new());
     let texture = texture(&mut device, StorageMode::Shared, PixelFormat::Bgr10Xr, 1);

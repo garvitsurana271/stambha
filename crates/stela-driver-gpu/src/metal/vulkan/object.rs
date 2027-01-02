@@ -20,6 +20,9 @@ pub struct MemoryRequest {
     pub preferred: MemoryProperties,
     /// The CPU maps the allocation (`vkMapMemory2`).
     pub mapped: bool,
+    /// A buffer over this memory may be asked for its device address, so on
+    /// Haswell it must stay in the low heap the raw-address surface covers.
+    pub device_address: bool,
 }
 
 /// `VkBufferCreateInfo` with `VkBufferUsageFlags2CreateInfo`.

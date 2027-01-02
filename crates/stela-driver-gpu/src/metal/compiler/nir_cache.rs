@@ -10,7 +10,17 @@
 use super::{Provenance, Reflection};
 use crate::metal::{shader::CompiledShader, vulkan::object::ShaderCode};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Parks a waiting processor on the lock word, set by the platform: zero
+/// spins. A park wakes when the word changes or an interrupt comes.
+static PARK: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets how a processor waits for the lock: it parks on the lock word
+/// instead of spinning, so the boot processor keeps its guest and store.
+pub fn set_park(hook: fn(*const AtomicBool)) {
+    PARK.store(hook as usize, Ordering::Release);
+}
 
 /// The most reflections kept; past it, the oldest go.
 const REFLECTIONS: usize = 4096;
@@ -85,6 +95,10 @@ pub(super) struct NirCache {
     pub(super) hits: u64,
     pub(super) misses: u64,
     pub(super) evictions: u64,
+    /// Temporary diagnostic: the largest shader offered and how many were
+    /// too large for the half-budget cap.
+    pub(super) largest: usize,
+    pub(super) rejected: u64,
 }
 
 /// What [`NirCache::release`] leaves to the caller.
@@ -109,6 +123,8 @@ impl NirCache {
             hits: 0,
             misses: 0,
             evictions: 0,
+            largest: 0,
+            rejected: 0,
         }
     }
 
@@ -127,7 +143,7 @@ impl NirCache {
     }
 
     /// Keeps `shader`, `bytes` of NIR, under `key`; lent once when `lent`.
-    /// Shaders over a quarter of the budget are not kept, and an equal key
+    /// Shaders over half the budget are not kept, and an equal key
     /// already held keeps its own: `shader` is then the caller's to release
     /// (`Returned::Release`) unless lent.
     pub(super) fn insert(
@@ -137,7 +153,13 @@ impl NirCache {
         bytes: usize,
         lent: bool,
     ) -> Returned {
-        if self.held.contains_key(&key) || bytes > self.budget / 4 {
+        if bytes > self.largest {
+            self.largest = bytes;
+        }
+        if self.held.contains_key(&key) || bytes > self.budget / 2 {
+            if bytes > self.budget / 2 {
+                self.rejected += 1;
+            }
             return Returned::Release;
         }
         self.evict(bytes);
@@ -303,8 +325,22 @@ impl CompileLock {
             .is_err()
         {
             relax();
+            let park = PARK.load(Ordering::Relaxed);
+            if park != 0 {
+                // SAFETY: only `set_park` stores a nonzero value, a
+                // `fn(*const AtomicBool)`.
+                let park: fn(*const AtomicBool) =
+                    unsafe { core::mem::transmute::<usize, fn(*const AtomicBool)>(park) };
+                park(&self.held);
+            }
         }
         CompileGuard(self)
+    }
+
+    /// Whether some compilation holds the lock now: a job may be stuck in
+    /// it, which a report names.
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// Holds the lock unless another holds it. The guard is made only on
@@ -546,10 +582,10 @@ mod tests {
     }
 
     #[test]
-    fn a_shader_past_a_quarter_of_the_budget_is_not_kept() {
+    fn a_shader_past_half_the_budget_is_not_kept() {
         let mut cache = NirCache::new(400);
         assert_eq!(
-            cache.insert([1; 32], shader(0x10), 101, true),
+            cache.insert([1; 32], shader(0x10), 201, true),
             Returned::Release
         );
         assert_eq!(cache.entries(), 0);

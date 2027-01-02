@@ -216,11 +216,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .checked_add(layout.offset)
             .ok_or(Error::Invalid("the rows lie past the memory"))?;
         let fits = resource::linear_layout_fits(&self.capabilities, place, layout.bytes_per_row);
-        if fits && !sampled {
-            let image = self
-                .backend
-                .create_placed_image(&plan.image, memory, place)?;
-            return Ok((image, None));
+        // Stela (Haswell): images placed directly at an IOSurface's rows
+        // sample as zero on hasvk, so keep the aligned copy and let the copy
+        // engine refresh it from the rows instead.
+        if fits && !sampled && self.capabilities.architecture != "HASWELL" {
+            match self.backend.create_placed_image(&plan.image, memory, place) {
+                Ok(image) => return Ok((image, None)),
+                // A device that cannot carry the rows' own pitch places the
+                // aligned copy below instead.
+                Err(Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         // A sampled plane is an IOSurface's, which every use reports.
         let refresh = if sampled {
@@ -235,6 +241,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Invalid("bytesPerRow exceeds the row pitch range"))?;
         let info = resource::aligned_copy(&plan.image);
         let request = MemoryRequest {
+            device_address: false,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,

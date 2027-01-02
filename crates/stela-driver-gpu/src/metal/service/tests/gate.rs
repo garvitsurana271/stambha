@@ -204,7 +204,10 @@ const HOST: ServiceHost = ServiceHost {
     relax_within: || panic!("nothing waits"),
     stack: 0x4000,
     run: |_, call| call(),
+    loss: || {},
     report: |_| {},
+    trace: |_| {},
+    trace_enabled: false,
     note: |_| {},
     ticks: || 0,
     served: |_| {},
@@ -386,7 +389,9 @@ fn every_call_runs_where_the_platform_says() {
     let connection = shared.connect().unwrap();
     assert_eq!(RUNS.load(Ordering::Relaxed), 1);
     shared.disconnect(connection);
-    assert_eq!(RUNS.load(Ordering::Relaxed), 2);
+    // The close summary and the disconnect itself: two more calls, each
+    // on the service stack.
+    assert_eq!(RUNS.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -903,7 +908,9 @@ fn an_import_made_outside_for_a_closed_connection_is_freed() {
         service,
         ServiceHost {
             relax: std::thread::yield_now,
+            loss: || {},
             report: |_| {},
+            trace: |_| {},
             ..HOST
         },
     ));

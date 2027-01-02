@@ -18,6 +18,7 @@
 #include "llvm-c/Error.h"
 #include "llvm-c/Transforms/PassBuilder.h"
 #include "util/hash_table.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/set.h"
 #include <inttypes.h>
@@ -1010,6 +1011,7 @@ forward_extracts(LLVMValueRef fn)
 {
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       LLVMValueRef inst = LLVMGetFirstInstruction(block);
       while (inst) {
          LLVMValueRef next = LLVMGetNextInstruction(inst);
@@ -1026,6 +1028,7 @@ forward_extracts(LLVMValueRef fn)
       erased = false;
       for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
            block = LLVMGetNextBasicBlock(block)) {
+         stela_slice_point();
          LLVMValueRef inst = LLVMGetFirstInstruction(block);
          while (inst) {
             LLVMValueRef next = LLVMGetNextInstruction(inst);
@@ -1051,6 +1054,7 @@ stitched_texture(struct translator *t, LLVMValueRef call, unsigned index, bool t
       return put_resource(t, call, NULL, &(struct stela_air_sampler){.argument = index, .index = index});
    struct stela_air_texture described = {.argument = index, .index = index};
    for (LLVMUseRef use = LLVMGetFirstUse(call); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (!LLVMIsACallInst(user) || LLVMGetOperand(user, 0) != call ||
           !stela_air_texture_use(user, &described))
@@ -1080,10 +1084,12 @@ stitched_resources(struct translator *t, LLVMValueRef fn)
    forward_extracts(fn);
    for (LLVMValueRef read = LLVMGetFirstFunction(LLVMGetGlobalParent(fn)); read;
         read = LLVMGetNextFunction(read)) {
+      stela_slice_point();
       size_t name_length;
       const char *name = LLVMGetValueName2(read, &name_length);
       if (stitched_builtin_name(name, name_length)) {
          for (LLVMUseRef use = LLVMGetFirstUse(read); use; use = LLVMGetNextUse(use)) {
+            stela_slice_point();
             LLVMValueRef call = LLVMGetUser(use);
             bool lowered;
             if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != read)
@@ -1098,6 +1104,7 @@ stitched_resources(struct translator *t, LLVMValueRef fn)
          continue;
       bool buffer = named_after(name, name_length, STELA_AIR_STITCH_BUFFER_ADDRESS_NAME);
       for (LLVMUseRef use = LLVMGetFirstUse(read); use; use = LLVMGetNextUse(use)) {
+         stela_slice_point();
          LLVMValueRef call = LLVMGetUser(use);
          if (!LLVMIsACallInst(call) || LLVMGetCalledValue(call) != read)
             return fail(t, STELA_AIR_INPUT, "a stitched buffer address that is not called");
@@ -1847,6 +1854,7 @@ matrix_uses(struct translator *t, LLVMValueRef pointer, LLVMTypeRef *matrix, uin
    if (depth > 16)
       return false;
    for (LLVMUseRef use = LLVMGetFirstUse(pointer); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (!LLVMIsAInstruction(user))
          return false;
@@ -3332,6 +3340,13 @@ shade_per_sample(nir_shader *shader)
 static bool
 shared_memory_access(const nir_instr *instr)
 {
+   if (instr->type == nir_instr_type_tex) {
+      /* A read-write texture read is a texel fetch through its sampled
+       * view now, not an image intrinsic: inside a raster-ordered section
+       * it is still a shared-memory access the interlock must cover. */
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      return tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+   }
    if (instr->type != nir_instr_type_intrinsic)
       return false;
    nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
@@ -3423,11 +3438,17 @@ load_plane(struct translator *t, unsigned n, unsigned plane, enum pipe_format fo
    nir_def *coord, *sample;
    attachment_texel(t, &coord, &sample);
    bool multisample = t->stage_options->samples > 1;
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
-                                         nir_imm_int(b, 0),
-                                         .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
-                                         .image_array = true, .format = PIPE_FORMAT_NONE,
-                                         .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): fetch through the storage image, not the sampled
+    * view. Attachment IDs carry a null sampled descriptor
+    * (attachment_storage binds sampled = NULL_DESCRIPTOR), so the sampled
+    * fetch always returned zero; with the heap format unset the typed
+    * raw surface serves the load. */
+   texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
+                                nir_imm_int(b, 0),
+                                .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
+                                .image_array = true, .format = PIPE_FORMAT_NONE,
+                                .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -5370,8 +5391,10 @@ find_deferred_slices(struct translator *t)
        t->mesh_state || t->tile_explicit)
       return true;
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(t->work[i]->llvm); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (!calls(inst, "air.write_imageblock_slice_to_texture_2d", true))
             continue;
          LLVMValueRef next = LLVMGetNextInstruction(inst);
@@ -5637,10 +5660,12 @@ tile_load(struct translator *t, unsigned n, nir_deref_instr *image, nir_def *coo
 {
    nir_builder *b = &t->b;
    enum pipe_format format = t->options->tile->formats[n];
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
-                                         .image_dim = tile_dim(t), .image_array = true,
-                                         .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
-                                         .dest_type = nir_type_uint32);
+   nir_def *texel;
+   /* Stela (Haswell): storage fetch, as in load_plane above. */
+   texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
+                                .image_dim = tile_dim(t), .image_array = true,
+                                .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
+                                .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -6646,8 +6671,10 @@ simdgroup_events(struct translator *t, LLVMValueRef fn)
    LLVMValueRef *calls = ralloc_array(t->cfg_scratch, LLVMValueRef, capacity);
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block && calls;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst && calls;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          size_t length;
          const char *name = declared_callee(inst, &length);
          if (!name || (!stela_air_call_named(name, length, "air.is_null_simdgroup_event") &&
@@ -8167,8 +8194,10 @@ instruction_budget(struct translator *t, LLVMValueRef fn)
    unsigned count = 0;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (count == t->options->max_instructions) {
             t->error->instruction = count;
             return fail(t, STELA_AIR_LIMIT, "AIR instruction budget exceeded");
@@ -8188,6 +8217,7 @@ legalize_switches(struct translator *t, LLVMValueRef fn)
    unsigned cases = 0;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       LLVMValueRef term = LLVMGetBasicBlockTerminator(block);
       if (LLVMGetInstructionOpcode(term) == LLVMSwitch) {
          unsigned count = LLVMGetNumSuccessors(term) - 1; /* Exclude default. */
@@ -8228,8 +8258,10 @@ stores_pointer(LLVMValueRef fn)
 {
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (LLVMGetInstructionOpcode(inst) == LLVMStore &&
              LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(inst, 0))) == LLVMPointerTypeKind)
             return true;
@@ -8253,6 +8285,7 @@ loaded_slot(LLVMValueRef gep, LLVMTypeRef array, LLVMValueRef *index)
       return false;
    *index = LLVMGetOperand(gep, 2);
    for (LLVMUseRef use = LLVMGetFirstUse(gep); use; use = LLVMGetNextUse(use)) {
+      stela_slice_point();
       LLVMValueRef user = LLVMGetUser(use);
       if (!LLVMIsALoadInst(user) || LLVMTypeOf(user) != LLVMGetElementType(array))
          return false;
@@ -8271,6 +8304,7 @@ choose_pointer_slots(struct translator *t, LLVMValueRef fn)
    LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(fn);
    for (LLVMValueRef alloca = LLVMGetFirstInstruction(entry); alloca;
         alloca = LLVMGetNextInstruction(alloca)) {
+      stela_slice_point();
       if (!LLVMIsAAllocaInst(alloca))
          continue;
       LLVMTypeRef array = LLVMGetAllocatedType(alloca);
@@ -8282,6 +8316,7 @@ choose_pointer_slots(struct translator *t, LLVMValueRef fn)
       LLVMTypeRef element = LLVMGetElementType(array);
       LLVMUseRef next;
       for (LLVMUseRef use = LLVMGetFirstUse(alloca); use; use = next) {
+         stela_slice_point();
          next = LLVMGetNextUse(use);
          LLVMValueRef gep = LLVMGetUser(use), index;
          if (!loaded_slot(gep, array, &index) || LLVMIsAConstant(index))
@@ -8294,6 +8329,7 @@ choose_pointer_slots(struct translator *t, LLVMValueRef fn)
          LLVMTypeRef index_type = LLVMTypeOf(index);
          LLVMValueRef load;
          while ((load = LLVMGetFirstUse(gep) ? LLVMGetUser(LLVMGetFirstUse(gep)) : NULL)) {
+            stela_slice_point();
             LLVMPositionBuilderBefore(builder, load);
             LLVMValueRef chosen = NULL;
             for (unsigned slot = 0; slot < slots; slot++) {
@@ -8410,6 +8446,7 @@ linked_references(struct translator *t, LLVMValueRef fn)
       LLVMBasicBlockRef block = stack[--depth];
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); linked && inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
          for (unsigned i = 0; callee && i < unlinked_count; i++) {
             if (callee != unlinked[i])
@@ -8527,8 +8564,10 @@ expand_constant_expressions(struct translator *t, LLVMValueRef fn)
       return fail(t, STELA_AIR_ALLOCATION, "LLVM builder allocation failed");
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          bool phi = LLVMIsAPHINode(inst);
          unsigned count = LLVMGetNumOperands(inst);
          for (unsigned i = 0; i < count; i++) {
@@ -8566,8 +8605,10 @@ static bool
 isa_intrinsics_absent(struct translator *t)
 {
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(t->work[i]->llvm); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
          if (!callee || !LLVMIsAFunction(callee))
             continue;
@@ -8600,6 +8641,7 @@ cfg_prepare(struct translator *t, LLVMValueRef fn)
    unsigned i = 0;
    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
         block = LLVMGetNextBasicBlock(block)) {
+      stela_slice_point();
       t->blocks[i].llvm = block;
       if (!_mesa_hash_table_insert(t->block_map, block, &t->blocks[i++]))
          return fail(t, STELA_AIR_ALLOCATION, "AIR block map allocation failed");
@@ -8611,6 +8653,7 @@ cfg_prepare(struct translator *t, LLVMValueRef fn)
    t->blocks[0].reachable = true;
    t->work[t->reachable_count++] = &t->blocks[0];
    for (unsigned current = 0; current < t->reachable_count; current++) {
+      stela_slice_point();
       LLVMValueRef term = LLVMGetBasicBlockTerminator(t->work[current]->llvm);
       LLVMOpcode op = LLVMGetInstructionOpcode(term);
       /* An entry that is unreachable runs nothing defined at all. */
@@ -8858,6 +8901,7 @@ pointer_solve(struct translator *t, struct pointer_node **dfs, struct pointer_no
          continue;
       dfs[depth++] = &t->pointers[i];
       while (depth) {
+         stela_slice_point();
          struct pointer_node *node = dfs[depth - 1];
          if (node->index == UINT_MAX) {
             node->index = node->low = serial++;
@@ -8897,8 +8941,10 @@ static bool
 pointer_provenance(struct translator *t)
 {
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(t->work[i]->llvm); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind)
             t->pointer_count++;
       }
@@ -8915,8 +8961,10 @@ pointer_provenance(struct translator *t)
       return fail(t, STELA_AIR_ALLOCATION, "pointer provenance scratch allocation failed");
    unsigned next = 0;
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(t->work[i]->llvm); inst;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMPointerTypeKind)
             continue;
          LLVMOpcode op = LLVMGetInstructionOpcode(inst);
@@ -9265,6 +9313,7 @@ cfg_declare(struct translator *t)
    }
    t->work[0]->start = entry;
    for (unsigned i = 1; i < t->reachable_count; i++) {
+      stela_slice_point();
       t->work[i]->start = new_block(t);
       if (!t->work[i]->start)
          return false;
@@ -9272,8 +9321,10 @@ cfg_declare(struct translator *t)
    for (unsigned i = 0; i < t->reachable_count; i++) {
       struct air_block *block = t->work[i];
       t->b.cursor = nir_before_block(block->start);
+      stela_slice_point();
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block->llvm);
            inst && LLVMGetInstructionOpcode(inst) == LLVMPHI; inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (!cfg_declare_phi(t, inst))
             return false;
       }
@@ -9660,17 +9711,39 @@ hoist_derivatives(nir_shader *shader)
    return progress;
 }
 
+/* Diagnostics: logs a cfg_emit section that ran past 5 ms. */
+static void
+cfg_slow(const char *section, int64_t started)
+{
+   const int64_t ns = os_time_get_nano() - started;
+   if (ns >= 5000000LL)
+      fprintf(stderr, "STELA CFG SLOW %s %lld ms\n", section, (long long)(ns / 1000000));
+}
+
 static bool
 cfg_emit(struct translator *t)
 {
-   if (!pointer_provenance(t) || !find_deferred_slices(t) || !cfg_declare(t))
+   int64_t cfg_at = os_time_get_nano();
+   if (!pointer_provenance(t))
       return false;
+   cfg_slow("pointer_provenance", cfg_at);
+   cfg_at = os_time_get_nano();
+   if (!find_deferred_slices(t))
+      return false;
+   cfg_slow("find_deferred_slices", cfg_at);
+   cfg_at = os_time_get_nano();
+   if (!cfg_declare(t))
+      return false;
+   cfg_slow("cfg_declare", cfg_at);
+   cfg_at = os_time_get_nano();
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       struct air_block *block = t->work[i];
       t->b.cursor = nir_after_block(block->start);
       LLVMValueRef term = LLVMGetBasicBlockTerminator(block->llvm);
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block->llvm); inst != term;
            inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          if (LLVMGetInstructionOpcode(inst) != LLVMPHI && !instruction(t, inst))
             return false;
          t->error->instruction++;
@@ -9705,14 +9778,19 @@ cfg_emit(struct translator *t)
       block->end = nir_cursor_current_block(t->b.cursor);
       t->error->instruction++;
    }
+   cfg_slow("emit_blocks", cfg_at);
+   cfg_at = os_time_get_nano();
 
    for (unsigned i = 0; i < t->reachable_count; i++) {
+      stela_slice_point();
       struct air_block *block = t->work[i];
       for (LLVMValueRef inst = LLVMGetFirstInstruction(block->llvm);
            inst && LLVMGetInstructionOpcode(inst) == LLVMPHI; inst = LLVMGetNextInstruction(inst)) {
+         stela_slice_point();
          struct value *target = find_value(t, inst);
          unsigned sources = 0;
          for (unsigned s = 0; s < LLVMCountIncoming(inst); s++) {
+            stela_slice_point();
             struct air_block *pred = cfg_block(t, LLVMGetIncomingBlock(inst, s));
             if (!pred)
                return fail(t, STELA_AIR_CONTROL_FLOW, "PHI predecessor leaves AIR entry");
@@ -9779,6 +9857,8 @@ cfg_emit(struct translator *t)
             return fail(t, STELA_AIR_CONTROL_FLOW, "PHI sources differ from emitted predecessor edges");
       }
    }
+   cfg_slow("emit_phis", cfg_at);
+   cfg_at = os_time_get_nano();
    if (t->mesh_state)
       mesh_epilogue(t);
    for (unsigned i = 0; i < t->deferred_count; i++) {
@@ -9803,16 +9883,39 @@ cfg_emit(struct translator *t)
       nir_goto(&t->b, t->b.impl->end_block);
    }
    nir_sort_unstructured_blocks(t->b.impl);
+   cfg_slow("deferred_and_sort", cfg_at);
+   cfg_at = os_time_get_nano();
+   stela_slice_point();
    nir_validate_shader(t->b.shader, "AIR flat CFG before Mesa structurization");
+   stela_slice_point();
+   cfg_slow("validate_flat", cfg_at);
+   cfg_at = os_time_get_nano();
    nir_lower_goto_ifs(t->b.shader);
+   stela_slice_point();
+   cfg_slow("lower_goto_ifs", cfg_at);
+   cfg_at = os_time_get_nano();
    /* The structurizer leaves a return where a loop exits the function, which
     * the backends' passes do not take, as SPIR-V's lowering leaves none. */
    nir_lower_returns(t->b.shader);
+   stela_slice_point();
+   cfg_slow("lower_returns", cfg_at);
+   cfg_at = os_time_get_nano();
    nir_lower_vars_to_ssa(t->b.shader);
+   stela_slice_point();
+   cfg_slow("lower_vars_to_ssa", cfg_at);
+   cfg_at = os_time_get_nano();
    /* Its flag's derefs outlive the flag's loads and stores. */
    nir_remove_dead_derefs(t->b.shader);
+   stela_slice_point();
+   cfg_slow("lower_dead_derefs", cfg_at);
+   cfg_at = os_time_get_nano();
    hoist_derivatives(t->b.shader);
+   stela_slice_point();
+   cfg_slow("hoist_derivatives", cfg_at);
+   cfg_at = os_time_get_nano();
    nir_validate_shader(t->b.shader, "AIR structured CFG after Mesa lowering");
+   stela_slice_point();
+   cfg_slow("validate_structured", cfg_at);
    return true;
 }
 
@@ -9859,6 +9962,124 @@ remove_unused_thread_variables(struct translator *t)
    _mesa_set_destroy(unused.referenced, NULL);
 }
 
+/* Gfx7's ELK has no half-float register type: only the f32<->f16
+ * conversion opcodes exist (F32TO16/F16TO32).  A backend whose NIR options
+ * do not support 16-bit ALU takes half arithmetic as fp32 operation followed
+ * by one f16 rounding: widen the inputs with f2f32, run the op, and round the
+ * result back with f2f16.  The conversions themselves are left in place. */
+static bool
+fp16_alu_op(const nir_alu_instr *alu)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
+       (nir_alu_type_get_type_size(info->output_type) == 16 ||
+        alu->def.bit_size == 16))
+      return true;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float &&
+          (nir_alu_type_get_type_size(info->input_types[i]) == 16 ||
+           nir_src_bit_size(alu->src[i].src) == 16))
+         return true;
+   }
+   return false;
+}
+
+static bool
+fp16_input(const nir_alu_instr *alu, unsigned i)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   return nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float &&
+          (nir_alu_type_get_type_size(info->input_types[i]) == 16 ||
+           nir_src_bit_size(alu->src[i].src) == 16);
+}
+
+bool
+stela_air_lower_fp16_alu(nir_shader *shader, bool round_toward_zero)
+{
+   if (shader->options->support_16bit_alu)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block_safe(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (!fp16_alu_op(alu))
+               continue;
+            switch (alu->op) {
+            case nir_op_f2f16:
+            case nir_op_f2f16_rtne:
+            case nir_op_f2f16_rtz:
+            case nir_op_f2f16_ru:
+            case nir_op_f2f16_rd:
+            case nir_op_f2f32:
+               continue;
+            default:
+               break;
+            }
+
+            const nir_op_info *info = &nir_op_infos[alu->op];
+            const bool out_half =
+               nir_alu_type_get_base_type(info->output_type) == nir_type_float &&
+               (nir_alu_type_get_type_size(info->output_type) == 16 ||
+                alu->def.bit_size == 16);
+            bool any_in_half = false;
+            for (unsigned i = 0; i < info->num_inputs; i++)
+               any_in_half |= fp16_input(alu, i);
+
+            nir_builder b = nir_builder_at(nir_before_instr(&alu->instr));
+            b.fp_math_ctrl = alu->fp_math_ctrl;
+
+            nir_op op = alu->op;
+            if (out_half && !any_in_half) {
+               /* An integer/bool -> f16 conversion goes through f32. */
+               switch (alu->op) {
+               case nir_op_b2f16: op = nir_op_b2f32; break;
+               case nir_op_i2f16: op = nir_op_i2f32; break;
+               case nir_op_u2f16: op = nir_op_u2f32; break;
+               default: break;
+               }
+            }
+
+            nir_alu_instr *lowered = nir_alu_instr_create(shader, op);
+            lowered->fp_math_ctrl = alu->fp_math_ctrl;
+            lowered->no_signed_wrap = alu->no_signed_wrap;
+            lowered->no_unsigned_wrap = alu->no_unsigned_wrap;
+            for (unsigned i = 0; i < info->num_inputs; i++) {
+               lowered->src[i] = alu->src[i];
+               if (fp16_input(alu, i)) {
+                  nir_def *f32 = nir_f2f32(&b, alu->src[i].src.ssa);
+                  lowered->src[i].src = nir_src_for_ssa(f32);
+               }
+            }
+            nir_def *result =
+               nir_builder_alu_instr_finish_and_insert(&b, lowered);
+
+            if (out_half) {
+               /* The result of arithmetic, not a narrowing conversion the
+                * conversion-rounding option governs: half arithmetic rounds
+                * to nearest even, as RTE_FP16 declares (air_to_nir.h says
+                * round_toward_zero is the conversions'). */
+               result = nir_f2f16_rtne(&b, result);
+            }
+            /* The builder sizes the result from its sources' whole vectors,
+             * not their swizzles: a scalar op on a swizzled vector source
+             * made a vector where the original def was one component. Keep
+             * the original width; variable-output ops are componentwise, so
+             * the first components are the answer. */
+            if (result->num_components != alu->def.num_components)
+               result = nir_trim_vector(&b, result, alu->def.num_components);
+            nir_def_rewrite_uses(&alu->def, result);
+            nir_instr_remove(&alu->instr);
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 /* A backend with no fused operation of a size takes the weak one, which
  * fuses where its hardware can. */
 static bool
@@ -9872,6 +10093,26 @@ weaken_fma(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    alu->op = nir_op_ffma_weak;
    return true;
+}
+
+/* Diagnostics: names the phase for the host's slice log, then logs a phase
+ * that ran past 30 ms. A host build with no boot slice provider links this
+ * weak no-op; the boot links gate.rs's strong stela_slice_phase_pending,
+ * which wins over it. */
+__attribute__((weak)) void
+stela_slice_phase_pending(const char *phase)
+{
+   (void)phase;
+}
+
+static void
+stela_air_slow(const char *entry, const char *phase, int64_t started)
+{
+   stela_slice_phase_pending(phase);
+   const int64_t ns = os_time_get_nano() - started;
+   if (ns >= 30000000LL)
+      fprintf(stderr, "STELA AIR SLOW %s %s %lld ms\n",
+              entry ? entry : "?", phase, (long long)(ns / 1000000));
 }
 
 static nir_shader *
@@ -9947,11 +10188,15 @@ translate(const void *bitcode, size_t size, const char *entry,
       fail(&t, STELA_AIR_LLVM_VERSION, "requires LLVM 23 C ABI, found %u.%u.%u", major, minor, patch);
       return NULL;
    }
+   int64_t stela_phase = os_time_get_nano();
    t.context = LLVMContextCreate();
    LLVMContextSetDiagnosticHandler(t.context, diagnostic, &t);
    LLVMMemoryBufferRef buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(bitcode, size, entry);
    LLVMBool parse_failed = LLVMParseBitcodeInContext2(t.context, buffer, &t.module);
    LLVMDisposeMemoryBuffer(buffer);
+   stela_air_slow(entry, "parse", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    nir_shader *result = NULL;
    if (parse_failed || error->kind != STELA_AIR_OK) {
       fail(&t, STELA_AIR_BITCODE, "LLVM refused AIR bitcode");
@@ -9964,6 +10209,9 @@ translate(const void *bitcode, size_t size, const char *entry,
       goto done;
    }
    LLVMDisposeMessage(verification);
+   stela_air_slow(entry, "verify", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    const char *target = LLVMGetTarget(t.module);
    size_t asm_size;
    LLVMGetModuleInlineAsm(t.module, &asm_size);
@@ -9980,6 +10228,9 @@ translate(const void *bitcode, size_t size, const char *entry,
        !stela_air_link_modules(&t.metadata, options->constants, options->constant_count,
                                options->modules, options->module_count))
       goto done;
+   stela_air_slow(entry, "metadata", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    LLVMValueRef specialized = NULL;
    /* Calls through tables may depend on inlining, and logging admission uses
     * the use lists of its globals. Keep those modules on the original path. */
@@ -10004,6 +10255,9 @@ translate(const void *bitcode, size_t size, const char *entry,
         !stela_air_inline_calls(&t.metadata, LLVMGetNamedFunction(t.module, entry),
                                 options->max_call_stack_depth, options->max_instructions)))
       goto done;
+   stela_air_slow(entry, "inline", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    t.layout = t.metadata.layout;
    t.air_minor = t.metadata.air_minor;
    t.language_major = t.metadata.language_major;
@@ -10032,6 +10286,9 @@ translate(const void *bitcode, size_t size, const char *entry,
        ((t.metadata.unoptimized || stores_pointer(fn)) && !promote_memory(&t, fn)) ||
        !stela_air_fold_constants(&t.metadata, fn))
       goto done;
+   stela_air_slow(entry, "promote_fold", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage && (!stela_air_metadata_stage(&t.metadata, fn, stage->stage, &t.render) ||
                  !stela_air_metadata_stage_map(&t.metadata, &t.render, stage->varyings,
                                                stage->varying_count, stage->max_varying_slots) ||
@@ -10040,6 +10297,9 @@ translate(const void *bitcode, size_t size, const char *entry,
       goto done;
    if (!linked_references(&t, fn) || !cfg_prepare(&t, fn))
       goto done;
+   stela_air_slow(entry, "cfg_prepare", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    t.entry = fn;
    if (!workgroup_within(&t, t.render.entry.max_threads))
       goto done;
@@ -10073,15 +10333,29 @@ translate(const void *bitcode, size_t size, const char *entry,
    }
    if (!cfg_emit(&t))
       goto done;
+   stela_air_slow(entry, "cfg_emit", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
+   const int64_t stela_post_phase = stela_phase;
    /* Texture calls' loops and branches use the derefs made before them;
     * each use takes its own copy in its block, as backends take them. */
+   stela_slice_point();
    nir_rematerialize_derefs_in_use_blocks_impl(t.b.impl);
+   stela_air_slow(entry, "post_remat", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    nir_shader_alu_pass(t.b.shader, weaken_fma, nir_metadata_all, NULL);
+   stela_air_slow(entry, "post_alu", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    /* Metal keeps half denormals in every mode. Only half users declare it, so
     * backends without FP16 controls still take FP32-only shaders. */
    if (t.fp_checked && half_arithmetic(t.b.shader))
       t.b.shader->info.float_controls_execution_mode |=
          FLOAT_CONTROLS_DENORM_PRESERVE_FP16 | FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16;
+   stela_air_slow(entry, "post_half", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (t.payload) {
       /* Both stages lay the payload out alike: one variable at offset zero. */
       nir_lower_vars_to_explicit_types(t.b.shader, nir_var_mem_task_payload,
@@ -10092,6 +10366,9 @@ translate(const void *bitcode, size_t size, const char *entry,
    /* Each layout drops the variables it placed: a driver lays out what
     * variables remain after what the shader's size already holds, so
     * keeping them would place the same memory twice. */
+   stela_air_slow(entry, "post_payload", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (t.shared_resources || t.mesh_state || t.deferred_count) {
       nir_lower_vars_to_explicit_types(t.b.shader, nir_var_mem_shared, glsl_get_natural_size_align_bytes);
       if (t.b.shader->info.shared_size > options->max_threadgroup_bytes) {
@@ -10101,6 +10378,9 @@ translate(const void *bitcode, size_t size, const char *entry,
       nir_lower_explicit_io(t.b.shader, nir_var_mem_shared, nir_address_format_32bit_offset);
       nir_remove_dead_variables(t.b.shader, nir_var_mem_shared, NULL);
    }
+   stela_air_slow(entry, "post_shared", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (t.private_allocations) {
       remove_unused_thread_variables(&t);
       nir_lower_vars_to_explicit_types(t.b.shader, nir_var_function_temp, glsl_get_natural_size_align_bytes);
@@ -10118,12 +10398,24 @@ translate(const void *bitcode, size_t size, const char *entry,
       }
       t.tests_fragments = true;
    }
+   stela_air_slow(entry, "post_private", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage && stage->stage == STELA_AIR_FRAGMENT && t.tests_fragments && !test_fragments(&t))
       goto done;
+   stela_air_slow(entry, "post_tests", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage && stage->stage == STELA_AIR_FRAGMENT && !order_fragments(&t))
       goto done;
+   stela_air_slow(entry, "post_order", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage && stage->stage == STELA_AIR_FRAGMENT)
       mark_dirty_tiles(&t);
+   stela_air_slow(entry, "post_dirty", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage && stage->stage == STELA_AIR_FRAGMENT) {
       shade_per_sample(t.b.shader);
       /* A function running once per sample orders the fragments of each
@@ -10138,13 +10430,45 @@ translate(const void *bitcode, size_t size, const char *entry,
       }
    }
 
+   stela_air_slow(entry, "post_shade", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
+   /* A storage image the function only writes takes hasvk's raw storage
+    * surface, which needs no SPIR-V format (and Haswell cannot read a
+    * formatless one).  The pass names that access after the uses; the heap
+    * variables start read-write for every texture. */
+   {
+      stela_slice_point();
+      const nir_opt_access_options access_options = {.is_vulkan = true};
+      nir_opt_access(t.b.shader, &access_options);
+   }
+   stela_air_slow(entry, "post_access", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
+   stela_air_lower_fp16_alu(t.b.shader, options->round_toward_zero);
+   stela_air_slow(entry, "post_fp16", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    if (stage || t.shared_resources || t.shared_barriers)
       nir_shader_gather_info(t.b.shader, nir_shader_get_entrypoint(t.b.shader));
+   stela_air_slow(entry, "post_gather", stela_phase);
+   stela_slice_point();
+   stela_phase = os_time_get_nano();
    nir_validate_shader(t.b.shader, stage ? "AIR bounded render translation" : "AIR bounded compute translation");
+   stela_air_slow(entry, "post_validate", stela_phase);
+   stela_slice_point();
+   stela_air_slow(entry, "post", stela_post_phase);
    /* The lowering map is compiler scratch, not shader state. Drop LLVM keys
-    * and render descriptor/lane wrappers before their input/stack owners end. */
+    * and render descriptor/lane wrappers before their input/stack owners end.
+    * Each teardown frees thousands of blocks, which is slow on this machine:
+    * time it apart and let the job's slices end in between. */
+   stela_phase = os_time_get_nano();
+   stela_slice_point();
    ralloc_free(t.values);
    t.values = NULL;
+   stela_air_slow(entry, "cleanup_values", stela_phase);
+   stela_phase = os_time_get_nano();
+   stela_slice_point();
    result = t.b.shader;
    t.b.shader = NULL;
    error->instruction = 0;
@@ -10152,11 +10476,22 @@ translate(const void *bitcode, size_t size, const char *entry,
 done:
    if (deferred)
       *deferred = t.deferred_count != 0;
+   stela_phase = os_time_get_nano();
+   stela_slice_point();
    ralloc_free(t.cfg_scratch);
+   stela_air_slow(entry, "cleanup_cfg", stela_phase);
+   stela_phase = os_time_get_nano();
+   stela_slice_point();
    ralloc_free(t.b.shader);
-   if (t.module)
+   if (t.module) {
       LLVMDisposeModule(t.module);
+      stela_air_slow(entry, "cleanup_module", stela_phase);
+      stela_phase = os_time_get_nano();
+      stela_slice_point();
+   }
    LLVMContextDispose(t.context);
+   stela_air_slow(entry, "cleanup_context", stela_phase);
+   stela_slice_point();
    return result;
 }
 

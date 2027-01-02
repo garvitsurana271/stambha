@@ -882,7 +882,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             return;
         };
         let step = oldest.backend().idle_step();
-        if step == IdleStep::Unproven {
+        if step == IdleStep::Idle {
+            oldest.release_idle_display_imports();
+        } else if step == IdleStep::Unproven {
             // Its backend keeps every handle as it drops, the memory too
             // ([`crate::metal::native`]'s drop): dev64's Iris Xe kept 3.5 GB
             // of a lost device after i915 reset the hung context.

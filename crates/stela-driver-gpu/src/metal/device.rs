@@ -179,6 +179,8 @@ pub struct Device<B: Backend, C: Compiler> {
     imported: resources::Imported,
     /// Display layers composed from a device copy of their planes.
     display_copies: u64,
+    /// Guest planes from the last successful display composition.
+    display_imports: Vec<display::PlaneImport>,
     /// The allocations that ran out of memory ([`reclaim`]).
     shortage: reclaim::Shortage,
     /// The service's lock, which says when the platform withdrew a host
@@ -414,6 +416,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             allocated: 0,
             imported: resources::Imported::default(),
             display_copies: 0,
+            display_imports: Vec::new(),
             shortage: reclaim::Shortage::default(),
             host_calls: None,
             memory_cap: crate::metal::vulkan::physical::VRAM_CAP,

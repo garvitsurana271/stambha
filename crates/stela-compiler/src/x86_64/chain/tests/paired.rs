@@ -4,6 +4,8 @@
 use super::super::*;
 use crate::GuestState;
 use crate::x86_64::asm::{Asm, Code, Patch};
+use crate::x86_64::register_read::{Cell, Written};
+use crate::x86_64::table_switch::{self, Entry, Table};
 use alloc::{boxed::Box, vec::Vec};
 use core::ffi::c_void;
 unsafe extern "C" {
@@ -92,17 +94,22 @@ enum Callee {
     /// A native SVC or exception entry: the lower half's context changes
     /// (another EL's), and the upper half's.
     Entered,
-    /// That entry, then the ERET back: the contexts are the call's again.
+    /// That entry, then the ERET back: the contexts are the call's again,
+    /// but they moved.
     EnteredAndReturned,
     /// A native ERET to another process: the lower half's context alone
     /// changes.
     Switched,
+    /// A native MSR TTBR0 of this value ([`Tables`]).
+    Wrote(u64),
 }
 
-/// Change the context of `half` by `by`.
+/// Change the context of `half` by `by`, a move, as a transition's commit
+/// does.
 fn move_context(asm: &mut Asm, half: i32, by: i8) {
     asm.place(Rcx, CONTROL);
     asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, CONTEXTS_AT + 8 * half), by);
+    asm.alu_imm8(Alu::Add, Qword, Mem::base(Rcx, MOVES), 1);
 }
 const CONTEXTS_AT: i32 = core::mem::offset_of!(ChainControl, contexts) as i32;
 
@@ -144,9 +151,49 @@ fn call_and_return(callee: Callee) -> Vec<u8> {
             move_context(&mut asm, 1, -1);
         }
         Callee::Switched => move_context(&mut asm, 0, 1),
+        Callee::Wrote(value) => write_table_base(&mut asm, value),
     }
     returning(&mut asm);
     code.into_bytes()
+}
+
+/// What a native MSR TTBR0 reads and writes besides the control, at the
+/// Mirrors anchor.
+#[repr(C)]
+struct Tables {
+    cell: Cell,
+    register: u64,
+    table: Table,
+    contexts_generation: u64,
+}
+
+/// The thunk of an MSR TTBR0 of `value`, its exit to the next instruction
+/// linked to what follows it.
+fn write_table_base(asm: &mut Asm, value: u64) {
+    let tables = |field| Place::new(Anchor::Mirrors, field);
+    let control = |field| Place::new(Anchor::Control, field);
+    let places = table_switch::Places {
+        table: tables(core::mem::offset_of!(Tables, table)),
+        contexts: control(core::mem::offset_of!(ChainControl, contexts)),
+        salts: control(core::mem::offset_of!(ChainControl, salts)),
+        moves: control(core::mem::offset_of!(ChainControl, moves)),
+        contexts_generation: tables(core::mem::offset_of!(Tables, contexts_generation)),
+        closes: Vec::new(),
+        cr3: None,
+        isolate: false,
+    };
+    let written = Written {
+        keep: 0,
+        set: value,
+    };
+    let cell = tables(core::mem::offset_of!(Tables, cell));
+    let pc = GuestAddress(OTHER);
+    let mut thunk = table_switch::switch_thunk(pc, 3, cell, written, &places);
+    let exit = thunk.next.unwrap();
+    let over = (thunk.code.len() - exit - 5) as i32;
+    thunk.code[exit] = 0xe9;
+    thunk.code[exit + 1..exit + 5].copy_from_slice(&over.to_le_bytes());
+    asm.fixed(&thunk.code);
 }
 
 /// An interruption posted to the control at RCX, as [`interrupt`] does.
@@ -160,6 +207,8 @@ struct Run {
     /// The account each run enters with and leaves.
     account: Account,
     epoch: Box<u64>,
+    /// The Mirrors anchor.
+    mirrors: u64,
 }
 
 impl Run {
@@ -176,6 +225,7 @@ impl Run {
             control,
             account: Account::new(100),
             epoch,
+            mirrors: 0,
         }
     }
 
@@ -184,6 +234,7 @@ impl Run {
     fn enter(&mut self, code: &Pages, at: usize, target: u64) -> (u64, u64) {
         let mut state = Box::new(GuestState::default());
         state.anchors[Anchor::Control] = &raw mut *self.control as u64;
+        state.anchors[Anchor::Mirrors] = self.mirrors;
         state.account = self.account.0;
         let entry = (code.0 as usize + at) as *const u8;
         let before = stack_pointer();
@@ -257,7 +308,7 @@ fn what_runs_between_call_and_return_decides_the_frame() {
         (Callee::Interrupted, false),
         (Callee::Entered, false),
         (Callee::Switched, false),
-        (Callee::EnteredAndReturned, true),
+        (Callee::EnteredAndReturned, false),
     ] {
         let code = pages(&call_and_return(callee));
         let mut run = Run::new(DEFAULT_FRAME_BOUND);
@@ -280,6 +331,50 @@ fn what_runs_between_call_and_return_decides_the_frame() {
     unsafe { acknowledge(&mut *run.control, epoch) };
     let code = pages(&call_and_return(Callee::Return));
     assert_eq!(run.enter(&code, 0, RETURN), CONTINUED);
+}
+
+#[test]
+fn a_native_table_switch_fails_the_frame_and_a_write_of_the_same_table_keeps_it() {
+    const HELD: u64 = 1 << 48 | 0x8000;
+    const NEXT: u64 = 2 << 48 | 0xc000;
+    let next_context = CONTEXTS[0] + (1 << LOOKUP_SALT_BITS);
+    for (value, context, result, pairs) in [
+        (HELD, CONTEXTS[0], CONTINUED, [1, 0, 0]),
+        (NEXT, next_context, (RETURN, RETURNED), [0, 1, 0]),
+    ] {
+        let code = pages(&call_and_return(Callee::Wrote(value)));
+        let mut tables = Box::new(Tables {
+            cell: Cell::default(),
+            register: HELD,
+            table: Table::default(),
+            contexts_generation: 0,
+        });
+        tables.table.keep(Entry {
+            value: NEXT,
+            upper: CONTEXTS[1],
+            lower: next_context,
+            ..Entry::default()
+        });
+        let tables = Box::into_raw(tables);
+        let mut run = Run::new(DEFAULT_FRAME_BOUND);
+        run.mirrors = tables as u64;
+        // SAFETY: the box made above, which the run alone writes.
+        unsafe {
+            (*tables).cell = Cell {
+                readable: 1,
+                value: &raw mut (*tables).register as u64,
+            };
+        }
+        let left = run.enter(&code, 0, RETURN);
+        // SAFETY: as above; the run is over.
+        let tables = unsafe { Box::from_raw(tables) };
+        assert_eq!(
+            (tables.register, run.control.contexts),
+            (value, [context, CONTEXTS[1]]),
+            "{value:#x} was written natively"
+        );
+        assert_eq!((left, run.pairs()), (result, pairs), "{value:#x}");
+    }
 }
 
 #[test]

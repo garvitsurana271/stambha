@@ -2048,6 +2048,108 @@ fn a_swap_waits_for_the_gpu_fences_of_the_surfaces_it_shows() {
 }
 
 #[test]
+fn a_busy_scanout_keeps_swaps_queued_and_presents_the_latest_when_ready() {
+    struct BusyScreen {
+        screen: TestScreen,
+        pending: bool,
+        completed: Rc<core::cell::Cell<bool>>,
+    }
+
+    impl Scanout for BusyScreen {
+        fn mode(&self) -> Mode {
+            self.screen.mode()
+        }
+
+        fn present(&mut self, rows: &[u8]) -> Result<()> {
+            assert!(!self.pending, "a second present would queue redundant work");
+            self.pending = true;
+            self.screen.present(rows)
+        }
+
+        fn queued(&self) -> bool {
+            self.pending
+        }
+
+        fn accepts_present(&self) -> bool {
+            !self.pending
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            if self.completed.replace(false) {
+                self.pending = false;
+            }
+            Ok(())
+        }
+    }
+
+    let screen = TestScreen(Rc::default(), Some(MODE));
+    let frames = screen.0.clone();
+    let completed = Rc::new(core::cell::Cell::new(false));
+    let mut methods = Methods::new(
+        Box::new(BusyScreen {
+            screen,
+            pending: false,
+            completed: completed.clone(),
+        }),
+        interface(),
+    );
+    let submit = |methods: &mut Methods, dva| {
+        let id = start_swap(methods);
+        returned(methods.call(*b"A407", &submission(id, &[(0, 4, 2, dva)]), 0xc));
+        id
+    };
+    let initial = submit(&mut methods, 0x1000);
+    methods
+        .present(0, |_, data| {
+            data.fill(0x10);
+            true
+        })
+        .unwrap();
+    complete(&mut methods, initial, true);
+
+    let period = methods.refresh_ticks;
+    let mut queued = Vec::new();
+    for frame in 1..=40 {
+        queued.push(submit(&mut methods, (frame + 1) * 0x1000));
+        let now = frame * period;
+        methods.refresh(now);
+        assert!(!methods.frame_ready(now));
+        assert!(
+            methods
+                .compose(now, 0x4000, |_| panic!("no mapping"))
+                .is_none()
+        );
+        methods
+            .present(now, |_, _| panic!("no read while busy"))
+            .unwrap();
+        assert_eq!(frames.borrow().len(), 1);
+        assert!(!methods.callback_pending());
+    }
+    assert_eq!(methods.pacing.scanout_blocked, 40);
+    completed.set(true);
+    let now = 41 * period;
+    methods.refresh(now);
+    assert!(methods.frame_ready(now));
+    methods
+        .present(now, |address, data| {
+            assert!(
+                (0x29000..0x2a000).contains(&address),
+                "only the latest frame is read"
+            );
+            data.fill(0x29);
+            true
+        })
+        .unwrap();
+    assert_eq!(frames.borrow().len(), 2);
+    for id in queued {
+        let callback = methods.take_callback().expect("a completion is due");
+        assert_eq!(&callback.input[..4], &id.to_le_bytes());
+        (callback.then)(&mut methods, &[]).unwrap();
+    }
+    assert!(!methods.frame_pending());
+}
+
+#[test]
 fn a_pointer_swap_is_shown_ahead_of_a_frame_still_drawing_and_completes_after_it() {
     let screen = TestScreen(Rc::default(), Some(MODE));
     let frames = screen.0.clone();

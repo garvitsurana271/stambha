@@ -581,7 +581,7 @@ impl HostBluetooth {
         self.lend.is_some_and(|(fallback, _, _)| fallback.is_some())
     }
 
-    pub fn transmit(&mut self, packets: Vec<Outbound>) {
+    pub fn transmit(&mut self, packets: Vec<Outbound>, more: &mut dyn FnMut() -> bool) {
         // The model answers inside the guest's function.
         if self.failed || matches!(self.controller, Controller::Modeled) {
             return;
@@ -596,14 +596,14 @@ impl HostBluetooth {
         let Some(_root) = (unsafe { RestoreRoot::try_enter(self.root) }) else {
             return;
         };
-        if let Err(error) = self.link.send(&mut self.controller) {
+        if let Err(error) = self.link.send(&mut self.controller, more) {
             self.refuse("sending", error);
         }
     }
 
     /// What the controller has for the guest, at most `room` packets; the
     /// rest waits in the link for a later turn.
-    pub fn receive(&mut self, room: usize) -> Vec<Packet> {
+    pub fn receive(&mut self, room: usize, more: &mut dyn FnMut() -> bool) -> Vec<Packet> {
         if self.failed
             || room == 0
             || self.fallen()
@@ -615,7 +615,7 @@ impl HostBluetooth {
         let Some(_root) = (unsafe { RestoreRoot::try_enter(self.root) }) else {
             return Vec::new();
         };
-        let received = self.link.receive(&mut self.controller, room);
+        let received = self.link.receive(&mut self.controller, room, more);
         received.unwrap_or_else(|error| {
             self.refuse("receiving", error);
             Vec::new()

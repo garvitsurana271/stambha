@@ -2274,6 +2274,50 @@ fn a_waiting_swap_or_a_queued_flip_wakes_the_display_at_its_next_vblank() {
 }
 
 #[test]
+fn a_queued_flush_runs_outside_the_lock_and_is_taken_back_by_the_next_transfer() {
+    #[derive(Clone, Default)]
+    struct Queued(Rc<RefCell<(bool, usize)>>);
+    impl Scanout for Queued {
+        fn mode(&self) -> Mode {
+            MODE
+        }
+        fn present(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn queued(&self) -> bool {
+            self.0.borrow().0
+        }
+        fn flush(&mut self) -> Result<()> {
+            let mut state = self.0.borrow_mut();
+            state.1 += 1;
+            state.0 = false;
+            Ok(())
+        }
+    }
+    let sink = Queued::default();
+    sink.0.borrow_mut().0 = true;
+    let state = sink.0.clone();
+    let mut methods = Methods::new(Box::new(sink), interface());
+    let flush = methods
+        .refresh_deferred(0)
+        .expect("a queued flush is handed to the unlocked copy");
+    assert!(methods.scanout_flushing());
+    assert_eq!(state.borrow().1, 0, "not flushed under the model's lock");
+    // No batch or compose is taken while the flush owns the scanout.
+    methods
+        .present(0, |_, _| panic!("no present while flushing"))
+        .unwrap();
+    assert!(methods.compose(0, 0x4000, |_| Ok(0)).is_none());
+    assert!(!methods.finish_scanout_flush(0), "not run yet");
+    let mut ram = guest_ram();
+    flush.run(&mut ram);
+    assert_eq!(state.borrow().1, 1);
+    assert!(methods.finish_scanout_flush(0));
+    assert!(!methods.scanout_flushing());
+    assert!(!methods.finish_scanout_flush(0));
+}
+
+#[test]
 fn a_present_that_moves_a_layer_whole_counts_as_moved() {
     let layer = |x, y, width| {
         Some(scanout::Layer {

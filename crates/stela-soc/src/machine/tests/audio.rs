@@ -30,6 +30,7 @@ fn a_trackpad() -> Trackpad {
 fn attachments(network: bool, bluetooth: bool, trackpad: bool, audio: bool) -> Attachments {
     Attachments {
         input: Peripheral::new(),
+        hide_input: false,
         trackpad: trackpad.then(a_trackpad),
         network: network.then(|| {
             Ecm::with_model(Mac([2, 0, 0, 0, 0, 1]), crate::usb::ecm::Model::Ncm).unwrap()

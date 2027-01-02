@@ -133,8 +133,8 @@ impl Rig {
         let room = self.hci.room_left();
         let received = self
             .link
-            .send(&mut self.chip)
-            .and_then(|()| self.link.receive(&mut self.chip, room));
+            .send(&mut self.chip, &mut || true)
+            .and_then(|()| self.link.receive(&mut self.chip, room, &mut || true));
         match received {
             Ok(packets) => {
                 for packet in packets {

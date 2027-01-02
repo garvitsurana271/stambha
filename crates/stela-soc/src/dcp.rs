@@ -32,6 +32,7 @@ pub mod abi;
 pub mod afk;
 pub mod avipc;
 pub mod compose;
+pub mod flush;
 pub mod gpu;
 pub mod host_cursor;
 pub mod iomfb;
@@ -105,6 +106,15 @@ pub enum Log {
         /// The layers still waiting for their surface's GPU fence.
         fenced: u32,
         layers: [Option<u64>; swap::LAYERS],
+    },
+    /// A swap removed a layer that had a surface: the swap's enable and
+    /// ready masks, and the IOSurface ID the layer had.
+    LayerGone {
+        swap_id: u32,
+        layer: usize,
+        surface: u32,
+        enabled: u32,
+        ready: u32,
     },
     /// A swap's pixels reached the host scanout.
     Presented {
@@ -251,6 +261,17 @@ impl core::fmt::Display for Log {
                     "DCP submitted swap {swap_id} enabled={enabled:#x} fenced={fenced:#x} layers={layers:x?}"
                 )
             }
+            Log::LayerGone {
+                swap_id,
+                layer,
+                surface,
+                enabled,
+                ready,
+            } => write!(
+                f,
+                "DCP LAYER GONE swap {swap_id} layer {layer} surface={surface} \
+                 enabled={enabled:#x} ready={ready:#x}"
+            ),
             Log::Presented { swap_id, surfaces } => {
                 write!(f, "DCP presented swap {swap_id} surfaces={surfaces:x?}")
             }
@@ -555,6 +576,7 @@ impl Coprocessor {
     fn retained_idle(&self) -> bool {
         self.link.borrow().retained_idle()
             && !self.frame_pending()
+            && !self.scanout_flushing()
             && self.afk.iter().all(|afk| afk.borrow().retained_idle())
     }
 
@@ -641,6 +663,24 @@ impl Coprocessor {
         self.link.borrow_mut().service_mut().finish_compose(0)
     }
 
+    /// Advance the display to `now` and take its queued scanout flush to run
+    /// outside the devices' lock, if it has one. The next transfer finishes
+    /// it ([`Self::finish_scanout_flush`]).
+    pub fn refresh_deferred(&mut self, now: u64) -> Option<flush::ScanoutFlush> {
+        self.link.borrow_mut().service_mut().refresh_deferred(now)
+    }
+
+    /// Take back a scanout flush that ended, restoring the scanout and
+    /// recording its refusal. Whether one ended.
+    pub fn finish_scanout_flush(&mut self) -> bool {
+        self.link.borrow_mut().service_mut().finish_scanout_flush(0)
+    }
+
+    /// Whether a scanout flush outside the devices' lock is in flight.
+    pub fn scanout_flushing(&self) -> bool {
+        self.link.borrow().service().scanout_flushing()
+    }
+
     /// Whether the guest placed its pointer since [`Self::look_at_cursor`].
     pub fn cursor_seen(&self) -> bool {
         self.link.borrow().service().cursor_seen()
@@ -675,6 +715,7 @@ impl Firmware for Coprocessor {
     fn stop(&mut self) -> Result<()> {
         // A compose still in flight keeps its swaps: the check below refuses.
         let _ = self.link.borrow_mut().service_mut().settle_compose();
+        let _ = self.link.borrow_mut().service_mut().settle_scanout_flush();
         if !self.retained_idle() {
             return Err(refuse!(
                 "DCP CPU stop with unfinished RPC, scanout or AFK work"
@@ -704,6 +745,7 @@ impl Firmware for Coprocessor {
             if matches!(fields, 0x201 | 0x202) {
                 // As in `stop`: the idle check refuses one still in flight.
                 let _ = self.link.borrow_mut().service_mut().settle_compose();
+                let _ = self.link.borrow_mut().service_mut().settle_scanout_flush();
             }
             if matches!(fields, 0x201 | 0x202) && !self.retained_idle() {
                 return Err(refuse!(

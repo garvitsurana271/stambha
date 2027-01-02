@@ -11,6 +11,7 @@ OSDefineMetaClassAndStructors(StelaGPU, IOAccelerator);
 bool
 StelaGPU::start(IOService *provider)
 {
+	IOLog("StelaGPU: start\n");
 	if (!IOAccelerator::start(provider)) {
 		return false;
 	}
@@ -44,6 +45,15 @@ StelaGPU::start(IOService *provider)
 	} else {
 		release();
 		IOLog("StelaGPU: cannot watch the pointer settings\n");
+	}
+	// Diagnostics only.
+	retain();
+	thread_t crashWatcher;
+	if (kernel_thread_start(&StelaGPU::watchCrash, this, &crashWatcher) == KERN_SUCCESS) {
+		thread_deallocate(crashWatcher);
+	} else {
+		release();
+		IOLog("StelaGPU: cannot watch crash reports\n");
 	}
 	return true;
 }

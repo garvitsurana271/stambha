@@ -335,6 +335,55 @@ static IOSurfaceRef surface_of(id object, BOOL *buffer)
 	return NULL;
 }
 
+/*
+ * Stela diagnostics: what a surface's own mapping holds as this process's
+ * CPU reads it, so the host's read of the imported pages can be compared
+ * with it: the first word, and 64 words spread over the first plane's
+ * rows. The text excludes the seed, so a surface whose content does not
+ * change is noted once. Small surfaces (the cursor's frames) are skipped.
+ */
+static void note_surface_content(IOSurfaceRef surface)
+{
+	size_t width = IOSurfaceGetWidth(surface);
+	size_t height = IOSurfaceGetHeight(surface);
+	if (width <= 128 && height <= 128) {
+		return;
+	}
+	const uint8_t *base = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+	size_t stride = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+	size_t alloc = IOSurfaceGetAllocSize(surface);
+	size_t bytes = stride * height;
+	if (!base || bytes < 4) {
+		return;
+	}
+	if (bytes > alloc) {
+		bytes = alloc;
+	}
+	uint32_t head;
+	__builtin_memcpy(&head, base, 4);
+	unsigned nonzero = 0;
+	int first = -1;
+	uint32_t first_word = 0;
+	for (unsigned i = 0; i < 64; i++) {
+		size_t at = (size_t)(((unsigned long long)i * (bytes - 4)) / 63) & ~(size_t)3;
+		uint32_t word;
+		__builtin_memcpy(&word, base + at, 4);
+		if (word != 0) {
+			if (first < 0) {
+				first = (int)i;
+				first_word = word;
+			}
+			nonzero++;
+		}
+	}
+	char text[200];
+	snprintf(text, sizeof(text),
+		 "guest content surface=%u %zux%zu base=%p bpr=%zu alloc=%zu head=%08x nz=%u/64 first=%d:%08x",
+		 IOSurfaceGetID(surface), width, height, (const void *)base, stride, alloc, head, nonzero, first,
+		 first_word);
+	stela_note(text);
+}
+
 /* `SurfaceUse::SEED_ONLY`: a texture reported for its seed alone. */
 #define SURFACE_USE_SEED_ONLY 1u
 
@@ -351,6 +400,9 @@ static IOSurfaceRef surface_of(id object, BOOL *buffer)
 	os_unfair_lock_lock(&_referencesLock);
 	NSMutableSet *seen = nil;
 	_seeds = nil;
+	/* Stela diagnostics: the surfaces whose content this report sampled. */
+	uint32_t sampled[16];
+	unsigned sampled_count = 0;
 	for (NSUInteger i = 0; i < _retained.count; i++) {
 		id object = [_retained objectAtIndex:i];
 		BOOL buffer;
@@ -366,6 +418,19 @@ static IOSurfaceRef surface_of(id object, BOOL *buffer)
 			continue;
 		}
 		[seen addObject:object];
+		{
+			uint32_t identity = IOSurfaceGetID(surface);
+			BOOL known = NO;
+			for (unsigned k = 0; k < sampled_count && !known; k++) {
+				known = sampled[k] == identity;
+			}
+			if (!known) {
+				if (sampled_count < sizeof(sampled) / sizeof(sampled[0])) {
+					sampled[sampled_count++] = identity;
+				}
+				note_surface_content(surface);
+			}
+		}
 		StelaSurfaceUse use = {
 			.object = ((StelaGPUObject *)object)->_handle,
 			.surface = IOSurfaceGetID(surface),
@@ -867,6 +932,28 @@ static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
 	};
 }
 
+/* Stela diagnostics: an attachment over an IOSurface, once per process and
+ * surface: names the surface, its size and format, so a layer texture that
+ * stays zero shows whether any pass wrote it and from which process. */
+static void note_render_surface(id attachment, const char *plane)
+{
+	StelaGPUTexture *texture = [attachment texture];
+	if (!texture) {
+		return;
+	}
+	char text[192];
+	if (texture->_surface) {
+		snprintf(text, sizeof(text), "render %s surface=%u %lux%lu fmt=%lu", plane,
+			 IOSurfaceGetID(texture->_surface), (unsigned long)texture->_width,
+			 (unsigned long)texture->_height, (unsigned long)texture->_pixelFormat);
+	} else {
+		snprintf(text, sizeof(text), "render %s nosurface %lux%lu fmt=%lu drawable=%d", plane,
+			 (unsigned long)texture->_width, (unsigned long)texture->_height,
+			 (unsigned long)texture->_pixelFormat, texture->_drawable ? 1 : 0);
+	}
+	stela_note(text);
+}
+
 - (void)beginRender:(id)descriptor
 {
 	StelaBeginRender begin = {};
@@ -874,6 +961,7 @@ static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
 	for (NSUInteger i = 0; i < 8; i++) {
 		id color = [colors objectAtIndexedSubscript:i];
 		pass_attachment(color, &begin.color_attachments[i].attachment);
+		note_render_surface(color, "color");
 		[self use:[color texture]];
 		[self use:[color resolveTexture]];
 		MTLClearColor clear = [color clearColor];
@@ -883,6 +971,8 @@ static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
 	id stencil = [descriptor stencilAttachment];
 	pass_attachment(depth, &begin.depth_attachment.attachment);
 	pass_attachment(stencil, &begin.stencil_attachment.attachment);
+	note_render_surface(depth, "depth");
+	note_render_surface(stencil, "stencil");
 	[self use:[depth texture]];
 	[self use:[depth resolveTexture]];
 	[self use:[stencil texture]];

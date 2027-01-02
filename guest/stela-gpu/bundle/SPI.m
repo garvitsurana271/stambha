@@ -26,6 +26,15 @@
 	return architecture;
 }
 
+/* How many GPU cores the device has. MPSCore's GetMPSDevice() asks this once
+ * the family questions settle; a device that does not answer it is treated as
+ * no device at all, and callers that take the nil result without checking it
+ * fault. One core keeps MPS on its path for the smallest Apple GPU. */
+- (NSUInteger)gpuCoreCount
+{
+	return 1;
+}
+
 @end
 
 @implementation StelaGPUTexture (SPI)

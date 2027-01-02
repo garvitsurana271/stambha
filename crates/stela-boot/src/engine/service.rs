@@ -500,6 +500,7 @@ impl Service {
                 )
             });
         }
+        let mut bluetooth_cut = false;
         // An install's own network, which its restore uses minutes apart.
         if let Some(experiment) = restore
             .as_mut()
@@ -519,8 +520,17 @@ impl Service {
         {
             let (packets, room, status) = devices.with(|devices| bluetooth.queued(devices));
             bluetooth.status(status);
-            bluetooth.transmit(packets);
-            let received = bluetooth.receive(room);
+            // The part's own time (`PIECE_MICROS`), as the network's: the
+            // controller's wait for one packet can take half a second, which
+            // kept the boot PE's guest from its slice for as long, against
+            // XNU's half-second watchdog. The rest waits in the link for a
+            // later turn. `allows` compares raw TSCs, so the start is one
+            // taken now (`stamp` counts at `COUNTER_HZ`, not at `tsc_hz`).
+            let started = host::rdtsc();
+            let mut budget = Budget::new(started, *tsc_hz / 1_000_000 * PIECE_MICROS);
+            bluetooth.transmit(packets, &mut || budget.allows(host::rdtsc()));
+            let received = bluetooth.receive(room, &mut || budget.allows(host::rdtsc()));
+            bluetooth_cut = budget.cut();
             if !received.is_empty() || bluetooth.failure_due() {
                 devices.serve(|devices| bluetooth.deliver(devices, received));
             }
@@ -620,8 +630,9 @@ impl Service {
             }
             // Frames the budget left: the next turn starts at the network,
             // and the host stays starved so that it follows at the next
-            // slice, as a step that left parts does.
-            None if network_cut => {
+            // slice, as a step that left parts does. Bluetooth packets the
+            // budget left come back at that turn too.
+            None if network_cut || bluetooth_cut => {
                 *next = NETWORK;
                 false
             }

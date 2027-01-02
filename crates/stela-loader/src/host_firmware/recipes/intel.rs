@@ -490,16 +490,30 @@ pub const I915: &[Recipe] = &[
     ),
 ];
 
-/// The platforms only i915 drives, Skylake to Ice Lake and their Atom
-/// lines, each by the name of its `enum intel_platform` entry without the
-/// `INTEL_` prefix, with the PCI device IDs i915's table gives it and the
-/// display microcontroller program `dmc_firmware_default` names for it. A
-/// device xe's table also holds has its files in [`XE_PLATFORMS`], which
-/// serve both drivers, and is not listed; neither is one no Vulkan driver
-/// here opens: graphics before Skylake, and an ID
-/// Mesa's table leaves out.
-type I915Platform = (&'static str, &'static [u16], &'static str);
+/// The platforms only i915 drives, Haswell and Skylake to Ice Lake and
+/// their Atom lines, each by the name of its `enum intel_platform` entry
+/// without the `INTEL_` prefix, with the PCI device IDs i915's table gives
+/// it and the display microcontroller program `dmc_firmware_default` names
+/// for it. Haswell has no DMC (`intel_dmc.c` starts at Gen9), so its program
+/// is `None` and it asks for no downloaded file. A device xe's table also
+/// holds has its files in [`XE_PLATFORMS`], which serve both drivers, and is
+/// not listed.
+type I915Platform = (&'static str, &'static [u16], Option<&'static str>);
 pub const I915_PLATFORMS: &[I915Platform] = &[
+    // Gen7.5's display and command engines are in i915's build; its panel
+    // needs its Video BIOS Table from the firmware, but no DMC.
+    (
+        "HASWELL",
+        &[
+            0x0402, 0x0406, 0x040a, 0x040b, 0x040e, 0x0412, 0x0416, 0x041a, 0x041b, 0x041e, 0x0422,
+            0x0426, 0x042a, 0x042b, 0x042e, 0x0a02, 0x0a06, 0x0a0a, 0x0a0b, 0x0a0e, 0x0a12, 0x0a16,
+            0x0a1a, 0x0a1b, 0x0a1e, 0x0a22, 0x0a26, 0x0a2a, 0x0a2b, 0x0a2e, 0x0c02, 0x0c06, 0x0c0a,
+            0x0c0b, 0x0c0e, 0x0c12, 0x0c16, 0x0c1a, 0x0c1b, 0x0c1e, 0x0c22, 0x0c26, 0x0c2a, 0x0c2b,
+            0x0c2e, 0x0d02, 0x0d06, 0x0d0a, 0x0d0b, 0x0d0e, 0x0d12, 0x0d16, 0x0d1a, 0x0d1b, 0x0d1e,
+            0x0d22, 0x0d26, 0x0d2a, 0x0d2b, 0x0d2e,
+        ],
+        None,
+    ),
     (
         "SKYLAKE",
         &[
@@ -507,21 +521,25 @@ pub const I915_PLATFORMS: &[I915Platform] = &[
             0x191b, 0x191d, 0x191e, 0x1921, 0x1923, 0x1926, 0x1927, 0x192a, 0x192b, 0x192d, 0x1932,
             0x193a, 0x193b, 0x193d,
         ],
-        "i915/skl_dmc_ver1_27.bin",
+        Some("i915/skl_dmc_ver1_27.bin"),
     ),
     (
         "BROXTON",
         &[0x0a84, 0x1a84, 0x1a85, 0x5a84, 0x5a85],
-        "i915/bxt_dmc_ver1_07.bin",
+        Some("i915/bxt_dmc_ver1_07.bin"),
     ),
-    ("GEMINILAKE", &[0x3184, 0x3185], "i915/glk_dmc_ver1_04.bin"),
+    (
+        "GEMINILAKE",
+        &[0x3184, 0x3185],
+        Some("i915/glk_dmc_ver1_04.bin"),
+    ),
     (
         "KABYLAKE",
         &[
             0x5902, 0x5906, 0x5908, 0x590a, 0x590b, 0x590e, 0x5912, 0x5913, 0x5915, 0x5916, 0x5917,
             0x591a, 0x591b, 0x591c, 0x591d, 0x591e, 0x5921, 0x5923, 0x5926, 0x5927, 0x593b, 0x87c0,
         ],
-        "i915/kbl_dmc_ver1_04.bin",
+        Some("i915/kbl_dmc_ver1_04.bin"),
     ),
     (
         "COFFEELAKE",
@@ -529,7 +547,7 @@ pub const I915_PLATFORMS: &[I915Platform] = &[
             0x3e90, 0x3e91, 0x3e92, 0x3e93, 0x3e94, 0x3e96, 0x3e98, 0x3e99, 0x3e9a, 0x3e9b, 0x3e9c,
             0x3ea0, 0x3ea1, 0x3ea2, 0x3ea3, 0x3ea4, 0x3ea5, 0x3ea6, 0x3ea7, 0x3ea8, 0x3ea9, 0x87ca,
         ],
-        "i915/kbl_dmc_ver1_04.bin",
+        Some("i915/kbl_dmc_ver1_04.bin"),
     ),
     (
         "COMETLAKE",
@@ -537,7 +555,7 @@ pub const I915_PLATFORMS: &[I915Platform] = &[
             0x9b21, 0x9b41, 0x9ba2, 0x9ba4, 0x9ba5, 0x9ba8, 0x9baa, 0x9bac, 0x9bc2, 0x9bc4, 0x9bc5,
             0x9bc6, 0x9bc8, 0x9bca, 0x9bcc, 0x9be6, 0x9bf6,
         ],
-        "i915/kbl_dmc_ver1_04.bin",
+        Some("i915/kbl_dmc_ver1_04.bin"),
     ),
     (
         "ICELAKE",
@@ -545,17 +563,17 @@ pub const I915_PLATFORMS: &[I915Platform] = &[
             0x8a50, 0x8a51, 0x8a52, 0x8a53, 0x8a54, 0x8a56, 0x8a57, 0x8a58, 0x8a59, 0x8a5a, 0x8a5b,
             0x8a5c, 0x8a5d, 0x8a71,
         ],
-        "i915/icl_dmc_ver1_09.bin",
+        Some("i915/icl_dmc_ver1_09.bin"),
     ),
     (
         "ELKHARTLAKE",
         &[0x4541, 0x4551, 0x4555, 0x4557, 0x4570, 0x4571],
-        "i915/icl_dmc_ver1_09.bin",
+        Some("i915/icl_dmc_ver1_09.bin"),
     ),
     (
         "JASPERLAKE",
         &[0x4e51, 0x4e55, 0x4e57, 0x4e61, 0x4e71],
-        "i915/icl_dmc_ver1_09.bin",
+        Some("i915/icl_dmc_ver1_09.bin"),
     ),
 ];
 
@@ -586,15 +604,19 @@ pub fn i915_platform(device: u16) -> Option<&'static I915Platform> {
 }
 
 /// Requires the file i915 asks for on `device`, its platform's display
-/// microcontroller program, when `device` is one only i915 drives.
+/// microcontroller program, when `device` is one only i915 drives. Haswell
+/// has no DMC: it is driven with no downloaded file, its panel described by
+/// the Video BIOS Table the boot reads from the PC's firmware.
 pub fn require_i915(inventory: &mut Inventory, device: u16) -> Result<(), Error> {
     let (_, _, dmc) = i915_platform(device)
         .ok_or_else(|| Error(format!("{device:04x} is no Intel GPU only i915 drives")))?;
-    inventory.observe(Requirement {
-        name: dmc,
-        target: I915_TARGET,
-        minimum_bytes: 1,
-    })?;
+    if let Some(dmc) = dmc {
+        inventory.observe(Requirement {
+            name: dmc,
+            target: I915_TARGET,
+            minimum_bytes: 1,
+        })?;
+    }
     Ok(())
 }
 
@@ -713,13 +735,18 @@ mod tests {
                 let mut inventory = Inventory::default();
                 require_i915(&mut inventory, *device).unwrap();
                 let requests = inventory.requests();
-                assert_eq!(requests.len(), 1, "{platform}");
-                assert_eq!(requests[0].name, *dmc);
-                assert_eq!(requests[0].target.driver, "i915");
-                let recipe = recipe(&requests[0]).unwrap();
-                assert!(matches!(recipe.consumer, Consumer::I915));
-                assert!(optional(&requests[0]), "{dmc}");
-                named.push(recipe.image.member);
+                match dmc {
+                    None => assert!(requests.is_empty(), "{platform} {device:04x}"),
+                    Some(dmc) => {
+                        assert_eq!(requests.len(), 1, "{platform}");
+                        assert_eq!(requests[0].name, *dmc);
+                        assert_eq!(requests[0].target.driver, "i915");
+                        let recipe = recipe(&requests[0]).unwrap();
+                        assert!(matches!(recipe.consumer, Consumer::I915));
+                        assert!(optional(&requests[0]), "{dmc}");
+                        named.push(recipe.image.member);
+                    }
+                }
             }
         }
         // Every pinned file serves a platform.
@@ -730,8 +757,14 @@ mod tests {
                 recipe.image.member
             );
         }
-        // Skylake's, and none for Tiger Lake (xe's), Broadwell or Ironlake.
-        assert_eq!(i915_platform(0x1916).unwrap().2, "i915/skl_dmc_ver1_27.bin");
+        // Skylake's, none for Haswell (Gen7.5 needs no DMC), and none for
+        // Tiger Lake (xe's), Broadwell or Ironlake.
+        assert_eq!(
+            i915_platform(0x1916).unwrap().2,
+            Some("i915/skl_dmc_ver1_27.bin")
+        );
+        assert_eq!(i915_platform(0x0a16).unwrap().2, None);
+        assert!(require_i915(&mut Inventory::default(), 0x0a16).is_ok());
         for device in [0x9a49, 0x1616, 0x0046] {
             assert!(
                 require_i915(&mut Inventory::default(), device).is_err(),

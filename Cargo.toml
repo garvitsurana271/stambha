@@ -107,6 +107,9 @@ debug = "line-tables-only"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# The image's debug info is never read: the boot prints addresses, and the
+# section was most of a 600 MB link for an 86 MB binary.
+strip = "debuginfo"
 
 # Large restore images spend substantial time in these crates in debug builds.
 # Keep Stela itself debuggable while using optimized hash compression code.

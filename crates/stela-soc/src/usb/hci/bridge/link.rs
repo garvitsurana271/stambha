@@ -42,9 +42,18 @@ impl Link {
         self.waiting.extend(packets);
     }
 
-    /// Offers `controller` what waits, in order, until it has no room.
-    pub fn send(&mut self, controller: &mut (impl HostController + ?Sized)) -> Result<(), String> {
+    /// Offers `controller` what waits, in order, until it has no room or
+    /// `more` says the part's time is spent; the rest stays for a later
+    /// turn.
+    pub fn send(
+        &mut self,
+        controller: &mut (impl HostController + ?Sized),
+        more: &mut dyn FnMut() -> bool,
+    ) -> Result<(), String> {
         while let Some(packet) = self.waiting.front() {
+            if !more() {
+                return Ok(());
+            }
             if !controller.send(packet)? {
                 return Ok(());
             }
@@ -55,13 +64,15 @@ impl Link {
 
     /// At most `room` packets for the guest: those held from an earlier
     /// turn first, then what `controller` has, which is polled only while
-    /// fewer than `room` are held. The rest stays held.
+    /// fewer than `room` are held and `more` says the part's time is not
+    /// spent. The rest stays held.
     pub fn receive(
         &mut self,
         controller: &mut (impl HostController + ?Sized),
         room: usize,
+        more: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Packet>, String> {
-        if self.held.len() < room {
+        if self.held.len() < room && more() {
             self.held.extend(controller.poll()?);
         }
         let taken = room.min(self.held.len());
@@ -128,12 +139,14 @@ mod tests {
         };
         let command = |n: u8| Outbound::Command(vec![n, 0x0c, 0]);
         link.queue([command(1), command(2)]);
-        link.send(&mut controller).unwrap();
+        let mut more = || true;
+        link.send(&mut controller, &mut more).unwrap();
         assert_eq!(controller.taken, [command(1)]);
         assert_eq!(link.pending(), (1, 0));
         link.queue([command(3)]);
         controller.room = 5;
-        link.send(&mut controller).unwrap();
+        let mut more = || true;
+        link.send(&mut controller, &mut more).unwrap();
         assert_eq!(controller.taken, [command(1), command(2), command(3)]);
         assert_eq!(link.pending(), (0, 0));
     }
@@ -147,20 +160,31 @@ mod tests {
         controller.polls.push_back((0..5).map(event).collect());
         controller.polls.push_back(vec![event(5)]);
         assert_eq!(
-            link.receive(&mut controller, 2).unwrap(),
+            link.receive(&mut controller, 2, &mut || true).unwrap(),
             [event(0), event(1)]
         );
         assert_eq!(link.pending(), (0, 3));
         // Held packets go first; the controller is not polled while as many
         // are held as there is room.
         assert_eq!(
-            link.receive(&mut controller, 3).unwrap(),
+            link.receive(&mut controller, 3, &mut || true).unwrap(),
             [event(2), event(3), event(4)]
         );
         assert_eq!(controller.polls.len(), 1);
-        assert!(link.receive(&mut controller, 0).unwrap().is_empty());
-        assert_eq!(link.receive(&mut controller, 4).unwrap(), [event(5)]);
-        assert!(link.receive(&mut controller, 4).unwrap().is_empty());
+        assert!(
+            link.receive(&mut controller, 0, &mut || true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            link.receive(&mut controller, 4, &mut || true).unwrap(),
+            [event(5)]
+        );
+        assert!(
+            link.receive(&mut controller, 4, &mut || true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -171,9 +195,12 @@ mod tests {
             ..Scripted::default()
         };
         link.queue([Outbound::Acl(vec![1, 0, 0, 0])]);
-        assert_eq!(link.send(&mut controller), Err(String::from("gone")));
         assert_eq!(
-            format!("{:?}", link.receive(&mut controller, 1)),
+            link.send(&mut controller, &mut || true),
+            Err(String::from("gone"))
+        );
+        assert_eq!(
+            format!("{:?}", link.receive(&mut controller, 1, &mut || true)),
             "Err(\"gone\")"
         );
         link.clear();

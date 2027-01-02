@@ -31,7 +31,7 @@ use crate::{
 use alloc::{format, string::String, vec::Vec};
 use core::time::Duration;
 use stela_boot_core::{
-    chosen_disk::{Adopted, NotOffered, Stale, adopt},
+    chosen_disk::{NotOffered, Picked, RecordState, Stale, pick},
     festive::Snow,
     menu_page,
     options::{System, WIFI_PREFER, wifi_word},
@@ -185,71 +185,129 @@ fn read(volume: &mut FileSystem) -> Option<Choices> {
     }
 }
 
-/// The partition Install macOS chose (`SERIAL:GUID`), when it chose one.
-pub fn chosen_disk(volume: &mut FileSystem) -> Option<String> {
-    let path = CString16::try_from(DISK_FILE).map(PathBuf::from).ok()?;
-    let text = String::from_utf8(volume.read(&path).ok()?).ok()?;
-    let disk = text.trim();
-    match disk.parse::<stela_runtime::pc::storage::Target>() {
-        Ok(_) => Some(disk.into()),
-        Err(_) => {
-            output::arguments(format_args!("CHOSEN DISK refused: {disk:?}\n"));
-            None
+/// The partitions Install macOS chose (`SERIAL:GUID`), in the order the
+/// USB recorded them: one line per PC whose disk was chosen. Lines that are
+/// not a partition are refused and left out.
+fn chosen_disks(volume: &mut FileSystem) -> Vec<String> {
+    let Some(path) = CString16::try_from(DISK_FILE).map(PathBuf::from).ok() else {
+        return Vec::new();
+    };
+    let Ok(bytes) = volume.read(&path) else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        output::arguments(format_args!("CHOSEN DISK refused: not UTF-8\n"));
+        return Vec::new();
+    };
+    let mut disks = Vec::new();
+    for line in text.lines() {
+        let disk = line.trim();
+        if disk.is_empty() {
+            continue;
+        }
+        match disk.parse::<stela_runtime::pc::storage::Target>() {
+            Ok(_) => disks.push(String::from(disk)),
+            Err(_) => {
+                output::arguments(format_args!("CHOSEN DISK refused: {disk:?}\n"));
+            }
         }
     }
+    disks
+}
+
+/// The last partition Install macOS chose, when it chose one.
+pub fn chosen_disk(volume: &mut FileSystem) -> Option<String> {
+    chosen_disks(volume).pop()
 }
 
 /// The partition the macOS choices start from, and whether it was found on
-/// this PC's disks and not read from the record: the recorded one while
-/// macOS starts from it, else the one of Stela's macOS partitions on the
-/// PC's disks that macOS starts from (`chosen_disk::adopt`). A USB made new
-/// on a PC that already holds macOS then offers that macOS, where it
-/// offered only Install macOS, which erases it.
+/// this PC's disks and not read from the record: the last record on this
+/// PC while it starts macOS (or is still here), else the one of Stela's
+/// macOS partitions on this PC's disks that macOS starts from when every
+/// record belongs to another PC (`chosen_disk::pick`). A USB made new, or
+/// used on another PC, thus offers the macOS this PC holds instead of only
+/// Install macOS, which would erase it.
 fn startup_disk(
     volume: &mut FileSystem,
     choices: &Choices,
     pending: &Pending,
 ) -> (Option<String>, bool) {
-    let recorded = chosen_disk(volume);
+    let records = chosen_disks(volume);
     let mut pending = pending.clone();
     pending.replace_plan(None);
-    let starts = |disk: Option<&str>| {
-        choices.entries.iter().any(|entry| {
-            entry.kind() == ChoiceKind::Mac
-                && with_disk(&entry.options, disk).is_some_and(|options| {
-                    selection::ready(&options, ChoiceKind::Mac, &pending) == Readiness::Ready
-                })
-        })
-    };
     // Only choices that take the chosen disk can take another.
     let takes = choices
         .entries
         .iter()
         .any(|entry| entry.kind() == ChoiceKind::Mac && unchosen(entry.options.as_bytes()));
-    // A record is kept whatever it starts: a disk taken out for now or an
-    // install not finished yet is still the one this USB was set up for, and
-    // Install macOS's picker is where another is chosen.
-    if !takes || recorded.is_some() {
-        return (recorded, false);
+    if !takes {
+        return (records.last().cloned(), false);
     }
+    let states_for = |disk: Option<&str>| -> Vec<Readiness> {
+        choices
+            .entries
+            .iter()
+            .filter(|entry| entry.kind() == ChoiceKind::Mac && unchosen(entry.options.as_bytes()))
+            .filter_map(|entry| {
+                with_disk(&entry.options, disk)
+                    .map(|options| selection::ready(&options, ChoiceKind::Mac, &pending))
+            })
+            .collect()
+    };
+    let record_states: Vec<RecordState> = records
+        .iter()
+        .map(|record| {
+            let states = states_for(Some(record));
+            if states.iter().any(|state| *state == Readiness::Ready) {
+                RecordState::Ready
+            } else if states
+                .iter()
+                .all(|state| *state == Readiness::Stale(Stale::Absent))
+            {
+                RecordState::Absent
+            } else {
+                RecordState::Present
+            }
+        })
+        .collect();
     let found = crate::installer::installed();
-    let ready: Vec<bool> = found.iter().map(|disk| starts(Some(disk))).collect();
-    match adopt(false, &ready) {
-        Adopted::One(index) => {
-            output::arguments(format_args!(
-                "CHOSEN DISK found: the USB holds no record and one partition on this PC \
-                 starts macOS; the macOS choice starts from it\n"
-            ));
+    let ready: Vec<bool> = found
+        .iter()
+        .map(|disk| {
+            states_for(Some(disk))
+                .iter()
+                .any(|state| *state == Readiness::Ready)
+        })
+        .collect();
+    match pick(&record_states, &ready) {
+        Picked::Record(index) => (records.get(index).cloned(), false),
+        Picked::Found(index) => {
+            match records.is_empty() {
+                true => output::arguments(format_args!(
+                    "CHOSEN DISK found: the USB holds no record and one partition on this PC \
+                     starts macOS; the macOS choice starts from it\n"
+                )),
+                false => output::arguments(format_args!(
+                    "CHOSEN DISK found: the USB records no disk on this PC and one partition \
+                     here starts macOS; the macOS choice starts from it\n"
+                )),
+            }
             (found.get(index).cloned(), true)
         }
-        Adopted::Several(count) => {
-            output::arguments(format_args!(
-                "CHOSEN DISK not found: {count} partitions on this PC start macOS and the \
-                 USB holds no record of one\n"
-            ));
-            (recorded, false)
+        Picked::Several(count) => {
+            match records.is_empty() {
+                true => output::arguments(format_args!(
+                    "CHOSEN DISK not found: {count} partitions on this PC start macOS and the \
+                     USB holds no record of one\n"
+                )),
+                false => output::arguments(format_args!(
+                    "CHOSEN DISK not found: {count} partitions on this PC start macOS and the \
+                     USB records none of them\n"
+                )),
+            }
+            (None, false)
         }
-        Adopted::None | Adopted::Recorded => (recorded, false),
+        Picked::None => (records.last().cloned(), false),
     }
 }
 
@@ -305,14 +363,23 @@ fn disk_for(kind: ChoiceKind, disk: Option<&str>, found: bool) -> Option<&str> {
     stela_boot_core::chosen_disk::disk_for(kind == ChoiceKind::Mac, disk, found)
 }
 
-/// Record `disk` as the partition macOS starts from, once a macOS choice
+/// Add `disk` to the partitions macOS starts from, once a disk is chosen.
+/// The earlier lines stay: a USB used on several PCs boots each one's Mac.
+fn write_disk(volume: &mut FileSystem, disk: &str) -> bool {
+    let Some(path) = CString16::try_from(DISK_FILE).map(PathBuf::from).ok() else {
+        return false;
+    };
+    let mut disks = chosen_disks(volume);
+    disks.retain(|recorded| recorded != disk);
+    disks.push(String::from(disk));
+    let text = format!("{}\n", disks.join("\n"));
+    volume.write(&path, text).is_ok()
+}
+
+/// Record `disk` as a partition macOS starts from, once a macOS choice
 /// found on the PC's disks is taken.
 fn record(volume: &mut FileSystem, disk: &str) {
-    let written = CString16::try_from(DISK_FILE)
-        .map(PathBuf::from)
-        .ok()
-        .is_some_and(|path| volume.write(&path, format!("{disk}\n")).is_ok());
-    match written {
+    match write_disk(volume, disk) {
         true => output::arguments(format_args!("CHOSEN DISK {disk}\n")),
         false => output::arguments(format_args!(
             "CHOSEN DISK not recorded: the USB could not be written\n"
@@ -885,9 +952,8 @@ fn menu(volume: &mut FileSystem, choices: &Choices, mut menu: Menu<'_>) -> Optio
         }
         // The record goes to the USB before the disk is changed: a boot
         // that stops in between finds no such partition and chooses again
-        // (`chosen_disk::Stale`).
-        let path = CString16::try_from(DISK_FILE).map(PathBuf::from).ok()?;
-        if volume.write(&path, format!("{disk}\n")).is_err() {
+        // (`chosen_disk::Stale`). Earlier PCs' records stay.
+        if !write_disk(volume, &disk) {
             menu.notice = Some("The chosen disk could not be recorded on the USB.");
             continue;
         }
@@ -994,8 +1060,7 @@ fn choose_entry(
     }
     opened.wifi_prefer = prefer;
     opened.wifi_hardware = Some(hardware);
-    menu(volume, &choices, opened)
-        .unwrap_or_else(|| chosen(&choices, 0, chosen_disk(volume).as_deref()).into())
+    menu(volume, &choices, opened).unwrap_or_else(|| chosen(&choices, 0, disk.as_deref()).into())
 }
 
 /// Open the Wi-Fi page by itself before the menu when

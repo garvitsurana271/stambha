@@ -130,9 +130,46 @@ NSError *stela_error(NSString *domain, NSInteger code, const StelaFailure *failu
 
 static StelaGate *_Atomic reporting;
 
+void stela_note(const char *text)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static uint64_t seen[64];
+	static unsigned count;
+	uint64_t hash = 1469598103934665603ull;
+	for (const char *at = text; *at; at++) {
+		hash ^= (unsigned char)*at;
+		hash *= 1099511628211ull;
+	}
+	os_unfair_lock_lock(&lock);
+	bool fresh = count < sizeof(seen) / sizeof(seen[0]);
+	for (unsigned i = 0; fresh && i < count; i++) {
+		if (seen[i] == hash) {
+			fresh = false;
+		}
+	}
+	if (fresh) {
+		seen[count++] = hash;
+	}
+	os_unfair_lock_unlock(&lock);
+	if (!fresh) {
+		return;
+	}
+	StelaGate *gate = reporting;
+	if (!gate) {
+		NSLog(@"StelaGPU: %s: %s", getprogname(), text);
+		return;
+	}
+	NSString *named = [NSString stringWithFormat:@"%s[%d] %s", getprogname(), getpid(), text];
+	StelaReportRequest request = {.text = stela_span(named.UTF8String, strlen(named.UTF8String))};
+	StelaEmpty empty;
+	StelaSpans spans = {.reads = &request.text, .read_count = 1};
+	STELA_CALL_SPANS(gate, Report, &request, &empty, spans, NULL);
+}
+
 void stela_report_to(StelaGate *gate)
 {
 	reporting = gate;
+	stela_note("gate opened");
 }
 
 void stela_report(const char *what, const StelaFailure *failure)

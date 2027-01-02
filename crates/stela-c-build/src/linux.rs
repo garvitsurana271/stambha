@@ -141,6 +141,9 @@ impl Environment {
         {
             build.flag("-isystem").flag(directory);
         }
+        // The image carries no debug info: none is read from it, and the
+        // sections made the final link of a 600 MB binary for an 86 MB one.
+        build.flag("-g0");
     }
 }
 

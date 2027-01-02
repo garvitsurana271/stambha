@@ -312,6 +312,9 @@ pub struct AppleDevices {
     /// The displays' composes left since the last
     /// [`Devices::take_unlocked`] ([`dcp::compose`]).
     composes: Vec<dcp::compose::Compose>,
+    /// The displays' scanout flushes left since the last
+    /// [`Devices::take_unlocked`] ([`dcp::flush`]).
+    scanout_flushes: Vec<dcp::flush::ScanoutFlush>,
 }
 
 /// The host polls its USB sessions once a high-speed microframe, in which
@@ -408,6 +411,12 @@ pub struct UsbCables {
     /// The keyboard also has a HID System Control interface, for the
     /// host's request that the guest sleep ([`AppleDevices::system_sleep`]).
     pub system_control: bool,
+    /// Leave the keyboard and pointer's hub port disconnected. macOS then
+    /// creates no `IOUSBHostInterface`s for the modeled HID function, whose
+    /// DriverKit match can hold the IORegistry root busy. A `system_control`
+    /// input keeps the port connected (its sleep report rides it), so this
+    /// flag has no effect then.
+    pub hide_input: bool,
     /// An emulated Magic Trackpad 2 fed the host's touch frames, on the
     /// hub's last port at full speed; refused by a build without
     /// stela-soc's `trackpad` feature.
@@ -460,6 +469,8 @@ impl UsbCables {
 /// others keep the ports they have without it.
 struct Attachments {
     input: Peripheral,
+    /// Whether the keyboard and pointer's port is disconnected.
+    hide_input: bool,
     /// Only a build with the trackpad model has one to cable.
     #[cfg(any(feature = "trackpad", test))]
     trackpad: Option<Trackpad>,
@@ -503,6 +514,12 @@ impl Attachments {
 }
 
 impl hub::Ports for Attachments {
+    fn attached(&self, port: usize) -> bool {
+        // Port 1 is the keyboard and pointer. Leaving it disconnected keeps
+        // macOS from making the three HID `IOUSBHostInterface`s that a
+        // DriverKit driver can leave holding the registry root busy.
+        !(self.hide_input && port == 0)
+    }
     fn count(&self) -> usize {
         1 + usize::from(self.has_trackpad())
             + usize::from(self.network.is_some())
@@ -838,6 +855,7 @@ impl AppleDevices {
             pins_asleep: None,
             defer_dma: false,
             composes: Vec::new(),
+            scanout_flushes: Vec::new(),
         }
     }
 
@@ -1358,6 +1376,11 @@ impl Devices for AppleDevices {
             self.composes
                 .drain(..)
                 .map(|compose| Box::new(compose) as Box<dyn UnlockedDma>),
+        );
+        copies.extend(
+            self.scanout_flushes
+                .drain(..)
+                .map(|flush| Box::new(flush) as Box<dyn UnlockedDma>),
         );
         copies
     }
@@ -1883,6 +1906,27 @@ impl AppleDevices {
             if !takes_step(written, &devices, || self.dcp_due(index, now)) {
                 continue;
             }
+            // Collect a finished compose before servicing the link: a
+            // mode set in the service retimes the scanout, which a
+            // compose in flight has taken.
+            let mut finished = Ok(false);
+            if let Some(coprocessor) = self
+                .bus
+                .device_mut::<Asc>(master.asc)
+                .filter(|asc| asc.execution_enabled())
+                .and_then(Asc::firmware_mut::<dcp::Coprocessor>)
+            {
+                finished = coprocessor.finish_compose();
+                coprocessor.finish_scanout_flush();
+            }
+            // Record the completion before the link service, which may
+            // refuse: the finish is already consumed. A failed compose must
+            // reach its handler before the link call can return earlier.
+            match finished {
+                Ok(true) => self.frame_presented = true,
+                Ok(false) => {}
+                Err(error) => return Err(DeviceError::TransferRefused(error)),
+            }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];
             if let Some((surface, stream)) = master.surface
@@ -1898,18 +1942,26 @@ impl AppleDevices {
                     access: &mut access,
                 });
             }
-            let mut finished = Ok(false);
+            let defer_dma = self.defer_dma;
+            let mut scanout_flush = None;
             let presenting = self
                 .bus
                 .device_mut::<Asc>(master.asc)
                 .filter(|asc| asc.execution_enabled())
                 .and_then(Asc::firmware_mut::<dcp::Coprocessor>)
                 .is_some_and(|coprocessor| {
-                    // A compose that ended finishes its present first.
-                    finished = coprocessor.finish_compose();
-                    coprocessor.refresh(now);
-                    coprocessor.frame_ready(now)
+                    if defer_dma {
+                        scanout_flush = coprocessor.refresh_deferred(now);
+                        scanout_flush.is_none() && coprocessor.frame_ready(now)
+                    } else {
+                        coprocessor.refresh(now);
+                        coprocessor.frame_ready(now)
+                    }
                 });
+            if let Some(flush) = scanout_flush {
+                self.scanout_flushes.push(flush);
+                continue;
+            }
             match finished {
                 Ok(true) => self.frame_presented = true,
                 Ok(false) => {}
@@ -2023,6 +2075,7 @@ impl AppleDevices {
                     .firmware::<dcp::Coprocessor>()
                     .is_some_and(|coprocessor| {
                         coprocessor.composing()
+                            || coprocessor.scanout_flushing()
                             || coprocessor.refresh_deadline().is_some_and(|due| due <= now)
                     })
     }
@@ -2194,5 +2247,11 @@ impl UnlockedDma for crate::ans::ReadCopy {
 impl UnlockedDma for dcp::compose::Compose {
     fn run(self: Box<Self>, memory: &mut dyn Memory) {
         dcp::compose::Compose::run(*self, memory);
+    }
+}
+
+impl UnlockedDma for dcp::flush::ScanoutFlush {
+    fn run(self: Box<Self>, memory: &mut dyn Memory) {
+        dcp::flush::ScanoutFlush::run(*self, memory);
     }
 }

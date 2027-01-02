@@ -51,6 +51,7 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            STOP_ON_CRASH => options.stop_on_crash = true,
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,
@@ -190,11 +191,31 @@ impl ParseState<'_> {
             INTEL_BLUETOOTH_ROM => options.intel_bluetooth_rom = true,
             INTEL_WIFI_7000 => options.intel_wifi_7000 = true,
             MAINTENANCE_WRITE => options.maintenance_write = true,
-            SINGLE_USER => options.single_user = true,
+            SINGLE_USER => {
+                options.single_user = true;
+                // A plain single-user boot leaves the shell unanswered (no
+                // COM1 on this PC) and spins. Run the maintenance driver so
+                // diagnostic commands are typed and the shell reboots cleanly.
+                // This selects the driver only: filesystem protection stays
+                // on unless `--maintenance-write` (or `--bundle-repair`,
+                // below) asks it off.
+                options.bundle_repair = true;
+            }
             SCANOUT_MIRROR => options.scanout_mirror = true,
             GPU_ORDER_BLENDS => options.gpu_order_blends = true,
             GPU_STRICT_FAMILIES => options.gpu_strict_families = true,
             INTEL_CCS => options.intel_ccs = true,
+            STELA_TRACE => options.stela_trace = true,
+            STELA_COLOR_OVERRIDE => options.stela_color_override = true,
+            STELA_STRIP_DISCARDS => options.stela_strip_discards = true,
+            STELA_VARYING_PROBE => options.stela_varying_probe = true,
+            STELA_TEXTURE_PROBE => options.stela_texture_probe = true,
+            STELA_ARGUMENT_PROBE => options.stela_argument_probe = true,
+            STELA_VERTEX_PROBE => options.stela_vertex_probe = true,
+            STELA_VERTEX_COLOR_PROBE => options.stela_vertex_color_probe = true,
+            STELA_VF_POS_PROBE => options.stela_vf_pos_probe = true,
+            STELA_VF_RAW_PROBE => options.stela_vf_raw_probe = true,
+            STELA_GLASS_FALLBACK => options.stela_glass_fallback = true,
             NVME_APST_OFF => options.nvme_apst_off = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
@@ -379,6 +400,8 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            NO_GUEST_HID => options.guest_hid = false,
+            NO_GUEST_GPU_KEXT => options.guest_gpu_kext = false,
             IPHONE_TETHERING => options.iphone_tethering = true,
             NO_IPHONE_TETHERING => options.no_iphone_tethering = true,
             BATTERY => {
@@ -522,7 +545,15 @@ impl ParseState<'_> {
                 }
             }
             boot_selection::SAFE_BOOT_OPTION => options.safe_boot = true,
-            boot_selection::BUNDLE_REPAIR_OPTION => options.bundle_repair = true,
+            boot_selection::BUNDLE_REPAIR_OPTION => {
+                options.bundle_repair = true;
+                // The automatic repair's own trigger is a maintenance boot
+                // with filesystem protection off. Record that here, its
+                // parse-time provenance, so `maintenance_write` never has
+                // to be guessed from `bundle_repair` alone (`--single-user`
+                // sets that too, for the driver, with protection on).
+                options.maintenance_write = true;
+            }
             boot_selection::BOOT_COMMAND_OPTION => {
                 let value = number(value().ok_or(Error::MissingBootCommand)?)?;
                 let value = u8::try_from(value).map_err(|_| Error::BootCommandByte)?;

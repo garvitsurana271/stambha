@@ -35,12 +35,321 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// The largest file this reader inflates.
 pub const MAX_BYTES: u64 = 1 << 32;
 
+use core::fmt;
+
+const ZBM_MAGIC: &[u8; 4] = b"ZBM\x09";
+const MAX_DECMP_CHUNK_SIZE: usize = 0x8000;
+const CHUNK_HDR: usize = 6;
+const CMP_CHUNK_HDR: usize = 15;
+
+/// Indices 0-2 and 0xf are not real bitmap indices.
+const BITMAP_COUNT: usize = 16 - 1 - 3;
+const BITMAP_BASE: u8 = 3;
+const BITMAP_BYTECNT: usize = 17;
+const MAX_PERIOD_BYTECNT: u8 = 2;
+
+/// Errors returned by [`decompress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZbmError {
+    /// The compressed input is malformed (libzbitmap's `ZBM_INVAL`).
+    Invalid(&'static str),
+    /// The output would exceed the requested limit (libzbitmap's `ZBM_RANGE`).
+    Range,
+}
+
+impl fmt::Display for ZbmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ZbmError::Invalid(why) => write!(f, "invalid LZBITMAP data: {why}"),
+            ZbmError::Range => write!(f, "LZBITMAP output exceeds the expected size"),
+        }
+    }
+}
+
+fn u24(b: &[u8]) -> usize {
+    b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16
+}
+
+/// Decompresses an LZBITMAP buffer, appending the result to `out`.
+///
+/// Fails with [`ZbmError::Range`] if more than `limit` bytes would be produced.
+/// Back-references never reach into data that was already in `out` before the
+/// call. Returns the number of bytes appended.
+///
+/// ```
+/// // "hello" stored as one uncompressed chunk, followed by the end chunk.
+/// let src = b"ZBM\x09\x0b\x00\x00\x05\x00\x00hello\x06\x00\x00\x00\x00\x00";
+/// let mut out = Vec::new();
+/// assert_eq!(zbitmap::decompress(src, &mut out, 5), Ok(5));
+/// assert_eq!(out, b"hello");
+/// ```
+pub fn decompress(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> core::result::Result<usize, ZbmError> {
+    if src.len() < ZBM_MAGIC.len() || &src[..ZBM_MAGIC.len()] != ZBM_MAGIC {
+        return Err(ZbmError::Invalid("bad magic"));
+    }
+    let base = out.len();
+    let mut pos = ZBM_MAGIC.len();
+
+    loop {
+        let rest = &src[pos..];
+        if rest.len() < CHUNK_HDR {
+            return Err(ZbmError::Invalid("truncated chunk header"));
+        }
+        let len = u24(&rest[0..3]);
+        if len > rest.len() {
+            return Err(ZbmError::Invalid("chunk longer than input"));
+        }
+        let decmp_len = u24(&rest[3..6]);
+        if decmp_len > MAX_DECMP_CHUNK_SIZE {
+            return Err(ZbmError::Invalid("decompressed chunk larger than 0x8000"));
+        }
+        if out.len() - base + decmp_len > limit {
+            return Err(ZbmError::Range);
+        }
+
+        let chunk = &rest[..len];
+        if len == decmp_len + CHUNK_HDR {
+            out.extend_from_slice(&chunk[CHUNK_HDR..]);
+        } else {
+            ChunkDecoder::new(chunk, decmp_len, out, base)?.run()?;
+        }
+
+        pos += len;
+        if decmp_len == 0 {
+            break;
+        }
+    }
+    Ok(out.len() - base)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bitmap {
+    bitmap: u8,
+    period_bytecnt: u8,
+}
+
+struct ChunkDecoder<'a, 'o> {
+    c: &'a [u8],
+    out: &'o mut Vec<u8>,
+    base: usize,
+    decmp_len: usize,
+    written: usize,
+    period: usize,
+    data: usize,
+    meta_1: usize,
+    meta_2: usize,
+    /// Nibble pointer into metadata area 3: byte index and whether the high
+    /// nibble is next.
+    meta_3: usize,
+    meta_3_high: bool,
+    bitmaps: [Bitmap; BITMAP_COUNT],
+}
+
+impl<'a, 'o> ChunkDecoder<'a, 'o> {
+    fn new(
+        c: &'a [u8],
+        decmp_len: usize,
+        out: &'o mut Vec<u8>,
+        base: usize,
+    ) -> core::result::Result<Self, ZbmError> {
+        let len = c.len();
+        if len < CMP_CHUNK_HDR {
+            return Err(ZbmError::Invalid("truncated compressed chunk"));
+        }
+        let off1 = u24(&c[6..9]);
+        let off2 = u24(&c[9..12]);
+        let off3 = u24(&c[12..15]);
+        if off1 >= len || off2 >= len || off3 >= len {
+            return Err(ZbmError::Invalid("metadata offset outside chunk"));
+        }
+        let mut d = Self {
+            c,
+            out,
+            base,
+            decmp_len,
+            written: 0,
+            period: 8,
+            data: CMP_CHUNK_HDR,
+            meta_1: off1,
+            meta_2: off2,
+            meta_3: off3,
+            meta_3_high: false,
+            bitmaps: [Bitmap::default(); BITMAP_COUNT],
+        };
+        d.read_bitmaps()?;
+        Ok(d)
+    }
+
+    fn run(mut self) -> core::result::Result<(), ZbmError> {
+        while self.written < self.decmp_len {
+            self.decompress_single_bitmap()?;
+        }
+        Ok(())
+    }
+
+    /// The twelve 8-bit bitmaps, each followed by 2 bits of `period_bytecnt`,
+    /// live in the last 17 bytes of the chunk.
+    fn read_bitmaps(&mut self) -> core::result::Result<(), ZbmError> {
+        let len = self.c.len();
+        if len < BITMAP_BYTECNT {
+            return Err(ZbmError::Invalid("chunk too short for bitmaps"));
+        }
+        let mut addr = len - BITMAP_BYTECNT;
+        let mut bit = 0u32;
+        let mut read_bit = |c: &[u8]| -> core::result::Result<u8, ZbmError> {
+            if addr >= len {
+                return Err(ZbmError::Invalid("truncated bitmaps"));
+            }
+            let r = c[addr] >> bit & 1;
+            bit += 1;
+            if bit == 8 {
+                bit = 0;
+                addr += 1;
+            }
+            Ok(r)
+        };
+        for slot in self.bitmaps.iter_mut() {
+            let mut bm = Bitmap::default();
+            for j in 0..8 {
+                bm.bitmap |= read_bit(self.c)? << j;
+            }
+            for j in 0..2 {
+                bm.period_bytecnt |= read_bit(self.c)? << j;
+            }
+            if bm.period_bytecnt > MAX_PERIOD_BYTECNT {
+                return Err(ZbmError::Invalid("period byte count larger than 2"));
+            }
+            *slot = bm;
+        }
+        Ok(())
+    }
+
+    fn read_nibble(&mut self) -> core::result::Result<u8, ZbmError> {
+        if self.meta_3 >= self.c.len() {
+            return Err(ZbmError::Invalid("ran out of nibbles"));
+        }
+        let b = self.c[self.meta_3];
+        if !self.meta_3_high {
+            self.meta_3_high = true;
+            Ok(b & 0xf)
+        } else {
+            self.meta_3_high = false;
+            self.meta_3 += 1;
+            Ok(b >> 4)
+        }
+    }
+
+    fn rewind_nibble(&mut self) {
+        if !self.meta_3_high {
+            self.meta_3_high = true;
+            self.meta_3 -= 1;
+        } else {
+            self.meta_3_high = false;
+        }
+    }
+
+    fn apply_bitmap(&mut self, bm: Bitmap) -> core::result::Result<(), ZbmError> {
+        let len = self.c.len();
+        // New repetition periods come from metadata area 1.
+        if bm.period_bytecnt != 0 {
+            self.period = 0;
+            for i in 0..bm.period_bytecnt as usize {
+                if self.meta_1 >= len {
+                    return Err(ZbmError::Invalid("ran out of periods"));
+                }
+                self.period |= (self.c[self.meta_1] as usize) << (i * 8);
+                self.meta_1 += 1;
+            }
+        }
+        if self.period == 0 {
+            return Err(ZbmError::Invalid("zero period"));
+        }
+
+        for i in 0..8 {
+            if self.written == self.decmp_len {
+                break;
+            }
+            if bm.bitmap & (1 << i) != 0 {
+                if self.data >= len {
+                    return Err(ZbmError::Invalid("ran out of literals"));
+                }
+                self.out.push(self.c[self.data]);
+                self.data += 1;
+            } else {
+                if self.out.len() - self.base < self.period {
+                    return Err(ZbmError::Invalid("back-reference before start of output"));
+                }
+                let b = self.out[self.out.len() - self.period];
+                self.out.push(b);
+            }
+            self.written += 1;
+        }
+        Ok(())
+    }
+
+    fn apply_bitmap_number(&mut self, n: u8) -> core::result::Result<(), ZbmError> {
+        if n == 0xf {
+            return Err(ZbmError::Invalid("bitmap number 0xf"));
+        }
+        if n > MAX_PERIOD_BYTECNT {
+            let bm = self.bitmaps[(n - BITMAP_BASE) as usize];
+            return self.apply_bitmap(bm);
+        }
+        // 0..=2: the bitmap is stored explicitly in area 2 and `n` is its
+        // period byte count.
+        if self.meta_2 >= self.c.len() {
+            return Err(ZbmError::Invalid("ran out of explicit bitmaps"));
+        }
+        let bm = Bitmap {
+            bitmap: self.c[self.meta_2],
+            period_bytecnt: n,
+        };
+        self.meta_2 += 1;
+        self.apply_bitmap(bm)
+    }
+
+    fn read_repetition_count(&mut self) -> core::result::Result<u16, ZbmError> {
+        // Don't mistake the trailing bitmaps for a repetition count.
+        if self.decmp_len - self.written <= 8 {
+            return Ok(1);
+        }
+        let mut nibble = self.read_nibble()?;
+        if nibble != 0xf {
+            self.rewind_nibble();
+            return Ok(1);
+        }
+        // Repeating 3 times would save no space, so counts start at 4.
+        let mut total: u16 = 4;
+        while nibble == 0xf {
+            nibble = self.read_nibble()?;
+            total = total
+                .checked_add(nibble as u16)
+                .ok_or(ZbmError::Invalid("repetition count overflow"))?;
+        }
+        Ok(total)
+    }
+
+    fn decompress_single_bitmap(&mut self) -> core::result::Result<(), ZbmError> {
+        let n = self.read_nibble()?;
+        let repeat = self.read_repetition_count()?;
+        for _ in 0..repeat {
+            self.apply_bitmap_number(n)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
     None,
     Zlib,
     Lzvn,
     Lzfse,
+    Lzbitmap,
 }
 
 /// The codec and whether the data is in the resource fork.
@@ -61,6 +370,8 @@ fn kind(header: &[u8]) -> Result<(Codec, bool, usize)> {
         8 => (Codec::Lzvn, true),
         11 => (Codec::Lzfse, false),
         12 => (Codec::Lzfse, true),
+        13 => (Codec::Lzbitmap, false),
+        14 => (Codec::Lzbitmap, true),
         _ => return Err(ApfsError::Unsupported("this decmpfs compression type")),
     };
     Ok((codec, fork, size as usize))
@@ -77,6 +388,7 @@ fn stored(codec: Codec, data: &[u8]) -> Option<&[u8]> {
         Codec::Zlib => (data.first().is_some_and(|b| b & 0x0f == 0x0f)).then(|| &data[1..]),
         Codec::Lzvn => (data.first() == Some(&0x06)).then(|| &data[1..]),
         Codec::Lzfse => (data.first() == Some(&0xff)).then(|| &data[1..]),
+        Codec::Lzbitmap => (data.first().is_some_and(|b| b & 0x0f == 0x0f)).then(|| &data[1..]),
     }
 }
 
@@ -93,6 +405,10 @@ fn chunk(codec: Codec, data: &[u8], bytes: usize) -> Result<Vec<u8>> {
         }
         (None, Codec::Lzvn) => crate::lzfse::decode_lzvn(data, bytes).ok(),
         (None, Codec::Lzfse) => crate::lzfse::decode(data, bytes).ok(),
+        (None, Codec::Lzbitmap) => {
+            let mut out = Vec::new();
+            decompress(data, &mut out, bytes).ok().map(|_| out)
+        }
         (None, Codec::None) => unreachable!("stored above"),
     };
     match decoded {
@@ -135,6 +451,9 @@ fn append_chunk(
         Codec::Lzfse => decoder
             .append(data, bytes, output)
             .map_err(|_| CHUNK_SIZE_MISMATCH)?,
+        Codec::Lzbitmap => {
+            decompress(data, output, output.len() + bytes).map_err(|_| CHUNK_SIZE_MISMATCH)?;
+        }
         Codec::None => unreachable!("stored above"),
     }
     if output.len() - start != bytes {

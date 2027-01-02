@@ -16,6 +16,9 @@ pub struct Line {
     pub bytes: usize,
     pub complete: bool,
     pub beginning: bool,
+    /// Lines before it were dropped: it does not continue the one before,
+    /// whatever `beginning` says.
+    pub gap: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ impl Lines {
             bytes: end,
             complete,
             beginning: !self.continuing,
+            gap: false,
         };
         self.bytes.drain(..end);
         self.continuing = !complete;
@@ -164,6 +168,9 @@ fn escaped(mut bytes: &[u8]) -> String {
 pub struct Queued {
     lines: VecDeque<Line>,
     dropped: u64,
+    /// A line was dropped since the last one kept: the next kept one does
+    /// not continue it.
+    gap: bool,
 }
 
 impl Queued {
@@ -171,27 +178,44 @@ impl Queued {
         Self {
             lines: VecDeque::new(),
             dropped: 0,
+            gap: false,
         }
     }
 
-    /// Keep `line` after the others, unless `limit` lines wait already.
-    pub fn push(&mut self, line: Line, limit: usize) {
+    /// Keep `line` after the others, unless `limit` lines wait already. A
+    /// line kept after dropped ones is marked as not continuing them.
+    pub fn push(&mut self, mut line: Line, limit: usize) {
         if self.lines.len() < limit {
+            line.gap |= core::mem::take(&mut self.gap);
             self.lines.push_back(line);
         } else {
             self.dropped += 1;
+            self.gap = true;
         }
     }
 
-    /// Everything kept, leaving this empty.
+    /// Everything kept, leaving this empty. The gap before the next kept
+    /// line stays here: nothing of this batch follows it.
     pub fn take(&mut self) -> Self {
-        core::mem::take(self)
+        Self {
+            lines: core::mem::take(&mut self.lines),
+            dropped: core::mem::take(&mut self.dropped),
+            gap: false,
+        }
     }
 
     /// Keep `taken`'s lines after these, and its count of dropped ones.
     pub fn append(&mut self, mut taken: Self) {
+        // A drop before either queue's first kept line marks that line.
+        if self.gap
+            && let Some(first) = taken.lines.front_mut()
+        {
+            first.gap = true;
+            self.gap = false;
+        }
         self.lines.append(&mut taken.lines);
         self.dropped += taken.dropped;
+        self.gap |= taken.gap;
     }
 
     /// Lines dropped since the last call, then the waiting lines in order
@@ -265,6 +289,7 @@ mod tests {
             bytes: text.len(),
             complete: true,
             beginning: true,
+            gap: false,
         };
         let mut made = Queued::default();
         for text in ["a", "b", "c"] {
@@ -303,12 +328,46 @@ mod tests {
     }
 
     #[test]
+    fn a_line_kept_after_dropped_ones_is_marked_as_not_continuing() {
+        let line = |text: &str| Line {
+            text: text.into(),
+            bytes: text.len(),
+            complete: false,
+            beginning: false,
+            gap: false,
+        };
+        let mut queued = Queued::default();
+        queued.push(line("a"), 1);
+        // Full: b is dropped, and the gap stays with the queue, after a.
+        queued.push(line("b"), 1);
+        let mut taken = queued.take();
+        let mut written = Vec::new();
+        taken.write(
+            |_| {},
+            || true,
+            |line| written.push((line.text.clone(), line.gap)),
+        );
+        assert_eq!(written, [("a".into(), false)]);
+        // The next kept line follows the dropped one, and says so.
+        queued.push(line("c"), 1);
+        let mut taken = queued.take();
+        written.clear();
+        taken.write(
+            |_| {},
+            || true,
+            |line| written.push((line.text.clone(), line.gap)),
+        );
+        assert_eq!(written, [("c".into(), true)]);
+    }
+
+    #[test]
     fn a_stop_writes_every_waiting_line_in_order_and_counts_the_rest() {
         let line = |text: &str| Line {
             text: text.into(),
             bytes: text.len(),
             complete: true,
             beginning: true,
+            gap: false,
         };
         // Lines the home PE took and has not written, then lines still
         // queued under the board's lock: the stop writes both, in order.

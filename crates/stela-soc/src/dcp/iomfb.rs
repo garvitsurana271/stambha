@@ -111,6 +111,7 @@ use super::Log;
 use super::abi::{self, Fields, IO_RETURN_SUCCESS, Interface, LINK_UNSUPPORTED, Method, Packed};
 use super::avipc::DisplayState;
 use super::compose::{Compose, Composition, Pages};
+use super::flush::{Flushed, ScanoutFlush};
 use super::host_cursor::{Image, Shared, Tracker};
 use super::link::SHARED_VARIABLES;
 use super::modes::{self, Advertised};
@@ -820,8 +821,8 @@ struct Batch {
 pub struct Methods {
     /// The booted build's method interface: which tag names which method.
     interface: &'static Interface,
-    /// The host scanout, `None` while a compose outside the devices' lock
-    /// has it ([`super::compose`]).
+    /// The host scanout, `None` while a compose or flush outside the devices'
+    /// lock has it ([`super::compose`], [`flush`]).
     scanout: Option<Box<dyn Scanout>>,
     /// The scanout's fixed mode.
     mode: Mode,
@@ -831,11 +832,17 @@ pub struct Methods {
     /// The present whose compose runs outside the devices' lock, and what
     /// it hands back.
     composing: Option<(Batch, Arc<Handoff<Composition>>)>,
+    /// The scanout flush running outside the devices' lock, and what it
+    /// hands back.
+    flushing: Option<Arc<Handoff<Flushed>>>,
     /// A compose read past its resolved pages: the next present is made in
     /// place.
     in_place: bool,
     /// A compose outside the lock outlasted [`SETTLE_SPINS`] (reported once).
     compose_stall_reported: bool,
+    /// A scanout flush outside the lock outlasted [`SETTLE_SPINS`] (reported
+    /// once).
+    flush_stall_reported: bool,
     /// `--host-cursor on`: the pointer's layer shown where the host's
     /// pointer is ([`super::host_cursor`]).
     host_cursor: Option<Tracker>,
@@ -857,6 +864,10 @@ pub struct Methods {
     repaint_refused: bool,
     /// The one mode, or why the scanout's mode cannot be advertised.
     advertised: Result<Advertised>,
+    /// The advertised mode is the usual rate's, because the scanout's own
+    /// could not be: selecting it must not ask the sink for a rate it has
+    /// never had.
+    advertised_fallback: bool,
     /// Why the last call refused, with the tag and its interface row.
     last_refusal: Option<String>,
     /// The interface's methods answered without a model, each reported once
@@ -988,6 +999,7 @@ impl Methods {
             || !self.completed.is_empty()
             || self.in_flight
             || self.vsync_out
+            || self.flushing.is_some()
             || self.display.borrow().hotplug_pending()
         {
             return Err(refuse!(
@@ -1038,6 +1050,7 @@ impl Methods {
         let mut reported = Vec::new();
         let size_mm = scanout.physical_size_mm();
         let monitor = scanout.monitor();
+        let mut fallback = false;
         let advertised = Advertised::of_monitor(scanout.mode(), refresh, size_mm, monitor)
             .map(|advertised| advertised.with_rates(&scanout.refresh_rates(), size_mm))
             .or_else(|refusal| {
@@ -1045,6 +1058,7 @@ impl Methods {
                 reported.push(format!(
                     "IOMFB a {refresh} mHz display is advertised at {usual} mHz: {refusal}"
                 ));
+                fallback = true;
                 Advertised::of_monitor(scanout.mode(), usual, size_mm, monitor)
             });
         Self {
@@ -1053,8 +1067,10 @@ impl Methods {
             scanout: Some(scanout),
             frame: scanout::Composed::default(),
             composing: None,
+            flushing: None,
             in_place: false,
             compose_stall_reported: false,
+            flush_stall_reported: false,
             host_cursor: None,
             cursor_seen: Vec::new(),
             shown_guest: None,
@@ -1062,6 +1078,7 @@ impl Methods {
             unshown: 0,
             repaint_refused: false,
             advertised,
+            advertised_fallback: fallback,
             last_refusal: None,
             unmodeled: BTreeSet::new(),
             unlisted_unmodeled: false,
@@ -1284,6 +1301,7 @@ impl Methods {
         self.shown.is_some()
             && !self.repaint_refused
             && self.composing.is_none()
+            && self.flushing.is_none()
             && !self.shut_down
             && self.display.borrow().active()
             && self
@@ -1407,17 +1425,76 @@ impl Methods {
     /// a period late skips the vblanks between, as nothing was presented or
     /// told of them. The first look starts the grid.
     pub fn refresh(&mut self, now: u64) {
-        self.observe(now);
-        if self.shut_down {
+        if !self.prepare_refresh(now) {
             return;
         }
-        self.apply_power();
         if let Some(scanout) = self.scanout.as_mut()
             && scanout.queued()
             && let Err(reason) = scanout.flush()
         {
             self.refusal(format!("DCP scanout refused a queued frame: {reason}"));
         }
+        self.pass_vblank(now);
+    }
+
+    /// Advance the display to `now` as [`Self::refresh`] does, except that a
+    /// queued scanout flush is taken out to run outside the devices' lock.
+    /// The next transfer takes it back ([`Self::finish_scanout_flush`]).
+    pub fn refresh_deferred(&mut self, now: u64) -> Option<ScanoutFlush> {
+        if !self.prepare_refresh(now) {
+            return None;
+        }
+        self.pass_vblank(now);
+        if self.flushing.is_some() {
+            return None;
+        }
+        let queued = self
+            .scanout
+            .as_ref()
+            .is_some_and(|scanout| scanout.queued());
+        if !queued {
+            return None;
+        }
+        let sink = self.scanout.take().expect("checked above");
+        let (flush, done) = ScanoutFlush::new(sink);
+        self.flushing = Some(done);
+        Some(flush)
+    }
+
+    /// Advance the display's timing to `now`, before a scanout flush.
+    fn prepare_refresh(&mut self, now: u64) -> bool {
+        self.observe(now);
+        if self.shut_down {
+            return false;
+        }
+        self.apply_power();
+        // A display taken after start can run another rate than the one the
+        // guest asked for (the firmware framebuffer's, or the output's
+        // nearest): follow the scanout's actual rate, so vblanks and the
+        // published refresh move together with the monitor instead of
+        // pacing at the refused one.
+        let actual = self
+            .scanout
+            .as_ref()
+            .map(|scanout| scanout.refresh_millihertz());
+        if let Some(rate) = actual {
+            let ticks = refresh_ticks(rate);
+            if ticks != self.refresh_ticks {
+                self.refresh_ticks = ticks;
+                if let Err(reason) = self.publish_property(
+                    DISPLAY_REFRESH,
+                    modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
+                ) {
+                    self.refusal(format!("DCP refresh property not published: {reason}"));
+                }
+            }
+        }
+        true
+    }
+
+    /// Pass the next vblank at `now`, opening its latch and queueing its
+    /// vsync.
+    fn pass_vblank(&mut self, now: u64) {
         if self.next_refresh != 0 && now < self.next_refresh {
             return;
         }
@@ -1443,6 +1520,45 @@ impl Methods {
             self.refresh = Some(due);
         }
         self.close_window(due);
+    }
+
+    /// Take back what a finished scanout flush left, if it did: the scanout
+    /// and its result. A refusal is recorded as the flush's. A flush still
+    /// in flight is waited for at most `spins` spin-loop hints.
+    pub fn finish_scanout_flush(&mut self, spins: u64) -> bool {
+        let Some(done) = &self.flushing else {
+            return false;
+        };
+        let Some(Flushed { sink, result }) = done.wait(spins) else {
+            return false;
+        };
+        self.flushing = None;
+        self.scanout = Some(sink);
+        if let Err(reason) = result {
+            self.refusal(format!("DCP scanout refused a queued frame: {reason}"));
+        }
+        true
+    }
+
+    /// Wait for a scanout flush in flight to end, before a call that acts on
+    /// the scanout or stops the coprocessor.
+    pub fn settle_scanout_flush(&mut self) -> Result<()> {
+        if !self.finish_scanout_flush(SETTLE_SPINS) && self.scanout_flushing() {
+            if !core::mem::replace(&mut self.flush_stall_reported, true) {
+                self.refusal(
+                    "DCP scanout flush outside the devices' lock did not end in time".to_string(),
+                );
+            }
+            return Err(refuse!(
+                "a scanout flush outside the devices' lock is still in flight"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a scanout flush outside the devices' lock is in flight.
+    pub fn scanout_flushing(&self) -> bool {
+        self.flushing.is_some()
     }
 
     /// Whether a vblank sends its vsync (`D588`): while the AP has a
@@ -1558,7 +1674,7 @@ impl Methods {
         let scanout = self
             .scanout
             .as_mut()
-            .expect("no batch while a compose has the scanout");
+            .expect("no batch while a compose or flush has the scanout");
         let presented = scanout::present(
             scanout.as_mut(),
             &batch.layers,
@@ -1581,7 +1697,7 @@ impl Methods {
     /// if a swap is ready and no compose is in flight: the swaps it shows,
     /// the newest one's layers and the rows that may change.
     fn batch(&mut self, now: u64) -> Option<Batch> {
-        if !self.display.borrow().active() || self.composing.is_some() {
+        if !self.display.borrow().active() || self.composing.is_some() || self.flushing.is_some() {
             return None;
         }
         self.refresh(now);
@@ -2137,18 +2253,23 @@ impl Methods {
     /// dictionary is published again for it.
     fn retime(&mut self, refresh: u32) -> Result<()> {
         let ticks = refresh_ticks(refresh);
-        if ticks == self.refresh_ticks {
-            return Ok(());
-        }
+        // Set the scanout even when the rate did not move: the DCP's mode
+        // set is also what leaves the firmware panel's backlight off, and the
+        // scanout's set_refresh re-applies it. A failure at the same rate is
+        // still a failed reapplication and is reported (an unattached
+        // display accepts the advertised rate in the scanout itself).
         self.scanout
             .as_mut()
             .ok_or_else(|| refuse!("the DCP has no scanout to set the refresh of"))?
             .set_refresh(refresh)?;
-        self.refresh_ticks = ticks;
-        self.publish_property(
-            DISPLAY_REFRESH,
-            modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
-        )
+        if ticks != self.refresh_ticks {
+            self.refresh_ticks = ticks;
+            self.publish_property(
+                DISPLAY_REFRESH,
+                modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
+            )?;
+        }
+        Ok(())
     }
 
     fn queue_hotplug(&mut self) -> Result<()> {
@@ -2477,10 +2598,21 @@ impl Service for Methods {
                 };
                 // Another rate of the size, or the preferred one again
                 // after another: the monitor runs it and the vblanks follow.
-                let other = |timing| timing != modes::TIMING_ID;
-                if (other(timing) || self.digital_out.is_some_and(|(_, set)| other(set)))
-                    && let Err(reason) = self.retime(rate)
-                {
+                // Always retime: the mode set is also what leaves the
+                // firmware panel's backlight off, and the scanout re-applies
+                // it even when the rate did not move.
+                // A fallback advertisement is no rate the sink has: retime
+                // at its own instead, which re-applies the mode as a native
+                // same-rate set does, where the advertised rate would be
+                // refused.
+                let applied = match self.advertised_fallback {
+                    true => self
+                        .scanout
+                        .as_ref()
+                        .map_or(rate, |scanout| scanout.refresh_millihertz()),
+                    false => rate,
+                };
+                if let Err(reason) = self.retime(applied) {
                     return self.refuse(tag, reason);
                 }
                 // A set that changes the mode is said once: a rate macOS
@@ -2890,6 +3022,29 @@ impl Methods {
         // Commit the accepted swap only after every fallible preflight succeeds.
         let (_, client) = self.started.remove(start).expect("found started swap");
         self.log_placements(swap_id, &planes);
+        // A layer that had a surface and lost it: the swap that removed it
+        // names its enable and ready masks, so a display that stops showing
+        // its main layer says whether the guest removed it or sent a null.
+        let mut gone = [0u32; swap::LAYERS];
+        for index in 0..swap::LAYERS {
+            let Some(was) = self.planes[index] else {
+                continue;
+            };
+            if planes[index].is_none() {
+                gone[index] = was.id;
+            }
+        }
+        for (index, surface) in gone.iter().copied().enumerate() {
+            if surface != 0 {
+                self.record_log(Log::LayerGone {
+                    swap_id,
+                    layer: index,
+                    surface,
+                    enabled: submission.enabled,
+                    ready: submission.ready,
+                });
+            }
+        }
         self.planes = planes;
         let updated = if submission.enabled & swap::REMOVE_LAYERS != 0 {
             (1 << swap::LAYERS) - 1

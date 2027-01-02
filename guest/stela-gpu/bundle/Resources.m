@@ -541,6 +541,12 @@ static StelaGPUTexture *new_view(StelaGPUTexture *texture, NSUInteger format, NS
 
 - (IOSurfaceRef)iosurface
 {
+	if (!_surface && _drawable) {
+		char text[160];
+		snprintf(text, sizeof(text), "iosurface of drawable %lux%lu fmt=%lu is null",
+			 (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat);
+		stela_note(text);
+	}
 	return _surface;
 }
 
@@ -626,6 +632,19 @@ static StelaGPUTexture *new_view(StelaGPUTexture *texture, NSUInteger format, NS
 	StelaEmpty nothing;
 	StelaFailure failure;
 	StelaSpans spans = {.reads = &request.bytes, .read_count = 1};
+	char text[200];
+	unsigned first = bytes && region.size.width && region.size.height ? *(const unsigned char *)bytes : 0;
+	if (_surface) {
+		snprintf(text, sizeof(text), "replace surface=%u %lux%lu fmt=%lu region=%lux%lu first=%02x",
+			 IOSurfaceGetID(_surface), (unsigned long)_width, (unsigned long)_height,
+			 (unsigned long)_pixelFormat, (unsigned long)region.size.width,
+			 (unsigned long)region.size.height, first);
+	} else {
+		snprintf(text, sizeof(text), "replace nosurface %lux%lu fmt=%lu region=%lux%lu first=%02x",
+			 (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
+			 (unsigned long)region.size.width, (unsigned long)region.size.height, first);
+	}
+	stela_note(text);
 	if (STELA_CALL_SPANS(&_device->_gate, ReplaceRegion, &request, &nothing, spans, &failure) != StelaStatusOk) {
 		stela_report("replaceRegion:", &failure);
 	}
@@ -1173,7 +1192,11 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 	uint64_t offset = (uint64_t)bytes - base;
 	uint64_t memory = [self importAddress:(void *)base length:page_aligned(offset + length) failure:&failure];
 	if (memory == 0) {
-		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu", bytes, length] UTF8String],
+		/* The guest kernel could not wire the client's pages. Sharing
+		 * cannot be preserved with a copied snapshot (later caller
+		 * writes would not reach the buffer, and GPU writes would not
+		 * reach the original allocation), so fail instead. */
+		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu (copying)", bytes, length] UTF8String],
 			     &failure);
 		return nil;
 	}
@@ -1227,6 +1250,10 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 		return nil;
 	}
 	buffer->_surface = surface;
+	char text[160];
+	snprintf(text, sizeof(text), "buffer surface=%u %zu bytes", IOSurfaceGetID(surface),
+		 (size_t)IOSurfaceGetAllocSize(surface));
+	stela_note(text);
 	return buffer;
 }
 
@@ -1289,6 +1316,11 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 	if (texture) {
 		texture->_surface = surface;
 		texture->_surfacePlane = plane;
+		char note[160];
+		snprintf(note, sizeof(note), "texture surface=%u %lux%lu fmt=%lu", IOSurfaceGetID(surface),
+			 (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+			 (unsigned long)[descriptor pixelFormat]);
+		stela_note(note);
 	} else {
 		uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
 		StelaFailure failure = {.reason = "no texture of this surface"};
@@ -1318,7 +1350,14 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 		stela_report([[NSString stringWithFormat:@"a texture of format %llu", request.pixel_format] UTF8String], &failure);
 		return nil;
 	}
-	return [[StelaGPUTexture alloc] initWithDevice:self response:&response descriptor:descriptor];
+	StelaGPUTexture *texture = [[StelaGPUTexture alloc] initWithDevice:self response:&response descriptor:descriptor];
+	if (texture && texture->_drawable) {
+		char text[160];
+		snprintf(text, sizeof(text), "drawable texture %lux%lu fmt=%lu", (unsigned long)texture->_width,
+			 (unsigned long)texture->_height, (unsigned long)texture->_pixelFormat);
+		stela_note(text);
+	}
+	return texture;
 }
 
 - (id)newSamplerStateWithDescriptor:(id)descriptor

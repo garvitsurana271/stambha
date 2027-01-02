@@ -59,9 +59,11 @@ pub fn set_peak_hook(hook: fn(usize)) {
     PEAK_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Called as each allocation begins, before the heap takes its lock or this
-/// processor's cache: the boot may give a long host job's processor back
-/// there, and the allocation then goes on later, on any processor.
+/// Called as each allocation or deallocation begins, before the heap takes
+/// its lock or this processor's cache: the boot may give a long host job's
+/// processor back there, and the heap operation then goes on later, on any
+/// processor. Deallocation matters as much as allocation: LLVM and ralloc
+/// tear down trees of thousands of blocks without allocating.
 static ALLOCATION_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets the hook [`ALLOCATION_HOOK`] calls.
@@ -1571,6 +1573,7 @@ unsafe impl GlobalAlloc for Heap {
             // SAFETY: the caller's GlobalAlloc contract.
             return unsafe { self.stop_dealloc(pointer, layout) };
         }
+        allocation_begins();
         let class = class(layout);
         if class.is_some() || !tracked(pointer, layout.size(), false) {
             unsampled(pointer);
@@ -1609,6 +1612,7 @@ unsafe impl GlobalAlloc for Heap {
             // SAFETY: the caller's GlobalAlloc contract.
             return unsafe { self.stop_realloc(pointer, layout, new_size) };
         }
+        allocation_begins();
         // SAFETY: GlobalAlloc's realloc contract guarantees that this size
         // rounded to the original alignment fits in isize.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };

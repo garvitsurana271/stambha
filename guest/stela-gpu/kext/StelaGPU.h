@@ -67,6 +67,11 @@ private:
 	 */
 	static void watchPointer(void *parameter, wait_result_t);
 	/*
+	 * Logs DiagnosticReports crash reports as they appear. A kernel thread's,
+	 * holding a reference on `parameter`.
+	 */
+	static void watchCrash(void *parameter, wait_result_t);
+	/*
 	 * Publishes the provider's stela-host record (host_record.h) as the
 	 * StelaHost dictionary: what stela.efi knows of the PC.
 	 */

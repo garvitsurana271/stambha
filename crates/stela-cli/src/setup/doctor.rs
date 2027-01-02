@@ -423,6 +423,12 @@ fn parts(count: usize) -> String {
     }
 }
 
+/// The partition records in `disk.cfg`, one `SERIAL:GUID` per line: one
+/// for each PC whose disk Install macOS chose.
+fn chosen_records(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
 /// What this computer holds of the partition Install macOS chose
 /// (`disk.cfg`, `SERIAL:GUID`), as `stela.efi` searches for it
 /// (`chosen_disk::Search`); `None` when the record cannot be read or this
@@ -476,7 +482,7 @@ fn chosen_search(host: &dyn Host, chosen: &str) -> Option<Result<String, Search>
 /// this computer.
 fn chosen_partition(host: &dyn Host, record: &Record) -> Option<String> {
     let chosen = fs::read_to_string(record.esp.join("EFI/stela/disk.cfg")).ok()?;
-    chosen_search(host, &chosen)?.ok()
+    chosen_records(&chosen).find_map(|chosen| chosen_search(host, chosen)?.ok())
 }
 
 /// The machine state of `install`, which a chosen disk has only where this
@@ -529,37 +535,48 @@ fn metal_plugin_status(report: &mut Report, variables: &stela_soc_data::nor::nvr
 /// The partition Install macOS chose, when it chose one: one that is not
 /// on this computer is a note, not a problem. This may not be the PC that
 /// runs macOS, and on that PC a stale record only makes Install macOS ask
-/// for a disk again.
+/// for a disk again. The USB holds a record per PC, so one of another PC's
+/// is not named when this computer's is found.
 fn chosen_status(host: &dyn Host, record: &Record, report: &mut Report) {
     let Ok(chosen) = fs::read_to_string(record.esp.join("EFI/stela/disk.cfg")) else {
         return;
     };
-    match chosen_search(host, &chosen) {
-        Some(Ok(partition)) => {
-            report.line("", "that disk is in this computer");
-            // Its NVRAM, for the Metal plugin repair this computer can
-            // let run again; the rest of its state is the PC's.
-            let nvram = installed::chosen_state_area(host, &partition)
-                .and_then(|area| area.read(host, 0, CAPACITY));
-            if let Ok(bytes) = nvram
-                && let state::Nvram::Valid(variables) = state::nvram(&bytes)
-            {
-                metal_plugin_status(report, &variables);
+    let mut stale = None;
+    for line in chosen_records(&chosen) {
+        let search = match chosen_search(host, line) {
+            Some(Ok(partition)) => {
+                report.line("", "that disk is in this computer");
+                // Its NVRAM, for the Metal plugin repair this computer can
+                // let run again; the rest of its state is the PC's.
+                let nvram = installed::chosen_state_area(host, &partition)
+                    .and_then(|area| area.read(host, 0, CAPACITY));
+                if let Ok(bytes) = nvram
+                    && let state::Nvram::Valid(variables) = state::nvram(&bytes)
+                {
+                    metal_plugin_status(report, &variables);
+                }
+                return;
             }
+            Some(Err(search)) => search,
+            None => continue,
+        };
+        if stale.is_none()
+            || matches!(stale, Some(Search::NoDisk)) && !matches!(search, Search::NoDisk)
+        {
+            stale = Some(search);
         }
-        Some(Err(search)) => {
-            if let Some(stale) = Stale::of(search) {
-                report.line(
-                    "",
-                    format!(
-                        "note: {}: if this is the PC that runs macOS, Install macOS will ask \
-                         for a disk again",
-                        stale.case()
-                    ),
-                );
-            }
-        }
-        None => {}
+    }
+    if let Some(search) = stale
+        && let Some(stale) = Stale::of(search)
+    {
+        report.line(
+            "",
+            format!(
+                "note: {}: if this is the PC that runs macOS, Install macOS will ask for a \
+                 disk again",
+                stale.case()
+            ),
+        );
     }
 }
 

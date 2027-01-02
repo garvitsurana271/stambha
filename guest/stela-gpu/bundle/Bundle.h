@@ -67,6 +67,10 @@ NSError *stela_error(NSString *domain, NSInteger code, const StelaFailure *failu
  * be done. Until `stela_report_to` names a gate, only in the system log. */
 void stela_report_to(StelaGate *gate);
 void stela_report(const char *what, const StelaFailure *failure);
+/* Stela diagnostics: a note the host prints once with the process name that
+ * sent it. Kept small (64 unique notes per process) so the host's report
+ * ring keeps room for refusals. */
+void stela_note(const char *text);
 
 /* A growing command stream. */
 typedef struct {

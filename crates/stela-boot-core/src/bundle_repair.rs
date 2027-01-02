@@ -419,6 +419,36 @@ pub fn steps() -> Vec<Step> {
         required: false,
     };
     Vec::from([
+        // Guest-side diagnostics, before the repair changes anything. All
+        // optional: a command that is unavailable in single-user mode does
+        // not stop the repair. Markers bound each block in boot.log.
+        optional("/bin/echo STELA-DIAG-BEGIN".into(), 5),
+        optional("/usr/sbin/nvram boot-args".into(), 10),
+        optional(
+            "/usr/bin/log show --last 2m --style compact | /usr/bin/tail -100".into(),
+            90,
+        ),
+        optional(
+            "/usr/sbin/ioreg -r -c IOAccelerator | /usr/bin/tail -60".into(),
+            30,
+        ),
+        optional("/usr/sbin/system_profiler SPDisplaysDataType".into(), 60),
+        optional("/bin/ls -laR /Library/GPUBundles".into(), 20),
+        // Repair the Data volume after the host-side crash: replay its
+        // journal and fix any metadata the interrupted guest writes left.
+        // `fsck_apfs` refuses a container mounted read-write, so run it only
+        // for a read-only mount, resolved at run time (disk identifiers vary
+        // with the attached devices); otherwise say why it was skipped.
+        optional(
+            "/bin/sh -c 'line=$(/sbin/mount | /usr/bin/grep \" on /System/Volumes/Data \" \
+             || true); case \"$line\" in *read-only*) /sbin/fsck_apfs -y \"${line%% *}\" ;; \
+             \"\") /bin/echo STELA-FSCK-NOT-MOUNTED ;; \
+             *) /bin/echo STELA-FSCK-MOUNTED-WRITE ;; esac'"
+                .into(),
+            300,
+        ),
+        optional("/bin/echo STELA-FSCK-DONE".into(), 5),
+        optional("/bin/echo STELA-DIAG-END".into(), 5),
         // The Data volume, as the single-user banner says for a machine
         // with a SEP.
         step("/sbin/mount -P 1".into(), 120),
@@ -620,6 +650,10 @@ pub enum Event {
         index: usize,
         status: u32,
     },
+    /// An optional step printed no exit status in time; the repair goes on.
+    TimedOut {
+        index: usize,
+    },
     /// The restart was typed; `repaired` when every required step passed.
     Rebooting {
         repaired: bool,
@@ -636,6 +670,12 @@ enum State {
         deadline: u64,
     },
     Step {
+        index: usize,
+        deadline: u64,
+    },
+    /// Step `index`'s command overran and was interrupted: types nothing
+    /// until the shell's prompt shows again, then sends step `index + 1`.
+    Interrupting {
         index: usize,
         deadline: u64,
     },
@@ -668,6 +708,9 @@ pub struct Driver {
 }
 
 const MILLIS: u64 = 1000;
+
+/// The console's interrupt, typed to end a step whose command overran.
+const INTERRUPT: u8 = 0x03;
 
 impl Driver {
     pub fn new(steps: Vec<Step>, now: u64) -> Self {
@@ -720,9 +763,16 @@ impl Driver {
             self.tail.remove(0);
         }
         self.tail.push(byte);
-        if matches!(self.state, State::Prompt { .. }) && Self::prompt(&self.tail) {
-            self.events.push(Event::Prompt);
-            self.advance(0, now);
+        if Self::prompt(&self.tail) {
+            match self.state {
+                State::Prompt { .. } => {
+                    self.events.push(Event::Prompt);
+                    self.advance(0, now);
+                }
+                // The interrupted command ended: the next step may go.
+                State::Interrupting { index, .. } => self.advance(index + 1, now),
+                _ => {}
+            }
         }
     }
 
@@ -747,6 +797,9 @@ impl Driver {
             }
             State::Prompt { .. } if left => self.fail(Failure::ShellLeft { index: None }),
             State::Step { index, .. } if left => {
+                self.fail(Failure::ShellLeft { index: Some(index) })
+            }
+            State::Interrupting { index, .. } if left => {
                 self.fail(Failure::ShellLeft { index: Some(index) })
             }
             State::Step { index, .. } => {
@@ -815,6 +868,24 @@ impl Driver {
             State::Banner { deadline } if now >= deadline => self.fail(Failure::NoShell),
             State::Prompt { deadline } if now >= deadline => self.fail(Failure::NoPrompt),
             State::Step { index, deadline } if now >= deadline => {
+                if self.steps[index].required {
+                    self.fail(Failure::Timeout { index })
+                } else {
+                    // An optional diagnostic that overruns its deadline is
+                    // skipped (status 0: no exit status was reported); the
+                    // repair itself goes on. Its command is ended first: the
+                    // next one typed into a running command would not run.
+                    self.events.push(Event::TimedOut { index });
+                    self.input.push(INTERRUPT);
+                    self.state = State::Interrupting {
+                        index,
+                        deadline: now + PROMPT_SECONDS * MILLIS,
+                    };
+                }
+            }
+            State::Interrupting { index, deadline } if now >= deadline => {
+                // The shell never came back from the interrupt: stop, rather
+                // than type into a command that still runs.
                 self.fail(Failure::Timeout { index })
             }
             State::Rebooting { quiet, .. } if now >= quiet => self.fail(Failure::NoRestart),
@@ -874,6 +945,10 @@ pub fn describe(event: &Event) -> String {
         Event::Passed { index } => format!("BUNDLE REPAIR step {} ok", index + 1),
         Event::Skipped { index, status } => format!(
             "BUNDLE REPAIR step {} exited with status {status}; optional, going on",
+            index + 1
+        ),
+        Event::TimedOut { index } => format!(
+            "BUNDLE REPAIR step {} printed no exit status in time; optional, going on",
             index + 1
         ),
         Event::Rebooting { repaired: true } => {

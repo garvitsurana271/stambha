@@ -192,9 +192,71 @@ fn recovered_recovery_commands_bind_the_durable_nonce_and_exact_reply_lengths() 
         success(&mut policy, &mut reopened, BLESSED_DIGEST),
         proposed
     );
+    // A reset with no update in progress leaves the blessed nonce.
     success(&mut policy, &mut reopened, RESET);
-    assert_eq!(reopened.policy_nonce(PolicyNonce::Recovery), Ok(None));
-    assert!(ask(&mut policy, &mut reopened, &mut command(BLESSED_DIGEST)).is_err());
+    assert_eq!(
+        success(&mut policy, &mut reopened, BLESSED_DIGEST),
+        proposed
+    );
+}
+
+/// Commands 4 and 10 cancel an update: what was blessed before it stays so,
+/// durably, and the cancelled proposal can no longer be committed.
+#[test]
+fn a_reset_withdraws_the_proposal_and_keeps_the_blessed_nonce() {
+    for nonce in [&LOCAL, &RECOVERY] {
+        // An entropy that never repeats, so the two proposals differ.
+        let mut next = 0u8;
+        let mut entropy = |bytes: &mut [u8]| {
+            next += 1;
+            bytes.fill(next);
+            Ok(())
+        };
+        let mut store = store();
+        let mut policy = BootPolicy::default();
+        let mut send = |store: &mut Nonces<Volatile>, op| {
+            let mut buffers = command(op);
+            let frame = Frame {
+                service: super::super::ID,
+                tag: 2,
+                opcode: 0,
+                parameter: 0,
+                data: buffers.input.len() as u32,
+            };
+            policy
+                .request(frame, &mut buffers, store, &mut entropy)
+                .map(|_| buffers.output)
+        };
+        // With nothing blessed, as on a first install, a reset leaves nothing.
+        send(&mut store, nonce.begin).unwrap();
+        send(&mut store, nonce.reset).unwrap();
+        assert_eq!(store.policy_nonce(nonce.which), Ok(None));
+        assert_eq!(store.proposal(nonce.which), Ok(None));
+
+        send(&mut store, nonce.begin).unwrap();
+        send(&mut store, nonce.end).unwrap();
+        let blessed = send(&mut store, nonce.blessed).unwrap();
+        send(&mut store, nonce.begin).unwrap();
+        assert_ne!(send(&mut store, nonce.proposed).unwrap(), blessed);
+        send(&mut store, nonce.reset).unwrap();
+        assert_eq!(store.proposal(nonce.which), Ok(None));
+        assert_eq!(send(&mut store, nonce.blessed).unwrap(), blessed);
+        let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
+        assert_eq!(store.proposal(nonce.which), Ok(None));
+        // An end now commits nothing: refused for the local nonce, and for
+        // the recoveryOS one the end of what is blessed already.
+        assert_eq!(
+            send(&mut store, nonce.end).is_ok(),
+            nonce.which == PolicyNonce::Recovery
+        );
+        assert_eq!(send(&mut store, nonce.blessed).unwrap(), blessed);
+        // The next update goes through.
+        send(&mut store, nonce.begin).unwrap();
+        let proposed = send(&mut store, nonce.proposed).unwrap();
+        send(&mut store, nonce.end).unwrap();
+        assert_eq!(send(&mut store, nonce.blessed).unwrap(), proposed);
+        assert_ne!(proposed, blessed);
+    }
 }
 
 #[test]
@@ -212,8 +274,13 @@ fn the_local_nonce_keeps_its_own_lifecycle() {
     assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
     success(&mut policy, &mut store, END);
     assert!(store.policy_nonce(PolicyNonce::Recovery).unwrap().is_some());
+    // Nor does a reset of one touch the other's proposal.
+    success(&mut policy, &mut store, BEGIN);
+    success(&mut policy, &mut store, LOCAL.begin);
     success(&mut policy, &mut store, LOCAL.reset);
-    assert_eq!(store.policy_nonce(PolicyNonce::MacOs), Ok(None));
+    assert_eq!(store.proposal(PolicyNonce::MacOs), Ok(None));
+    assert!(store.proposal(PolicyNonce::Recovery).unwrap().is_some());
+    assert_eq!(success(&mut policy, &mut store, LOCAL.blessed), proposed);
 }
 
 #[test]
@@ -383,7 +450,7 @@ fn a_commit_or_erase_between_power_cycles_still_ends_the_proposal() {
     let mut store = store();
     success(&mut policy, &mut store, BEGIN);
     store
-        .commit_policy_nonce(PolicyNonce::Recovery, Some([9; 32]))
+        .commit_policy_nonce(PolicyNonce::Recovery, [9; 32])
         .unwrap();
     let mut store = Nonces::open(&roots(), store.into_backend()).unwrap();
     let mut policy = BootPolicy::default();
@@ -545,8 +612,6 @@ fn successful_commit_with_failed_output_is_not_answered_or_replayed() {
 fn reset_cancels_a_live_proposal_and_failed_reset_output_never_acknowledges() {
     let mut policy = BootPolicy::default();
     let mut store = store();
-    success(&mut policy, &mut store, BEGIN);
-    success(&mut policy, &mut store, END);
     success(&mut policy, &mut store, BEGIN);
     let mut buffers = command(RESET);
     buffers.fail_output = true;

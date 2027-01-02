@@ -87,14 +87,16 @@ pub fn begin_with(which: PolicyNonce, nonce: &[u8; POLICY_NONCE_BYTES]) -> Updat
 /// update never advances it.
 pub fn commit<B: Backend>(store: &mut Nonces<B>, update: Update) -> Result<[u8; DIGEST_BYTES]> {
     let digest = update.proposed_digest();
-    store.commit_policy_nonce(update.which, Some(*update.proposed))?;
+    store.commit_policy_nonce(update.which, *update.proposed)?;
     Ok(digest)
 }
 
-/// `bootpolicy_update_..._nonce_reset`: discard an in-progress update and clear
-/// the durable nonce (the policy it bound to is being withdrawn).
+/// `bootpolicy_update_..._nonce_reset`: discard an in-progress update. The
+/// committed nonce stays, and with it the blessed policy: every caller resets
+/// to cancel or to clean up a failure, never to withdraw what boots
+/// (`boot_policy::nonces`).
 pub fn reset<B: Backend>(store: &mut Nonces<B>, which: PolicyNonce) -> Result<()> {
-    store.commit_policy_nonce(which, None)
+    store.propose(which, None)
 }
 
 /// Commit a nonce drawn by [`begin`] as the first policy nonce of a store
@@ -194,11 +196,17 @@ mod tests {
             committed_digest(&store, PolicyNonce::Recovery),
             Ok(Some(proposed))
         );
-        // A second begin that is reset leaves the committed nonce in place
-        // only until reset, which withdraws it.
-        let _ = begin(PolicyNonce::Recovery, &mut entropy(0x40)).unwrap();
+        // A second update that is reset leaves the committed nonce in place.
+        let second = begin(PolicyNonce::Recovery, &mut entropy(0x40)).unwrap();
+        store
+            .propose(PolicyNonce::Recovery, Some(*second.proposed()))
+            .unwrap();
         reset(&mut store, PolicyNonce::Recovery).unwrap();
-        assert_eq!(committed_digest(&store, PolicyNonce::Recovery), Ok(None));
+        assert_eq!(store.proposal(PolicyNonce::Recovery), Ok(None));
+        assert_eq!(
+            committed_digest(&store, PolicyNonce::Recovery),
+            Ok(Some(proposed))
+        );
         // The macOS nonce is a separate slot.
         let macos = begin(PolicyNonce::MacOs, &mut entropy(0x80)).unwrap();
         let macos_digest = commit(&mut store, macos).unwrap();
@@ -206,7 +214,10 @@ mod tests {
             committed_digest(&store, PolicyNonce::MacOs),
             Ok(Some(macos_digest))
         );
-        assert_eq!(committed_digest(&store, PolicyNonce::Recovery), Ok(None));
+        assert_eq!(
+            committed_digest(&store, PolicyNonce::Recovery),
+            Ok(Some(proposed))
+        );
         // Nonces are durable across reopen.
         let store = Nonces::open(&roots(), store.into_backend()).unwrap();
         assert_eq!(

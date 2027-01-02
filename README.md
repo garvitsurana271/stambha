@@ -4,6 +4,18 @@
 
 <!-- SCREENSHOTS: add community showcase shots here once their owners say yes, each with "by @name" under it -->
 
+## Coming next: Stambha 1.0
+
+**Install macOS from Windows like a normal app. One button, no USB stick.**
+
+- **A real app for Windows and Linux.** It checks your PC, gets macOS straight from Apple and sets it up next to the system you already have.
+- **Faster.** Speed is the main work right now. Numbers follow once they're measured on real PCs.
+- **Help inside the app.** Something doesn't work? Report it there, and the answer comes back there.
+
+1.0 is in private beta with a small group of testers. Next comes a public pre-release, right here, for everyone.
+
+**Want to know when it's out?** Press **Watch → Custom → Releases** at the top of this page, or [join the Discord](https://discord.gg/M66z9fPJy5).
+
 ## The details
 
 | | What it means |
@@ -72,10 +84,8 @@ Linux and `target/release/stambha.exe` on Windows.
 
 ## What's next
 
-- **0.6.6 (out now):** experimental support for 8 GB PCs with built-in graphics, more Wi-Fi cards (RTL8852BE, MT7920,
-  BCM4350, RTL8821CE), internet from your phone over USB, and fixes for many more PCs
-  ([full changelog](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.6))
-- **The next big release:** big speed work, real sleep, and an installer app with a hardware check
+- **0.6.7 (out now):** see the [full changelog](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.7)
+- **1.0:** the app, the install without a USB stick, the speed work and real sleep: [see above](#coming-next-stambha-10)
 
 ## Contributing
 
